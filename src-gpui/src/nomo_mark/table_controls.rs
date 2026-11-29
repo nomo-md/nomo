@@ -13,6 +13,11 @@ use std::{cell::Cell, time::Duration};
 #[derive(Clone, Copy)]
 enum Action { Edit(TableIntent), Size, Delete }
 
+const HEADER_INSERT_SIZE: f32 = 24.0;
+
+#[derive(Clone, Copy)]
+enum ButtonPosition { Toolbar(usize), Edge, HeaderInsert }
+
 /// 动效状态仅属于已挂载的按钮，隐藏表格或回收窗口时由 GPUI 一起释放。
 #[derive(IntoElement)]
 struct TableEdgeButton {
@@ -85,8 +90,9 @@ impl NomoMark {
         let mono = crate::theme::font_for(Family::Mono, true, false).family;
         let locale = ToolbarLocale::current(cx);
         let identity = parsed.identity.clone();
-        let button = |id: String, label: String, utility: Option<usize>, action: Action, cx: &mut Context<Self>| {
+        let button = |id: String, label: String, position: ButtonPosition, action: Action, cx: &mut Context<Self>| {
             let identity = identity.clone(); let source = source.clone();
+            let utility = match position { ButtonPosition::Toolbar(index) => Some(index), _ => None };
             let symbol = if utility.is_none() {
                 div().into_any_element()
             } else if utility.is_some_and(|index| index < 4) {
@@ -151,7 +157,11 @@ impl NomoMark {
                     .child(symbol).into_any_element()
             } else {
                 // 命中区包含原版伪元素的外扩范围，透明时仍能找到按钮。
-                let hitbox = hitbox.w(px(36.0 * zoom)).h(px(if delete { 34.0 } else { 36.0 } * zoom));
+                let (width, height) = match position {
+                    ButtonPosition::HeaderInsert => (HEADER_INSERT_SIZE, HEADER_INSERT_SIZE),
+                    _ => (36.0, if delete { 34.0 } else { 36.0 }),
+                };
+                let hitbox = hitbox.w(px(width * zoom)).h(px(height * zoom));
                 TableEdgeButton { id, hitbox, delete, zoom, font: mono.clone() }.into_any_element()
             }
         };
@@ -176,7 +186,7 @@ impl NomoMark {
             ("deleteTable", Action::Delete),
         ].into_iter().enumerate() {
             if index == 4 { bar = bar.child(div().flex_none().mx(px(5.0 * zoom)).w(px(zoom)).h(px(16.0 * zoom)).bg(theme.table_border.opacity(0.54))); }
-            bar = bar.child(button(format!("table-util-{index}"), locale.text(label).into(), Some(index), action, cx));
+            bar = bar.child(button(format!("table-util-{index}"), locale.text(label).into(), ButtonPosition::Toolbar(index), action, cx));
         }
         let reduced = crate::ui::popup::reduced_motion(cx);
         let toolbar = div().absolute().left(px(left)).top(px(top - TABLE_TOOLBAR_SPACE * zoom))
@@ -219,11 +229,11 @@ impl NomoMark {
             let delete = TableIntent::DeleteRow { row };
             if !delete.would_empty_table(rows, columns) {
                 deletions.push(div().absolute().left(px(left - 38.0 * zoom)).top(px(y + h / 2.0 - 17.0 * zoom))
-                    .child(button(format!("table-row-delete-{row}"), locale.text("deleteTableRow").replace("{index}", &(row + 1).to_string()), None, Action::Edit(delete), cx)));
+                    .child(button(format!("table-row-delete-{row}"), locale.text("deleteTableRow").replace("{index}", &(row + 1).to_string()), ButtonPosition::Edge, Action::Edit(delete), cx)));
             }
             if row > 0 { for (side, x) in [left, right].into_iter().enumerate() {
                 insertions.push(div().absolute().left(px(x - 18.0 * zoom)).top(px(y - 18.0 * zoom))
-                    .child(button(format!("table-row-add-{row}-{side}"), locale.text("insertRowBetween").replace("{from}", &row.to_string()).replace("{to}", &(row + 1).to_string()), None, Action::Edit(TableIntent::InsertRowBefore { row }), cx)));
+                    .child(button(format!("table-row-add-{row}-{side}"), locale.text("insertRowBetween").replace("{from}", &row.to_string()).replace("{to}", &(row + 1).to_string()), ButtonPosition::Edge, Action::Edit(TableIntent::InsertRowBefore { row }), cx)));
             }}
         }
         for column in 0..columns {
@@ -233,11 +243,12 @@ impl NomoMark {
             let delete = TableIntent::DeleteColumn { column };
             if !delete.would_empty_table(rows, columns) {
                 deletions.push(div().absolute().left(px(x + w / 2.0 - 18.0 * zoom)).top(px(bottom + 2.0 * zoom))
-                    .child(button(format!("table-col-delete-{column}"), locale.text("deleteTableColumn").replace("{index}", &(column + 1).to_string()), None, Action::Edit(delete), cx)));
+                    .child(button(format!("table-col-delete-{column}"), locale.text("deleteTableColumn").replace("{index}", &(column + 1).to_string()), ButtonPosition::Edge, Action::Edit(delete), cx)));
             }
             if column > 0 { for (side, y) in [top, bottom].into_iter().enumerate() {
-                insertions.push(div().absolute().left(px(x - 18.0 * zoom)).top(px(y - 18.0 * zoom))
-                    .child(button(format!("table-col-add-{column}-{side}"), locale.text("insertColumnBetween").replace("{from}", &column.to_string()).replace("{to}", &(column + 1).to_string()), None, Action::Edit(TableIntent::InsertColumn { at: column }), cx)));
+                let (position, radius) = if side == 0 { (ButtonPosition::HeaderInsert, HEADER_INSERT_SIZE / 2.0) } else { (ButtonPosition::Edge, 18.0) };
+                insertions.push(div().absolute().left(px(x - radius * zoom)).top(px(y - radius * zoom))
+                    .child(button(format!("table-col-add-{column}-{side}"), locale.text("insertColumnBetween").replace("{from}", &column.to_string()).replace("{to}", &(column + 1).to_string()), position, Action::Edit(TableIntent::InsertColumn { at: column }), cx)));
             }}
         }
         // 工具条在预留行内最后绘制，列插入按钮的扩展命中区不能挡住工具条。

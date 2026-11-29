@@ -1640,7 +1640,7 @@ impl NomoMark {
         } else if y >= layout.height {
             layout.line_boundary(self.host.parsed.source.len(), true)
         } else {
-            layout.source_at(f32::from(position.x - bounds.origin.x), y)
+            layout.pointer_source_at(f32::from(position.x - bounds.origin.x), y)
         }?;
         let mut at = at.min(self.host.parsed.source.len());
         while !super::mapping::edit_boundary(&self.host.parsed.source, at) {

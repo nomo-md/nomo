@@ -1035,3 +1035,34 @@ pub fn paint_box(bounds: Bounds<Pixels>, background: Hsla, radius: f32, border: 
     }
     window.paint_quad(quad);
 }
+
+#[cfg(test)]
+mod table_hit_tests {
+    use super::*;
+    use crate::markdown::render::{BlockLayout, DisplayItem, MapSeg};
+
+    #[test]
+    fn table_pointer_stays_in_tall_cell_even_when_another_paragraph_is_closer() {
+        // Empty paragraphs still have a visible line and a mapped caret. No font or window needed.
+        let empty = Rc::new(TextLayout {
+            cache_key: 0, text: String::new(), glyphs: vec![], natural_width: 0.0, max_width: 0.0,
+            max_hit_width: 0.0, lines: vec![VisualLine { start: 0, end: 0, origin_x: 0.0,
+                glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None }], line_height: 20.0,
+            font_size: 14.0, baseline: 14.0, styles: vec![], objects: vec![],
+        });
+        let text = |x, y, at| DisplayItem::Text { x, y, layout: empty.clone(), map: vec![
+            MapSeg { text: 0..0, source: at, source_end: at, exact: true }] };
+        let cell = |column, x, source| DisplayItem::TableCell { x, y: 0.0, w: 40.0, h: 160.0,
+            table: 0, row: 0, column, rowspan: 1, colspan: 1, source };
+        let table = BlockLayout { height: 160.0, items: vec![cell(0, 0.0, 10..20), cell(1, 40.0, 30..35),
+            text(8.0, 8.0, 10), text(8.0, 28.0, 20), text(48.0, 8.0, 30), text(48.0, 128.0, 35)] };
+        assert_eq!(table.source_at(39.0, 145.0), Some(35)); // visual navigation is unchanged
+        assert_eq!(table.pointer_source_at(39.0, 145.0), Some(20));
+        assert_eq!(table.pointer_source_at(1.0, 0.0), Some(10));
+        assert_eq!(table.pointer_source_at(40.0, 159.0), Some(35));
+        let viewport = BlockLayout { height: 160.0, items: vec![DisplayItem::Horizontal { x: 10.0, y: 0.0,
+            w: 50.0, h: 160.0, content_width: 80.0, source: 0..40, offset: 20.0.into(), layout: Box::new(table) }] };
+        assert_eq!(viewport.pointer_source_at(29.0, 145.0), Some(20));
+        assert_eq!(viewport.pointer_source_at(30.0, 145.0), Some(35));
+    }
+}

@@ -412,8 +412,30 @@ impl BlockLayout {
 
     /// 先匹配纵向最近的文本项，再比较横向距离，避免点击短行右侧时跳到其他段落。
     pub fn source_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.source_at_point(x, y, false)
+    }
+
+    pub(crate) fn pointer_source_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.source_at_point(x, y, true)
+    }
+
+    fn source_at_point(&self, x: f32, y: f32, pointer: bool) -> Option<usize> {
+        let mut cell: Option<&Range<usize>> = None;
         let mut best: Option<((f32, f32), usize)> = None;
         for item in &self.items {
+            // 两种表格均先发出单元格边界，再发出该格的段落。鼠标落在格内后，
+            // 只让该格的文字参与最近位置比较；键盘纵向移动仍按原视觉行查找。
+            if pointer && let DisplayItem::TableCell { x: left, y: top, w, h, source, .. } = item
+                && (*left..left + w).contains(&x) && (*top..top + h).contains(&y)
+            {
+                cell = Some(source);
+                best = None;
+                continue;
+            }
+            if let Some(cell) = cell {
+                let DisplayItem::Text { map, .. } = item else { continue; };
+                if !map.first().is_some_and(|seg| cell.start <= seg.source && seg.source_end <= cell.end) { continue; }
+            }
             if let DisplayItem::CodeBody { x: ix, y: iy, w, h, body, .. } = item {
                 let vertical = if y < *iy { iy-y } else if y > iy+h { y-iy-h } else { 0.0 };
                 let horizontal = if x < *ix { ix-x } else if x > ix+w { x-ix-w } else { 0.0 };
@@ -429,7 +451,7 @@ impl BlockLayout {
                 let vertical=if y<*iy{iy-y}else if y>iy+h{y-iy-h}else{0.0};
                 let horizontal=if x<*ix{ix-x}else if x>ix+w{x-ix-w}else{0.0};
                 let distance=(vertical,horizontal);
-                if !best.is_some_and(|(current,_)|current<=distance){if let Some(source)=layout.source_at((x-ix).clamp(0.0,*w)+offset.get(),(y-iy).clamp(0.0,*h)){best=Some((distance,source));}}
+                if !best.is_some_and(|(current,_)|current<=distance){if let Some(source)=layout.source_at_point((x-ix).clamp(0.0,*w)+offset.get(),(y-iy).clamp(0.0,*h), pointer && distance == (0.0, 0.0)){best=Some((distance,source));}}
                 continue;
             }
             if let DisplayItem::Image { x: ix, y: iy, w, h, source, .. } = item {
@@ -462,7 +484,7 @@ impl BlockLayout {
                 best = Some((distance, source));
             }
         }
-        best.map(|(_, source)| source)
+        best.map(|(_, source)| source).or_else(|| cell.map(|range| range.start))
     }
 
     /// 块内源码区间在各文本项上的覆盖矩形（块坐标）。
