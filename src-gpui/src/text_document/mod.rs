@@ -7,6 +7,7 @@ mod markdown_codec;
 mod markdown_history;
 pub(crate) mod markdown_lint;
 mod markdown_search;
+pub(crate) mod workspace_search;
 pub(crate) mod markdown_session;
 mod piece_tree;
 mod structure_index;

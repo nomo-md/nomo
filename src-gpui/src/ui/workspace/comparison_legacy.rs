@@ -72,7 +72,7 @@ pub(super) fn load(root: &Path) -> Result<(Vec<SavedLayout>, Option<String>), St
         }
         if items.is_empty() {items.extend(order.into_iter().map(TabItem::Single));}
         let id = u64::from_str_radix(&legacy_records::session_id(&record.key)[10..26],16).map_err(|e|e.to_string())?;
-        let mut layout = SavedLayout {id,items,documents,active,folder:legacy_records::absolute_path(&value["currentFolderPath"])};
+        let mut layout = SavedLayout {id,items,documents,active,folder:legacy_records::absolute_path(&value["currentFolderPath"]),inferred_folder:false};
         layout.normalize();
         if !layout.items.is_empty() {output.push(layout);}
     }

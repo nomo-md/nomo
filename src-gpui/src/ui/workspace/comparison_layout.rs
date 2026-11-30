@@ -29,7 +29,7 @@ pub(in crate::ui::workspace) struct SavedDocument {
     pub(in crate::ui::workspace) legacy_line: Option<u64>,
 }
 impl SavedDocument {
-    pub(super) fn display_title(&self, cx: &App) -> String {
+    pub(in crate::ui::workspace) fn display_title(&self, cx: &App) -> String {
         self.path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -44,6 +44,8 @@ pub(super) struct SavedLayout {
     pub(super) documents: BTreeMap<u64, SavedDocument>,
     pub(super) active: Option<u64>,
     pub(super) folder: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) inferred_folder: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct LayoutBook {
@@ -258,6 +260,10 @@ impl Workspace {
             legacy_line: None,
         }
     }
+    pub(in crate::ui::workspace) fn deferred_documents(&self) -> impl Iterator<Item = (&u64, &SavedDocument)> {
+        self.comparison.layout.pending.iter()
+    }
+
     pub(super) fn layout_snapshot(&self, cx: &App) -> SavedLayout {
         let mut documents = self.comparison.layout.pending.clone();
         for tab in &self.tabs {
@@ -269,6 +275,7 @@ impl Workspace {
             documents,
             active: self.tabs.get(self.active).map(|tab| tab.key),
             folder: self.tree.as_ref().map(|tree| tree.root.clone()),
+            inferred_folder: self.tree.as_ref().is_some_and(|tree| tree.inferred_from_file),
         }
     }
     pub(super) fn publish_layouts(updates: Vec<SavedLayout>, cx: &mut App) -> Result<(), String> {
@@ -461,6 +468,7 @@ impl Workspace {
             } else {
                 self.resume_tree(cx);
             }
+            if let Some(tree) = &mut self.tree { tree.inferred_from_file = saved.inferred_folder; }
         } else if self.tree.is_some() {
             self.suspend_tree(cx);
             self.tree = None;
@@ -579,13 +587,11 @@ impl Workspace {
             .map(|(key, _)| *key)
     }
     pub(in crate::ui::workspace) fn open_saved_member(
-        &mut self,
-        key: u64,
-        anchor: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        &mut self, key: u64, anchor: Option<String>, jump: Option<crate::ui::workspace::global_search::Jump>,
+        window: &mut Window, cx: &mut Context<Self>,
     ) {
         let generation = self.next_open_intent();
+        self.search_destination = jump.map(|jump| (generation, jump));
         self.comparison.layout.after_load = None;
         self.comparison.layout.target = Some((key, generation, false));
         self.comparison.layout.after_open = AfterOpen { anchor, record_recent: true, ..Default::default() };

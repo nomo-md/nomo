@@ -85,6 +85,7 @@ pub enum ScanError<E = String> {
 
 pub struct FileTree {
     pub root: PathBuf,
+    pub inferred_from_file: bool,
     expanded: HashSet<PathBuf>,
     expanded_bytes: usize,
     children: HashMap<PathBuf, CachedDirectory>,
@@ -101,6 +102,7 @@ impl FileTree {
         expanded.insert(root.clone());
         Self {
             expanded_bytes: path_cost(&root),
+            inferred_from_file: false,
             root,
             expanded,
             children: HashMap::new(),
@@ -440,12 +442,12 @@ struct IgnorePattern {
     directory_only: bool,
 }
 
-struct IgnoreRules {
+pub(super) struct IgnoreRules {
     patterns: Vec<IgnorePattern>,
 }
 
 impl IgnoreRules {
-    fn load(root: &Path, dir: &Path) -> Result<Self, ScanError<UiMessage>> {
+    pub(super) fn load(root: &Path, dir: &Path) -> Result<Self, ScanError<UiMessage>> {
         let mut patterns: Vec<_> = [
             ".git/", ".hg/", ".svn/", "node_modules/", "target/", "dist/",
             "build/", "out/", "coverage/", ".next/", ".svelte-kit/", ".turbo/", ".cache/",
@@ -455,7 +457,7 @@ impl IgnoreRules {
         Ok(Self { patterns })
     }
 
-    fn is_ignored(&self, root: &Path, path: &Path, name: &str, is_dir: bool) -> bool {
+    pub(super) fn is_ignored(&self, root: &Path, path: &Path, name: &str, is_dir: bool) -> bool {
         let relative = path.strip_prefix(root).ok()
             .map(|value| value.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|| name.replace('\\', "/"));

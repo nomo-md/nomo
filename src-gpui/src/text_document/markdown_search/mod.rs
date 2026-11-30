@@ -1,5 +1,5 @@
 //! Markdown 专用搜索协议；与 TXT/JSON 的 ASCII 匹配语义隔离。
-mod matcher;
+pub(super) mod matcher;
 mod service;
 use super::{markdown_history::MarkdownSelection, markdown_session::MarkdownStatus};
 pub(super) use matcher::{check_cancel, Checkpoint, Matcher};

@@ -128,6 +128,19 @@ impl MappedPoint {
 }
 
 impl MarkdownDocumentSessionManager {
+    pub(crate) fn scan_workspace_document(&self, owner: &str, document_id: &str,
+        search: &super::super::workspace_search::Pattern, limit: usize, cancel: &std::sync::atomic::AtomicBool,
+        progress: super::super::workspace_search::Progress<'_>,
+    ) -> TextDocumentResult<super::super::workspace_search::FileMatches> {
+        let handle = self.session(document_id)?;
+        let snapshot = {
+            let session = lock(&handle)?;
+            session.owner(owner)?;
+            session.current.clone()
+        };
+        search.scan(snapshot.reader(), encoding_rs::UTF_8, limit, cancel, progress)
+    }
+
     fn search_task(
         &self,
         owner: &str,

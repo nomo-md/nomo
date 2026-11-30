@@ -44,18 +44,25 @@ fn word(c: char) -> bool {
         .is_match(c.encode_utf8(&mut bytes))
 }
 
+pub(in crate::text_document) fn literal(query: &str, case_sensitive: bool) -> TextDocumentResult<Regex> {
+    RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(!case_sensitive)
+        .unicode(true)
+        .build()
+        .map_err(|e| TextDocumentError::new("search-query-invalid", e.to_string()))
+}
+
+pub(in crate::text_document) fn whole_match(text: &str, start: usize, end: usize) -> bool {
+    !text[..start].chars().next_back().is_some_and(word)
+        && !text[end..].chars().next().is_some_and(word)
+}
+
 impl Matcher {
     pub fn new(query: &SearchQuery) -> TextDocumentResult<Self> {
         let expression = if query.query.is_empty() {
             None
         } else {
-            Some(
-                RegexBuilder::new(&regex::escape(&query.query))
-                    .case_insensitive(!query.case_sensitive)
-                    .unicode(true)
-                    .build()
-                    .map_err(|e| TextDocumentError::new("search-query-invalid", e.to_string()))?,
-            )
+            Some(literal(&query.query, query.case_sensitive)?)
         };
         // Unicode simple folding 一对一映射标量，但 UTF-8 字节长度可能改变。
         let margin = query
@@ -148,10 +155,7 @@ impl Matcher {
                 if checked % 256 == 0 {
                     check_cancel(cancel)?;
                 }
-                if self.whole_word
-                    && (text[..m.start()].chars().next_back().is_some_and(word)
-                        || text[m.end()..].chars().next().is_some_and(word))
-                {
+                if self.whole_word && !whole_match(text, m.start(), m.end()) {
                     continue;
                 }
                 let prefix = m.as_str().starts_with('\n')

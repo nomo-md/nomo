@@ -41,6 +41,7 @@ mod explorer_label;
 mod explorer_search;
 mod outline;
 mod search;
+mod global_search;
 use search::SearchPanel;
 mod navigation;
 mod toolbar;
@@ -64,7 +65,7 @@ actions!(
     workspace,
     [
         NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, PrintDocument, CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext,
-        FindPrev, ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
+        FindPrev, GlobalFind, ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         ResetOutlinePosition, ToggleSplitGuide, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
         Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, ClearFormatting, Paragraph, Quote, BulletList, OrderedList, TaskList, CodeBlock, Table,
@@ -296,6 +297,8 @@ pub struct Workspace {
     pub(crate) search: Option<SearchPanel>,
     search_position: Option<gpui::Point<gpui::Pixels>>,
     last_search: String,
+    global_search: Option<gpui::WindowHandle<global_search::SearchWindow>>,
+    search_destination: Option<(u64, global_search::Jump)>,
     popover: Option<PendingPopover>,
     outline_scroll: UniformListScrollHandle,
     outline_ui: outline::OutlineUi,
@@ -465,6 +468,8 @@ impl Workspace {
             search: None,
             search_position: None,
             last_search: String::new(),
+            global_search: None,
+            search_destination: None,
             popover: None,
             outline_scroll: UniformListScrollHandle::new(),
             outline_ui: outline::OutlineUi::new(window, cx),
@@ -624,6 +629,10 @@ impl Workspace {
         let generation = request.generation;
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
         let metadata = path.metadata();
+        if request.search_jump.is_some() && !metadata.as_ref().is_ok_and(|entry| entry.is_file()) {
+            if let Some(jump) = request.search_jump.take() { jump.stale(cx); }
+            return;
+        }
         if request.home_folder && !metadata.as_ref().is_ok_and(|meta| meta.is_dir()) {
             let cause = metadata.err().map_or(std::io::ErrorKind::NotFound, |error| error.kind());
             let message = home::EntryKind::Folder.access_error(&path, cause);
@@ -649,8 +658,9 @@ impl Workspace {
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
         let anchor = request.anchor.take();
         if let Some(key)=self.saved_path_key(&path) {
-            self.open_saved_member(key,anchor,window,cx); return;
+            self.open_saved_member(key,anchor,request.search_jump.take(),window,cx); return;
         }
+        if let Some(jump) = request.search_jump.take() { self.search_destination = Some((generation, jump)); }
         let preview=request.preview && cx.global::<Settings>().bool("filePreviewEnabled");
         self.cancel_preview_opens(Some(&path));
         if let Some(index)=self.tabs.iter().position(|tab|tab.document.read(cx).path().as_ref()==Some(&path)) {
@@ -907,7 +917,11 @@ impl Workspace {
                                 workspace.library.update(cx, |library, cx| library.change(LibraryChange::Opened(path), cx));
                             }
                         }
-                        if workspace.tree.is_none() {if let Some(parent)=document.read(cx).path().as_ref().or(requested.as_ref()).and_then(|p|p.parent()){workspace.replace_tree(parent.to_path_buf(),cx);}}
+                        if workspace.tree.is_none()
+                            && let Some(parent) = document.read(cx).path().as_ref().or(requested.as_ref()).and_then(|p| p.parent()) {
+                            workspace.replace_tree(parent.to_path_buf(), cx);
+                            if let Some(tree) = &mut workspace.tree { tree.inferred_from_file = true; }
+                        }
                         if preview {for tab in &mut workspace.tabs {tab.preview=false;}}
                         let dirty=document.read(cx).is_dirty(cx);
                         if !workspace.comparison.items.iter().any(|item|item.contains(tab_key)) {workspace.comparison.items.push(TabItem::Single(tab_key));}
@@ -1084,7 +1098,10 @@ impl Workspace {
         window.set_window_title(&format!("{} — Nomo",document.read(cx).display_title(cx)));
         if !window.has_active_prompt() { window.focus(&document.focus_handle(cx), cx); }
         self.last_notice=None;
-        if let Some(selection)=after.selection {
+        if self.search_destination.as_ref().is_some_and(|(id, jump)| *id == generation && jump.belongs_to(document.read(cx))) {
+            let (_, jump) = self.search_destination.take().expect("checked destination");
+            self.reveal_search_hit(document.clone(), jump, generation, cx);
+        } else if let Some(selection)=after.selection {
             let byte=selection.head_byte.min(document.read(cx).status().byte_length);
             document.update(cx,|host,cx|host.navigate(byte,Some(crate::nomo_mark::protocol::DocumentSelection::caret(byte)),cx));
         } else if let Some(anchor)=after.anchor {document.update(cx,|host,cx|host.anchor(anchor,cx));}
@@ -2167,6 +2184,7 @@ impl Render for Workspace {
             .when(view_menu.split_guide.is_some(), |root| root
                 .on_action(cx.listener(|w, _: &ToggleSplitGuide, _, cx| w.toggle_split_guide(cx))))
             .on_action(cx.listener(|w, _: &ToggleSidebar, window, cx| w.toggle_sidebar(window, cx)))
+            .on_action(cx.listener(|w, _: &GlobalFind, window, cx| w.open_global_search(None, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleToolbar, _, cx| w.toggle_toolbar(cx)))
             .on_action(cx.listener(|w, _: &ResetOutlinePosition, _, cx| w.reset_outline_position(cx)))
             .on_action(cx.listener(|_, _: &ToggleCodeLineNumbers, _, cx| Settings::toggle(cx, "codeBlockLineNumbersVisible")))

@@ -620,7 +620,9 @@ impl Workspace {
                 } else {
                     None
                 };
+                let inferred_folder = self.tree.as_ref().is_none_or(|tree| tree.inferred_from_file);
                 if let Some(folder) = &inherited_folder {
+                    dest_layout.inferred_folder = inferred_folder;
                     dest_layout.folder = Some(folder.clone());
                 }
                 if let Placement::Combine(key) = placement {
@@ -709,6 +711,7 @@ impl Workspace {
                 }
                 if let Some(folder) = inherited_folder {
                     dest.replace_tree(folder, cx);
+                    if let Some(tree) = &mut dest.tree { tree.inferred_from_file = inferred_folder; }
                 }
                 dest.comparison.items = dest_items;
                 dest.comparison.layout.tracked = true;

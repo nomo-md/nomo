@@ -204,6 +204,12 @@ impl Workspace {
                 .truncate().text_center().text_size(px(12.)).text_color(theme.muted)
                 .when(!count.is_empty(), |el| el.child(count.clone()).tooltip(tooltip(count))))
             .child(prev).child(next)
+            .child(header_button("global-search", IconName::ExternalLink, false)
+                .tooltip(tooltip(format!("{}  {}", locale.app_text("globalSearch.open"), crate::ui::shortcuts::current("global-find", cx))))
+                .on_click(cx.listener(|w, _, window, cx| {
+                    let seed = w.search.as_ref().map(|s| (s.query.read(cx).content.clone(), s.case_sensitive, s.whole_word));
+                    w.open_global_search(seed, window, cx);
+                })))
             .child(header_button("search-options", IconName::SlidersHorizontal, panel.options || panel.whole_word || panel.backwards || !panel.wrap_around)
                 .tooltip(tooltip(locale.text("search_options"))).on_click(cx.listener(|w, _, _, cx| {
                     if let Some(s) = &mut w.search { s.options = !s.options; } cx.notify();

@@ -68,6 +68,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     shortcut!("paste-plain", "shortcuts.pastePlain", "editing", Editor, mark::PastePlain, &["Ctrl+Shift+V"], &["Command+Shift+V", "Command+Alt+Shift+V"]),
     shortcut!("select-all", "menu.selectAll", "editing", Editor, editor::SelectAll, &["Ctrl+A"], &["Command+A"]),
     shortcut!("find", "menu.find", "search", Workspace, action::ToggleFind, &["Ctrl+F"], &["Command+F"]),
+    shortcut!("global-find", "globalSearch.title", "search", Workspace, action::GlobalFind, &["Ctrl+Shift+F"], &["Command+Shift+F"]),
     shortcut!("replace", "menu.findReplace", "search", Workspace, action::ToggleReplace, &["Ctrl+H", "Ctrl+Alt+F"], &["Command+Alt+F"]),
     shortcut!("find-next", "menu.findNext", "search", Workspace, action::FindNext, &["Ctrl+G", "F3"], &["Command+G"]),
     shortcut!("find-previous", "menu.findPrev", "search", Workspace, action::FindPrev, &["Ctrl+Shift+G", "Shift+F3"], &["Command+Shift+G"]),
@@ -111,7 +112,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     shortcut!("mode-split", "shortcuts.split", "view", Workspace, action::ModeSplit, &[], &[]),
     shortcut!("toggle-edit-lock", "menu.toggleEditLock", "view", Workspace, action::ToggleEditLock, &["Ctrl+Shift+R"], &["Command+Shift+R"]),
     shortcut!("toggle-theme", "shortcuts.toggleTheme", "view", Workspace, action::ToggleTheme, &["Ctrl+Shift+L"], &["Command+Shift+L"]),
-    shortcut!("toggle-focus", "shortcuts.toggleSidebar", "view", Workspace, action::ToggleSidebar, &["Ctrl+Shift+F", "Ctrl+Alt+S"], &["Command+Shift+F", "Command+Alt+S"]),
+    shortcut!("toggle-focus", "shortcuts.toggleSidebar", "view", Workspace, action::ToggleSidebar, &["Ctrl+Alt+S"], &["Command+Alt+S"]),
     shortcut!("toggle-toolbar", "shortcuts.toggleToolbar", "view", Workspace, action::ToggleToolbar, &["Ctrl+Shift+B"], &["Command+Shift+B"]),
     shortcut!("toggle-outline", "shortcuts.outline", "view", Workspace, action::ToggleOutline, &["Ctrl+Alt+O"], &["Command+Alt+O"]),
     shortcut!("toggle-markdown-mini", "shortcuts.toggleMini", "view", Workspace, action::ToggleMini, &["Ctrl+Alt+M"], &["Command+Alt+M"]),
@@ -284,7 +285,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
                 _ => part.trim(),
             }).collect::<Vec<_>>().join("+");
             let mut keys = vec![value];
-            if entry.id == "toggle-focus" { keys.extend(entry.defaults().into_iter().skip(1)); }
+            if entry.id == "toggle-focus" { keys.extend(entry.defaults()); }
             Some(keys)
         } else { Some(entry.defaults()) };
         let keys = keys.and_then(|keys| keys.iter().map(|v| normalize(v).ok().map(|v| v.0)).collect::<Option<Vec<_>>>());

@@ -18,6 +18,7 @@ pub(super) struct OpenRequest {
     pub favorite_folder: bool,
     pub check_record: Option<home::EntryKind>,
     pub generation: u64,
+    pub search_jump: Option<super::global_search::Jump>,
 }
 
 #[derive(Clone, Default)]
@@ -48,6 +49,7 @@ impl Workspace {
     }
 
     pub(super) fn next_open_intent(&mut self) -> u64 {
+        self.search_destination = None;
         self.explorer.clear_folder_reveal();
         self.open_requests.generation = self.open_requests.generation.wrapping_add(1);
         self.open_requests.generation
@@ -209,7 +211,8 @@ impl Workspace {
                 if index.is_none() && !loading && saved.is_none() { return false; }
                 if !foreground {return true;}
                 let generation = target.next_open_intent();
-                if let Some(key)=saved {target.open_saved_member(key,request.anchor.clone(),target_window,cx);} else if let Some(index) = index {
+                if let Some(jump) = &request.search_jump { target.search_destination = Some((generation, jump.clone())); }
+                if let Some(key)=saved {target.open_saved_member(key,request.anchor.clone(),request.search_jump.clone(),target_window,cx);} else if let Some(index) = index {
                     if !request.preview { target.tabs[index].preview = false; }
                     target.activate_after_open(index, generation, AfterOpen { anchor: request.anchor, record_recent: true, ..Default::default() }, target_window, cx);
                 } else if let Some(opening) = target.opening.iter_mut().find(|opening| opening.path.as_ref() == Some(path) && opening.request.check().is_ok()) {

@@ -1,0 +1,500 @@
+//! 每个工作区按需打开一个独立搜索窗口。结果只持有路径、文档身份和有界片段。
+use super::*;
+use crate::text_document::workspace_search::{FileMatches, Hit, MAX_HITS, MAX_QUERY_BYTES, Pattern, fingerprint};
+use gpui::{Bounds, TitlebarOptions, WeakEntity, WindowBounds, WindowHandle, WindowOptions, size};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+mod render;
+mod scan;
+
+type Seed = (String, bool, bool);
+
+#[derive(Clone, PartialEq)]
+struct Target {
+    path: Option<PathBuf>,
+    document: Option<String>,
+}
+struct Group {
+    target: Target,
+    title: String,
+    found: FileMatches,
+    folded: bool,
+}
+#[derive(Clone)]
+pub(super) struct Jump {
+    target: Target,
+    hit: Hit,
+    cancel: Arc<AtomicBool>,
+    results: WeakEntity<SearchWindow>,
+}
+impl Jump {
+    pub(super) fn belongs_to(&self, doc: &DocumentHost) -> bool {
+        self.target
+            .document
+            .as_ref()
+            .is_some_and(|id| *id == doc.status().document_id)
+            || self
+                .target
+                .path
+                .as_ref()
+                .is_some_and(|p| doc.path().as_ref() == Some(p))
+    }
+
+    pub(super) fn stale(&self, cx: &mut App) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let jump = self.clone();
+        cx.defer(move |cx| {
+            if !jump.cancel.load(Ordering::Acquire) {
+                let _ = jump.results.update(cx, |view, cx| view.refresh_target(jump.target, cx));
+            }
+        });
+    }
+}
+
+pub(super) struct SearchWindow {
+    owner: WindowHandle<Workspace>,
+    root: Option<PathBuf>,
+    field: Entity<TextField>,
+    case: bool,
+    whole: bool,
+    groups: Vec<Group>,
+    preview_group: bool,
+    rows: Vec<(usize, Option<usize>)>,
+    selected: Option<(usize, usize)>,
+    file_count: usize,
+    match_count: u64,
+    unreadable: usize,
+    scroll: UniformListScrollHandle,
+    cancel: Arc<AtomicBool>,
+    search_task: Option<Task<()>>,
+    running: bool,
+    notice: Option<&'static str>,
+    locale: ToolbarLocale,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for SearchWindow {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Workspace {
+    fn global_root(&self) -> Option<&Path> {
+        self.tree
+            .as_ref()
+            .filter(|tree| !tree.inferred_from_file)
+            .map(|tree| tree.root.as_path())
+    }
+
+    fn global_documents(&self, cx: &App) -> Vec<scan::OpenDoc> {
+        self.tabs
+            .iter()
+            .map(|tab| {
+                let host = tab.document.read(cx);
+                scan::OpenDoc {
+                    target: Target {
+                        path: host.path(),
+                        document: Some(host.status().document_id.clone()),
+                    },
+                    title: host.display_title(cx),
+                    source: scan::Source::Live(host.port()),
+                }
+            })
+            .chain(self.deferred_documents().map(|(_, saved)| {
+                let source = match self.layout_recovery_candidate(&saved.session, cx) {
+                    Ok(Some(candidate)) => scan::Source::Draft(candidate),
+                    _ if !saved.dirty => scan::Source::Saved,
+                    _ => scan::Source::Unavailable,
+                };
+                scan::OpenDoc {
+                    target: Target {
+                        path: saved.path.clone(),
+                        document: Some(saved.session.clone()),
+                    },
+                    title: saved.display_title(cx),
+                    source,
+                }
+            }))
+            .collect()
+    }
+
+    pub(super) fn open_global_search(&mut self, seed: Option<Seed>, window: &mut Window, cx: &mut Context<Self>) {
+        let transferring = seed.is_some();
+        if !self.home_visible
+            && let Some(doc) = self.document()
+        {
+            let pending_seed = seed.clone();
+            if !self.prepare_document_transition(&doc, false, window, cx, move |workspace, window, cx| {
+                workspace.open_global_search(pending_seed, window, cx);
+            }) {
+                return;
+            }
+        }
+        if let Some(handle) = self.global_search
+            && handle
+                .update(cx, |view, win, cx| {
+                    view.focus(seed.clone(), win, cx);
+                    win.activate_window();
+                })
+                .is_ok()
+        {
+            if transferring {
+                self.dismiss_search(cx);
+            }
+            return;
+        }
+        let Some(owner) = window.window_handle().downcast::<Self>() else {
+            return;
+        };
+        let owner_entity = cx.entity();
+        let root = self.global_root().map(Path::to_owned);
+        let options = WindowOptions {
+            app_id: Some("com.nomo.desktop".into()),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(590.), px(440.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(350.), px(225.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(ToolbarLocale::current(cx).app_text("globalSearch.title").into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let field = cx.new(|cx| TextField::new(ToolbarLocale::current(cx).text("find"), cx));
+                let events = cx.subscribe_in(&field, window, |s: &mut SearchWindow, _, event, w, cx| match event {
+                    FieldEvent::Changed => s.restart(cx),
+                    FieldEvent::Cancel => w.remove_window(),
+                    FieldEvent::Submit { .. } => s.open_selected(cx),
+                });
+                let scope = cx.observe_in(&owner_entity, window, |s: &mut SearchWindow, owner, _, cx| {
+                    let next = owner.read(cx).global_root();
+                    if next != s.root.as_deref() {
+                        s.root = next.map(Path::to_owned);
+                        s.restart(cx);
+                    }
+                });
+                let close = cx.observe_release_in(&owner_entity, window, |_, _, w, _| w.remove_window());
+                let mut view = SearchWindow {
+                    owner,
+                    root,
+                    field,
+                    case: false,
+                    whole: false,
+                    groups: Vec::new(),
+                    preview_group: false,
+                    rows: Vec::new(),
+                    selected: None,
+                    file_count: 0,
+                    match_count: 0,
+                    unreadable: 0,
+                    scroll: UniformListScrollHandle::new(),
+                    cancel: Arc::default(),
+                    search_task: None,
+                    running: false,
+                    notice: None,
+                    locale: ToolbarLocale::current(cx),
+                    _subscriptions: vec![events, scope, close],
+                };
+                view.focus(seed, window, cx);
+                view
+            })
+        }) {
+            Ok(handle) => {
+                self.global_search = Some(handle);
+                if transferring {
+                    self.dismiss_search(cx);
+                }
+            }
+            Err(error) => {
+                self.failure_notice = Some(error.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn reveal_search_hit(
+        &mut self,
+        doc: Entity<DocumentHost>,
+        jump: Jump,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = doc.read(cx).status().revision;
+        let port = doc.read(cx).port();
+        let hit = jump.hit.clone();
+        let check = cx.background_executor().spawn(async move {
+            port.manager
+                .read_window(
+                    &port.owner,
+                    &port.document_id,
+                    revision,
+                    hit.context.start,
+                    hit.context.end,
+                )
+                .is_ok_and(|window| fingerprint(&window.text) == hit.fingerprint)
+        });
+        let weak = doc.downgrade();
+        cx.spawn(async move |this, cx| {
+            let valid = check.await;
+            let _ = this.update(cx, |workspace, cx| {
+                if jump.cancel.load(Ordering::Acquire) || workspace.open_requests.generation != generation {
+                    return;
+                }
+                let Some(doc) = weak.upgrade().filter(|d| Some(d) == workspace.document().as_ref()) else {
+                    return;
+                };
+                if !valid || doc.read(cx).status().revision != revision {
+                    jump.stale(cx);
+                    return;
+                }
+                let selection = crate::nomo_mark::protocol::DocumentSelection {
+                    anchor_byte: jump.hit.range.start,
+                    head_byte: jump.hit.range.end,
+                };
+                doc.update(cx, |host, cx| host.navigate(selection.head_byte, Some(selection), cx));
+            });
+        })
+        .detach();
+    }
+}
+
+impl SearchWindow {
+    fn focus(&mut self, seed: Option<Seed>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((query, case, whole)) = seed {
+            self.case = case;
+            self.whole = whole;
+            self.field.update(cx, |f, cx| f.set_text(&query, cx));
+        }
+        window.focus(&self.field.focus_handle(cx), cx);
+        self.field.update(cx, |field, cx| field.select_all_text(cx));
+    }
+
+    fn documents(&self, cx: &App) -> Vec<scan::OpenDoc> {
+        if self.root.is_none() {
+            return self.owner.read(cx).map(|w| w.global_documents(cx)).unwrap_or_default();
+        }
+        // 另一个窗口可能正编辑工作区内的文件；按路径覆盖磁盘版本。
+        cx.windows()
+            .into_iter()
+            .filter_map(|h| h.downcast::<Workspace>())
+            .filter_map(|h| h.read(cx).ok())
+            .flat_map(|w| w.global_documents(cx))
+            .collect()
+    }
+
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel = Arc::default();
+        self.search_task = None;
+        self.selected = None;
+        self.rows.clear();
+        self.groups.clear();
+        self.preview_group = false;
+        self.file_count = 0;
+        self.match_count = 0;
+        self.unreadable = 0;
+        self.scroll = UniformListScrollHandle::new();
+        self.notice = None;
+        let length = self.field.read(cx).content.len();
+        self.running = (1..=MAX_QUERY_BYTES).contains(&length);
+        if length > MAX_QUERY_BYTES {
+            self.notice = Some("globalSearch.invalid");
+        }
+        cx.notify();
+        if !self.running {
+            return;
+        }
+        let query = self.field.read(cx).content.clone();
+        let (case, whole) = (self.case, self.whole);
+        let cancel = self.cancel.clone();
+        let identity = cancel.clone();
+        let root = self.root.clone();
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let Ok(docs) = this.update(cx, |s, cx| s.documents(cx)) else {
+                return;
+            };
+            let (send, mut recv) = tokio::sync::mpsc::channel(4);
+            let worker = cx.background_executor().spawn(async move {
+                let pattern = Pattern::new(&query, case, whole)?;
+                scan::run(root, docs, pattern, cancel, send);
+                Ok::<_, crate::text_document::TextDocumentError>(())
+            });
+            while let Some(batch) = recv.recv().await {
+                if this
+                    .update(cx, |s, cx| {
+                        if !Arc::ptr_eq(&s.cancel, &identity) {
+                            return;
+                        }
+                        let previous = if s.preview_group { s.groups.pop() } else { None };
+                        if previous.is_some() {
+                            s.rows.retain(|(i, _)| *i < s.groups.len());
+                        }
+                        s.preview_group = batch.preview;
+                        s.file_count += batch.files;
+                        s.match_count += batch.total;
+                        s.unreadable += batch.failed;
+                        for mut group in batch.groups {
+                            let i = s.groups.len();
+                            s.rows.push((i, None));
+                            group.folded = previous.as_ref().is_some_and(|p| p.folded && p.target == group.target);
+                            if !group.folded {
+                                s.rows.extend((0..group.found.hits.len()).map(|j| (i, Some(j))));
+                                s.selected.get_or_insert((i, 0));
+                            }
+                            s.groups.push(group);
+                        }
+                        if previous.is_some() {
+                            s.rebuild_rows();
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let result = worker.await;
+            let _ = this.update(cx, |s, cx| {
+                if !Arc::ptr_eq(&s.cancel, &identity) {
+                    return;
+                }
+                s.running = false;
+                if result.is_err() {
+                    s.notice = Some("globalSearch.invalid");
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_selected(&mut self, cx: &mut Context<Self>) {
+        let Some((i, j)) = self.selected else {
+            return;
+        };
+        let Some(group) = self.groups.get(i) else {
+            return;
+        };
+        let Some(hit) = group.found.hits.get(j) else {
+            return;
+        };
+        let jump = Jump {
+            target: group.target.clone(),
+            hit: hit.clone(),
+            results: cx.weak_entity(),
+            cancel: self.cancel.clone(),
+        };
+        let owner = self.owner;
+        cx.defer(move |cx| {
+            if jump.cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = owner.update(cx, |workspace, win, cx| {
+                let saved = workspace
+                    .deferred_documents()
+                    .find(|(_, d)| jump.target.document.as_ref() == Some(&d.session))
+                    .map(|(key, _)| *key);
+                if let Some(index) = workspace.tabs.iter().position(|t| jump.belongs_to(t.document.read(cx))) {
+                    let generation = workspace.next_open_intent();
+                    workspace.search_destination = Some((generation, jump));
+                    workspace.activate_after_open(index, generation, AfterOpen::default(), win, cx);
+                } else if let Some(key) = saved {
+                    workspace.open_saved_member(key, None, Some(jump), win, cx);
+                } else if let Some(path) = jump.target.path.clone() {
+                    workspace.open_batch(
+                        [OpenRequest {
+                            path: Some(path),
+                            search_jump: Some(jump),
+                            document_only: true,
+                            ..Default::default()
+                        }],
+                        win,
+                        cx,
+                    );
+                } else {
+                    jump.stale(cx);
+                }
+            });
+        });
+    }
+
+    fn refresh_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        // 截断或扫描中时，重新计算全局预算才能保证显示数和总数一致。
+        if self.running || self.match_count > MAX_HITS as u64 {
+            self.restart(cx);
+            self.notice = Some("globalSearch.changed");
+            return;
+        }
+        let Some(index) = self.groups.iter().position(|g| g.target == target) else {
+            return;
+        };
+        let doc = self
+            .documents(cx)
+            .into_iter()
+            .find(|d| d.target == target || (target.path.is_some() && target.path == d.target.path));
+        let query = self.field.read(cx).content.clone();
+        let (case, whole) = (self.case, self.whole);
+        let cancel = self.cancel.clone();
+        let identity = cancel.clone();
+        let limit = MAX_HITS - (self.match_count - self.groups[index].found.total) as usize;
+        let path = target.path.clone();
+        self.notice = Some("globalSearch.changed");
+        self.running = true;
+        cx.notify();
+        let check = cx.background_executor().spawn(async move {
+            let pattern = Pattern::new(&query, case, whole)?;
+            if let Some(doc) = doc {
+                return doc.search(&pattern, limit, &cancel, &mut |_| {});
+            }
+            match path {
+                Some(path) => pattern.file(&path, limit, &cancel, &mut |_| {}),
+                None => Ok(FileMatches::default()),
+            }
+        });
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let result = check.await;
+            let _ = this.update(cx, |s, cx| {
+                if !Arc::ptr_eq(&s.cancel, &identity) {
+                    return;
+                }
+                let group = &mut s.groups[index];
+                s.match_count -= group.found.total;
+                if result.is_err() {
+                    s.unreadable += 1;
+                }
+                group.found = result.unwrap_or_default();
+                s.match_count += group.found.total;
+                if group.found.total == 0 {
+                    s.groups.remove(index);
+                    s.file_count -= 1;
+                }
+                s.selected = None;
+                s.rebuild_rows();
+                s.running = false;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        for (i, group) in self.groups.iter().enumerate() {
+            self.rows.push((i, None));
+            if !group.folded {
+                self.rows.extend((0..group.found.hits.len()).map(|j| (i, Some(j))));
+            }
+        }
+        if self.selected.is_none_or(|(i, j)| !self.rows.contains(&(i, Some(j)))) {
+            self.selected = self.rows.iter().find_map(|(i, j)| j.map(|j| (*i, j)));
+        }
+    }
+}

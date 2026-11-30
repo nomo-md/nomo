@@ -31,6 +31,21 @@ pub(crate) struct RecoveryCandidate {
     legacy: Option<crate::legacy_records::Draft>,
 }
 impl RecoveryCandidate {
+    pub(crate) fn scan_workspace_draft(&self, pattern: &super::super::workspace_search::Pattern, limit: usize,
+        cancel: &std::sync::atomic::AtomicBool, progress: super::super::workspace_search::Progress<'_>) -> TextDocumentResult<super::super::workspace_search::FileMatches> {
+        if let Some(draft) = &self.legacy {
+            return draft.with_reader(|r| pattern.scan(r, encoding_rs::UTF_8, limit, cancel, progress).map_err(|e| e.to_string()))
+                .map_err(|cause| error("draft-read", cause));
+        }
+        let root = self.root.join(&self.document_id);
+        let file = File::open(root.join("manifest.json"))?;
+        if file.metadata()?.len() > 1024 * 1024 { return Err(error("recovery-budget","恢复元数据过大")); }
+        let manifest: Manifest = serde_json::from_reader(file).map_err(|e| error("recovery-corrupt",e.to_string()))?;
+        if manifest.document_id != self.document_id { return Err(error("recovery-conflict","草稿身份已变化")); }
+        let current = recovery_snapshot(&root, &manifest, cancel)?;
+        pattern.scan(current.reader(), encoding_rs::UTF_8, limit, cancel, progress)
+    }
+
     pub(super) fn kept(root: &Path, manifest: &Manifest) -> Self {
         Self { root: root.to_owned(), document_id: manifest.document_id.clone(), path: manifest.path.clone(),
             conflict: manifest.legacy_unconfirmed, verified: true,
@@ -132,8 +147,7 @@ fn recovery_change(path: Option<&Path>, revision: u64, expected: &Option<Baselin
 }
 
 /// 按片段和 64 KiB 比较缓冲检查保存点，不挂载会话、清空历史或建立正文镜像。
-fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::AtomicBool)->TextDocumentResult<bool> {
-    if manifest.legacy_unconfirmed {return Ok(true);}
+fn recovery_snapshot(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::AtomicBool)->TextDocumentResult<DocumentSnapshot> {
     let raw=root.join("raw");
     let working=root.join("working");
     let (path,offset)=manifest.source_map.working_source(&raw,&working);
@@ -142,6 +156,12 @@ fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::
     if fs::metadata(root.join("history"))?.len()>32*1024*1024 {return Err(error("recovery-budget","恢复历史较大，请手动恢复检查"));}
     let mut history=DiskHistory::open_read_only(&root.join("history"))?;
     let tree=history.replay_cancelled(PieceTree::from_original(manifest.source_map.utf8_len),manifest.event,cancel)?;
+    Ok(DocumentSnapshot {revision:manifest.revision,tree,original,added})
+}
+
+fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::AtomicBool)->TextDocumentResult<bool> {
+    if manifest.legacy_unconfirmed {return Ok(true);}
+    let current = recovery_snapshot(root, manifest, cancel)?;
     let mut saved_tree_name=manifest.saved_tree.clone();
     let pending=root.join("pending-save.json");
     if pending.exists() {
@@ -158,8 +178,7 @@ fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::
         let pieces:Vec<Piece>=serde_json::from_reader(file).map_err(|cause|error("recovery-corrupt",cause.to_string()))?;
         apply_tree_edits(PieceTree::from_original(0),&[TreeEdit {from:0,to:0,pieces}])?
     }else{PieceTree::from_original(manifest.source_map.utf8_len)};
-    let current=DocumentSnapshot {revision:manifest.revision,tree,original:original.clone(),added:added.clone()};
-    let saved=DocumentSnapshot {revision:0,tree:saved_tree,original,added};
+    let saved=DocumentSnapshot {revision:0,tree:saved_tree,original:current.original.clone(),added:current.added.clone()};
     Ok(!snapshots_equal_cancelled(&current,&saved,cancel)?)
 }
 

@@ -167,6 +167,7 @@ impl Workspace {
         self.replace_tree(pending.root.clone(), cx);
         if let Some(mut saved) = saved {
             saved.folder = Some(pending.root);
+            saved.inferred_folder = false;
             self.apply_saved_layout(saved, window, cx);
         } else {
             self.show_folder_workspace(window, cx);
@@ -187,6 +188,7 @@ impl Workspace {
     }
 
     fn show_folder_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.tree { tree.inferred_from_file = false; }
         self.explorer.sidebar_temporarily_visible = !cx.global::<Settings>().show_sidebar;
         if !self.tabs.is_empty() {
             self.activate(self.active, window, cx);

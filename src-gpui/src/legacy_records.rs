@@ -136,6 +136,10 @@ impl Draft {
     }
 
     pub(crate) fn copy_to(&self, output: &mut File, cancelled: &dyn Fn() -> bool) -> Result<u64, String> {
+        self.with_reader(|source| copy_draft(source, output, cancelled))
+    }
+
+    pub(crate) fn with_reader<T>(&self, read: impl FnOnce(&mut dyn Read) -> Result<T, String>) -> Result<T, String> {
         match &self.content {
             Content::File { path, len, modified } => {
                 let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -144,17 +148,17 @@ impl Draft {
                 let mut source = File::open(path).map_err(|e| e.to_string())?;
                 let opened = source.metadata().map_err(|e|e.to_string())?;
                 if opened.len()!=*len || opened.modified().ok()!=Some(*modified) {return Err("旧草稿在打开时发生变化，原记录仍保留".into());}
-                let copied = copy_draft(&mut source, output, cancelled)?;
+                let result = read(&mut source)?;
                 let after = fs::metadata(path).map_err(|e| e.to_string())?;
-                if copied != *len || after.len() != *len || after.modified().ok() != Some(*modified) { return Err("旧草稿在读取期间变化，未导入不完整内容".into()); }
-                Ok(copied)
+                if std::io::Seek::stream_position(&mut source).map_err(|e| e.to_string())? != *len || after.len() != *len || after.modified().ok() != Some(*modified) { return Err("旧草稿在读取期间变化，未导入不完整内容".into()); }
+                Ok(result)
             }
             Content::Inline { workspace, index, digest } => {
                 let config = read_config(&self.root)?;
                 let records = workspaces(&config)?;
                 let text = records.iter().find(|r| &r.key == workspace).and_then(|r| r.value["tabs"][*index]["markdown"].as_str()).ok_or("旧内嵌草稿已不存在")?;
                 if format!("{:x}", Sha256::digest(text.as_bytes())) != *digest { return Err("旧内嵌草稿已变化，请重启后重新检查恢复记录".into()); }
-                copy_draft(text.as_bytes(), output, cancelled)
+                read(&mut text.as_bytes())
             }
         }
     }
