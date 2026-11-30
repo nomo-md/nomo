@@ -8,7 +8,8 @@
       "zh-CN": "Nomo 默认",
       "zh-TW": "Nomo 預設",
       "en-US": "Nomo Default",
-      "ja-JP": "Nomo デフォルト"
+      "ja-JP": "Nomo デフォルト",
+      "ru-RU": "Nomo по умолчанию"
     },
     "styleProfile": "modern",
     "variants": {
@@ -213,7 +214,8 @@
       "zh-CN": "琥珀纸页",
       "zh-TW": "琥珀紙頁",
       "en-US": "Amber Paper",
-      "ja-JP": "琥珀の紙面"
+      "ja-JP": "琥珀の紙面",
+      "ru-RU": "Янтарная бумага"
     },
     "styleProfile": "paper",
     "variants": {
@@ -418,7 +420,8 @@
       "zh-CN": "经典灰",
       "zh-TW": "經典灰",
       "en-US": "Classic Gray",
-      "ja-JP": "クラシックグレー"
+      "ja-JP": "クラシックグレー",
+      "ru-RU": "Классический серый"
     },
     "styleProfile": "classic",
     "variants": {
@@ -623,7 +626,8 @@
       "zh-CN": "GitHub",
       "zh-TW": "GitHub",
       "en-US": "GitHub",
-      "ja-JP": "GitHub"
+      "ja-JP": "GitHub",
+      "ru-RU": "GitHub"
     },
     "styleProfile": "classic",
     "variants": {

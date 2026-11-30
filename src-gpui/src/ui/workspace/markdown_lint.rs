@@ -1,6 +1,6 @@
 //! 状态栏的只读诊断浮层；只消费宿主的有界结果，不持有正文。
 use super::*;
-use crate::text_document::markdown_lint::{RULES, Report, RuleSet, SkipReason};
+use crate::text_document::markdown_lint::{Detail, RULES, Report, RuleSet, SkipReason};
 use std::sync::{Arc, OnceLock};
 
 pub(super) fn text(locale: ToolbarLocale, key: &str) -> &'static str {
@@ -22,6 +22,16 @@ pub(super) fn text(locale: ToolbarLocale, key: &str) -> &'static str {
                 .and_then(|value| value.as_str())
         })
         .unwrap_or("Markdown")
+}
+
+fn detail_text(locale: ToolbarLocale, detail: &Detail) -> Option<String> {
+    match detail {
+        Detail::Label("") => None,
+        Detail::Label(key) => Some(text(locale, key).to_owned()),
+        Detail::Value(key, value) => Some(ToolbarLocale::format_template(text(locale, key), &[("value", value)])),
+        Detail::Counts(key, expected, actual) => Some(ToolbarLocale::format_template(text(locale, key),
+            &[("expected", &expected.to_string()), ("actual", &actual.to_string())])),
+    }
 }
 
 impl Workspace {
@@ -291,11 +301,7 @@ impl Workspace {
                             .focus_visible(|style| style.bg(theme.accent.opacity(0.1)))
                             .child(div().font_weight(FontWeight::MEDIUM).child(title))
                             .child(div().text_color(theme.muted).child(position))
-                            .when(!issue.detail.is_empty(), |element| {
-                                element.child(
-                                    div().text_color(theme.muted).child(issue.detail.clone()),
-                                )
-                            })
+                            .children(detail_text(locale, &issue.detail).map(|detail| div().text_color(theme.muted).child(detail)))
                             .on_click(cx.listener(move |workspace, _, _, cx| {
                                 workspace.select_lint_issue(click_report.clone(), index, cx)
                             }))

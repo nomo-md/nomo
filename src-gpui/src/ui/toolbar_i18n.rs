@@ -1,4 +1,4 @@
-//! 应用界面共用四种语言；静态词典按需加载，正文、文件名和路径不参与翻译。
+//! 应用界面共用语言设置；静态词典按需加载，正文、文件名和路径不参与翻译。
 use crate::settings::Settings;
 use gpui::App;
 use std::sync::OnceLock;
@@ -10,18 +10,18 @@ impl ToolbarLocale {
     pub fn code(self) -> &'static str { self.0 }
     // 仅用于原生回调的原子状态，不写入配置文件。
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn id(self) -> u8 { match self.0 { "zh-TW" => 1, "en-US" => 2, "ja-JP" => 3, _ => 0 } }
+    pub fn id(self) -> u8 { match self.0 { "zh-TW" => 1, "en-US" => 2, "ja-JP" => 3, "ru-RU" => 4, _ => 0 } }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn from_id(id: u8) -> Self { Self(match id { 1 => "zh-TW", 2 => "en-US", 3 => "ja-JP", _ => "zh-CN" }) }
+    pub fn from_id(id: u8) -> Self { Self(match id { 1 => "zh-TW", 2 => "en-US", 3 => "ja-JP", 4 => "ru-RU", _ => "zh-CN" }) }
     pub fn fallback() -> Self { Self("zh-CN") }
     pub fn is_chinese(self) -> bool { self.0 == "zh-CN" || self.0 == "zh-TW" }
     pub fn current(cx: &App) -> Self {
-        let preference = cx.global::<Settings>().string("interfaceLanguage");
-        let language = match preference.as_str() {
+        let language = match cx.global::<Settings>().interface_language() {
             "zh-CN" => "zh-CN",
             "zh-TW" => "zh-TW",
             "en-US" => "en-US",
             "ja-JP" => "ja-JP",
+            "ru-RU" => "ru-RU",
             _ => *SYSTEM_LOCALE.get_or_init(system_locale),
         };
         Self(language)
@@ -49,7 +49,7 @@ impl ToolbarLocale {
         Self::format_template(self.app_text(key), arguments)
     }
 
-    fn format_template(template: &str, arguments: &[(&str, &str)]) -> String {
+    pub(super) fn format_template(template: &str, arguments: &[(&str, &str)]) -> String {
         let mut rest = template;
         let mut output = String::with_capacity(rest.len());
         while let Some(start) = rest.find('{') {
@@ -153,6 +153,7 @@ fn system_locale() -> &'static str {
         let locale = locale.trim().to_ascii_lowercase().replace('_', "-");
         if locale.starts_with("zh-hant") || locale.starts_with("zh-tw") || locale.starts_with("zh-hk") || locale.starts_with("zh-mo") { return "zh-TW"; }
         if locale == "zh" || locale.starts_with("zh-") { return "zh-CN"; }
+        if locale == "ru" || locale.starts_with("ru-") { return "ru-RU"; }
         if locale == "ja" || locale.starts_with("ja-") { return "ja-JP"; }
         if locale == "en" || locale.starts_with("en-") { return "en-US"; }
     }

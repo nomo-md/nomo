@@ -5,7 +5,7 @@ use gpui::{Animation, AnimationExt, AnyElement, AvailableSpace, Div, Stateful, S
 use std::time::Duration;
 
 pub(super) fn panel(theme: &Theme, id: &'static str) -> Stateful<Div> {
-    div().id(id).min_w(px(210.0)).max_w(px(300.0)).p(px(4.0)).flex().flex_col()
+    div().id(id).p(px(4.0)).flex().flex_col()
         .rounded(px(8.0)).border_1().border_color(theme.border).bg(theme.surface).text_color(theme.fg)
         .text_size(px(13.0)).line_height(px(20.0)).font_family(crate::theme::ui_font_family())
         .shadow(vec![gpui::BoxShadow { inset: false, color: gpui::rgba(if theme.dark { 0x00000052 } else { 0x16202c14 }).into(),
@@ -25,6 +25,8 @@ pub(super) fn positioned(
         let viewport = window.viewport_size();
         let margin = px(8.0) + window.client_inset().unwrap_or(px(0.0));
         let max_height = (viewport.height - margin * 2.0).max(px(1.0));
+        let available_width = (viewport.width - margin * 2.0).max(px(1.0));
+        let panel = panel.min_w(px(210.0).min(available_width)).max_w(px(420.0).min(available_width));
         let panel = panel.max_h(if nested { max_height.min(px(520.0)) } else { max_height }).overflow_y_scroll();
         let mut panel = if reduced { panel.into_any_element() } else {
             panel.with_animation(id, Animation::new(Duration::from_millis(120)).with_easing(|t| 1.0 - (1.0 - t).powi(3)),
@@ -112,7 +114,7 @@ impl NomoMark {
             let glyph = if item.checked { "check" } else { item.icon };
             row = row.child(div().w(px(16.0)).h(px(16.0)).flex_none().flex().items_center().justify_center()
                 .when(!glyph.is_empty(), |el| el.child(gpui::svg().path(format!("icons/{glyph}.svg")).size(px(15.0)).text_color(color))))
-                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(item.label.clone()));
+                .child(div().flex_grow(1.0).min_w_0().whitespace_normal().child(item.label.clone()));
             if !item.shortcut.is_empty() { row = row.child(div().pl(px(20.0)).flex_none().text_color(theme.muted).child(item.shortcut.clone())); }
             if !item.children.is_empty() { row = row.child(crate::ui::components::icon(crate::ui::components::IconName::ChevronRight, 14.0, theme.muted)); }
             if !nested && menu.submenu == Some(index) {

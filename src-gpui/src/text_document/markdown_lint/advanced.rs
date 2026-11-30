@@ -93,7 +93,7 @@ pub(super) fn check(
                                             out.add(
                                                 7,
                                                 item.marker.clone(),
-                                                format!("Expected: {expected}; Actual: {actual}"),
+                                                Detail::Counts("detail.expected", expected as u64, actual as u64),
                                             );
                                         }
                                     }
@@ -106,7 +106,7 @@ pub(super) fn check(
                                     out.add(
                                         30,
                                         item.marker.end..item.marker.end + whitespace,
-                                        format!("Expected: 1; Actual: {whitespace}"),
+                                        Detail::Counts("detail.expected", 1, whitespace as u64),
                                     );
                                 }
                             }
@@ -210,7 +210,7 @@ pub(super) fn check(
         labels.insert(name.clone(), range.start);
         definition_lines[s.line_at(range.start)..=s.last_line(range)].fill(true);
         if !ignored_definitions.contains(&name) && !used_references.contains(&name) {
-            out.add(53, range.clone(), format!("Unused reference: {label}"));
+            out.add(53, range.clone(), Detail::value("detail.unusedReference", label));
         }
         if destination.starts_with('#') && destination.len() > 1 {
             fragment_links.push((destination.clone(), range.clone()));
@@ -246,7 +246,7 @@ pub(super) fn check(
                     out.add(
                         53,
                         s.lines[line].clone(),
-                        format!("Duplicate reference: {label}"),
+                        Detail::value("detail.duplicateReference", &label),
                     );
                 }
             }
@@ -295,10 +295,7 @@ pub(super) fn check(
             out.add(
                 13,
                 s.lines[line].start + byte..s.lines[line].end,
-                format!(
-                    "Expected: {maximum}; Actual: {}",
-                    text.encode_utf16().count()
-                ),
+                Detail::Counts("detail.expected", maximum as u64, text.encode_utf16().count() as u64),
             );
         }
     }
@@ -325,7 +322,7 @@ pub(super) fn check(
             |keys| keys.contains(&fragment.to_lowercase()),
         );
         if !exists && !line_fragment.is_match(&fragment) {
-            out.add(51, range, format!("Fragment: {fragment}"));
+            out.add(51, range, Detail::value("detail.fragment", &fragment));
         }
     }
     Ok(())
@@ -397,7 +394,7 @@ fn check_list(list: List, style: &str, out: &mut Sink<'_>) {
                 out.add(
                     5,
                     item.marker.clone(),
-                    format!("Expected: {indent}; Actual: {}", item.column),
+                    Detail::Counts("detail.expected", indent as u64, item.column as u64),
                 );
             }
         }
@@ -406,7 +403,7 @@ fn check_list(list: List, style: &str, out: &mut Sink<'_>) {
                 out.add(
                     29,
                     item.marker.clone(),
-                    format!("Expected: {expected_number}; Actual: {}", item.number),
+                    Detail::Counts("detail.expected", expected_number, item.number),
                 );
             }
             if incrementing {
@@ -847,7 +844,7 @@ fn table_style(
     }
     for span in errors {
         checkpoint(request, started)?;
-        out.add(60, span, format!("Style: {style}"));
+        out.add(60, span, Detail::value("detail.style", style));
     }
     Ok(())
 }

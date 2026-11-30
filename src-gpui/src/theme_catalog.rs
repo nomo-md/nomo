@@ -148,7 +148,7 @@ pub(crate) fn export(cx: &mut App) {
         theme.id = format!("user-{}-custom", theme.id.trim_start_matches("nomo-"));
         theme.author = "User".into();
         for (locale, name) in &mut theme.localized_names {
-            name.push_str(match locale.as_str() { "zh-CN" => "（自定义）", "zh-TW" => "（自訂）", "ja-JP" => "（カスタム）", _ => " Custom" });
+            name.push_str(match locale.as_str() { "zh-CN" => "（自定义）", "zh-TW" => "（自訂）", "ja-JP" => "（カスタム）", "ru-RU" => " (пользовательская)", _ => " Custom" });
         }
     }
     let source = match serde_json::to_vec_pretty(&theme) { Ok(source) => source, Err(error) => {

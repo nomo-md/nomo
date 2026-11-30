@@ -61,7 +61,7 @@ pub(super) fn check(
                 out.add(
                     9,
                     range.start + trimmed.len()..range.end,
-                    format!("Expected: 0 or {br_spaces}; Actual: {count}"),
+                    Detail::Counts("detail.trailingSpaces", br_spaces as u64, count as u64),
                 );
             }
         }
@@ -85,7 +85,7 @@ pub(super) fn check(
             out.add(
                 12,
                 range.clone(),
-                format!("Expected: {maximum_blanks}; Actual: {blanks}"),
+                Detail::Counts("detail.expected", maximum_blanks as u64, blanks as u64),
             );
         }
         if !s.code[line] && !s.html[line] {
@@ -183,7 +183,7 @@ pub(super) fn check(
                             out.add(
                                 1,
                                 range.clone(),
-                                format!("Expected: h{}; Actual: h{level}", previous_level + 1),
+                                Detail::Counts("detail.headingLevel", u64::from(previous_level + 1), u64::from(level)),
                             );
                         }
                         previous_level = level;
@@ -286,7 +286,7 @@ pub(super) fn check(
                                 out.add(
                                     40,
                                     s.lines[line].clone(),
-                                    "Info string contains more than language",
+                                    "detail.infoString",
                                 );
                             }
                             if let Some((_, marker)) = fence_start(s.line(line)) {
@@ -361,7 +361,7 @@ pub(super) fn check(
                             _ => "shortcut",
                         };
                         if !dest_url.is_empty() && !s.config.boolean(54, style, true) {
-                            out.add(54, range.clone(), format!("Style: {style}"));
+                            out.add(54, range.clone(), Detail::value("detail.style", style));
                         }
                         if !image && (dest_url.is_empty() || dest_url.as_ref() == "#") {
                             out.add(42, range.clone(), "");
@@ -379,7 +379,7 @@ pub(super) fn check(
                                     && url::Url::parse(dest_url).is_ok()
                                     && matches!(tag, Tag::Link { title, .. } if title.is_empty())
                                 {
-                                    out.add(54, range.clone(), "Style: url_inline");
+                                    out.add(54, range.clone(), Detail::value("detail.style", "url_inline"));
                                 }
                                 if image && raw_label.is_empty() {
                                     out.add(45, range.clone(), "");
@@ -481,13 +481,13 @@ pub(super) fn blank_around(rule: u16, s: &Syntax<'_>, range: &Range<usize>, out:
         last -= 1;
     }
     if first > s.body_line && !s.blank(first - 1) {
-        out.add(rule, s.lines[first].clone(), "Above");
+        out.add(rule, s.lines[first].clone(), "detail.above");
     }
     if last + 1 < s.lines.len() && !s.blank(last + 1) {
         out.add(
             rule,
             s.lines[if rule == 22 { first } else { last }].clone(),
-            "Below",
+            "detail.below",
         );
     }
 }
@@ -771,7 +771,7 @@ fn html(s: &Syntax<'_>, range: &Range<usize>, out: &mut Sink<'_>) {
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&captures[1])))
         {
-            out.add(33, span.clone(), format!("Element: {}", &captures[1]));
+            out.add(33, span.clone(), Detail::value("detail.element", &captures[1]));
         }
         if captures[1].eq_ignore_ascii_case("img")
             && !alt.is_match(found.as_str())
@@ -822,10 +822,10 @@ fn table(
         let columns = pipes.len() + 1 - usize::from(leading) - usize::from(trailing);
         let style = *expected_style.get_or_insert((leading, trailing));
         if leading != style.0 {
-            out.add(55, s.lines[line].clone(), "Leading pipe");
+            out.add(55, s.lines[line].clone(), "detail.leadingPipe");
         }
         if trailing != style.1 {
-            out.add(55, s.lines[line].clone(), "Trailing pipe");
+            out.add(55, s.lines[line].clone(), "detail.trailingPipe");
         }
         if line == first {
             expected_columns = columns;
@@ -833,7 +833,7 @@ fn table(
             out.add(
                 56,
                 s.lines[line].clone(),
-                format!("Expected: {expected_columns}; Actual: {columns}"),
+                Detail::Counts("detail.expected", expected_columns as u64, columns as u64),
             );
         }
     }

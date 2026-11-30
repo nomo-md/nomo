@@ -223,6 +223,10 @@ impl Settings {
         self.value(key).as_f64().or_else(|| default_value(key).as_f64()).unwrap_or(0.0)
     }
 
+    pub fn interface_language(&self) -> &str {
+        self.values.get("interfaceLanguage").and_then(Value::as_str).unwrap_or("system")
+    }
+
     pub fn string(&self, key: &str) -> String {
         self.value(key).as_str().map(str::to_string).unwrap_or_default()
     }

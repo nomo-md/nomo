@@ -72,6 +72,28 @@ impl Request {
     }
 }
 
+/// 诊断只存消息键和原始参数，以便切换语言后直接重绘已有结果。
+#[derive(Clone, Debug)]
+pub(crate) enum Detail {
+    Label(&'static str),
+    Counts(&'static str, u64, u64),
+    Value(&'static str, String),
+}
+
+impl Detail {
+    fn value(key: &'static str, value: &str) -> Self {
+        Self::Value(key, truncate(value, MAX_DETAIL_BYTES))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self { Self::Value(_, value) => value.capacity(), _ => 0 }
+    }
+}
+
+impl From<&'static str> for Detail {
+    fn from(key: &'static str) -> Self { Self::Label(key) }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Issue {
     pub(crate) rule: u16,
@@ -79,7 +101,7 @@ pub(crate) struct Issue {
     // 对齐原版显示列：1-based UTF-16；实际导航始终使用 UTF-8 字节范围。
     pub(crate) column: u64,
     pub(crate) range: Range<u64>,
-    pub(crate) detail: String,
+    pub(crate) detail: Detail,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +171,7 @@ impl<'a> Sink<'a> {
             .partition_point(|line| line.start <= byte)
             .saturating_sub(1)
     }
-    fn add(&mut self, rule: u16, range: Range<usize>, detail: impl AsRef<str>) {
+    fn add(&mut self, rule: u16, range: Range<usize>, detail: impl Into<Detail>) {
         let mut from = range.start.min(self.source.len());
         let mut to = range.end.max(from).min(self.source.len());
         while !self.source.is_char_boundary(from) {
@@ -192,10 +214,10 @@ impl<'a> Sink<'a> {
                 return;
             }
             let removed = self.report.issues.swap_remove(latest.0);
-            self.bytes -= std::mem::size_of::<Issue>() + removed.detail.len();
+            self.bytes -= std::mem::size_of::<Issue>() + removed.detail.heap_bytes();
         }
-        let detail = truncate(detail.as_ref(), MAX_DETAIL_BYTES);
-        let size = std::mem::size_of::<Issue>() + detail.len();
+        let detail = detail.into();
+        let size = std::mem::size_of::<Issue>() + detail.heap_bytes();
         if self.bytes + size > MAX_RESULT_BYTES {
             return;
         }

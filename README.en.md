@@ -37,7 +37,7 @@
 - **Mini and document comparison:** keep the current document in a compact Markdown Mini window, with pinning on Windows. Windows comparison tabs can place two documents side by side.
 - **Printing, exports and system integration:** choose **File → Print…** to print the current document, including unsaved edits. On Windows and macOS, preview pages, paper size, and orientation in the system print dialog. Linux uses the desktop print service, with preview availability depending on the desktop and installed previewer. Export HTML, PDF, and Word, retaining editable body text and tables in Word. Use macOS Quick Look, local image management, and optional PicGo uploads.
 
-Nomo also includes Markdown linting, custom shortcuts, word counts, reading-time estimates, and four interface languages: Simplified Chinese, Traditional Chinese, English, and Japanese.
+Nomo also includes Markdown linting, custom shortcuts, word counts, reading-time estimates, and five interface languages: Simplified Chinese, Traditional Chinese, English, Japanese, and Russian.
 
 ## Performance optimizations
 
