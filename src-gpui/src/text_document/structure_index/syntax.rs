@@ -445,8 +445,8 @@ pub struct Details {
     pub end: usize,
 }
 
-/// 对齐编辑器的 Details 闭合规则，排除围栏、代码、注释、原始 HTML 字面区域。
-pub fn details(source: &str, start: usize) -> Option<Details> {
+/// A valid opening and summary are enough to render the body while the user types the closing tag.
+pub fn details_body_start(source: &str, start: usize) -> Option<usize> {
     let opening = html_tag(source, start)?;
     if opening.name != "details"
         || opening.closing
@@ -475,7 +475,13 @@ pub fn details(source: &str, start: usize) -> Option<Details> {
     if !editable_summary(&source[summary.end..summary_end]) {
         return None;
     }
-    cursor = body_from;
+    Some(body_from)
+}
+
+/// 对齐编辑器的 Details 闭合规则，排除围栏、代码、注释、原始 HTML 字面区域。
+pub fn details(source: &str, start: usize) -> Option<Details> {
+    let body_from = details_body_start(source, start)?;
+    let mut cursor = body_from;
     let mut depth = 1usize;
     let mut fence: Option<(u8, usize, usize, usize)> = None;
     let mut container_indents = vec![0usize];

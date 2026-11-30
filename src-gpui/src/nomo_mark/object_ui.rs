@@ -4,7 +4,6 @@ use crate::nomo_mark::widgets::{BlockFrame, ObjectDraft, ObjectKind};
 use crate::nomo_mark::resources::ResourceRequest;
 use crate::ui::text_field::TextField;
 use gpui::Subscription;
-use std::cell::Cell;
 
 struct ImageForm {
     original: super::super::image_properties::ImageProperties,
@@ -28,8 +27,6 @@ pub(super) struct ObjectEditor {
     _field_subscriptions: Vec<Subscription>,
     preview_task: Option<gpui::Task<()>>,
     preview_key: Option<u64>,
-    // 只保留共享缓存键；输入等待期间沿用最后一次完成的预览，不额外持有位图。
-    preview_ready_key: Cell<Option<u64>>,
     image_preview: bool,
     preview_return: bool,
     // None 随窗口适配，手动缩放后才保存固定比例。
@@ -61,7 +58,7 @@ impl NomoMark {
     pub(crate) fn retain_resources(&self, into: &mut crate::nomo_mark::resources::ResourceDependencies, cx: &App) {
         into.extend(&self.layout_resources);
         if let Some(object) = &self.object {
-            for key in [object.preview_key, object.preview_ready_key.get()].into_iter().flatten() { into.embed(key); }
+            if let Some(key) = object.preview_key { into.embed(key); }
             if let Some(path) = self.preview_image_path() { into.image(&path); }
             object.child.read(cx).retain_resources(into, cx);
         }
@@ -274,6 +271,37 @@ impl NomoMark {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if kind == ObjectKind::TableSize && let Some(slice) = &self.host.parsed.context.table_slice
+            && let Some(port) = self.code_view_port.clone() {
+            let id = self.host.parsed.identity.clone();
+            let selection = self.host.selection;
+            let revision = id.revision;
+            let start = id.from_byte - slice.preceding_bytes;
+            let task = cx.background_executor().spawn(async move {
+                use crate::nomo_mark::session_window::{SegmentContent, WindowRequest};
+                let request = WindowRequest::default();
+                let logical = port.segment_range(revision, start, SegmentContent::Table, &request)?;
+                let last = port.load_group(revision, logical.end - 1, None, &request)?;
+                let parsed = crate::nomo_mark::parse::ParsedWindow::parse(last.input, "table-size", 0, last.context)?;
+                let slice = parsed.context.table_slice.as_ref().ok_or(ControlError::Stale)?;
+                let (rows, columns) = if let Some(t) = parsed.html_tables.first() { (t.rows, t.columns) }
+                    else {
+                        let node = parsed.nodes.iter().find(|n| n.kind == "table").ok_or(ControlError::Stale)?;
+                        let table = crate::nomo_mark::table::Table::at(&parsed, node.source.start).ok_or(ControlError::Stale)?;
+                        (table.rows.len() + usize::from(slice.preceding_bytes > 0), table.separator.cells.len())
+                    };
+                Ok::<_, ControlError>(format!("{} {columns}", slice.first_body_row + rows as u64))
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if view.host.parsed.identity != id || view.host.selection != selection || view.object.is_some() { return; }
+                    match result { Ok(text) => view.begin_object_with_text(range, kind, Some(text), window, cx),
+                        Err(error) => view.error(error, cx) }
+                });
+            }).detach();
+            return;
+        }
         self.begin_object_with_text(range,kind,None,window,cx);
     }
     fn begin_object_with_text(
@@ -334,7 +362,7 @@ impl NomoMark {
             draft.text = text.into();
         }
         if kind == ObjectKind::InlineComment { draft.text = comment.as_ref().unwrap().1.clone(); }
-        if kind == ObjectKind::TableSize {
+        if kind == ObjectKind::TableSize && self.host.parsed.context.table_slice.is_none() {
             let shape = self
                 .host
                 .parsed
@@ -558,7 +586,6 @@ impl NomoMark {
             _field_subscriptions: field_subscriptions,
             preview_task: None,
             preview_key: None,
-            preview_ready_key: Cell::new(None),
         });
         self.request_object_preview(true, cx);
         if self.inline_editing() || self.block_editing() { self.invalidate(); }
@@ -672,6 +699,7 @@ impl NomoMark {
             return Ok(());
         };
         object.child.read(cx).prepare_unmount()?;
+        let mut spanning_resize = None;
         let result = if confirm && matches!(object.draft.kind,ObjectKind::InsertBlockMath|ObjectKind::InsertBlockComment) {
             (||{
                 if object.draft.identity!=self.host.parsed.identity {return Err(ControlError::Stale);}
@@ -701,6 +729,10 @@ impl NomoMark {
                 let [rows, columns] = values.as_slice() else {
                     return Err(ControlError::InvalidRange);
                 };
+                if self.host.parsed.context.table_slice.is_some() {
+                    spanning_resize = Some(super::super::table::TableIntent::Resize { rows: *rows, columns: *columns });
+                    return Ok(commands::EditResult { edits: Vec::new(), selection: self.host.selection, template_update: None });
+                }
                 if let Some(table) = self
                     .host
                     .parsed
@@ -838,7 +870,7 @@ impl NomoMark {
         if unchanged { self.host.selection = selection; }
         self.object = None;
         self.invalidate();
-        self.submit(cx);
+        if let Some(intent) = spanning_resize { self.table_command(intent, cx); } else { self.submit(cx); }
         if refocus { window.focus(&self.focus, cx); }
         cx.emit(ControlEvent::DraftChanged {
             identity: self.host.parsed.identity.clone(),
@@ -958,21 +990,9 @@ impl NomoMark {
         let object = self.object.as_ref()?;
         let key = object.preview_key?;
         let store = cx.global::<EmbedStore>();
-        match store.state(key) {
-            Some(EmbedState::Ready(info)) => {
-                object.preview_ready_key.set(Some(key));
-                Some((key, EmbedState::Ready(info)))
-            }
-            Some(EmbedState::Failed(message)) => Some((key, EmbedState::Failed(message))),
-            _ => object.preview_ready_key.get().and_then(|ready| match store.state(ready) {
-                Some(EmbedState::Ready(info)) => Some((ready, EmbedState::Ready(info))),
-                _ => None,
-            }).or(Some((key, EmbedState::Pending))),
-        }
+        Some((key, store.state(key).unwrap_or(EmbedState::Pending)))
     }
     pub(super) fn request_object_preview(&mut self, immediate: bool, cx: &mut Context<Self>) {
-        // 切换请求前记住当前已完成结果。旧结果只在新请求等待时显示，失败仍明确显示错误。
-        self.object_preview(cx);
         let spec = self.object_preview_spec(cx);
         let identity = self.host.parsed.identity.clone();
         let Some(object) = &mut self.object else { return; };
@@ -980,7 +1000,7 @@ impl NomoMark {
             && (object.preview_task.is_some() || object.preview_key.is_some_and(|key| cx.global::<EmbedStore>().state(key).is_some())) { return; }
         object.preview_task = None;
         object.preview_key = spec.as_ref().map(|s| s.key());
-        let Some(spec) = spec else { object.preview_ready_key.set(None); return; };
+        let Some(spec) = spec else { return; };
         let key = spec.key();
         if cx.global::<EmbedStore>().state(key).is_some() { return; }
         if immediate {
@@ -1075,6 +1095,7 @@ impl NomoMark {
     fn image_preview_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         use crate::ui::components::{icon, IconName, tooltip};
         let object = self.object.as_ref().filter(|object| object.image_preview)?;
+        let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let theme = cx.global::<Theme>().clone();
         let viewport = window.viewport_size();
         let path = self.preview_image_path();
@@ -1089,7 +1110,7 @@ impl NomoMark {
                     let store = cx.global::<ImageStore>();
                     if let Some(image) = store.frame_image(&path, window, cx) {
                         let _ = window.paint_image(bounds, bounds, gpui::Corners::default(), image, 0, false);
-                        crate::nomo_mark::paint::paint_image_notice(store, &path, bounds, cx.global::<Theme>(), window);
+                        crate::nomo_mark::paint::paint_image_notice(store, &path, bounds, cx.global::<Theme>(), window, cx);
                     }
                 }).w(px(width * scale)).h(px(height * scale)).into_any_element()
             } else {
@@ -1100,14 +1121,14 @@ impl NomoMark {
         } else {
             let embed_failure = object.preview_key.and_then(|key| cx.global::<EmbedStore>().state(key)).and_then(|state| match state {
                 crate::embeds::EmbedState::Failed(message) => Some(message), _ => None });
-            let message = embed_failure.as_deref().or_else(|| path.as_deref().and_then(|path| store.failure(path)))
-                .or_else(|| object.preview_key.map(|key| cx.global::<EmbedStore>().notice(key)))
-                .unwrap_or("正在加载预览…");
+            let message = embed_failure.as_deref().or_else(|| path.as_deref().and_then(|path| store.failure_key(path).map(|key| locale.app_text(key))))
+                .or_else(|| object.preview_key.map(|key| locale.app_text(cx.global::<EmbedStore>().notice_key(key))))
+                .unwrap_or_else(|| locale.app_text("preview.loading"));
             contents = contents.child(message.to_string());
         }
         let mut controls = div().absolute().top(px(16.0)).right(px(16.0)).flex().gap(px(6.0)).items_center().p(px(5.0)).rounded(px(8.0)).bg(theme.surface)
             .child(format!("{}%", (scale * 100.0).round() as u32));
-        for (id, label, glyph) in [(0, "缩小", IconName::ZoomOut), (1, "适应窗口并居中", IconName::RotateCcw), (2, "放大", IconName::ZoomIn), (3, "关闭", IconName::Close)] {
+        for (id, label, glyph) in [(0, locale.app_text("shortcuts.zoomOut"), IconName::ZoomOut), (1, locale.app_text("preview.fit"), IconName::RotateCcw), (2, locale.app_text("shortcuts.zoomIn"), IconName::ZoomIn), (3, locale.app_text("window.close"), IconName::Close)] {
             controls = controls.child(div().id(("image-preview-control", id as usize)).size(px(30.0)).flex().items_center().justify_center().cursor_pointer()
                 .rounded(px(4.0)).hover(|s| s.bg(theme.hover)).tooltip(tooltip(label)).child(icon(glyph, 16.0, theme.fg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1177,6 +1198,7 @@ impl NomoMark {
         use crate::ui::components::tooltip;
         let object = self.object.as_ref()?;
         let (input_height, preview_height) = self.embed_edit_heights(window, cx)?;
+        let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let (left, top, width, height) = rect;
         let diagram = object.draft.kind == ObjectKind::Mermaid;
         let zoom = cx.global::<Settings>().metrics().zoom;
@@ -1200,7 +1222,7 @@ impl NomoMark {
                 .flex().justify_end()
                 .child(div().id("draft-diagram-fullscreen").size(px(32.0 * zoom)).flex().items_center().justify_center()
                     .rounded(px(3.0 * zoom)).hover(|s| s.bg(theme.surface)).cursor_pointer()
-                    .tooltip(tooltip("放大查看")).child(gpui::svg().path("icons/maximize.svg").size(px(16.0 * zoom)).text_color(theme.muted))
+                    .tooltip(tooltip(locale.app_text("preview.enlarge"))).child(gpui::svg().path("icons/maximize.svg").size(px(16.0 * zoom)).text_color(theme.muted))
                     .on_click(cx.listener(move |view, _, window, cx| view.open_diagram_viewer(range.clone(), window, cx)))));
         }
         let pad = if diagram { 12.0 } else { 8.0 } * zoom;
@@ -1216,9 +1238,9 @@ impl NomoMark {
                     preview = preview.child(div().w(px(info.width.max(available_width))).min_h(px(available_height))
                         .flex().items_center().justify_center()
                         .child(gpui::img(image).w(px(info.width)).h(px(info.height)).flex_shrink_0()));
-                } else { preview = preview.text_color(theme.muted).child(cx.global::<EmbedStore>().notice(key)); },
+                } else { preview = preview.text_color(theme.muted).child(locale.app_text(cx.global::<EmbedStore>().notice_key(key))); },
                 EmbedState::Failed(message) => preview = preview.text_color(theme.warning).child(message.to_string()),
-                EmbedState::Pending => preview = preview.text_color(theme.muted).child("正在生成预览…"),
+                EmbedState::Pending => preview = preview.text_color(theme.muted).child(locale.app_text("preview.generating")),
             }
         }
         Some(panel.child(preview).into_any_element())
@@ -1253,9 +1275,9 @@ impl NomoMark {
                     crate::embeds::EmbedState::Ready(info) => if let Some(image) = store.visible_image(key, cx) {
                         let scale = (320.0 * zoom / info.width.max(1.0)).min(100.0 * zoom / info.height.max(1.0)).min(1.0);
                         preview = preview.child(gpui::img(image).w(px(info.width * scale)).h(px(info.height * scale)));
-                    } else { preview = preview.child(store.notice(key)); },
+                    } else { preview = preview.child(locale.app_text(store.notice_key(key))); },
                     crate::embeds::EmbedState::Failed(message) => preview = preview.child(message.to_string()),
-                    _ => preview = preview.child("正在生成预览…"),
+                    _ => preview = preview.child(locale.app_text("preview.generating")),
                 }
                 let top = self.visible_bounds.zip(self.bounds).map_or(y + h + 4.0, |(visible, bounds)| {
                     if y + h + 130.0 * zoom > f32::from(visible.bottom() - bounds.top()) { (y - 130.0 * zoom).max(0.0) } else { y + h + 4.0 }
@@ -1297,14 +1319,14 @@ impl NomoMark {
                 Some(crate::embeds::EmbedState::Ready(info)) => if let Some(image) = store.visible_image(key, cx) {
                     let scale = ((width - 40.0).max(20.0) / info.width.max(1.0)).min(164.0 / info.height.max(1.0)).min(1.0);
                     panel = panel.child(gpui::img(image).w(px(info.width * scale)).h(px(info.height * scale)));
-                } else { panel = panel.child(store.notice(key)); },
+                } else { panel = panel.child(locale.app_text(store.notice_key(key))); },
                 Some(crate::embeds::EmbedState::Failed(message)) => panel = panel.child(message.to_string()),
-                _ => panel = panel.child("正在生成预览…"),
+                _ => panel = panel.child(locale.app_text("preview.generating")),
             }
             if object.draft.kind == ObjectKind::Mermaid {
                 let range = object.draft.range.clone();
                 panel = panel.relative().child(div().id("draft-diagram-fullscreen").absolute().top(px(8.0)).right(px(8.0))
-                    .size(px(28.0)).cursor_pointer().tooltip(crate::ui::components::tooltip("放大查看"))
+                    .size(px(28.0)).cursor_pointer().tooltip(crate::ui::components::tooltip(locale.app_text("preview.enlarge")))
                     .child(gpui::svg().path("icons/maximize.svg").size(px(16.0)).text_color(theme.muted)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| view.open_diagram_viewer(range.clone(), window, cx))));
             }

@@ -121,7 +121,7 @@ impl DocumentHost {
     }
     pub(super) fn rewindow_if_needed(&mut self, cx: &mut Context<Self>) -> bool {
         let view = self.control.read(cx);
-        if view.host.parsed.source.len() <= crate::nomo_mark::session_window::policy().group_bytes as usize
+        if view.host.parsed.source.len() <= crate::text_document::MAX_EXTENDED_BYTES
             || view.prepare_unmount().is_err() || self.navigating || self.saving || self.hidden
         { return false; }
         let selection = view.host.selection;
@@ -532,20 +532,27 @@ impl DocumentHost {
     }
     fn delete_at_boundary(&mut self, selection: DocumentSelection, backward: bool, cx: &mut Context<Self>) {
         let at = selection.head_byte;
-        if (backward && at == 0) || (!backward && at >= self.total_bytes) { return; }
-        let semantic = self.control.read(cx).effective_mode() == ViewMode::Semantic;
-        let revision = self.control.read(cx).host.parsed.identity.revision;
+        let view = self.control.read(cx);
+        let semantic = view.effective_mode() == ViewMode::Semantic;
+        let revision = view.host.parsed.identity.revision;
+        let heading = if backward && semantic {
+            crate::nomo_mark::editing_rules::window_edge_heading(&view.host.parsed, selection)
+        } else { None };
+        let total = self.total_bytes;
+        if (backward && at == 0 && heading.is_none()) || (!backward && at >= total) { return; }
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
-            let loaded = port.load_group(revision, if backward { at - 1 } else { at }, None, &request)?;
-            let source_only = matches!(&loaded.context, WindowContext::Resolved(context) if context.source_only);
-            let parsed = crate::nomo_mark::parse::ParsedWindow::parse(loaded.input, "boundary-edit", 0, loaded.context)?;
-            let intent = if backward { EditIntent::Backspace } else { EditIntent::Delete };
-            let edit = if semantic && !source_only {
-                crate::nomo_mark::commands::apply_semantic(&parsed, selection, intent)?
-            } else {
-                crate::nomo_mark::commands::apply(&parsed, selection, intent)?
+            let edge_edit = if let Some(heading) = &heading {
+                port.delete_edge_heading(revision, heading.clone(), total)?
+            } else { None };
+            let edit = if let Some(edit) = edge_edit { edit } else {
+                let loaded = port.load_group(revision, if backward { at.saturating_sub(1) } else { at }, None, &request)?;
+                let source_only = matches!(&loaded.context, WindowContext::Resolved(context) if context.source_only);
+                let parsed = crate::nomo_mark::parse::ParsedWindow::parse(loaded.input, "boundary-edit", 0, loaded.context)?;
+                let intent = if backward { EditIntent::Backspace } else { EditIntent::Delete };
+                if semantic && !source_only && heading.is_none() { crate::nomo_mark::commands::apply_semantic(&parsed, selection, intent)? }
+                else { crate::nomo_mark::commands::apply(&parsed, selection, intent)? }
             };
             let operation = format!("boundary-{}-{}", port.document_id,
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());

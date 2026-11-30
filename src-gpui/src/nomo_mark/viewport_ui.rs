@@ -256,6 +256,7 @@ impl DocumentHost {
         // 引用依赖交给原有短查询刷新，不能继续使用过期目标。
         let revision = self.status().revision;
         let control = self.panes[pane].control.clone();
+        control.read(cx).table_scrolls.rebase(edits);
         self.panes[pane].viewport.mounts.retain(|mount| {
             if mount.view == control { return true; }
             mount.view.update(cx, |view, cx| {
@@ -439,8 +440,8 @@ impl DocumentHost {
                         }
                         let id=&host.panes[pane].control.read(cx).host.parsed.identity;
                         let matching=groups.iter().find(|g|g.from==id.from_byte&&g.to==id.to_byte);
-                        let source_only=host.panes[pane].control.read(cx).host.parsed.context.source_only;
-                        if !append && !groups.is_empty() && (matching.is_none() || matching.is_some_and(|group|group.semantic==source_only)) {
+                        let context=&host.panes[pane].control.read(cx).host.parsed.context;
+                        if !append && !groups.is_empty() && matching.is_none_or(|group|group.semantic==context.source_only || !group.matches_projection(context)) {
                             // 删除结构边界后旧窗口不再独立，安全结束交互后重取真实完整结构。
                             let byte=host.panes[pane].control.read(cx).host.selection.head_byte;
                             let selection=host.panes[pane].control.read(cx).host.selection;
@@ -532,7 +533,8 @@ impl DocumentHost {
                         let mode=host.panes[pane].mode;
                         let base_dir=host.panes[pane].control.read(cx).base_dir.clone();
                         let embedded=host.embedded;
-                        let view=cx.new(|cx| {let mut view=NomoMark::new(adapter,cx);view.code_view_port=Some(host.port.clone());view.reserve_layout_height(reserved_height);view.mode=mode;view.base_dir=base_dir;view.workspace_hosted=embedded;view.windowed_navigation=host.production;view});
+                        let table_scrolls=host.panes[pane].control.read(cx).table_scrolls.clone();
+                        let view=cx.new(|cx| {let mut view=NomoMark::new(adapter,cx);view.table_scrolls=table_scrolls;view.code_view_port=Some(host.port.clone());view.reserve_layout_height(reserved_height);view.mode=mode;view.base_dir=base_dir;view.workspace_hosted=embedded;view.windowed_navigation=host.production;view});
                         let subscription=cx.subscribe(&view,Self::event);
                         host.panes[pane].viewport.mounts.push(Mounted{view,_subscription:subscription,height:reserved_height});
                         host.panes[pane].viewport.demand.prepared(started.elapsed().as_secs_f64()*1000.0);
@@ -583,9 +585,10 @@ impl DocumentHost {
             let id=self.panes[pane].id;
             let generation=self.panes[pane].viewport.generation;
             let height=self.panes[pane].viewport.heights.top(index+1)-self.panes[pane].viewport.heights.top(index);
+            let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
             let error=div().h(px(height)).overflow_hidden().px_4().py_2().flex().flex_col().gap_2()
-                .child(format!("此处内容加载失败：{message}"))
-                .child(crate::ui::components::button(("retry-window",index),"重新加载",None,
+                .child(locale.app_format("editor.loadFragmentFailed", &[("error", message)]))
+                .child(crate::ui::components::button(("retry-window",index),locale.text("reloadExternalShort"),None,
                     crate::ui::components::ButtonKind::Secondary,cx.global::<Theme>())
                     .on_click(cx.listener(move |host,_,_,cx| {
                         if host.pane_request_current(pane,id,generation) {

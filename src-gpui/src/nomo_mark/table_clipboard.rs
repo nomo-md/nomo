@@ -33,6 +33,9 @@ impl CellSelection {
 fn paste_spans(parsed: &ParsedWindow, original: &Grid, row: usize, column: usize,
     incoming: &crate::nomo_mark::html_table::HtmlTable, markup: &str) -> Result<EditResult, ControlError> {
     use crate::nomo_mark::html_table::{HtmlTable, HtmlTableIntent};
+    if parsed.context.table_slice.is_some() {
+        return Err(ControlError::Unsupported("合并单元格粘贴需要整张表的网格".into()));
+    }
     let raw = &parsed.source[original.source.clone()];
     let target_markup = if original.html { raw.to_string() } else { clipboard_content::from_html(&clipboard_content::html(raw)) };
     let target = HtmlTable::parse(&target_markup, 0..target_markup.len()).ok_or(ControlError::InvalidRange)?;
@@ -204,85 +207,103 @@ impl NomoMark {
         let parsed = self.host.parsed.clone();
         let Some(original) = grid(&parsed, table_at) else { return false; };
         let (row, column) = self.cell_selection.as_ref().map_or((row, column), |s| (s.anchor.0.min(s.head.0), s.anchor.1.min(s.head.1)));
-        let target_rows = original.rows.max(row + values.len());
-        let target_columns = original.columns.max(column + values.iter().map(Vec::len).max().unwrap_or(0));
-        let result = (|| {
-            if target_rows > 512 || target_columns > 128 { return Err(ControlError::Unsupported("粘贴表格超过当前行列预算；原文已保留".into())); }
-            if original.cells.iter().any(|cell| cell.rowspan != 1 || cell.colspan != 1)
-                || incoming.as_ref().is_some_and(|(table, _)| table.cells.iter().any(|cell| cell.rowspan != 1 || cell.colspan != 1)) {
-                if incoming.is_none() {
-                    let mut markup = String::from("<table data-nomo-table=\"semantic\"><tbody>");
-                    let columns = values.iter().map(Vec::len).max().unwrap_or(0);
-                    for line in &values {
-                        markup.push_str("<tr>");
-                        for c in 0..columns {
-                            let content = clipboard_content::html(line.get(c).map_or("", String::as_str));
-                            markup.push_str("<td>");
-                            if content.is_empty() { markup.push_str("<p></p>"); } else { markup.push_str(&content); }
-                            markup.push_str("</td>");
-                        }
-                        markup.push_str("</tr>");
-                    }
-                    markup.push_str("</tbody></table>");
-                    let table = crate::nomo_mark::html_table::HtmlTable::parse(&markup, 0..markup.len()).ok_or(ControlError::InvalidRange)?;
-                    incoming = Some((table, markup));
-                }
-                let (table, markup) = incoming.as_ref().unwrap();
-                return paste_spans(&parsed, &original, row, column, table, markup);
-            }
-            let resized = target_rows != original.rows || target_columns != original.columns;
-            let projected = if resized {
-                let selection = DocumentSelection::caret(parsed.identity.from_byte + table_at as u64);
-                let resize = crate::nomo_mark::table::TableIntent::Resize { rows: target_rows, columns: target_columns };
-                let result = if original.html {
-                    parsed.html_tables.iter().find(|t| t.source.start == table_at).unwrap().edit(&parsed.source, parsed.identity.from_byte,
-                        crate::nomo_mark::html_table::HtmlTableIntent::Resize { rows: target_rows, columns: target_columns })?
-                } else { crate::nomo_mark::table::Table::at(&parsed, table_at).unwrap().edit(&parsed, selection, resize)? };
-                let mut text = parsed.source.to_string();
-                for e in result.edits.iter().rev() { text.replace_range((e.from_byte - parsed.identity.from_byte) as usize..(e.to_byte - parsed.identity.from_byte) as usize, &e.inserted_text); }
-                let mut identity = parsed.identity.clone(); identity.to_byte = identity.from_byte + text.len() as u64;
-                let mut context = parsed.context.clone();
-                crate::markdown_templates::map_templates(&mut context.inline_templates, result.edits.iter().rev()
-                    .map(|e| (e.from_byte, e.to_byte, e.inserted_text.len() as u64)), false);
-                std::sync::Arc::new(ParsedWindow::from_source_with_context(identity, text.into(), context))
-            } else { parsed.clone() };
-            let target = grid(&projected, table_at).ok_or(ControlError::InvalidRange)?;
-            let mut replacements = Vec::new();
-            for (r, line) in values.iter().enumerate() {
-                for (c, value) in line.iter().enumerate() {
-                    let cell = target.cells.iter().find(|cell| cell.row == row + r && cell.column == column + c)
-                        .ok_or_else(|| ControlError::Unsupported("目标区域含合并单元格；原文已保留".into()))?;
-                    let content = if target.html {
-                        let html = clipboard_content::html(value);
-                        if html.starts_with("<p>") { html } else { format!("<p>{}</p>", html_escape::encode_text(value)) }
-                    } else { crate::nomo_mark::table_inline::markdown_input("", 0, value).replace('\n', "<br>") };
-                    replacements.push((cell.content.clone(), content));
-                }
-            }
-            let mut table_text = projected.source[target.source.clone()].to_string();
-            replacements.sort_by_key(|(range, _)| range.start);
-            for (range, value) in replacements.iter().rev() { table_text.replace_range(range.start - target.source.start..range.end - target.source.start, value); }
-            if table_text.len() > crate::nomo_mark::session_window::policy().group_bytes as usize { return Err(ControlError::NeedsContext("粘贴表格超过局部编辑预算；原文已保留".into())); }
-            let cell = target.cells.iter().find(|c| c.row == row && c.column == column).ok_or(ControlError::InvalidRange)?;
-            let caret = parsed.identity.from_byte + cell.content.start as u64 + if target.html { 3 } else { 0 };
-            // 网格未变化时只替换目标单元格，保持相邻内容与结构锚点。
-            // 仍由 queue_result 一次提交，撤销保持完整的粘贴事务。
-            let base = parsed.identity.from_byte;
-            let edits = if resized {
-                vec![SourceEdit { from_byte: base + original.source.start as u64,
-                    to_byte: base + original.source.end as u64, inserted_text: table_text }]
-            } else {
-                replacements.into_iter().map(|(range, inserted_text)| SourceEdit {
-                    from_byte: base + range.start as u64, to_byte: base + range.end as u64, inserted_text,
-                }).collect()
-            };
-            Ok(EditResult { edits, selection: DocumentSelection::caret(caret), template_update: None })
-        })();
+        let crosses = row + values.len() > original.rows
+            || column + values.iter().map(Vec::len).max().unwrap_or(0) > original.columns
+            || original.cells.iter().any(|c| c.rowspan > 1 || c.colspan > 1)
+            || incoming.as_ref().is_some_and(|(table, _)| table.cells.iter().any(|c| c.rowspan > 1 || c.colspan > 1));
+        if parsed.context.table_slice.is_some() && crosses {
+            self.with_spanning_table(cx, move |port, revision, range, slice| {
+                let offset = slice.first_body_row as usize + usize::from(!slice.html && slice.preceding_bytes != 0);
+                let parsed = std::sync::Arc::new(port.table_for_edit(revision, range, true)?);
+                let at = parsed.nodes.iter().find(|n| n.kind == "table").map_or(0, |n| n.source.start);
+                let original = grid(&parsed, at).ok_or(ControlError::Stale)?;
+                paste_grid(parsed, original, at, row + offset, column, values, incoming)
+            });
+            return true;
+        }
+        let result = paste_grid(parsed, original, table_at, row, column, values, incoming);
         self.history_serial += 1;
         let group = format!("{}:table-paste:{}", self.host.parsed.identity.window_id, self.history_serial);
         match result { Ok(result) => if let Err(error) = self.queue_result(result, &group, cx) { self.error(error, cx); }, Err(error) => self.error(error, cx) }
         true
     }
+}
+
+fn paste_grid(parsed: std::sync::Arc<ParsedWindow>, original: Grid, table_at: usize, row: usize, column: usize,
+    values: Vec<Vec<String>>, mut incoming: Option<(crate::nomo_mark::html_table::HtmlTable, String)>) -> Result<EditResult, ControlError> {
+    let target_rows = original.rows.max(row + values.len());
+    let target_columns = original.columns.max(column + values.iter().map(Vec::len).max().unwrap_or(0));
+    if values.len() > 512 || values.iter().any(|line| line.len() > 128) { return Err(ControlError::Unsupported("粘贴表格超过当前行列预算；原文已保留".into())); }
+    if original.cells.iter().any(|cell| cell.rowspan != 1 || cell.colspan != 1)
+        || incoming.as_ref().is_some_and(|(table, _)| table.cells.iter().any(|cell| cell.rowspan != 1 || cell.colspan != 1)) {
+        if incoming.is_none() {
+            let mut markup = String::from("<table data-nomo-table=\"semantic\"><tbody>");
+            let columns = values.iter().map(Vec::len).max().unwrap_or(0);
+            for line in &values {
+                markup.push_str("<tr>");
+                for c in 0..columns {
+                    let content = clipboard_content::html(line.get(c).map_or("", String::as_str));
+                    markup.push_str("<td>");
+                    if content.is_empty() { markup.push_str("<p></p>"); } else { markup.push_str(&content); }
+                    markup.push_str("</td>");
+                }
+                markup.push_str("</tr>");
+            }
+            markup.push_str("</tbody></table>");
+            let table = crate::nomo_mark::html_table::HtmlTable::parse(&markup, 0..markup.len()).ok_or(ControlError::InvalidRange)?;
+            incoming = Some((table, markup));
+        }
+        let (table, markup) = incoming.as_ref().unwrap();
+        return paste_spans(&parsed, &original, row, column, table, markup);
+    }
+    let resized = target_rows != original.rows || target_columns != original.columns;
+    let projected = if resized {
+        if parsed.context.table_slice.is_some() { return Err(ControlError::NeedsContext("跨页粘贴需要完整表格范围".into())); }
+        let selection = DocumentSelection::caret(parsed.identity.from_byte + table_at as u64);
+        let resize = crate::nomo_mark::table::TableIntent::Resize { rows: target_rows, columns: target_columns };
+        let result = if original.html {
+            parsed.html_tables.iter().find(|t| t.source.start == table_at).unwrap().edit(&parsed.source, parsed.identity.from_byte,
+                crate::nomo_mark::html_table::HtmlTableIntent::Resize { rows: target_rows, columns: target_columns })?
+        } else { crate::nomo_mark::table::Table::at(&parsed, table_at).unwrap().edit(&parsed, selection, resize)? };
+        let mut text = parsed.source.to_string();
+        for e in result.edits.iter().rev() { text.replace_range((e.from_byte - parsed.identity.from_byte) as usize..(e.to_byte - parsed.identity.from_byte) as usize, &e.inserted_text); }
+        let mut identity = parsed.identity.clone(); identity.to_byte = identity.from_byte + text.len() as u64;
+        let mut context = parsed.context.clone();
+        crate::markdown_templates::map_templates(&mut context.inline_templates, result.edits.iter().rev()
+            .map(|e| (e.from_byte, e.to_byte, e.inserted_text.len() as u64)), false);
+        std::sync::Arc::new(ParsedWindow::from_source_with_context(identity, text.into(), context))
+    } else { parsed.clone() };
+    let target = grid(&projected, table_at).ok_or(ControlError::InvalidRange)?;
+    let mut replacements = Vec::new();
+    for (r, line) in values.iter().enumerate() {
+        for (c, value) in line.iter().enumerate() {
+            let cell = target.cells.iter().find(|cell| cell.row == row + r && cell.column == column + c)
+                .ok_or_else(|| ControlError::Unsupported("目标区域含合并单元格；原文已保留".into()))?;
+            let content = if target.html {
+                let html = clipboard_content::html(value);
+                if html.starts_with("<p>") { html } else { format!("<p>{}</p>", html_escape::encode_text(value)) }
+            } else { crate::nomo_mark::table_inline::markdown_input("", 0, value).replace('\n', "<br>") };
+            replacements.push((cell.content.clone(), content));
+        }
+    }
+    let mut table_text = projected.source[target.source.clone()].to_string();
+    replacements.sort_by_key(|(range, _)| range.start);
+    for (range, value) in replacements.iter().rev() { table_text.replace_range(range.start - target.source.start..range.end - target.source.start, value); }
+    if table_text.len() > crate::nomo_mark::session_window::policy().group_bytes as usize { return Err(ControlError::NeedsContext("粘贴表格超过局部编辑预算；原文已保留".into())); }
+    let cell = target.cells.iter().find(|c| c.row == row && c.column == column).ok_or(ControlError::InvalidRange)?;
+    let caret = parsed.identity.from_byte + cell.content.start as u64 + if target.html { 3 } else { 0 };
+    // 网格未变化时只替换目标单元格，保持相邻内容与结构锚点。
+    // 仍由 queue_result 一次提交，撤销保持完整的粘贴事务。
+    let base = parsed.identity.from_byte;
+    let edits = if resized {
+        vec![SourceEdit { from_byte: base + original.source.start as u64,
+            to_byte: base + original.source.end as u64, inserted_text: table_text }]
+    } else {
+        replacements.into_iter().map(|(range, inserted_text)| SourceEdit {
+            from_byte: base + range.start as u64, to_byte: base + range.end as u64, inserted_text,
+        }).collect()
+    };
+    Ok(EditResult { edits, selection: DocumentSelection::caret(caret), template_update: None })
 }
 
 fn copy_selection(parsed: &ParsedWindow, selection: &CellSelection, markdown: bool) -> Option<Result<Payload, ControlError>> {

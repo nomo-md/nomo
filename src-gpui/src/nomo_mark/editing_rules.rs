@@ -122,11 +122,165 @@ fn move_to(parsed: &ParsedWindow, at: usize) -> EditResult {
     EditResult { edits: Vec::new(), selection: DocumentSelection::caret(parsed.identity.from_byte + at as u64), template_update: None }
 }
 
+fn empty_heading(parsed: &ParsedWindow, at: usize) -> Option<(&super::parse::SemanticNode, usize)> {
+    let source = &*parsed.source;
+    if !source[..at].ends_with(['#', ' ', '\t']) && !source[at..].starts_with(['#', ' ', '\t']) { return None; }
+    let node = parsed.nodes.iter().rfind(|node| node.kind == "heading" && node.source.start <= at && at <= node.source.end)?;
+    let raw = source[node.source.clone()].trim_end_matches(['\r', '\n']);
+    let end = node.source.start + raw.len();
+    let raw = raw.trim_start_matches([' ', '\t']);
+    let hashes = raw.bytes().take_while(|b| *b == b'#').count();
+    let title = raw[hashes..].trim_matches([' ', '\t']);
+    (at <= end && (1..=6).contains(&hashes) && title.bytes().all(|b| b == b'#')).then_some((node, end))
+}
+
+/// 删除一个标题只需两侧最多两个换行以及紧邻字符，跨窗口时宿主读取同一修订的相邻字节。
+pub(super) fn remove_heading_line(mut cut: Range<u64>, before: &str, after: &str) -> EditResult {
+    fn strip_eol(text: &str) -> Option<&str> {
+        text.strip_prefix("\r\n").or_else(|| text.strip_prefix('\n'))
+    }
+    let mut separator = "";
+    if cut.start == 0 {
+        let mut rest = after;
+        for _ in 0..2 {
+            let Some(next) = strip_eol(rest) else { break };
+            rest = next;
+        }
+        cut.end += (after.len() - rest.len()) as u64;
+    } else {
+        let mut rest = before;
+        for _ in 0..2 {
+            let Some(prev) = rest.strip_suffix('\n') else { break };
+            rest = prev.strip_suffix('\r').unwrap_or(prev);
+        }
+        cut.start -= (before.len() - rest.len()) as u64;
+        // 紧凑写法 A / ### / B 删除标题后，仍须保留 A、B 之间的段落边界。
+        if cut.start > 0 && !rest.ends_with('\n')
+            && strip_eol(after).is_some_and(|next| !next.is_empty() && strip_eol(next).is_none()) {
+            separator = if before.ends_with("\r\n") { "\r\n" } else { "\n" };
+        }
+    }
+    EditResult { edits: vec![SourceEdit { from_byte: cut.start, to_byte: cut.end, inserted_text: separator.into() }],
+        selection: DocumentSelection::caret(cut.start), template_update: None }
+}
+
+fn delete_empty_heading(parsed: &ParsedWindow, at: usize) -> Option<EditResult> {
+    let source = &*parsed.source;
+    let (node, end) = empty_heading(parsed, at)?;
+    if node.parent.is_some() {
+        // 保留引用或列表自身的前缀和输入落点。
+        return Some(replace(parsed, node.source.start..end, String::new(), node.source.start));
+    }
+    let start = commands::line_start(source, node.source.start);
+    let base = parsed.identity.from_byte;
+    Some(remove_heading_line(base + start as u64..base + end as u64, &source[..start], &source[end..]))
+}
+
+pub(super) fn window_edge_heading(parsed: &ParsedWindow, selection: DocumentSelection) -> Option<Range<u64>> {
+    let base = parsed.identity.from_byte;
+    if base == 0 && !parsed.context.has_following_block { return None; }
+    let at = local_range(&parsed.source, base, selection.range()).ok()?;
+    if !at.is_empty() { return None; }
+    // 只有窗口首尾的根块可能缺少分隔符，普通退格不额外遍历节点。
+    if ![parsed.nodes.first(), parsed.nodes.last()].into_iter().flatten().any(|node|
+        node.kind == "heading" && node.parent.is_none() && node.source.start <= at.start && at.start <= node.source.end
+    ) { return None; }
+    let (node, end) = empty_heading(parsed, at.start)?;
+    let start = commands::line_start(&parsed.source, node.source.start);
+    (node.parent.is_none() && ((base > 0 && start < 5)
+        || (parsed.context.has_following_block && parsed.source.len() - end < 5)))
+        .then_some(base + start as u64..base + end as u64)
+}
+
+/// 引用正文边界需要同时保留可输入的行和相邻段落的 Markdown 分隔行。
+fn quote_boundary_edit(parsed: &ParsedWindow, at: usize, quote: Range<usize>, body: usize, eol: &str, intent: &EditIntent) -> Option<EditResult> {
+    let source = &*parsed.source;
+    let start = commands::line_start(source, at);
+    let before = &source[start..at];
+    let (tail, following) = source[at..quote.end].split_once('\n').unwrap_or((&source[at..quote.end], ""));
+    let at_end = tail.trim().is_empty();
+    let at_start = before.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t'));
+    // 列表、标题等子块沿用自己的 Enter 规则；只在普通段落或引用自身的空行上补分隔。
+    if parsed.nodes.iter().any(|node| node.kind != "paragraph" && node.source.contains(&at)
+        && node.parent.is_some_and(|p| parsed.nodes[p].kind == "quote" && parsed.nodes[p].source.start == quote.start)) {
+        return None;
+    }
+    let raw_prefix = commands::continuation(before);
+    if source.as_bytes().get(quote.start) != Some(&b'>') { return None; }
+    let opening_end = quote.start + 1 + source[quote.start + 1..].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    let opening = &source[commands::line_start(source, quote.start)..opening_end];
+    // 懒续行可省略一层或多层 >；原段被拆开后，新段及后续正文都需要显式前缀。
+    let missing_prefix = |line: &str| {
+        let markers = line.bytes().take_while(|b| matches!(b, b'>' | b' ' | b'\t')).filter(|b| *b == b'>').count();
+        opening.match_indices('>').nth(markers).filter(|_| opening.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t')))
+            .map_or("", |(i, _)| &opening[i..])
+    };
+    let missing = missing_prefix(before);
+    if !at_start && !at_end && missing.is_empty() { return None; }
+    let prefix = format!("{raw_prefix}{missing}");
+    if !prefix.contains('>') || !prefix.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t')) { return None; }
+    let has_text = |s: &str| !s.trim_matches(['>', ' ', '\t', '\r', '\n']).is_empty();
+    let line = format!("{eol}{prefix}");
+    if at_start {
+        let preceding = source.get(body..start).unwrap_or("");
+        let leading = !has_text(preceding);
+        if let EditIntent::Replace(text) = intent {
+            let blanks = following.lines().position(has_text)?;
+            if !leading && blanks > 0 { return None; }
+            // 填入文字后，右侧原有的每个开头空段也需要一个分隔行。沿用各行自己的前缀，补丁大小与原间隙成正比。
+            let mut inserted = format!("{text}{line}");
+            for blank in following.lines().take(blanks) {
+                inserted.push_str(eol);
+                inserted.push_str(blank);
+            }
+            return Some(replace(parsed, at..at, inserted, at + text.len()));
+        }
+        if at_end && !has_text(following) {
+            // 段尾 Enter 生成一行分隔和一行输入位置，退出时一并收回。只退出当前引用层。
+            if following.is_empty() && let Some(previous) = source[..start].strip_suffix('\n') {
+                let previous = previous.strip_suffix('\r').unwrap_or(previous);
+                let previous_start = commands::line_start(previous, previous.len());
+                if previous_start >= commands::line_start(source, body)
+                    && let Some(marker) = before.rfind('>')
+                    && previous[previous_start..].trim_end_matches([' ', '\t']) == before.trim_end_matches([' ', '\t'])
+                {
+                    let outer = &before[..marker];
+                    let text = format!("{outer}{eol}{outer}");
+                    let caret = previous_start + text.len();
+                    return Some(replace(parsed, previous_start..quote.end, text, caret));
+                }
+            }
+            return None;
+        }
+        let count = if leading { 1 }
+            else if !at_end && preceding.lines().next_back().is_some_and(has_text) { 3 }
+            else { 2 };
+        let text = format!("{missing}{}", line.repeat(count));
+        let caret = at + text.len();
+        return Some(replace(parsed, at..at, text, caret));
+    }
+    // 下一行原本紧跟正文时，在新光标之后也补一个分隔行，输入后两侧仍各自成段。
+    let next = following.lines().next().filter(|next| at_end && has_text(next));
+    let caret = at + line.len() * 2;
+    if let Some(next) = next {
+        let next_start = quote.end - following.len();
+        let text = format!("{}{}{}", line.repeat(3), &source[at..next_start], missing_prefix(next));
+        Some(replace(parsed, at..next_start, text, caret))
+    } else if !missing.is_empty() {
+        Some(replace(parsed, at..at, line.repeat(2), caret))
+    } else {
+        None
+    }
+}
+
 pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, intent: &EditIntent) -> Option<EditResult> {
     let range = local_range(&parsed.source, parsed.identity.from_byte, selection.range()).ok()?;
     if !range.is_empty() { return None; }
     let at = range.start;
     let source = &*parsed.source;
+    if matches!(intent, EditIntent::Backspace) && let Some(result) = delete_empty_heading(parsed, at) {
+        return Some(result);
+    }
     let eol = commands::line_ending(source, at);
     if at == source.len() {
         if let Some(prefix) = trailing_prefix(parsed) {
@@ -181,7 +335,14 @@ pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, inte
             }
         }
     }
-    if matches!(intent, EditIntent::ParagraphBreak | EditIntent::Newline | EditIntent::Backspace | EditIntent::Delete) {
+    let fill_quote_line = matches!(source.as_bytes().get(at), Some(b'\r' | b'\n'))
+        && matches!(at.checked_sub(1).and_then(|idx| source.as_bytes().get(idx)), Some(b'>' | b' ' | b'\t'))
+        && matches!(intent, EditIntent::Replace(text) if !text.is_empty() && !text.contains(['\r', '\n']))
+        && {
+            let prefix = &source[commands::line_start(source, at)..at];
+            prefix.contains('>') && prefix.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t'))
+        };
+    if fill_quote_line || matches!(intent, EditIntent::ParagraphBreak | EditIntent::Newline | EditIntent::Backspace | EditIntent::Delete) {
         let quote = parsed.events.iter().filter_map(|(event, span)| {
             let pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(kind)) = event else { return None; };
             let end = span.start + source[span.clone()].trim_end_matches(['\r', '\n']).len();
@@ -201,10 +362,15 @@ pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, inte
             let body = if kind.is_some() {
                 source[span.clone()].find('\n').map_or(span.end, |line| span.start + line + 1)
             } else { span.start };
+            if fill_quote_line { return quote_boundary_edit(parsed, at, span, body, eol, intent); }
             // 检查原文，保留解析事件中不可见的引用定义、注释等用户内容。
             if source[body..span.end].bytes().all(|byte| matches!(byte, b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
                 let caret = span.start;
                 return Some(replace(parsed, span, String::new(), caret));
+            }
+            if matches!(intent, EditIntent::ParagraphBreak) && at >= body
+                && let Some(result) = quote_boundary_edit(parsed, at, span, body, eol, intent) {
+                return Some(result);
             }
         }
     }

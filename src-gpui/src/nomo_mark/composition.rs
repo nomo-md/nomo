@@ -130,7 +130,7 @@ impl NomoMark {
             };
             let group = format!("{}:composition:{}", self.host.parsed.identity.window_id, self.history_serial);
             let queued = result.and_then(|result| {
-                if !local || self.host.projected_window_bytes(&result.edits)? > super::super::session_window::policy().group_bytes as usize {
+                if !self.auxiliary_input && (!local || self.host.projected_window_bytes(&result.edits)? > crate::text_document::MAX_EXTENDED_BYTES) {
                     self.host.queue_rewindow(result.edits, result.selection, &group, result.template_update)
                 } else {
                     self.host.queue_template_edit(result.edits, result.selection, &group, result.template_update)

@@ -1061,7 +1061,7 @@ mod table_hit_tests {
         assert_eq!(table.pointer_source_at(1.0, 0.0), Some(10));
         assert_eq!(table.pointer_source_at(40.0, 159.0), Some(35));
         let viewport = BlockLayout { height: 160.0, items: vec![DisplayItem::Horizontal { x: 10.0, y: 0.0,
-            w: 50.0, h: 160.0, content_width: 80.0, source: 0..40, offset: 20.0.into(), layout: Box::new(table) }] };
+            w: 50.0, h: 160.0, content_width: 80.0, source: 0..40, offset: std::rc::Rc::new(std::cell::Cell::new(20.0)), layout: Box::new(table) }] };
         assert_eq!(viewport.pointer_source_at(29.0, 145.0), Some(20));
         assert_eq!(viewport.pointer_source_at(30.0, 145.0), Some(35));
     }

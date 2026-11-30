@@ -1,6 +1,6 @@
 use super::{
     invalidation::Invalidation,
-    parser::{Batch, Block},
+    parser::{self, Batch, Block},
     scanner::Scanner,
     source_anchors::SourceAnchors,
     store::{ChangeScan, Identity, Query, Response, SlugScan, Store},
@@ -265,11 +265,23 @@ impl StructureService {
             .as_ref()
             .map(|reuse| reuse.checkpoint.from_line)
             .unwrap_or(1);
+        let mut scanner = Scanner::new(snapshot.revision, from, line);
+        scanner.list_start = reuse.as_ref().and_then(|state| state.checkpoint.list_start);
+        scanner.heading_level = reuse.as_ref().and_then(|state| parser::continued_heading_level(&state.checkpoint.kind));
+        if let Some(slice) = reuse.as_ref().and_then(|state| state.checkpoint.table_slice.as_ref())
+            && slice.preceding_bytes > 0
+        {
+            let header = snapshot.read_range(from - slice.preceding_bytes, slice.header_bytes)?;
+            scanner.resume_table(String::from_utf8(header).map_err(|e| TextDocumentError::new("structure-utf8", e.to_string()))?, slice);
+        }
+        if let Some(slice) = reuse.as_ref().and_then(|state| state.checkpoint.code_slice.as_ref()) {
+            scanner.resume_code(slice);
+        }
         let job = Arc::new(Job {
             owner: owner.into(),
             identity: identity.clone(),
             scan: Mutex::new(Scan {
-                scanner: Scanner::new(snapshot.revision, from, line),
+                scanner,
                 read: from,
                 scanned_bytes: 0,
                 reuse,
@@ -571,6 +583,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
             };
             if old.mode != "semantic"
                 || old.kind != block.kind
+                || old.table_slice != block.table_slice || old.code_slice != block.code_slice || old.list_start != block.list_start
                 || old.source_hash != block.source_hash
                 || old.from_byte != old_byte
                 || old.to_byte.saturating_add_signed(changed.delta) != block.to_byte

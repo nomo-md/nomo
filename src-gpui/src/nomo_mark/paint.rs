@@ -13,9 +13,9 @@ use std::{borrow::Cow, cmp::Reverse, ops::Range};
 struct LinkSpan<'a> { source: Range<usize>, target: Cow<'a, str> }
 
 /// 静态降级仍保留图片尺寸，提示叠在图内，不让资源状态变化挤动正文。
-pub(super) fn paint_image_notice(store: &ImageStore, path: &std::path::Path, bounds: Bounds<Pixels>, theme: &Theme, window: &mut Window) {
-    let Some(message) = store.notice(path) else { return; };
-    paint_resource_notice(message, bounds, theme, window);
+pub(super) fn paint_image_notice(store: &ImageStore, path: &std::path::Path, bounds: Bounds<Pixels>, theme: &Theme, window: &mut Window, cx: &App) {
+    let Some(key) = store.notice_key(path) else { return; };
+    paint_resource_notice(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text(key), bounds, theme, window);
 }
 
 fn paint_resource_notice(message: &str, bounds: Bounds<Pixels>, theme: &Theme, window: &mut Window) {
@@ -408,7 +408,7 @@ fn paint_layer(
                             let image = embeds.visible_image(*key, cx);
                             if image.is_none() {
                                 paint_box(bounds, theme.code_bg, 4.0, None, window);
-                                paint_resource_notice(embeds.notice(*key), bounds, theme, window);
+                                paint_resource_notice(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text(embeds.notice_key(*key)), bounds, theme, window);
                             }
                             image
                         },
@@ -426,7 +426,7 @@ fn paint_layer(
                         if bounds.right() <= mask.left() || bounds.left() >= mask.right() { continue; }
                         let image = if let crate::layout::InlineAsset::Image(path) = key { store.frame_image(path, window, cx).unwrap_or(image) } else { image };
                         let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
-                        if let crate::layout::InlineAsset::Image(path) = key { paint_image_notice(store, path, bounds, theme, window); }
+                        if let crate::layout::InlineAsset::Image(path) = key { paint_image_notice(store, path, bounds, theme, window, cx); }
                     }
                 }
             }
@@ -445,7 +445,7 @@ fn paint_layer(
                     None => {
                         paint_box(bounds, theme.code_bg, 6.0, None, window);
                         let visible = bounds.intersect(&window.content_mask().bounds);
-                        if !visible.is_empty() { paint_resource_notice(embeds.notice(*key), visible, theme, window); }
+                        if !visible.is_empty() { paint_resource_notice(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text(embeds.notice_key(*key)), visible, theme, window); }
                     },
                 }
             }
@@ -466,7 +466,7 @@ fn paint_layer(
                         if bounds.right() <= mask.left() || bounds.left() >= mask.right() { continue; }
                         let image = store.frame_image(path, window, cx).unwrap_or(image);
                         let _ = window.paint_image(bounds, bounds, Corners::all(px(6.0)), image, 0, false);
-                        paint_image_notice(store, path, bounds, theme, window);
+                        paint_image_notice(store, path, bounds, theme, window, cx);
                     }
                     None => paint_box(bounds, theme.code_bg, 6.0, None, window),
                 }

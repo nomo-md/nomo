@@ -130,6 +130,7 @@ impl NomoMark {
         let layout = self.layout.as_ref()?;
         let parsed = &self.host.parsed;
         let at = self.local_cursor();
+        let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let theme = cx.global::<Theme>().clone();
         let mut overlay = div().absolute().top_0().left_0().w_full().h(px(0.0));
         for item in &layout.items {
@@ -149,7 +150,7 @@ impl NomoMark {
                     let preview = parsed.events.iter().find_map(|(event, range)| {
                         matches!(event, pulldown_cmark::Event::Start(pulldown_cmark::Tag::FootnoteDefinition(id)) if id.as_ref() == label)
                             .then(|| parsed.source[range.clone()].split_once("]:").map_or("", |(_, text)| text).trim().chars().take(360).collect::<String>())
-                    }).unwrap_or_else(|| format!("脚注 {label} · 点击查看"));
+                    }).unwrap_or_default();
                     for (i, (x, y, w, h)) in layout.source_rects_clipped(range.clone(), 0.0..layout.height).into_iter().enumerate() {
                         let target = format!("#fn-{}", label.replace('%', "%25"));
                         let owner = cx.entity().downgrade();
@@ -158,7 +159,7 @@ impl NomoMark {
                         let preview = preview.clone();
                         overlay = overlay.child(div().id(format!("footnote-{}-{i}", range.start)).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h))
                             .cursor_pointer().tooltip(move |_, cx| {
-                                let tooltip = cx.new(|_| crate::nomo_mark::footnote_preview::FootnotePreview { text: preview.clone(), request: Default::default() });
+                                let tooltip = cx.new(|_| crate::nomo_mark::footnote_preview::FootnotePreview { label: label.clone(), text: preview.clone(), request: Default::default() });
                                 let _ = owner.update(cx, |_, cx| cx.emit(ControlEvent::FootnotePreview {
                                     identity: identity.clone(), label: label.clone(), tooltip: tooltip.downgrade(),
                                 }));
@@ -179,7 +180,7 @@ impl NomoMark {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().id(("diagram-fullscreen", range.start)).size(px(32.0 * zoom)).flex_shrink_0()
                     .flex().items_center().justify_center().rounded(px(3.0 * zoom))
-                    .hover(|s| s.bg(theme.hover)).cursor_pointer().tooltip(tooltip("放大查看"))
+                    .hover(|s| s.bg(theme.hover)).cursor_pointer().tooltip(tooltip(locale.app_text("preview.enlarge")))
                     .child(gpui::svg().path("icons/maximize.svg").size(px(16.0 * zoom)).text_color(theme.muted))
                     .on_click(cx.listener(move |view, _, window, cx| view.open_diagram_viewer(range.clone(), window, cx)))));
         }
@@ -190,7 +191,7 @@ impl NomoMark {
             if *kind == "comment" && !source.contains(&at) {
                 buttons = buttons.opacity(0.45).hover(|s| s.opacity(1.0));
             }
-            for (action, label, glyph) in [(0, "编辑", IconName::SquarePen), (1, "删除", IconName::Trash2)] {
+            for (action, label, glyph) in [(0, locale.app_text("editor.editBlock"), IconName::SquarePen), (1, locale.app_text("tree.delete"), IconName::Trash2)] {
                 if *kind == "toc" && action == 0 { continue; }
                 let identity = parsed.identity.clone(); let source = source.clone();
                 let front_matter = *kind == "front-matter" && action == 1;
@@ -198,7 +199,7 @@ impl NomoMark {
                 let confirming = front_matter && self.front_matter_delete == Some(delete_key);
                 buttons = buttons.child(div().id(format!("block-{kind}-{action}-{}", source.start)).size(px(24.0))
                     .flex().items_center().justify_center().cursor_pointer().rounded(px(4.0)).hover(|s| s.bg(theme.hover))
-                    .tooltip(tooltip(if confirming { "再次点击确认删除文档属性" } else { label }))
+                    .tooltip(tooltip(if confirming { locale.app_text("editor.confirmMetadataDelete") } else { label }))
                     .when(confirming, |button| button.bg(theme.selection))
                     .child(icon(glyph, 14.0, if confirming { theme.accent } else { theme.muted }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -239,11 +240,11 @@ impl NomoMark {
                         let mut menu = div().id("callout-types").w(px(156.0 * zoom)).text_size(px(13.0 * zoom)).text_color(theme.fg)
                             .p(px(4.0 * zoom)).bg(theme.surface).border_1().border_color(theme.border).rounded(px(8.0 * zoom));
                         for (name, label, path, value) in [
-                            ("NOTE", "提醒", IconName::Info.path(), pulldown_cmark::BlockQuoteKind::Note),
-                            ("TIP", "建议", "icons/callout-tip.svg", pulldown_cmark::BlockQuoteKind::Tip),
-                            ("IMPORTANT", "重要", "icons/callout-important.svg", pulldown_cmark::BlockQuoteKind::Important),
-                            ("WARNING", "警告", IconName::AlertTriangle.path(), pulldown_cmark::BlockQuoteKind::Warning),
-                            ("CAUTION", "风险", "icons/callout-caution.svg", pulldown_cmark::BlockQuoteKind::Caution),
+                            ("NOTE", locale.text("callout_note"), IconName::Info.path(), pulldown_cmark::BlockQuoteKind::Note),
+                            ("TIP", locale.text("callout_tip"), "icons/callout-tip.svg", pulldown_cmark::BlockQuoteKind::Tip),
+                            ("IMPORTANT", locale.text("callout_important"), "icons/callout-important.svg", pulldown_cmark::BlockQuoteKind::Important),
+                            ("WARNING", locale.text("callout_warning"), IconName::AlertTriangle.path(), pulldown_cmark::BlockQuoteKind::Warning),
+                            ("CAUTION", locale.text("callout_caution"), "icons/callout-caution.svg", pulldown_cmark::BlockQuoteKind::Caution),
                         ] {
                             let identity = parsed.identity.clone();
                             menu = menu.child(div().id(name).flex().items_center().gap(px(8.0 * zoom)).px(px(10.0 * zoom)).py(px(6.0 * zoom)).rounded(px(4.0 * zoom))
@@ -267,16 +268,16 @@ impl NomoMark {
                 let menu_x = (right - 28.0 * zoom).max(x);
                 overlay = overlay.child(div().id("details-menu-button").absolute().left(px(menu_x)).top(px(y))
                     .size(px(22.0 * zoom)).flex().items_center().justify_center().text_color(theme.muted)
-                    .cursor_pointer().tooltip(tooltip("折叠块选项")).child("⋯")
+                    .cursor_pointer().tooltip(tooltip(locale.app_text("editor.detailsOptions"))).child("⋯")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|v, _, _, cx| { v.block_menu_open = !v.block_menu_open; cx.notify(); })));
                 if self.block_menu_open {
                     let mut menu = div().id("details-menu").w(px(170.0)).p(px(5.0)).bg(theme.surface).border_1().border_color(theme.border).rounded(px(5.0));
                     let opening_end = parsed.source[block.source.clone()].find('>').map(|p| block.source.start + p + 1)?;
                     for (i, (label, range, text)) in [
-                        (if block.default_open { "默认折叠" } else { "默认展开" }, block.source.start..opening_end, if block.default_open { "<details>" } else { "<details open>" }.to_string()),
-                        ("取消折叠块", block.source.clone(), block.unwrapped(&parsed.source)),
-                        ("删除折叠块", block.source.clone(), String::new()),
+                        (if block.default_open { locale.app_text("editor.collapseDefault") } else { locale.context_text("detailsDefaultOpen") }, block.source.start..opening_end, if block.default_open { "<details>" } else { "<details open>" }.to_string()),
+                        (locale.context_text("unwrapDetails"), block.source.clone(), block.unwrapped(&parsed.source)),
+                        (locale.app_text("editor.deleteDetails"), block.source.clone(), String::new()),
                     ].into_iter().enumerate() {
                         let identity = parsed.identity.clone();
                         menu = menu.child(div().id(("details-option", i)).px(px(8.0)).py(px(5.0)).cursor_pointer().hover(|s| s.bg(theme.hover)).child(label)

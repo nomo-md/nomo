@@ -1,6 +1,29 @@
 //! 自动列宽由当前可见内容和容器决定。旧宽度仅用于组字和连续删除的短暂显示。
 use std::{ops::Range, sync::Arc, time::{Duration, Instant}};
 
+/// 同一栏最近 64 张大表保留横向位置。各页共享一个标量，换页无需保留离屏布局。
+#[derive(Default)]
+pub(super) struct TableScrolls(std::cell::RefCell<std::collections::VecDeque<(u64, std::rc::Rc<std::cell::Cell<f32>>)>>);
+impl TableScrolls {
+    pub(super) fn offset(&self, start: u64) -> std::rc::Rc<std::cell::Cell<f32>> {
+        let mut offsets = self.0.borrow_mut();
+        let value = offsets.iter().position(|(anchor, _)| *anchor == start)
+            .and_then(|i| offsets.remove(i)).map(|(_, value)| value).unwrap_or_default();
+        if offsets.len() == 64 { offsets.pop_front(); }
+        offsets.push_back((start, value.clone()));
+        value
+    }
+    pub(super) fn rebase(&self, edits: &[super::protocol::SourceEdit]) {
+        self.0.borrow_mut().retain_mut(|(anchor, _)| {
+            if edits.iter().any(|e| e.from_byte <= *anchor && *anchor < e.to_byte) { return false; }
+            let delta = edits.iter().take_while(|e| e.to_byte <= *anchor && e.from_byte < *anchor)
+                .map(|e| e.inserted_text.len() as i128 - (e.to_byte - e.from_byte) as i128).sum::<i128>();
+            *anchor = (*anchor as i128 + delta) as u64;
+            true
+        });
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct LayoutKey {
     pub columns: usize,
@@ -167,6 +190,50 @@ struct MeasuredColumn {
 pub(crate) struct ColumnMeasures {
     columns: Vec<MeasuredColumn>,
     spans: Vec<(Range<usize>, f32)>,
+}
+
+/// 同一表格的各窗口从相同的有限样本分配列宽。
+pub(crate) fn html_sample(source: &str) -> (Arc<[u16]>, Arc<[u32]>) {
+    let lower = source.to_ascii_lowercase();
+    let Some(end) = lower.rfind("</tr>") else { return (Arc::from([]), Arc::from([])); };
+    let sample = format!("{}</tbody></table>", &source[..end+5]);
+    let Some(table) = super::html_table::HtmlTable::parse(&sample, 0..sample.len()) else { return (Arc::from([]), Arc::from([])); };
+    let mut widths = vec![0u16; table.columns];
+    let mut fixed = vec![0u32; table.columns];
+    for cell in table.cells {
+        if cell.colspan == 1 {
+            let n = cell.runs.iter().flat_map(|r| r.text.chars()).fold(0u16, |n, ch| n.saturating_add(if ch.is_ascii() { 1 } else { 2 }));
+            widths[cell.column] = widths[cell.column].max(n);
+        }
+        for (i, w) in cell.widths.into_iter().enumerate() { fixed[cell.column + i] = fixed[cell.column+i].max(w); }
+    }
+    (widths.into(), fixed.into())
+}
+
+pub(crate) fn sample_widths(source: &str) -> Arc<[u16]> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut widths = Vec::new();
+    let mut column = 0;
+    let mut units = 0u16;
+    for event in Parser::new_ext(source, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::Table(align)) => widths.resize(align.len(), 0),
+            Event::Start(Tag::TableRow | Tag::TableHead) => column = 0,
+            Event::Start(Tag::TableCell) => units = 0,
+            Event::Text(text) | Event::Code(text) => {
+                for ch in text.chars() {
+                    units = units.saturating_add(if ch.is_ascii() { 1 } else { 2 });
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(width) = widths.get_mut(column) { *width = units.max(*width); }
+                column += 1;
+            }
+            Event::End(TagEnd::Table) => break,
+            _ => {}
+        }
+    }
+    widths.into()
 }
 
 impl ColumnMeasures {

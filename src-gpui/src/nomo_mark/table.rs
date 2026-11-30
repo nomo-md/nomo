@@ -108,11 +108,48 @@ pub enum TableIntent {
     Header { enabled: bool },
 }
 impl TableIntent {
+    pub(super) fn html(self) -> super::html_table::HtmlTableIntent {
+        use super::html_table::HtmlTableIntent;
+        match self {
+            Self::InsertRow { after } => HtmlTableIntent::InsertRow { at: after + 1 },
+            Self::InsertRowBefore { row } => HtmlTableIntent::InsertRow { at: row },
+            Self::DeleteRow { row } => HtmlTableIntent::DeleteRow { row },
+            Self::InsertColumn { at } => HtmlTableIntent::InsertColumn { at },
+            Self::DeleteColumn { column } => HtmlTableIntent::DeleteColumn { column },
+            Self::Align { column, alignment } => HtmlTableIntent::Align { column, alignment },
+            Self::Resize { rows, columns } => HtmlTableIntent::Resize { rows, columns },
+            Self::Header { enabled } => HtmlTableIntent::Header { enabled },
+        }
+    }
     pub(super) fn would_empty_table(self, rows: usize, columns: usize) -> bool {
         matches!(self, Self::DeleteRow { row: 0 } if rows == 1)
             || matches!(self, Self::DeleteColumn { column: 0 } if columns == 1)
     }
 }
+/// Tab at the end of a paged table inserts one row and its caret in the same transaction.
+pub(super) fn append_slice_row(parsed: &ParsedWindow, columns: usize, end: usize) -> Result<EditResult, ControlError> {
+    let source = &parsed.source;
+    let slice = parsed.context.table_slice.as_ref().ok_or(ControlError::InvalidRange)?;
+    if slice.continues || columns == 0 { return Err(ControlError::InvalidRange); }
+    let (at, text, caret) = if slice.html {
+        let at = source[..end].rmatch_indices("</").find_map(|(at, _)| {
+            let tag = super::nomo_syntax::html_tag(source, at)?;
+            (tag.closing && tag.name == "tbody").then_some(at)
+        }).ok_or(ControlError::InvalidRange)?;
+        (at, format!("<tr>{}</tr>", "<td><p></p></td>".repeat(columns)), "<tr><td><p>".len())
+    } else {
+        let prefix = super::table_insert::continuation_prefix(parsed, 0)?;
+        let eol = if source.contains('\n') { line_ending(source, end) }
+            else { line_ending(&parsed.context.table_header, 0) };
+        let before = if source[..end].ends_with(['\n', '\r']) { "" } else { eol };
+        let text = format!("{before}{prefix}|{}{eol}", "  |".repeat(columns));
+        (end, text, before.len() + prefix.len() + 2)
+    };
+    let at = parsed.identity.from_byte + at as u64;
+    Ok(EditResult { selection: DocumentSelection::caret(at + caret as u64), template_update: None,
+        edits: vec![SourceEdit { from_byte: at, to_byte: at, inserted_text: text }] })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Alignment {
     Left,
@@ -126,24 +163,50 @@ impl Table {
         let node = parsed.nodes.iter().find(|n| {
             n.kind == "table" && n.source.start <= position && position <= n.source.end
         })?;
-        let mut offset = node.source.start;
-        let prefix = super::table_insert::continuation_prefix(parsed, offset).ok()?;
+        let prefix = super::table_insert::continuation_prefix(parsed, node.source.start).ok()?;
+        let columns = parsed.context.table_slice.as_ref().filter(|slice| slice.preceding_bytes > 0)
+            .map(|_| parsed.context.table_sample_widths.len());
+        let mut table = Self::from_rows(&parsed.source, node.source.clone(), &prefix, columns)?;
+        if parsed.context.table_slice.as_ref().is_some_and(|s| s.column_offset.is_some()) {
+            use pulldown_cmark::{Event, Tag, TagEnd};
+            let row = table.rows.first_mut()?;
+            row.cells.clear();
+            for (event, range) in parsed.events.iter().skip_while(|(e, _)| !matches!(e, Event::Start(Tag::TableRow)))
+                .take_while(|(e, _)| !matches!(e, Event::End(TagEnd::TableRow))) {
+                if matches!(event, Event::Start(Tag::TableCell)) {
+                    let raw = &parsed.source[range.clone()];
+                    let left = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+                    let right = raw.trim_end_matches([' ', '\t']).len();
+                    row.cells.push(range.start + left.min(right)..range.start + right);
+                }
+            }
+        }
+        Some(table)
+    }
+    pub(super) fn from_rows(source: &str, range: Range<usize>, prefix: &str, continuation: Option<usize>) -> Option<Self> {
+        let mut offset = range.start;
         let mut rows = Vec::new();
-        for line in parsed.source[node.source.clone()].split_inclusive('\n') {
+        while offset < range.end {
+            let line_end = super::nomo_syntax::line_end(&source[..range.end], offset);
+            let line = &source[offset..line_end];
             let raw = line.trim_end_matches(['\r', '\n']);
             let end = offset + raw.len();
             rows.push(TableRow {
                 source: offset..offset + line.len(),
-                cells: cells(&parsed.source, row_content_start(&parsed.source, offset..end, &prefix)..end),
+                cells: cells(source, row_content_start(source, offset..end, prefix)..end),
             });
             offset += line.len();
+        }
+        if let Some(columns) = continuation {
+            return Some(Self { source: range, rows,
+                separator: TableRow { source: 0..0, cells: vec![0..0; columns] } });
         }
         if rows.len() < 2 {
             return None;
         }
         let separator = rows.remove(1);
         Some(Self {
-            source: node.source.clone(),
+            source: range,
             rows,
             separator,
         })
@@ -201,6 +264,22 @@ impl Table {
         }
         None
     }
+    /// A complete body row can be edited using this page alone, including the
+    /// first row on a continuation page. Header promotion needs its neighbor.
+    pub(super) fn can_edit_slice_row(&self, parsed: &ParsedWindow, intent: TableIntent) -> bool {
+        let Some(slice) = &parsed.context.table_slice else { return false; };
+        if slice.html || slice.nested { return false; }
+        let index = match intent {
+            TableIntent::InsertRow { after } => after,
+            TableIntent::InsertRowBefore { row } | TableIntent::DeleteRow { row } => row,
+            _ => return false,
+        };
+        let Some(row) = self.rows.get(index) else { return false; };
+        if index == 0 && (slice.preceding_bytes == 0 || slice.column_offset.is_some()) { return false; }
+        if matches!(intent, TableIntent::DeleteRow { .. }) && self.rows.len() == 1 { return false; }
+        !slice.continues || parsed.source[row.source.clone()].ends_with(['\r', '\n'])
+    }
+
     pub fn edit(
         &self,
         parsed: &ParsedWindow,
@@ -208,6 +287,10 @@ impl Table {
         intent: TableIntent,
     ) -> Result<EditResult, ControlError> {
         let source = &*parsed.source;
+        if parsed.context.table_slice.is_some() && !self.can_edit_slice_row(parsed, intent) {
+            return Err(ControlError::NeedsContext("此表格操作需要完整的行列范围".into()));
+        }
+        let has_header = parsed.context.table_slice.as_ref().is_none_or(|slice| slice.preceding_bytes == 0);
         let base = parsed.identity.from_byte;
         let count = self.separator.cells.len();
         let prefix = super::table_insert::continuation_prefix(parsed, self.source.start)?;
@@ -221,27 +304,27 @@ impl Table {
                 let target = self.rows.get(row).ok_or(ControlError::InvalidRange)?;
                 let eol = line_ending(source, target.source.start);
                 let empty = format!("|{}{eol}", "  |".repeat(count));
-                if row == 0 {
+                if row == 0 && has_header {
                     vec![edit(target.source.start..self.separator.source.end,
                         format!("{empty}{}{prefix}{}", &source[self.separator.source.clone()], &source[target.source.clone()]))]
                 } else { vec![edit(target.source.start..target.source.start, format!("{prefix}{empty}"))] }
             }
             TableIntent::InsertRow { after } => {
                 let row = self.rows.get(after).ok_or(ControlError::InvalidRange)?;
-                let at = if after == 0 {
+                let at = if after == 0 && has_header {
                     self.separator.source.end
                 } else {
                     row.source.end
                 };
                 let eol = line_ending(source, at.min(source.len()));
                 let mut text = format!("{prefix}|{}{}", "  |".repeat(count), eol);
-                if at > 0 && !source[..at].ends_with('\n') {
+                if at > 0 && !source[..at].ends_with(['\r', '\n']) {
                     text.insert_str(0, eol);
                 }
                 vec![edit(at..at, text)]
             }
             TableIntent::DeleteRow { row } => {
-                if row == 0 {
+                if row == 0 && has_header {
                     let next = self.rows.get(1).ok_or(ControlError::InvalidRange)?;
                     let text = format!(
                         "{}{}",
@@ -376,7 +459,7 @@ impl Table {
                 } else if rows > self.rows.len() {
                     let at = self.source.end;
                     let eol = line_ending(source, at);
-                    let before = if at > 0 && !source[..at].ends_with('\n') {
+                    let before = if at > 0 && !source[..at].ends_with(['\r', '\n']) {
                         eol
                     } else {
                         ""
@@ -398,6 +481,7 @@ impl Table {
                     });
                 }
                 let mut text = String::from("<table data-nomo-table=\"semantic\"><tbody>");
+                let mut event_cursor = 0;
                 for row in &self.rows {
                     text.push_str("<tr>");
                     for (column, cell) in row.cells.iter().enumerate() {
@@ -417,7 +501,7 @@ impl Table {
                             ""
                         };
                         text.push_str(&format!("<td{alignment}><p>"));
-                        text.push_str(&cell_html(parsed, cell.clone())?);
+                        text.push_str(&cell_html(parsed, cell.clone(), &mut event_cursor)?);
                         text.push_str("</p></td>");
                     }
                     text.push_str("</tr>");
@@ -453,14 +537,22 @@ impl Table {
         })
     }
 }
-fn cell_html(parsed: &ParsedWindow, cell: Range<usize>) -> Result<String, ControlError> {
+fn cell_html(parsed: &ParsedWindow, cell: Range<usize>, cursor: &mut usize) -> Result<String, ControlError> {
     use super::{html_table::{self, InlineAtom}, table_inline};
     use pulldown_cmark::{Event, Tag, TagEnd};
     if parsed.context.reference_pending(&cell) {
         return Err(ControlError::NeedsContext("引用目标仍在准备，暂不能转换此表格单元格".into()));
     }
     let mut html = String::new();
-    let mut events = parsed.events.iter().filter(|(_, range)| cell.start <= range.start && range.end <= cell.end).cloned();
+    let start = parsed.events[*cursor..].iter().position(|(e, span)| matches!(e, Event::Start(Tag::TableCell))
+        && span.start <= cell.start && cell.end <= span.end).map(|n| n + *cursor);
+    let events = if let Some(start) = start {
+        let end = parsed.events[start+1..].iter().position(|(e, _)| matches!(e, Event::End(TagEnd::TableCell)))
+            .map(|n| n + start + 1).ok_or(ControlError::InvalidRange)?;
+        *cursor = end + 1;
+        &parsed.events[start+1..end]
+    } else { &parsed.events[..] };
+    let mut events = events.iter().filter(|(_, range)| cell.start <= range.start && range.end <= cell.end).cloned();
     let mut skip = None;
     while let Some((event, range)) = events.next() {
         let Some((event, range)) = table_inline::after_atom(&parsed.source, event, range, &skip) else { continue; };
@@ -538,7 +630,7 @@ fn raw_cell_end(source: &str, row: &TableRow, column: usize) -> usize {
 fn row_content_start(source: &str, line: Range<usize>, prefix: &str) -> usize {
     let mut at = line.start;
     // 第一行从表头正文开始；其余行含外层列表缩进和引用标记，不能算作额外列。
-    if at != super::commands::line_start(source, at) { return at; }
+    if at > 0 && !matches!(source.as_bytes()[at - 1], b'\r' | b'\n') { return at; }
     for _ in 0..prefix.bytes().filter(|byte| *byte == b'>').count() {
         while at < line.end && matches!(source.as_bytes()[at], b' ' | b'\t') { at += 1; }
         if source.as_bytes().get(at) == Some(&b'>') { at += 1; }

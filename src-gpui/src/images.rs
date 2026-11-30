@@ -36,8 +36,8 @@ const MAX_FAILURES: usize = 2048;
 #[derive(Clone, Copy, Debug)]
 enum Failure { Budget, Read, Decode }
 impl Failure {
-    fn message(self) -> &'static str {
-        match self { Self::Budget => "图片超过解码资源预算", Self::Read => "图片文件无法读取", Self::Decode => "图片格式不支持或内容损坏" }
+    fn message_key(self) -> &'static str {
+        match self { Self::Budget => "editor.imageBudget", Self::Read => "editor.imageReadFailed", Self::Decode => "editor.imageDecodeFailed" }
     }
 }
 type Decoded = (Arc<RenderImage>, u32, u32, usize);
@@ -118,10 +118,10 @@ impl ImageStore {
             None => self.failures.get(&Self::path_key(path)).map_or((3,self.generation), |(_,version)| (2,*version)),
         }
     }
-    pub fn failure(&self, path: &Path) -> Option<&'static str> {
-        if Self::metadata_cost(path) > MAX_METADATA_BYTES { return Some(Failure::Budget.message()); }
-        match self.entries.get(path) { Some(Entry::Failed { reason, .. }) => Some(reason.message()), Some(_) => None,
-            None => self.failures.get(&Self::path_key(path)).map(|(reason,_)| reason.message()) }
+    pub fn failure_key(&self, path: &Path) -> Option<&'static str> {
+        if Self::metadata_cost(path) > MAX_METADATA_BYTES { return Some(Failure::Budget.message_key()); }
+        match self.entries.get(path) { Some(Entry::Failed { reason, .. }) => Some(reason.message_key()), Some(_) => None,
+            None => self.failures.get(&Self::path_key(path)).map(|(reason,_)| reason.message_key()) }
     }
     /// 已解码图片的原始像素尺寸（缩放前）；未就绪返回 None。
     pub fn size(&self, path: &Path) -> Option<(u32, u32)> {
@@ -152,10 +152,10 @@ impl ImageStore {
         })
     }
 
-    pub fn notice(&self, path: &Path) -> Option<&'static str> {
+    pub fn notice_key(&self, path: &Path) -> Option<&'static str> {
         match self.entries.get(path) {
-            Some(Entry::Ready { notice: Some(Failure::Budget), .. }) => Some("动画超出预算，已显示静态预览"),
-            Some(Entry::Ready { notice: Some(_), .. }) => Some("动画后续帧无法解码，已显示静态预览"),
+            Some(Entry::Ready { notice: Some(Failure::Budget), .. }) => Some("preview.animationBudget"),
+            Some(Entry::Ready { notice: Some(_), .. }) => Some("preview.animationDecode"),
             _ => None,
         }
     }
@@ -398,7 +398,7 @@ fn svg_tree(encoded: &[u8]) -> Result<resvg::usvg::Tree, Failure> {
 }
 
 pub(crate) fn validate_svg(encoded: &[u8]) -> Result<(), String> {
-    svg_tree(encoded).map(|_| ()).map_err(|reason| reason.message().to_owned())
+    svg_tree(encoded).map(|_| ()).map_err(|reason| crate::ui::toolbar_i18n::ToolbarLocale::fallback().app_text(reason.message_key()).to_owned())
 }
 
 fn decode_svg(encoded: &[u8]) -> Result<Decoded, Failure> {

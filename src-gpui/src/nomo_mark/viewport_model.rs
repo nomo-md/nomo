@@ -15,6 +15,9 @@ pub struct BlockSummary {
     pub mode: String,
     pub kind: String,
     pub semantic_complete: bool,
+    #[serde(default)] pub table_slice: Option<crate::text_document::TableSlice>,
+    #[serde(default)] pub code_slice: Option<crate::text_document::CodeSlice>,
+    #[serde(default)] pub list_start: Option<u64>,
     pub layout_units: usize,
 }
 #[derive(Clone, Debug)]
@@ -25,11 +28,24 @@ pub struct Group {
     pub estimate: f32,
     pub semantic: bool,
     blocks: usize,
+    isolated: bool,
+    projection: u64,
+}
+
+fn projection(table: &Option<crate::text_document::TableSlice>, code: &Option<crate::text_document::CodeSlice>, list: Option<u64>, heading: Option<u8>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if table.is_none() && code.is_none() && list.is_none() && heading.is_none() { return 0; }
+    let mut hash = DefaultHasher::new();
+    (table, code, list, heading).hash(&mut hash);
+    hash.finish()
 }
 impl Group {
+    pub(super) fn matches_projection(&self, ctx: &ParseContext) -> bool {
+        self.projection == projection(&ctx.table_slice, &ctx.code_slice, ctx.list_start, ctx.heading_level)
+    }
     /// 未发布的尾部只占几何空间，不创建正文控件或发起片段读取。
     pub fn pending(from: u64, to: u64, estimate: f32) -> Self {
-        Self { id: String::new(), from, to, estimate: estimate.max(1.0), semantic: false, blocks: 0 }
+        Self { id: String::new(), from, to, estimate: estimate.max(1.0), semantic: false, isolated: false, projection: 0, blocks: 0 }
     }
     pub fn is_pending(&self) -> bool { self.blocks == 0 }
     pub fn contains(&self, byte: u64) -> bool { self.from <= byte && byte < self.to }
@@ -70,6 +86,8 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
     for block in blocks {
         if block.to_byte <= block.from_byte { return Err(ControlError::InvalidRange); }
         let semantic = block.mode == "semantic" && block.semantic_complete && block.kind != "native_region";
+        let heading = crate::text_document::continued_heading_level(&block.kind);
+        let isolated = heading.is_some() || matches!(block.kind.as_str(), "table_slice" | "code_slice" | "node_slice" | "ordered_list_slice");
         let lines = (block.to_line.saturating_sub(block.from_line)).max(1);
         let wrapped = (block.to_byte - block.from_byte).div_ceil(160);
         let height = if block.kind == "native_region" {
@@ -82,7 +100,7 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
             if previous.to != block.from_byte { return Err(ControlError::NeedsContext("原版索引尚未提供连续结构范围".into())); }
             let same_retained = keep.is_some_and(|&(from, _)| previous.from == from);
             let retained_boundary = retained.iter().any(|&(from, to)| from == block.from_byte || to == block.from_byte);
-            if same_retained || (!retained_boundary && previous.semantic && semantic && previous.blocks < policy().group_blocks && block.to_byte - previous.from <= policy().group_bytes) {
+            if !isolated && !previous.isolated && (same_retained || (!retained_boundary && previous.semantic && semantic && previous.blocks < policy().group_blocks && policy().extends_group(previous.to - previous.from, block.to_byte - previous.from))) {
                 previous.to = block.to_byte;
                 previous.estimate += height;
                 previous.semantic &= semantic;
@@ -90,7 +108,7 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
                 continue;
             }
         }
-        result.push(Group { id: block.id, from: block.from_byte, to: block.to_byte, estimate: height, semantic, blocks: 1 });
+        result.push(Group { id: block.id, isolated, projection: projection(&block.table_slice, &block.code_slice, block.list_start, heading), from: block.from_byte, to: block.to_byte, estimate: height, semantic, blocks: 1 });
         // 派生元数据也计字节；此预算限制适配器缓存，不限制文件打开尺寸。
         if result.len() * (std::mem::size_of::<Group>() + 64) > 32 * 1024 * 1024 {
             return Err(ControlError::NeedsContext("窗口元数据超过宿主缓存预算，需要原版索引提供更粗粒度的分页几何".into()));
@@ -227,8 +245,8 @@ mod tests {
         neighbor.mark_layout_ready(LayoutStamp { identity: neighbor.parsed.identity.clone(), width: 600.0,
             font_generation: 0, resource_generation: 0, zoom: 1.0 }, 24.0).unwrap();
         let mut groups = [
-            Group { id: "active".into(), from: 0, to: 100, estimate: 80.0, semantic: true, blocks: 1 },
-            Group { id: "neighbor".into(), from: 100, to: 103, estimate: 24.0, semantic: true, blocks: 1 },
+            Group { id: "active".into(), from: 0, to: 100, estimate: 80.0, semantic: true, isolated: false, projection: 0, blocks: 1 },
+            Group { id: "neighbor".into(), from: 100, to: 103, estimate: 24.0, semantic: true, isolated: false, projection: 0, blocks: 1 },
         ];
         let heights = Heights::new([80.0, 24.0]);
         for (revision, edit) in [
@@ -256,7 +274,7 @@ mod tests {
             identity: host.parsed.identity.clone(), width: 600.0,
             font_generation: 0, resource_generation: 0, zoom: 1.0,
         }, 24.0).unwrap();
-        let mut group = Group { id: "g".into(), from: 100, to: 106, estimate: 24.0, semantic: true, blocks: 1 };
+        let mut group = Group { id: "g".into(), from: 100, to: 106, estimate: 24.0, semantic: true, isolated: false, projection: 0, blocks: 1 };
         host.queue_edit(vec![SourceEdit { from_byte: 106, to_byte: 106, inserted_text: "n".into() }],
             DocumentSelection::caret(107), "typing").unwrap();
         let Some(ControlEvent::Submit(first)) = host.next_submission() else { panic!("first input") };
@@ -286,7 +304,7 @@ mod tests {
     }
     #[test]
     fn original_grouping_retains_edit_window_without_overlaps() {
-        let blocks = || (0..200).map(|i| BlockSummary { id: i.to_string(), from_byte: i*8, to_byte: (i+1)*8, from_line:i*2,to_line:i*2+2, mode:"semantic".into(), kind:"paragraph".into(), semantic_complete:true,layout_units:1 });
+        let blocks = || (0..200).map(|i| BlockSummary { id: i.to_string(), from_byte: i*8, to_byte: (i+1)*8, from_line:i*2,to_line:i*2+2, mode:"semantic".into(), kind:"paragraph".into(), semantic_complete:true,layout_units:1,table_slice:None,code_slice:None,list_start:None });
         let original = groups(blocks(), &[]).unwrap();
         assert_eq!(original.iter().map(|g|g.blocks).collect::<Vec<_>>(), vec![64,64,64,8]);
         let retained = groups(blocks(), &[(40,520)]).unwrap();

@@ -44,7 +44,7 @@ impl NomoMark {
         let Some(port) = &self.code_view_port else { return; };
         let identity = &self.host.parsed.identity;
         let starts: Vec<_> = self.host.parsed.nodes.iter().filter(|node| node.kind == "code")
-            .map(|node| identity.from_byte + node.source.start as u64).collect();
+            .map(|node| identity.from_byte + node.source.start as u64 - self.host.parsed.context.code_slice.as_ref().map_or(0, |s| s.preceding_bytes)).collect();
         let result = port.code_view_states_at(identity.revision, &starts);
         self.code_view_identity = Some(identity.clone());
         match result {
@@ -113,6 +113,7 @@ impl NomoMark {
         }
         if self.host.presentation != Presentation::Editable || self.host.interaction.protected() { return; }
         let Some(code) = FencedCode::at(&self.host.parsed, source) else { return; };
+        if code.opening.is_empty() { return; }
         let language = &self.host.parsed.source[code.language];
         let mut end = language.len().min(256);
         while !language.is_char_boundary(end) { end -= 1; }
@@ -312,6 +313,26 @@ impl NomoMark {
     }
 
     fn copy_code(&mut self, source: usize, text: &str, cx: &mut Context<Self>) {
+        if let Some(slice) = &self.host.parsed.context.code_slice && let Some(port) = self.code_view_port.clone() {
+            let id = self.host.parsed.identity.clone();
+            let start = id.from_byte - slice.preceding_bytes;
+            let revision = id.revision;
+            let worker = cx.background_executor().spawn(async move {
+                let range = port.segment_range(revision, start, crate::nomo_mark::session_window::SegmentContent::CodeBody,
+                    &crate::nomo_mark::session_window::WindowRequest::default())?;
+                port.copy_range(revision, range)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = worker.await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.host.parsed.identity != id { return; }
+                    match result { Ok(text) => view.write_code_clipboard(source, &text, cx),
+                        Err(error) => view.error(error, cx) }
+                });
+            }).detach();
+        } else { self.write_code_clipboard(source, text, cx); }
+    }
+    fn write_code_clipboard(&mut self, source: usize, text: &str, cx: &mut Context<Self>) {
         self.code_copy = None;
         let result = crate::clipboard::write_text(text, cx);
         let success = result.is_ok();

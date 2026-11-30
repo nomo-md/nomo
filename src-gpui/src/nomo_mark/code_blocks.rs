@@ -42,6 +42,12 @@ impl FencedCode {
         let node = parsed.nodes.iter().find(|node| node.kind == "code" && node.source.start <= at && at <= node.source.end)?;
         let source = &*parsed.source;
         let raw = &source[node.source.clone()];
+        if let Some(slice) = parsed.context.code_slice.as_ref().filter(|s| s.preceding_bytes > 0) {
+            let body = parsed.events.iter().find_map(|(event, range)| matches!(event, pulldown_cmark::Event::Text(_)).then(|| range.clone()))?;
+            // 开围栏属于另一页，此处只接受真实代码正文上的局部编辑。
+            return Some(Self { source: 0, opening: 0..0, language: 0..0, body, closing: None, container: 0..0,
+                header_only: false }).filter(|code| slice.continues || code.body.contains(&at) || at == code.body.end);
+        }
         let first_end = raw.find('\n').unwrap_or(raw.len());
         let first = raw[..first_end].trim_end_matches('\r');
         let indent = first.len() - first.trim_start().len();
@@ -173,6 +179,7 @@ pub(super) fn complete_opening(parsed: &ParsedWindow, at: usize, language: &str)
 /// 返回开围栏增长的字节数，供 IME 同步标记区间。
 pub(super) fn protect_input(parsed: &ParsedWindow, result: &mut EditResult) -> usize {
     let base = parsed.identity.from_byte;
+    if parsed.context.code_slice.is_some() { return 0; }
     let Some(first) = result.edits.first() else { return 0; };
     let Some(code) = FencedCode::at(parsed, first.from_byte.saturating_sub(base) as usize) else { return 0; };
     if !result.edits.iter().all(|edit| code.contains(&(edit.from_byte.saturating_sub(base) as usize..edit.to_byte.saturating_sub(base) as usize))) { return 0; }

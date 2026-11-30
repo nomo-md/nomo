@@ -108,6 +108,7 @@ pub(super) struct Pane {
     pub stale: bool,
     pub load_error: Option<String>,
     reading_restore: Option<ReadingAnchor>,
+    pub(super) last_visible_position: Option<(u64, f32)>,
     sync_requested: bool,
     // 只在模式切换首帧使用，完成 prepaint 后释放。
     layout_width: Option<f32>,
@@ -117,7 +118,7 @@ impl Pane {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self { id:NEXT.fetch_add(1,Ordering::Relaxed), control:control.clone(), mode,
             viewport:viewport_ui::Viewport::new(control,subscription), scroll:gpui::ScrollHandle::new(), wheel_scroll:None,
-            scrollbar_drag:None, scrollbar_activity:ScrollbarActivity::default(), reveal_selection:false, stale:false, load_error:None, reading_restore:None, sync_requested:false, layout_width:None }
+            scrollbar_drag:None, scrollbar_activity:ScrollbarActivity::default(), reveal_selection:false, stale:false, load_error:None, reading_restore:None, last_visible_position:None, sync_requested:false, layout_width:None }
     }
 
     fn advance_wheel(&mut self, now: Instant) {
@@ -289,6 +290,7 @@ impl DocumentHost {
     pub(crate) fn workspace_reading_position(&self, cx: &gpui::App) -> Option<(u64, f32)> {
         self.panes[self.active_pane].reading_restore.or_else(|| self.reading_anchor(self.active_pane, cx))
             .map(|anchor| (anchor.byte, anchor.fraction))
+            .or(self.panes[self.active_pane].last_visible_position)
     }
     pub(crate) fn restore_workspace_position(&mut self, byte:u64, fraction:f32, mut selection:DocumentSelection, cx:&mut Context<Self>) {
         selection.anchor_byte=selection.anchor_byte.min(self.total_bytes);
@@ -298,6 +300,18 @@ impl DocumentHost {
         pane.reveal_selection=false;
         pane.reading_restore=Some(ReadingAnchor {byte:byte.min(self.total_bytes),fraction:fraction.clamp(0.0,1.0),revision:None,view_only:false,edge:None,motion:None});
         self.schedule_viewport(16,cx);
+    }
+    /// 普通打开时光标已随首个窗口装载；双栏从同一行开始显示。
+    pub(crate) fn restore_file_viewport(&mut self, byte: u64, fraction: f32, cx: &mut Context<Self>) {
+        let edge = if byte == 0 && fraction == 0.0 { Some(ReadingEdge::Top) }
+            else if byte == self.total_bytes && fraction == 1.0 { Some(ReadingEdge::Bottom) }
+            else { None };
+        let anchor = ReadingAnchor { byte, fraction, revision: None, view_only: false, edge, motion: None };
+        for pane in &mut self.panes {
+            pane.reveal_selection = false;
+            pane.reading_restore = Some(anchor);
+        }
+        self.schedule_viewport(16, cx);
     }
     fn reading_anchor(&self, pane:usize, cx:&gpui::App) -> Option<ReadingAnchor> {
         let bounds=self.panes[pane].scroll.bounds();
@@ -1190,12 +1204,12 @@ impl DocumentHost {
             .on_scroll(cx.listener(move |host,_,_,cx| host.manual_pane_scroll(pane,cx))).child(document_body);
         let error=self.panes[pane].load_error.clone().map(|message| {
             div().flex().items_center().px_4().py_2().gap_2().child(div().flex_1().child(message))
-                .child(crate::ui::components::button(("retry-pane",id),"重新加载",None,crate::ui::components::ButtonKind::Secondary,cx.global::<Theme>())
+                .child(crate::ui::components::button(("retry-pane",id),crate::ui::toolbar_i18n::ToolbarLocale::current(cx).text("reloadExternalShort"),None,crate::ui::components::ButtonKind::Secondary,cx.global::<Theme>())
                     .on_click(cx.listener(move |host,_,_,cx| {host.panes[pane].load_error=None;host.refresh_stale_pane(pane,cx);})))
         });
         let source_only=self.panes[pane].control.read(cx).host.parsed.context.source_only;
         let source_notice=source_only.then(|| div().px_4().py_1().text_size(px(12.0)).text_color(cx.global::<Theme>().muted)
-            .child("此结构暂以源码方式编辑"));
+            .child(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text("editor.sourceOnly")));
         div().size_full().flex().flex_col().children(error).children(source_notice)
             .child(div().relative().flex_1().min_h_0().child(content).child(self.pane_scrollbar(pane,cx))).into_any_element()
     }

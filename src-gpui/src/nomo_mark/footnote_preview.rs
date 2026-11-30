@@ -5,6 +5,7 @@ use crate::layout::{ColorRole, InlineStyle, ParaSpec, Wrap};
 
 pub(crate) struct FootnotePreview {
     pub request: WindowRequest,
+    pub label: String,
     pub text: String,
 }
 impl Drop for FootnotePreview {
@@ -13,7 +14,12 @@ impl Drop for FootnotePreview {
 impl Render for FootnotePreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<crate::theme::Theme>().clone();
-        let layout = crate::layout::layout_text(&preview_spec(&self.text), 320.0, window);
+        let fallback;
+        let text = if self.text.trim().is_empty() {
+            fallback = crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_format("editor.footnotePreview", &[("label", &self.label)]);
+            &fallback
+        } else { &self.text };
+        let layout = crate::layout::layout_text(&preview_spec(text), 320.0, window);
         let height = layout.height().min(320.0);
         div().p(px(12.0)).w(px(344.0)).rounded(px(6.0)).border_1().border_color(theme.border)
             .bg(theme.surface).shadow_md().overflow_hidden()
@@ -28,12 +34,11 @@ pub(crate) fn read(port: &NativeWindowPort, revision: u64, label: &str, request:
     let end = (byte + 8192).min(port.status()?.byte_length);
     let input = port.read_window(revision, byte..end)?;
     request.check()?;
-    let mut text = pulldown_cmark::Parser::new_ext(&input.text, pulldown_cmark::Options::ENABLE_FOOTNOTES).into_offset_iter()
+    let text = pulldown_cmark::Parser::new_ext(&input.text, pulldown_cmark::Options::ENABLE_FOOTNOTES).into_offset_iter()
         .find_map(|(event, range)| matches!(event, pulldown_cmark::Event::Start(pulldown_cmark::Tag::FootnoteDefinition(ref id)) if id.as_ref() == label)
             .then(|| input.text[range].split_once("]:").map_or("", |(_, body)| body).trim_start().lines()
                 .map(|line| line.strip_prefix("    ").or_else(|| line.strip_prefix('\t')).unwrap_or(line)).collect::<Vec<_>>().join("\n")))
         .unwrap_or_default();
-    if text.trim().is_empty() { text = format!("脚注 {label} · 点击查看"); }
     if port.status()?.revision != revision { return Err(ControlError::Stale); }
     Ok(text)
 }

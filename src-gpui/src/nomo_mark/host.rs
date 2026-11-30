@@ -510,6 +510,14 @@ impl WindowHostAdapter {
         if !self.readonly { return Err(ControlError::ReadOnly); }
         self.interaction.prepare_detach(self.pending.len(), self.presentation)?;
         let expected = self.parsed.identity.clone();
+        let preceding = self.parsed.context.table_slice.as_ref().map(|s| s.preceding_bytes)
+            .or_else(|| self.parsed.context.code_slice.as_ref().map(|s| s.preceding_bytes));
+        if let Some(bytes) = preceding {
+            let start = expected.from_byte.saturating_sub(bytes);
+            if edits.iter().any(|edit| edit.to_byte >= start && edit.from_byte < expected.from_byte) {
+                return Err(ControlError::Stale);
+            }
+        }
         let selection = super::commands::map_selection(self.selection, edits);
         let ranges: Vec<_> = edits.iter().map(|edit| NativeRangeEdit {
             from_byte: edit.from_byte, to_byte: edit.to_byte, inserted_bytes: edit.inserted_text.len() as u64,

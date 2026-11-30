@@ -3,26 +3,120 @@ use super::parser::{self, Batch, Block, Enhancements, MAX_SEMANTIC_BYTES};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-struct Raw {
+struct OpenObject {
     kind: String,
     fence: Option<(u8, usize)>,
     fence_opened: bool,
     blank: bool,
     continued_line: bool,
-    opaque: bool,
+    front_end: Option<&'static str>,
+    math_end: Option<&'static str>,
+    details: Option<DetailsBoundary>,
     html_end: Option<String>,
     block: Option<Block>,
 }
+
+/// 只有块边界明确后才发布完整对象。排除注释、围栏内的伪闭合标签。
+#[derive(Default)]
+struct DetailsBoundary {
+    depth: usize,
+    fence: Option<(u8, usize)>,
+    comment: bool,
+    raw_end: Option<String>,
+    source: String,
+    streaming: bool,
+    ticks: usize,
+}
+impl DetailsBoundary {
+    fn closes(&mut self, line: &str, whole_line: bool) -> bool {
+        if !self.streaming {
+            if self.source.len() + line.len() <= parser::MAX_OBJECT_BYTES {
+                self.source.push_str(line);
+            } else {
+                self.source = String::new();
+                self.streaming = true;
+            }
+        }
+        if whole_line && !self.comment && self.raw_end.is_none() && self.ticks == 0 {
+            if let Some((marker, count)) = self.fence {
+                if fence(line).is_some_and(|(m, n, end)| m == marker && n >= count && end) { self.fence = None; }
+                return false;
+            }
+            if let Some((marker, count, _)) = fence(line) {
+                self.fence = Some((marker, count));
+                return false;
+            }
+            if line.starts_with("    ") || line.starts_with('\t') { return false; }
+        }
+        let mut at = 0;
+        while at < line.len() {
+            if self.comment {
+                let Some(end) = line[at..].find("-->") else { break; };
+                self.comment = false;
+                at += end + 3;
+                continue;
+            }
+            let Some(next) = line[at..].find(['<', '`', '\\']) else { break; };
+            at += next;
+            if line.as_bytes()[at] == b'\\' {
+                at += 1;
+                if let Some(ch) = line[at..].chars().next() { at += ch.len_utf8(); }
+                continue;
+            }
+            if line.as_bytes()[at] == b'`' {
+                let ticks = line[at..].bytes().take_while(|b| *b == b'`').count();
+                if self.ticks == 0 { self.ticks = ticks; } else if self.ticks == ticks { self.ticks = 0; }
+                at += ticks;
+                continue;
+            }
+            if self.ticks != 0 { at += 1; continue; }
+            if self.raw_end.is_none() && line[at..].starts_with("<!--") {
+                self.comment = true;
+                at += 4;
+                continue;
+            }
+            let Some(tag) = parser::syntax::html_tag(line, at) else { at += 1; continue; };
+            at = tag.end;
+            if let Some(name) = &self.raw_end {
+                if tag.closing && tag.name == *name { self.raw_end = None; }
+            } else if !tag.closing && matches!(tag.name.as_str(), "code" | "pre" | "script" | "style" | "textarea") {
+                self.raw_end = Some(tag.name);
+            } else if tag.name == "details" && !tag.self_closing {
+                if tag.closing {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        if self.streaming { return true; }
+                        let start = self.source.len() - self.source.trim_start().len();
+                        if parser::syntax::details(&self.source, start).is_some() { return true; }
+                    }
+                } else { self.depth += 1; }
+            }
+        }
+        false
+    }
+}
+
+#[path = "table_scan.rs"]
+mod table_scan;
+use table_scan::LongTable;
+pub(crate) use table_scan::{projection_header, table_projection};
+#[path = "code_scan.rs"]
+mod code_scan;
+use code_scan::LongCode;
 
 pub struct Scanner {
     revision: u64,
     pending: String,
     from: u64,
     line: u64,
-    raw: Option<Raw>,
+    object: Option<OpenObject>,
+    table: Option<LongTable>,
+    code: Option<LongCode>,
     finished: bool,
     limit: usize,
     examined: usize,
+    pub(super) list_start: Option<u64>,
+    pub(super) heading_level: Option<u8>,
 }
 
 fn prefix(source: &str, limit: usize) -> usize {
@@ -68,10 +162,14 @@ impl Scanner {
             pending: String::new(),
             from,
             line,
-            raw: None,
+            object: None,
+            table: None,
+            code: None,
             finished: false,
             limit: MAX_SEMANTIC_BYTES,
             examined: 0,
+            list_start: None,
+            heading_level: None,
         }
     }
     pub fn consumed(&self) -> u64 {
@@ -87,7 +185,7 @@ impl Scanner {
         self.examined = 0;
     }
     /// 每次最多读入 16 KiB；返回定义增量，由索引服务维护全文首次有效定义。
-    /// 调用方在每次 push 前后检查取消，单次同步解析不超过 32 KiB。
+    /// 调用方在读取页之间检查取消，普通语义前瞻最多为目标窗口的两倍。
     pub fn push(&mut self, text: &str, eof: bool) -> Result<Batch, String> {
         if self.finished {
             return Err("结构扫描已结束".into());
@@ -99,19 +197,62 @@ impl Scanner {
         let mut blocks = vec![];
         let mut references = BTreeMap::new();
         while !self.pending.is_empty() {
-            if self.raw.is_some() {
-                if !self.consume_raw(&mut blocks, eof) {
+            if self.object.is_some() {
+                if !self.advance_object(&mut blocks, eof) {
                     break;
                 }
                 continue;
             }
-            let oversized = self.pending.len() > self.limit;
-            let mut end = prefix(&self.pending, self.limit);
+            if self.code.is_some() {
+                if !self.advance_code(&mut blocks, eof) { break; }
+                continue;
+            }
+            if self.table.is_some() {
+                if !self.advance_table(&mut blocks, eof)? { break; }
+                continue;
+            }
+            if let Some(level) = self.heading_level {
+                let newline = line_end(&self.pending, eof);
+                if newline.is_none() && !eof && self.pending.len() <= self.limit { break; }
+                let end = prefix(&self.pending, newline.unwrap_or(self.pending.len()).min(self.limit));
+                let text = &self.pending[..end];
+                let lines = parser::line_count(text);
+                blocks.push(Block {
+                    id: parser::new_block_id(), version: self.revision, content_version: self.revision,
+                    from_byte: self.from, to_byte: self.from + end as u64, from_line: self.line, to_line: self.line + lines,
+                    kind: format!("heading_continuation_{level}"), mode: "semantic".into(), layout_units: 1,
+                    metrics_complete: false, semantic_complete: true, enhancements: Enhancements::default(), enhancement_objects: 0,
+                    headings: vec![], references: vec![], definitions: BTreeMap::new(), footnotes: vec![],
+                    source_hash: Some(parser::source_hash(text)), table_slice: None, code_slice: None, list_start: None,
+                });
+                if newline == Some(end) || (eof && end == self.pending.len()) { self.heading_level = None; }
+                self.consume(end);
+                continue;
+            }
+            let extended = self.limit * 2;
+            let oversized = self.pending.len() > extended;
+            // A delimiter may follow a header longer than the usual lookahead.
+            // Wait only for these two candidate lines and only within the object read budget.
+            if oversized && self.pending.len() < parser::MAX_OBJECT_BYTES - 16 * 1024
+                && !self.pending[..prefix(&self.pending, self.limit)].contains(['\r', '\n'])
+                && self.pending[..prefix(&self.pending, self.limit)].contains('|') {
+                if let Some(first) = line_end(&self.pending, eof) {
+                    let rest = &self.pending[first..];
+                    if let Some(table) = LongTable::from_header(&self.pending, self.from, false) {
+                        self.table = Some(table);
+                        continue;
+                    }
+                    if !eof && line_end(rest, false).is_none()
+                        && rest.trim().bytes().all(|b| b" |:-\t".contains(&b)) { break; }
+                } else if !eof { break; }
+            }
+            let mut end = prefix(&self.pending, extended);
             if !eof || oversized {
                 let candidate = &self.pending[..end];
                 end = candidate.rfind(['\r', '\n']).map(|at| at + 1).unwrap_or(0);
-                if end > 0 && self.pending.as_bytes()[end - 1] == b'\r' {
-                    end -= 1;
+                if end > 0 && self.pending.as_bytes()[end - 1] == b'\r' && self.pending.as_bytes().get(end) == Some(&b'\n') {
+                    end = (end + 1).min(extended);
+                    if self.pending.as_bytes()[end - 1] == b'\r' { end -= 1; }
                 }
             }
             if !eof && !oversized && end == self.examined {
@@ -124,13 +265,57 @@ impl Scanner {
             } else {
                 parser::stable_cutoff(candidate, self.from == 0)
             };
+            let mut next_list = None;
             if cutoff == 0 && oversized {
-                cutoff = parser::bullet_list_cutoff(candidate);
+                (cutoff, next_list) = parser::list_cutoff(candidate, self.list_start);
+            }
+            let mut kind = String::new();
+            // 普通文本容器在物理行或 UTF-8 边界继续。需要配对的对象交给专用扫描状态。
+            if cutoff == 0 && oversized {
+                let start = self.pending.trim_start();
+                let head = if candidate.is_empty() { &self.pending[..prefix(&self.pending, self.limit)] } else { candidate };
+                kind = parser::parse_fragment(head, self.revision, self.from == 0)?
+                    .first().map(|b| b.kind.clone()).unwrap_or_default();
+                if matches!(kind.as_str(), "blockquote_open" | "bullet_list_open" | "ordered_list_open")
+                    && let Some(table) = LongTable::from_header(&self.pending, self.from, false) {
+                    self.table = Some(table);
+                    continue;
+                }
+                let paired = matches!(kind.as_str(), "table_open" | "fence" | "html_block" | "details_open")
+                    || start.starts_with("$$") || start.starts_with("\\[")
+                    || self.from == 0 && (start.starts_with("---\n") || start.starts_with("---\r\n"));
+                if !paired {
+                    let cap = prefix(&self.pending, self.limit);
+                    cutoff = parser::flow_cutoff(&self.pending[..prefix(&self.pending, extended)], cap);
+                    if kind == "heading_open" && !self.pending[..cutoff].contains(['\r', '\n']) {
+                        let level = start.bytes().take_while(|b| *b == b'#').count();
+                        if (1..=6).contains(&level) { self.heading_level = Some(level as u8); }
+                    }
+                }
             }
             if cutoff > 0 {
-                for mut block in
-                    parser::parse_fragment(&candidate[..cutoff], self.revision, self.from == 0)?
-                {
+                let mut parsed = parser::parse_fragment(&self.pending[..cutoff], self.revision, self.from == 0)?;
+                // 密集的小单元格也可能产生数千个布局对象，保持同一张表并按行发布。
+                if let Some(i) = parsed.iter().position(|b| b.kind == "table_open" &&
+                    b.to_byte - b.from_byte > self.limit as u64 && b.to_line.saturating_sub(b.from_line) > 128) {
+                    if i == 0 {
+                        if let Some(table) = LongTable::from_header(&self.pending, self.from, false) {
+                            self.table = Some(table);
+                            continue;
+                        }
+                    } else {
+                        cutoff = parsed[i].from_byte as usize;
+                        parsed.truncate(i);
+                        next_list = None;
+                    }
+                }
+                let mut current_list = self.list_start.take();
+                for mut block in parsed {
+                    let inherited = current_list.take();
+                    if block.kind == "ordered_list_open" && inherited.is_some() {
+                        block.kind = "ordered_list_slice".into();
+                        block.list_start = inherited;
+                    }
                     block.from_byte += self.from;
                     block.to_byte += self.from;
                     block.from_line += self.line - 1;
@@ -150,49 +335,62 @@ impl Scanner {
                     }
                     blocks.push(block);
                 }
+                self.list_start = next_list;
                 self.consume(cutoff);
                 continue;
             }
             if !oversized {
                 break;
             }
-            let kind = parser::parse_fragment(candidate, self.revision, self.from == 0)?
-                .first()
-                .map(|block| block.kind.clone())
-                .unwrap_or_else(|| "unknown".into());
-            let lower = candidate.trim_start().to_ascii_lowercase();
+            if kind == "fence" && let Some(code) = LongCode::from_header(candidate, self.from) {
+                self.code = Some(code);
+                continue;
+            }
+            if matches!(kind.as_str(), "table_open" | "html_block")
+                && let Some(table) = LongTable::from_header(&self.pending, self.from, kind == "html_block") {
+                self.table = Some(table);
+                continue;
+            }
+            let lower = self.pending.trim_start().chars().take(512).collect::<String>().to_ascii_lowercase();
             let front = self.from == 0
                 && (candidate.starts_with("---\n") || candidate.starts_with("---\r\n"));
-            self.raw = Some(Raw {
+            self.object = Some(OpenObject {
                 fence: if kind == "fence" {
                     fence(candidate.lines().next().unwrap_or(""))
                         .map(|(marker, length, _)| (marker, length))
                 } else {
                     None
                 },
-                opaque: lower.starts_with("<details") || front,
-                html_end: ["script", "pre", "style", "textarea"]
+                front_end: front.then_some(if candidate.starts_with("---\r\n") { "---\r\n" } else { "---\n" }),
+                math_end: lower.starts_with("$$").then_some("$$").or_else(|| lower.starts_with("\\[").then_some("\\]")),
+                details: lower.starts_with("<details").then(DetailsBoundary::default),
+                html_end: ["table", "script", "pre", "style", "textarea"]
                     .iter()
                     .find(|tag| lower.starts_with(&format!("<{tag}")))
-                    .map(|tag| format!("</{tag}"))
+                    .map(|tag| format!("</{tag}>"))
                     .or_else(|| {
                         lower
                             .starts_with("<!-- toc -->")
                             .then(|| "<!-- /toc -->".into())
                     }),
-                kind,
-                ..Raw::default()
+                kind: if front { "front_matter".into() } else if lower.starts_with("<details") { "details_open".into() }
+                    else if lower.starts_with("$$") || lower.starts_with("\\[") { "math_display".into() }
+                    else { kind },
+                ..OpenObject::default()
             });
         }
         self.finished = eof && self.pending.is_empty();
+        if self.finished && let Some(raw) = self.object.take()
+            && let Some(block) = raw.block { blocks.push(block); }
         Ok(Batch {
             blocks,
             references,
-            consumed_bytes: self.from,
+            consumed_bytes: self.object.as_ref().and_then(|raw| raw.block.as_ref()).filter(|block| block.mode == "object")
+                .map_or(self.from, |block| block.from_byte),
             complete: self.finished,
         })
     }
-    fn consume_raw(&mut self, output: &mut Vec<Block>, eof: bool) -> bool {
+    fn advance_object(&mut self, output: &mut Vec<Block>, eof: bool) -> bool {
         let newline = line_end(&self.pending, eof);
         let length = newline.unwrap_or_else(|| {
             if eof {
@@ -206,11 +404,18 @@ impl Scanner {
         if length == 0 {
             return false;
         }
-        let raw = self.raw.as_mut().unwrap();
+        let raw = self.object.as_mut().unwrap();
         let line = &self.pending[..length];
         let whole_line = !raw.continued_line && (newline.is_some() || eof);
         let mut ends = false;
-        if !raw.opaque {
+        if let Some(end) = raw.front_end {
+            ends = raw.block.is_some() && whole_line && line == end;
+        } else if let Some(end) = raw.math_end {
+            let body = if raw.block.is_none() { line.trim_start().get(2..).unwrap_or("") } else { line };
+            ends = body.trim_end().ends_with(end);
+        } else if let Some(details) = &mut raw.details {
+            ends = details.closes(line, whole_line);
+        } else {
             if let Some((marker, length)) = raw.fence {
                 if whole_line {
                     if let Some((next, run, closing)) = fence(line) {
@@ -220,6 +425,8 @@ impl Scanner {
                 }
             } else if let Some(end) = &raw.html_end {
                 ends = line.to_ascii_lowercase().contains(end);
+            } else if raw.kind == "html_block" && raw.block.is_some() && whole_line && line.trim().is_empty() {
+                ends = true;
             } else if raw.kind != "unknown"
                 && raw.block.is_some()
                 && whole_line
@@ -230,7 +437,8 @@ impl Scanner {
                 let list = trimmed.starts_with(['-', '+', '*', '>'])
                     || trimmed.chars().next().is_some_and(|ch| ch.is_ascii_digit());
                 if !list {
-                    self.raw = None;
+                    if let Some(block) = raw.block.take() { output.push(block); }
+                    self.object = None;
                     return true;
                 }
             }
@@ -244,7 +452,7 @@ impl Scanner {
             from_line: self.line,
             to_line: self.line,
             kind: raw.kind.clone(),
-            mode: "raw".into(),
+            mode: "object".into(),
             layout_units: 0,
             enhancement_objects: 0,
             enhancements: Enhancements::default(),
@@ -255,19 +463,28 @@ impl Scanner {
             definitions: BTreeMap::new(),
             source_hash: None,
             footnotes: vec![],
+            list_start: None,
+            table_slice: None,
+            code_slice: None,
         });
         block.to_byte = self.from + length as u64;
         block.to_line = self.line + parser::line_count(line);
-        if output.last().is_some_and(|last| last.id == block.id) {
-            *output.last_mut().unwrap() = block.clone();
-        } else {
-            output.push(block.clone());
+        if block.to_byte - block.from_byte > parser::object_budget(&block.kind) as u64 {
+            block.mode = "object_pages".into();
+        }
+        let finished_object = ends || (eof && length == self.pending.len());
+        if finished_object || block.mode == "object_pages" {
+            if output.last().is_some_and(|last| last.id == block.id) {
+                *output.last_mut().unwrap() = block.clone();
+            } else {
+                output.push(block.clone());
+            }
         }
         raw.blank = whole_line && line.trim().is_empty();
         raw.continued_line = newline.is_none() && !eof;
         self.consume(length);
-        if ends {
-            self.raw = None;
+        if finished_object {
+            self.object = None;
         }
         !self.pending.is_empty()
     }
@@ -283,8 +500,10 @@ mod tests {
         let mut result: Vec<Block> = vec![];
         while at < source.len() {
             let mut to = (at + page).min(source.len());
-            while !source.is_char_boundary(to) {
-                to += 1;
+            if page >= 4 {
+                while !source.is_char_boundary(to) { to -= 1; }
+            } else {
+                while !source.is_char_boundary(to) { to += 1; }
             }
             for block in scanner
                 .push(&source[at..to], to == source.len())
@@ -297,7 +516,7 @@ mod tests {
                     result.push(block);
                 }
             }
-            assert!(scanner.pending_bytes() <= limit + 16384);
+            assert!(scanner.pending_bytes() <= 2 * limit + 16384);
             at = to;
         }
         assert_eq!(scanner.consumed(), source.len() as u64);
@@ -313,15 +532,52 @@ mod tests {
         let source = format!("```\r\n{}\r\n```\r\n\r\n# 后续🙂\r\n", "a".repeat(200000));
         for page in [4096, 16384] {
             let blocks = scan(&source, page, 32768);
-            assert_eq!(blocks[0].mode, "raw");
+            assert!(blocks[0].code_slice.is_some());
+            assert!(blocks.iter().filter(|b| b.code_slice.is_some()).all(|b| b.mode == "semantic" && b.to_byte - b.from_byte <= 32768));
             assert_eq!(blocks.last().unwrap().headings[0].title, "后续🙂");
         }
+    }
+    #[test]
+    fn table_pages_keep_rows_columns_and_stop_at_the_following_heading() {
+        let mut source = "| ID | Value |\r\n| --- | --- |\r\n".to_string();
+        for i in 0..950 {
+            source.push_str(&format!("| R{i:04} | **{}** |\r\n", "文".repeat(28)));
+        }
+        source.push_str(&format!("| multi | {} |\r\n", "🙂".repeat(40000)));
+        source.push_str("| final | 完 |\r\n");
+        let end = source.len() as u64;
+        source.push_str("\r\n# After\r\n");
+        for page in [4096, 16384] {
+            let blocks = scan(&source, page, 32768);
+            let pages: Vec<_> = blocks.iter().take_while(|b| b.table_slice.is_some()).collect();
+            assert!(pages.len() > 12);
+            assert_eq!(pages.last().unwrap().to_byte, end);
+            assert!(!pages.last().unwrap().table_slice.as_ref().unwrap().continues);
+            assert!(pages.iter().all(|b| b.to_byte - b.from_byte <= 32768));
+            assert!(pages.iter().all(|b| b.mode == "semantic" && b.table_slice.as_ref().unwrap().preceding_bytes == b.from_byte));
+            assert!(pages.iter().all(|b| b.table_slice.as_ref().unwrap().first_body_row == b.from_line.saturating_sub(3)));
+            assert!(pages.iter().filter_map(|b| b.table_slice.as_ref().unwrap().column_offset).all(|col| col == 1));
+            assert!(pages.iter().any(|b| b.table_slice.as_ref().unwrap().column_offset == Some(1)));
+            assert_eq!(blocks.last().unwrap().headings[0].title, "After");
+        }
+    }
+    #[test]
+    fn quoted_table_and_unclosed_code_keep_their_context() {
+        let source = format!("> | A | B |\n> |---|---|\n{}\n# Tail\n", "> | row | value |\n".repeat(5000));
+        let blocks = scan(&source, 16384, MAX_SEMANTIC_BYTES);
+        assert!(blocks.iter().take_while(|b| b.table_slice.is_some()).count() > 8);
+        assert!(blocks[0].table_slice.as_ref().unwrap().nested);
+        assert_eq!(blocks.last().unwrap().headings[0].title, "Tail");
+        let source = format!("~~~rust\n{}", "# literal\n".repeat(12000));
+        let blocks = scan(&source, 4096, MAX_SEMANTIC_BYTES);
+        assert!(blocks.iter().all(|b| b.code_slice.is_some() && b.headings.is_empty()));
+        assert!(!blocks.last().unwrap().code_slice.as_ref().unwrap().continues);
     }
     #[test]
     fn oversized_details_does_not_invent_headings_from_ambiguous_suffix() {
         let source = format!(
             "<details>\n<summary>x</summary>\n{}\n\n# inside\n</details>\n",
-            "a".repeat(40000)
+            "a".repeat(90000)
         );
         let blocks = scan(&source, 16384, 32768);
         assert_eq!(blocks.len(), 1);

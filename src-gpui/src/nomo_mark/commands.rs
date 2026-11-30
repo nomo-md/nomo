@@ -1206,6 +1206,54 @@ mod tests {
         }
         source
     }
+
+    fn semantic_keys(input: &str, intents: Vec<EditIntent>) -> String {
+        let mut at = input.find('|').unwrap();
+        let mut source = input.replacen('|', "", 1);
+        for intent in intents {
+            let window = DocumentWindow { document_id: "keys".into(), revision: 1, from_byte: 0,
+                to_byte: source.len() as u64, text: source.clone(), inline_templates: Vec::new() };
+            let parsed = ParsedWindow::parse(window, "keys", 0, WindowContext::Complete).unwrap();
+            let result = apply_semantic(&parsed, DocumentSelection::caret(at as u64), intent).unwrap();
+            for edit in result.edits.into_iter().rev() {
+                source.replace_range(edit.from_byte as usize..edit.to_byte as usize, &edit.inserted_text);
+            }
+            at = result.selection.head_byte as usize;
+        }
+        source.insert(at, '|');
+        source
+    }
+
+    #[test]
+    fn semantic_keys_delete_empty_heading_in_one_backspace() {
+        for level in 1..=6 {
+            assert_eq!(semantic_keys("上文\r\n\r\n|", vec![EditIntent::Heading(level), EditIntent::Backspace]), "上文|");
+        }
+        for (before, after) in [
+            ("### |", "|"), ("### |\r\n\r\n正文", "|正文"),
+            ("前\n### |\n后", "前|\n\n后"), ("前\n\n### |\n\n后", "前|\n\n后"),
+            ("前\n\n\n\n### |", "前\n\n|"), ("> ### |", "> |"),
+            ("### AB|", "### A|"), ("```\n### |\n```", "```\n###|\n```"),
+        ] {
+            assert_eq!(semantic_keys(before, vec![EditIntent::Backspace]), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn semantic_keys_exit_quote_without_leaving_an_empty_paragraph() {
+        use EditIntent::{ParagraphBreak as Enter, Replace};
+        for (before, after) in [
+            ("> 引用|", "> 引用\n\n外|"), (">引用|", ">引用\n\n外|"),
+            ("> a\r\n>\r\n> b|", "> a\r\n>\r\n> b\r\n\r\n外|"),
+            ("> > 内|", "> > 内\n> \n> 外|"), ("> [!NOTE]\n> 注|", "> [!NOTE]\n> 注\n\n外|"),
+            ("> 引用|\n\n后文", "> 引用\n\n外|\n\n后文"),
+        ] {
+            assert_eq!(semantic_keys(before, vec![Enter, Enter, Replace("外".into())]), after, "{before:?}");
+        }
+        assert_eq!(semantic_keys("> a|", vec![Enter, Replace("b".into())]), "> a\n> \n> b|");
+        assert_eq!(semantic_keys("> a\n> \n> \n> \n> |", vec![Enter]), "> a\n> \n> \n\n|");
+        assert_eq!(semantic_keys("> a\n> |", vec![Enter]), "> a\n\n|");
+    }
     #[test]
     fn toggles_preserve_nested_markup_and_unmodified_line_endings() {
         let parsed = fixture("a\r\n**粗*斜***\nb");

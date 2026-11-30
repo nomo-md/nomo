@@ -1,6 +1,6 @@
 //! Rust 权威结构解析：内核只处理有界片段，Nomo 容器和标题语义保留原文坐标。
 #[path = "syntax.rs"]
-mod syntax;
+pub(super) mod syntax;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::nomo_mark::html_table::{HtmlFragment, InlineAtom};
 
-pub const SYNTAX_VERSION: &str = "nomo-markdown-v1";
+pub const SYNTAX_VERSION: &str = "nomo-markdown-v2";
 pub const MAX_SEMANTIC_BYTES: usize = 32 * 1024;
+pub const MAX_EXTENDED_BYTES: usize = 2 * MAX_SEMANTIC_BYTES;
+/// 最大单次原生窗口读取量。不可分割对象超过此值按页展示。
+pub const MAX_OBJECT_BYTES: usize = 1024 * 1024;
+pub(crate) fn object_budget(kind: &str) -> usize {
+    // 图表与公式只产生一个增强对象，其源码预算沿用实际渲染器。
+    if matches!(kind, "fence" | "math_display") { crate::embeds::MAX_SPEC_BYTES } else { MAX_OBJECT_BYTES }
+}
+pub(crate) fn continued_heading_level(kind: &str) -> Option<u8> {
+    let level = kind.strip_prefix("heading_continuation_")?.parse().ok()?;
+    (1..=6).contains(&level).then_some(level)
+}
 static NEXT_BLOCK: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,6 +77,40 @@ pub struct Footnote {
     pub to_byte: u64,
     pub definition: bool,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSlice {
+    pub preceding_bytes: u64,
+    pub line_offset: u64,
+    pub marker: u8,
+    pub marker_count: usize,
+    pub language: String,
+    pub body_start: usize,
+    pub body_end: usize,
+    pub starts_mid_line: bool,
+    pub continues: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSlice {
+    #[serde(default)]
+    pub html: bool,
+    #[serde(default)]
+    pub nested: bool,
+    /// Relative offsets survive moving an entire table during snapshot reuse.
+    pub preceding_bytes: u64,
+    pub header_bytes: usize,
+    pub first_body_row: u64,
+    pub continues: bool,
+    pub header_hash: u32,
+    /// Column containing the start of a continued physical row.
+    #[serde(default)]
+    pub column_offset: Option<usize>,
+    #[serde(default)]
+    pub sample_hash: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Block {
@@ -89,6 +134,12 @@ pub struct Block {
     pub source_hash: Option<u32>,
     #[serde(default)]
     pub footnotes: Vec<Footnote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_slice: Option<TableSlice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_slice: Option<CodeSlice>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,7 +185,7 @@ pub fn line_count(source: &str) -> u64 {
 fn line_start(source: &str, at: usize) -> usize {
     source[..at].rfind(['\r', '\n']).map(|i| i + 1).unwrap_or(0)
 }
-fn source_hash(source: &str) -> u32 {
+pub(super) fn source_hash(source: &str) -> u32 {
     source.encode_utf16().fold(2166136261, |hash, ch| {
         (hash ^ ch as u32).wrapping_mul(16777619)
     })
@@ -238,6 +289,12 @@ fn spans(source: &str, document_start: bool) -> Vec<Span> {
                     span.body = Some(details.body_from..details.body_to);
                     skip_until = end;
                 }
+            } else if let Some(body_from) = syntax::details_body_start(source, at) {
+                // EOF is also a valid provisional end while the closing tag is being typed.
+                span.kind = "details_open".into();
+                span.to = source.len();
+                span.body = Some(body_from..source.len());
+                skip_until = source.len();
             } else if source[at..syntax::line_end(source, at)].trim() == "<!-- toc -->" {
                 let mut cursor = syntax::line_end(source, at);
                 let mut fence = None;
@@ -492,6 +549,9 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
         definitions: BTreeMap::new(),
         source_hash: Some(source_hash(part)),
         footnotes: vec![],
+        list_start: None,
+        table_slice: None,
+        code_slice: None,
     };
     if span.kind == "front_matter" || span.kind == "toc_block" {
         return block;
@@ -699,6 +759,10 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
     block
 }
 
+pub(super) fn table_metadata(source: &str, revision: u64) -> Block {
+    metadata(source, &Span { from: 0, to: source.len(), kind: "table_open".into(), body: None }, revision, 0)
+}
+
 fn parse_inner(source: &str, revision: u64, document_start: bool, depth: usize) -> Vec<Block> {
     spans(source, document_start)
         .iter()
@@ -710,8 +774,8 @@ pub fn parse_fragment(
     revision: u64,
     document_start: bool,
 ) -> Result<Vec<Block>, String> {
-    if source.len() > MAX_SEMANTIC_BYTES {
-        return Err("结构语义片段超过 32 KiB".into());
+    if source.len() > MAX_EXTENDED_BYTES {
+        return Err("结构语义片段超过 64 KiB".into());
     }
     Ok(parse_inner(source, revision, document_start, 0))
 }
@@ -727,7 +791,7 @@ pub fn stable_cutoff(source: &str, document_start: bool) -> usize {
     let spans = spans(source, document_start);
     let mut cut = spans.last().map(|span| span.from).unwrap_or(0);
     for span in &spans {
-        let tail = source[span.from..].trim_start_matches([' ', '\t']);
+        let tail = source[span.from..].trim_start();
         let start = source.len() - tail.len();
         if span.kind == "html_block"
             && ((tail.to_ascii_lowercase().starts_with("<details")
@@ -743,21 +807,41 @@ pub fn stable_cutoff(source: &str, document_start: bool) -> usize {
     cut
 }
 
-/// 超长无序列表只在顶层兄弟项之间分窗，嵌套列表与任务标记随所属项一起解析。
-/// 有序列表仍保留整体边界，避免分窗后重新解释重复的起始编号。
-pub fn bullet_list_cutoff(source: &str) -> usize {
-    if !spans(source, false).first().is_some_and(|span| span.from == 0 && span.kind == "bullet_list_open") {
-        return 0;
+/// 在有界前瞻中尽量保留完整行内结构，避免正文一行很长时切开链接、强调或行内公式。
+pub(super) fn flow_cutoff(source: &str, target: usize) -> usize {
+    let mut end = source[..target].rfind(['\n', '\r']).map_or(target, |at| at + 1);
+    if source.as_bytes().get(end.wrapping_sub(1)) == Some(&b'\r') && source.as_bytes().get(end) == Some(&b'\n') { end += 1; }
+    let parser = Parser::new_ext(source, options()).into_offset_iter();
+    for (event, range) in parser {
+        if range.start >= end { break; }
+        if range.end <= end { continue; }
+        if matches!(event, Event::Start(Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+            | Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) | Event::InlineHtml(_)) {
+            end = range.end;
+        }
     }
+    end
+}
+
+/// 在顶层兄弟项之间切分，并记录有序列表下一页的真实编号。
+pub fn list_cutoff(source: &str, start: Option<u64>) -> (usize, Option<u64>) {
     let mut depth = 0usize;
     let mut cut = 0;
+    let mut number = None;
+    let mut next = None;
     let projected = syntax::project_comment_paragraphs(source, options());
     let math = syntax::project_math(&projected, options());
     for (event, range) in Parser::new_ext(math.as_ref(), options()).into_offset_iter() {
         match event {
             Event::Start(tag) => {
+                if depth == 0 {
+                    let Tag::List(initial) = tag else { return (0, None); };
+                    number = initial.map(|n| start.unwrap_or(n));
+                }
                 if depth == 1 && tag == Tag::Item {
                     cut = line_start(source, range.start);
+                    next = number;
+                    number = number.map(|n| n.saturating_add(1));
                 }
                 depth += 1;
             }
@@ -768,7 +852,7 @@ pub fn bullet_list_cutoff(source: &str) -> usize {
             _ => {}
         }
     }
-    cut
+    (cut, next)
 }
 
 #[derive(Default)]

@@ -68,6 +68,7 @@ struct ImeGeometry {
 
 pub struct NomoMark {
     heading_indicator: node_controls::HeadingIndicator,
+    pub(super) table_scrolls: std::rc::Rc<super::table_widths::TableScrolls>,
     table_size_picker: bool,
     table_size_hover: Option<(usize, usize)>,
     code_language: Option<code_ui::LanguagePicker>,
@@ -146,6 +147,7 @@ impl NomoMark {
         Self {
             find_marks: None,
             heading_indicator: Default::default(),
+            table_scrolls: Default::default(),
             table_size_picker: false,
             table_size_hover: None,
             code_language: None,
@@ -451,13 +453,13 @@ impl NomoMark {
     }
     fn queue_result(&mut self, result: commands::EditResult, group: &str, cx: &mut Context<Self>) -> Result<(), ControlError> {
         self.upstream_caret = None;
-        if self.auxiliary_input && self.host.projected_window_bytes(&result.edits)? > super::session_window::policy().group_bytes as usize {
+        if self.auxiliary_input && self.host.projected_window_bytes(&result.edits)? > super::host::MAX_WINDOW_BYTES {
             return Err(ControlError::Unsupported("对象草稿超过当前窗口预算；请在源码窗口中继续编辑".into()));
         }
         let inserted_details = result.edits.iter().any(|e| e.inserted_text.contains("<details"));
         let previous_selection = self.host.selection;
         let previous_generation = self.host.parsed.identity.projection_generation;
-        if !self.auxiliary_input && self.host.projected_window_bytes(&result.edits)? > super::session_window::policy().group_bytes as usize {
+        if !self.auxiliary_input && self.host.projected_window_bytes(&result.edits)? > crate::text_document::MAX_EXTENDED_BYTES {
             self.host.queue_rewindow(result.edits, result.selection, group, result.template_update)?;
         } else {
             self.host.queue_template_edit(result.edits, result.selection, group, result.template_update)?;
@@ -519,6 +521,15 @@ impl NomoMark {
         let enter_math = matches!(intent, EditIntent::InsertMathBlock) && self.effective_mode() == ViewMode::Semantic;
         let range = self.host.selection.range();
         let identity = &self.host.parsed.identity;
+        if self.windowed_navigation && matches!(intent, EditIntent::Backspace)
+            && self.effective_mode() == ViewMode::Semantic
+            && super::editing_rules::window_edge_heading(&self.host.parsed, self.host.selection).is_some()
+        {
+            cx.emit(ControlEvent::EditOutsideWindow {
+                identity: identity.clone(), selection: self.host.selection, intent,
+            });
+            return;
+        }
         let boundary_delete = range.is_empty()
             && ((matches!(intent, EditIntent::Backspace) && range.start == identity.from_byte && identity.from_byte > 0)
                 || (matches!(intent, EditIntent::Delete) && range.end == identity.to_byte));
@@ -564,9 +575,119 @@ impl NomoMark {
             Err(error) => self.error(error, cx),
         }
     }
+    fn spanning_table_command(&mut self, intent: Option<super::table::TableIntent>, cx: &mut Context<Self>) {
+        let selection = self.host.selection;
+        self.with_spanning_table(cx, move |port, revision, range, slice| {
+            let html_grid = slice.html;
+            let row_offset = slice.first_body_row as usize + usize::from(!slice.html && slice.preceding_bytes != 0);
+            let start = range.start;
+            let Some(intent) = intent else {
+                return Ok(commands::EditResult { edits: vec![SourceEdit { from_byte: start,
+                    to_byte: range.end, inserted_text: String::new() }], selection: DocumentSelection::caret(start), template_update: None });
+            };
+            let semantic = slice.nested || !html_grid && matches!(intent, super::table::TableIntent::Header { enabled: false });
+            let parsed = port.table_for_edit(revision, range, semantic)?;
+            // 顶层表格的结构操作仅需行与单元格边界，不为全文分配格式事件和布局。
+            let range = 0..parsed.source.len();
+            let html = html_grid.then(|| super::html_table::HtmlTable::parse(&parsed.source, range.clone())).flatten();
+            let markdown = if slice.nested {
+                parsed.nodes.iter().find(|node| node.kind == "table").and_then(|node| super::table::Table::at(&parsed, node.source.start))
+            } else { (!html_grid).then(|| super::table::Table::from_rows(&parsed.source, range, "", None)).flatten() };
+            let (rows, columns) = html.as_ref().map(|t| (t.rows, t.columns))
+                .or_else(|| markdown.as_ref().map(|t| (t.rows.len(), t.separator.cells.len()))).ok_or(ControlError::Stale)?;
+            use super::table::TableIntent;
+            let intent = match intent {
+                TableIntent::InsertRow { after: usize::MAX } => TableIntent::InsertRow { after: rows - 1 },
+                TableIntent::InsertRowBefore { row: usize::MAX } => TableIntent::InsertRowBefore { row: 0 },
+                TableIntent::InsertRow { after } => TableIntent::InsertRow { after: after + row_offset },
+                TableIntent::InsertRowBefore { row } => TableIntent::InsertRowBefore { row: row + row_offset },
+                TableIntent::DeleteRow { row } => TableIntent::DeleteRow { row: row + row_offset },
+                other => other,
+            };
+            if intent.would_empty_table(rows, columns) { return Err(ControlError::InvalidRange); }
+            if let Some(table) = html { table.edit(&parsed.source, start, intent.html()) }
+            else { markdown.ok_or(ControlError::Stale)?.edit(&parsed, selection, intent) }
+        });
+    }
+
+    fn with_spanning_table(&mut self, cx: &mut Context<Self>, operation: impl FnOnce(
+        super::native_port::NativeWindowPort, u64, Range<u64>, crate::text_document::TableSlice
+    ) -> Result<commands::EditResult, ControlError> + Send + 'static) {
+        let Some(slice) = self.host.parsed.context.table_slice.clone() else { return; };
+        let Some(port) = self.code_view_port.clone() else { return; };
+        let identity = self.host.parsed.identity.clone();
+        let selection = self.host.selection;
+        let start = identity.from_byte - slice.preceding_bytes;
+        let revision = identity.revision;
+        let worker = cx.background_executor().spawn(async move {
+            let range = port.segment_range(revision, start, super::session_window::SegmentContent::Table, &super::session_window::WindowRequest::default())?;
+            operation(port, revision, range, slice)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.host.parsed.identity != identity || view.host.selection != selection { return; }
+                let queued = result.and_then(|result| {
+                    view.history_serial += 1;
+                    let group = format!("{}:table:{}", identity.window_id, view.history_serial);
+                    view.host.queue_rewindow(result.edits, result.selection, &group, result.template_update)
+                });
+                match queued { Ok(()) => view.submit(cx), Err(error) => view.error(error, cx) }
+            });
+        }).detach();
+    }
+
+    fn tab_across_table(&self, backwards: bool, cx: &mut Context<Self>) -> bool {
+        if let Some(slice) = &self.host.parsed.context.table_slice
+            && ((backwards && slice.preceding_bytes > 0) || (!backwards && slice.continues))
+            && let Some(port) = self.code_view_port.clone()
+        {
+            let identity = self.host.parsed.identity.clone();
+            let start = identity.from_byte - slice.preceding_bytes;
+            let byte = if backwards { identity.from_byte - 1 } else { identity.to_byte };
+            let revision = identity.revision;
+            let task = cx.background_executor().spawn(async move {
+                let loaded = port.load_group(revision, byte, None, &super::session_window::WindowRequest::default())?;
+                let base = loaded.input.from_byte;
+                let parsed = super::parse::ParsedWindow::parse(loaded.input, "table-tab", 0, loaded.context)?;
+                if !parsed.context.table_slice.as_ref().is_some_and(|p| base.checked_sub(p.preceding_bytes) == Some(start)) {
+                    return Err(ControlError::Stale);
+                }
+                let at = if let Some(table) = parsed.html_tables.first() {
+                    let cell = if backwards { table.cells.last() } else { table.cells.first() };
+                    cell.and_then(|cell| cell.runs.first()).map(|run| run.source.start)
+                } else {
+                    let table = parsed.nodes.iter().find(|node| node.kind == "table").and_then(|node| super::table::Table::at(&parsed, node.source.start)).ok_or(ControlError::InvalidRange)?;
+                    let cell = if backwards { table.rows.last().and_then(|row| row.cells.last()) }
+                        else { table.rows.first().and_then(|row| row.cells.first()) };
+                    cell.map(|cell| cell.start)
+                }.ok_or(ControlError::InvalidRange)?;
+                Ok::<_,ControlError>(base + at as u64)
+            });
+            cx.spawn(async move |this,cx| {
+                let result=task.await;
+                let _=this.update(cx,|view,cx| {
+                    if view.host.parsed.identity != identity { return; }
+                    match result {
+                        Ok(source_byte) => cx.emit(ControlEvent::Navigate { identity, source_byte, focus: true }),
+                        Err(error) => view.error(error,cx),
+                    }
+                });
+            }).detach();
+            return true;
+        }
+        false
+    }
+
     pub fn table_command(&mut self, intent: super::table::TableIntent, cx: &mut Context<Self>) {
-        use super::{html_table::HtmlTableIntent, table::TableIntent};
         let at = self.local_cursor();
+        let markdown = super::table::Table::at(&self.host.parsed, at);
+        if self.host.parsed.context.table_slice.is_some()
+            && !markdown.as_ref().is_some_and(|table| table.can_edit_slice_row(&self.host.parsed, intent))
+        {
+            self.spanning_table_command(Some(intent), cx);
+            return;
+        }
         let result = if let Some(table) = self
             .host
             .parsed
@@ -575,24 +696,13 @@ impl NomoMark {
             .find(|table| table.source.contains(&at))
         {
             if intent.would_empty_table(table.rows, table.columns) { return; }
-            let intent = match intent {
-                TableIntent::InsertRow { after } => HtmlTableIntent::InsertRow { at: after + 1 },
-                TableIntent::InsertRowBefore { row } => HtmlTableIntent::InsertRow { at: row },
-                TableIntent::DeleteRow { row } => HtmlTableIntent::DeleteRow { row },
-                TableIntent::InsertColumn { at } => HtmlTableIntent::InsertColumn { at },
-                TableIntent::DeleteColumn { column } => HtmlTableIntent::DeleteColumn { column },
-                TableIntent::Align { column, alignment } => {
-                    HtmlTableIntent::Align { column, alignment }
-                }
-                TableIntent::Resize { rows, columns } => HtmlTableIntent::Resize { rows, columns },
-                TableIntent::Header { enabled } => HtmlTableIntent::Header { enabled },
-            };
+            let intent = intent.html();
             table.edit(
                 &self.host.parsed.source,
                 self.host.parsed.identity.from_byte,
                 intent,
             )
-        } else if let Some(table) = super::table::Table::at(&self.host.parsed, at) {
+        } else if let Some(table) = markdown {
             if intent.would_empty_table(table.rows.len(), table.separator.cells.len()) { return; }
             table.edit(&self.host.parsed, self.host.selection, intent)
         } else {
@@ -681,7 +791,13 @@ impl NomoMark {
             {
                 if let Some(cell) = table.next_cell(self.local_cursor(), backwards) {
                     self.move_to(cell.start, false, cx);
-                } else if !backwards {
+                } else if self.tab_across_table(backwards, cx) { return; }
+                else if !backwards {
+                    if self.host.parsed.context.table_slice.is_some() {
+                        let result = super::table::append_slice_row(&self.host.parsed, table.columns, table.source.end);
+                        if let Err(error) = result.and_then(|r| self.apply_host_edit(r, cx)) { self.error(error, cx); }
+                        return;
+                    }
                     let row = table.rows;
                     let source = table.source.start;
                     self.table_command(super::table::TableIntent::InsertRow { after: row - 1 }, cx);
@@ -708,7 +824,13 @@ impl NomoMark {
                     }
                     return;
                 }
+                if self.tab_across_table(backwards, cx) { return; }
                 if !backwards {
+                    if self.host.parsed.context.table_slice.is_some() {
+                        let result = super::table::append_slice_row(&self.host.parsed, table.separator.cells.len(), table.source.end);
+                        if let Err(error) = result.and_then(|r| self.apply_host_edit(r, cx)) { self.error(error, cx); }
+                        return;
+                    }
                     let after = table.rows.len() - 1;
                     let at = table.source.start;
                     self.table_command(super::table::TableIntent::InsertRow { after }, cx);
@@ -914,7 +1036,7 @@ impl NomoMark {
         if self.keyboard_protected() { return; }
         if self.quick_insert.is_some() && !extend {self.quick_insert_step(None,down,cx);return;}
         if self.menu_open && !extend {
-            let count = self.menu_entries().len();
+            let count = self.menu_entries(cx).len();
             if count > 0 {
                 self.menu_index = if down {
                     (self.menu_index + 1) % count
@@ -1067,7 +1189,7 @@ impl NomoMark {
         self.emoji_requested = false;
         cx.notify();
     }
-    fn menu_entries(&self) -> Vec<super::menu::MenuEntry> {
+    fn menu_entries(&self, cx: &App) -> Vec<super::menu::MenuEntry> {
         let query = self
             .slash_range
             .as_ref()
@@ -1077,6 +1199,7 @@ impl NomoMark {
             return Vec::new();
         }
         if self.emoji_mode {
+            let chinese = crate::ui::toolbar_i18n::ToolbarLocale::current(cx).is_chinese();
             return self
                 .emoji_catalog
                 .as_ref()
@@ -1085,7 +1208,7 @@ impl NomoMark {
                         .search(query, 8)
                         .iter()
                         .map(|entry| super::menu::MenuEntry {
-                            label: format!("{} {}", entry.unicode, entry.zh),
+                            label: format!("{} {}", entry.unicode, if chinese { &entry.zh } else { &entry.en }),
                             keywords: "",
                             intent: EditIntent::Replace(entry.unicode.clone()),
                         })
@@ -1097,7 +1220,7 @@ impl NomoMark {
     fn accept_menu_or_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.request_quick_insert(cx) {return;}
         if self.menu_open {
-            if let Some(entry) = self.menu_entries().get(self.menu_index) {
+            if let Some(entry) = self.menu_entries(cx).get(self.menu_index) {
                 self.choose_menu(entry.intent.clone(), cx);
             }
             return;
@@ -1988,7 +2111,8 @@ impl NomoMark {
         self.auxiliary_math.hash(&mut configuration);
         self.auxiliary_comment.map(f32::to_bits).hash(&mut configuration);
         if self.auxiliary_comment.is_some() { self.host.selection.head_byte.hash(&mut configuration); }
-        crate::ui::toolbar_i18n::ToolbarLocale::current(cx).text("empty_comment").hash(&mut configuration);
+        let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
+        locale.code().hash(&mut configuration);
         let mut key = (
             stamp.clone(),
             self.mode,
@@ -2052,7 +2176,7 @@ impl NomoMark {
                 dependencies: Default::default(),
             };
             let image_size = |path: &std::path::Path| resources.image_size(path);
-            let image_failure = |path: &std::path::Path| resources.images.failure(path);
+            let image_failure = |path: &std::path::Path| resources.images.failure_key(path).map(|key| locale.app_text(key));
             let embed = |kind, source: &str| resources.embed(kind, source);
             let mut measure_revision = std::collections::hash_map::DefaultHasher::new();
             (&stamp.identity, resource_generation, key.3).hash(&mut measure_revision);
@@ -2076,7 +2200,7 @@ impl NomoMark {
                 comment_edit: self.comment_edit(),
                 math_edit: self.math_edit(),
                 object_edit: self.object_edit_height(window, cx).map(|height| (self.object_range().unwrap(), height)),
-                empty_comment: crate::ui::toolbar_i18n::ToolbarLocale::current(cx).text("empty_comment"),
+                locale,
                 embed: &embed,
             };
             let layout = layout_parsed(
@@ -2137,6 +2261,13 @@ impl NomoMark {
             });
         }
         let old = self.height;
+        if let Some(slice) = &self.host.parsed.context.table_slice {
+            for item in &mut layout.items {
+                if let DisplayItem::Horizontal { offset, .. } = item {
+                    *offset = self.table_scrolls.offset(base.saturating_sub(slice.preceding_bytes));
+                }
+            }
+        }
         // 状态仅随当前布局内的滚动容器存活，不累积历史段落或已关闭视图。
         let horizontal_sources: std::collections::BTreeSet<_> = layout.items.iter().filter_map(|item| {
             if let DisplayItem::Horizontal { source, .. } = item { Some(base + source.start as u64) } else { None }
@@ -2157,7 +2288,7 @@ impl NomoMark {
                 ..
             } = item
             {
-                if let Some(value) = self
+                if self.host.parsed.context.table_slice.is_none() && let Some(value) = self
                     .host
                     .interaction
                     .horizontal_offsets
@@ -2602,7 +2733,7 @@ impl NomoMark {
         }
         let commands::EditResult { edits, selection: after, template_update } = result;
         let queued = if !self.auxiliary_input && !mark && self.host.projected_window_bytes(&edits)
-            .is_ok_and(|bytes| bytes > super::session_window::policy().group_bytes as usize)
+            .is_ok_and(|bytes| bytes > crate::text_document::MAX_EXTENDED_BYTES)
         {
             self.host.queue_rewindow(edits, after, &group, template_update)
         } else {
@@ -2672,7 +2803,7 @@ impl Render for NomoMark {
             }
         }
         let theme = cx.global::<Theme>().clone();
-        let entries = self.menu_entries();
+        let entries = self.menu_entries(cx);
         let (menu_x, menu_y) = self.popup_position(
             220.0,
             (entries.len().max(1) as f32 * 38.0).min(350.0),
@@ -2693,9 +2824,9 @@ impl Render for NomoMark {
             .rounded_md()
             .shadow_lg();
         if self.emoji_mode && self.emoji_catalog.is_none() {
-            menu = menu.child(div().p_3().child("等待宿主 Emoji 词库"));
+            menu = menu.child(div().p_3().child(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).text("emoji_loading")));
         } else if entries.is_empty() {
-            menu = menu.child(div().p_3().text_color(theme.muted).child("没有匹配项"));
+            menu = menu.child(div().p_3().text_color(theme.muted).child(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).text("no_results")));
         }
         for (index, entry) in entries.into_iter().enumerate() {
             menu = menu.child(

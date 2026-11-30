@@ -568,6 +568,26 @@ pub(crate) fn atom_at(source: &str, start: usize) -> Option<InlineRun> {
 }
 
 impl HtmlTable {
+    /// 分页只补齐解析所需的外壳；单元格和行内编辑范围全部映射回真实窗口。
+    pub(super) fn parse_page(source: &str, header: &str, slice: &crate::text_document::TableSlice) -> Option<Self> {
+        let prefix = if slice.preceding_bytes == 0 { "" } else { header };
+        let suffix = if slice.continues { "</tbody></table>" } else { "" };
+        let projected = format!("{prefix}{source}{suffix}");
+        let mut table = Self::parse(&projected, 0..projected.len())?;
+        table.source = 0..source.len();
+        let local = |range: &mut Range<usize>| {
+            range.start = range.start.saturating_sub(prefix.len()).min(source.len());
+            range.end = range.end.saturating_sub(prefix.len()).min(source.len());
+        };
+        for cell in &mut table.cells {
+            local(&mut cell.source);
+            local(&mut cell.content);
+            for run in &mut cell.runs { local(&mut run.source); }
+            for span in &mut cell.spans { local(&mut span.open); local(&mut span.content); local(&mut span.close); }
+        }
+        Some(table)
+    }
+
     pub fn parse(source: &str, range: Range<usize>) -> Option<Self> {
         let text = source.get(range.clone())?;
         let start = range.start + text.len() - text.trim_start().len();

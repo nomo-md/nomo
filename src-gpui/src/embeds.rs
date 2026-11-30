@@ -26,7 +26,7 @@ use native::mermaid_svg_with_palette;
 /// 位图缓存上限（BGRA 字节）。800 个块级公式在 2 倍分辨率下约占 60–90 MiB，留出余量。
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2048;
-const MAX_SPEC_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_SPEC_BYTES: usize = 8 * 1024 * 1024;
 // 只在绘制后尝试恢复，不设置定时器；保护刚刚画过的位图，避免同屏资源互相驱逐。
 const VISIBLE_GRACE: Duration = Duration::from_secs(1);
 const BUDGET_MESSAGE: &str = "图表／公式超过缓存预算；原文已保留";
@@ -160,9 +160,6 @@ impl EmbedStore {
     }
     /// 查询状态；返回 None 表示尚未请求，调用方应登记到 `request`。
     pub fn state(&self, key: u64) -> Option<EmbedState> {
-        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_ENTRIES {
-            return Some(EmbedState::Failed(BUDGET_MESSAGE.into()));
-        }
         Some(match self.entries.get(&key)? {
             Entry::Loading(_) => EmbedState::Pending,
             Entry::Ready(ready) => EmbedState::Ready(ready.info),
@@ -233,10 +230,10 @@ impl EmbedStore {
         })
     }
 
-    pub fn notice(&self, key: u64) -> &'static str {
+    pub fn notice_key(&self, key: u64) -> &'static str {
         if matches!(self.entries.get(&key), Some(Entry::Ready(ready)) if ready.blocked.get()) {
-            "图表／公式位图预算不足，暂缓显示"
-        } else { "正在加载图表／公式…" }
+            "preview.embedBudget"
+        } else { "preview.embedLoading" }
     }
 
     fn begin_restore(&mut self, key: u64, retired: &mut Vec<Arc<RenderImage>>) -> Option<(u64, EmbedSpec)> {
@@ -346,13 +343,35 @@ pub fn request(specs: Vec<EmbedSpec>, cx: &mut App) {
         if store.entries.contains_key(&key) {
             continue;
         }
+        let needed = spec.estimated_bytes();
+        let mut retired = Vec::new();
+        while store.entries.len() >= MAX_ENTRIES || (needed <= MAX_SPEC_BYTES && store.spec_bytes + needed > MAX_SPEC_BYTES) {
+            let now = Instant::now();
+            let victim = store.entries.iter().filter_map(|(&key, entry)| match entry {
+                Entry::Failed(_) => Some((0, key)),
+                Entry::Ready(r) if r.restoring.is_none() && !r.visible.get().is_some_and(|t| now.duration_since(t) < VISIBLE_GRACE)
+                    => Some((r.used.get(), key)),
+                _ => None,
+            }).min().map(|(_, key)| key);
+            let Some(victim) = victim else { break; };
+            if let Some(Entry::Ready(ready)) = store.entries.remove(&victim) {
+                store.bytes -= ready.resident_bytes();
+                if let Some(image) = ready.image { retired.push(image); }
+            }
+            if let Some(old) = store.specs.remove(&victim) { store.spec_bytes -= old.estimated_bytes(); }
+            store.evictions += 1;
+        }
+        for image in retired { cx.drop_image(image, None); }
+        let store = cx.global_mut::<EmbedStore>();
         if store.entries.len() >= MAX_ENTRIES { continue; }
-        if store.spec_bytes + spec.estimated_bytes() > MAX_SPEC_BYTES {
+        if needed > MAX_SPEC_BYTES {
             store.entries.insert(key, Entry::Failed(BUDGET_MESSAGE.into()));
             store.generation = store.generation.wrapping_add(1);
             cx.refresh_windows();
             continue;
         }
+        // 正在渲染的请求占满缓存时，下次完成通知会重新调度当前对象。
+        if store.spec_bytes + needed > MAX_SPEC_BYTES { continue; }
         let saved = spec.clone();
         store.spec_bytes += saved.estimated_bytes();
         store.specs.insert(key, saved);
@@ -527,7 +546,7 @@ mod tests {
         let mut retired = Vec::new();
         for _ in 0..20 { assert!(store.begin_restore(1, &mut retired).is_none()); }
         assert_eq!((store.restores, retired.len(), store.bytes), (0, 0, MAX_CACHE_BYTES));
-        assert!(store.notice(1).contains("预算不足"));
+        assert_eq!(store.notice_key(1), "preview.embedBudget");
         // 旧图离开可见区后才允许恢复；预留期间的重复请求和迟到结果均不能重复计费。
         if let Some(Entry::Ready(ready)) = store.entries.get(&2) { ready.visible.set(Some(Instant::now() - VISIBLE_GRACE - Duration::from_secs(1))); }
         let (request, _) = store.begin_restore(1, &mut retired).unwrap();

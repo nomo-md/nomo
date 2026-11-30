@@ -40,6 +40,71 @@ impl DetailsBlock {
         }
     }
 }
+pub fn window_events(
+    source: &str, offset: usize, document_start: bool, options: Options, context: &ParseContext,
+    details: &mut Vec<DetailsBlock>, unresolved: &mut Vec<Range<usize>>, reference_keys: &mut BTreeSet<String>,
+) -> Vec<(Event<'static>, Range<usize>)> {
+    if matches!(context.paged_object.as_deref(), Some("fence" | "math_display" | "front_matter")) {
+        // 布局直接绘制对象状态或属性摘要，不把对象正文重新解释成 Markdown。
+        return Vec::new();
+    }
+    if context.table_slice.as_ref().is_some_and(|slice| slice.html) {
+        let range = 0..source.len();
+        return vec![(Event::Start(Tag::HtmlBlock), range.clone()), (Event::Html(source.to_owned().into()), range.clone()),
+            (Event::End(TagEnd::HtmlBlock), range)];
+    }
+    if let Some(slice) = &context.code_slice {
+        let start = if slice.preceding_bytes == 0 { super::nomo_syntax::line_end(source, 0) } else { 0 };
+        let end = if slice.continues { source.len() } else {
+            let trimmed = source.trim_end_matches(['\r','\n']);
+            let last = trimmed.rfind(['\r','\n']).map_or(0, |pos| pos + 1);
+            let line = trimmed[last..].trim();
+            if line.len() >= slice.marker_count && line.bytes().all(|b| b == slice.marker) { last } else { source.len() }
+        }.max(start);
+        let range = 0..source.len();
+        let kind = pulldown_cmark::CodeBlockKind::Fenced(slice.language.clone().into());
+        return vec![(Event::Start(Tag::CodeBlock(kind)), range.clone()),
+            (Event::Text(source[start..end].replace("\r\n", "\n").replace('\r', "\n").into()), start..end), (Event::End(TagEnd::CodeBlock), range)];
+    }
+    if let Some(level) = context.heading_level {
+        let marker = format!("{} ", "#".repeat(usize::from(level)));
+        let prefix = marker.len();
+        let projected = format!("{marker}{source}");
+        let local = |r: &mut Range<usize>| { *r = r.start.saturating_sub(prefix)..r.end.saturating_sub(prefix); };
+        let mut parsed = events(&projected, 0, false, options, context, details, unresolved, reference_keys);
+        for (_, range) in &mut parsed { local(range); }
+        for range in unresolved { local(range); }
+        return parsed;
+    }
+    if !context.table_slice.as_ref().is_some_and(|slice| slice.preceding_bytes > 0) {
+        let mut result = events(source, offset, document_start, options, context, details, unresolved, reference_keys);
+        if let Some(start) = context.list_start
+            && let Some((Event::Start(Tag::List(Some(number))), _)) = result.first_mut() {
+            *number = start;
+        }
+        return result;
+    }
+    // Only the parser sees the header. All editable events use bytes of the real window.
+    let slice = context.table_slice.as_ref().unwrap();
+    let leading = crate::text_document::table_projection(&context.table_header, slice.column_offset);
+    let prefix = leading.len();
+    let projected = format!("{leading}{source}");
+    let parsed = events(&projected, 0, false, options, context, details, unresolved, reference_keys);
+    let local = |r: Range<usize>| r.start.saturating_sub(prefix)..r.end.saturating_sub(prefix);
+    unresolved.retain_mut(|range| {
+        if range.end <= prefix { return false; }
+        *range = local(range.clone()); true
+    });
+    for block in details {
+        block.source = local(block.source.clone());
+        block.summary = local(block.summary.clone());
+        block.body = local(block.body.clone());
+    }
+    parsed.into_iter().filter_map(|(event, range)| {
+        (range.end > context.table_header.len()).then(|| (event, local(range)))
+    }).collect()
+}
+
 pub fn events(
     source: &str,
     offset: usize,
@@ -165,9 +230,15 @@ pub fn events(
                 skip = Some(range);
                 continue;
             }
-            if let Some(block) = nomo_syntax::details(source, range.start) {
+            let block = nomo_syntax::details(source, range.start).or_else(|| {
+                if offset != 0 && context.paged_object.as_deref() != Some("details_open") { return None; }
+                let body_from = nomo_syntax::details_body_start(source, range.start)?;
+                Some(nomo_syntax::Details { body_from, body_to: source.len(), end: source.len() })
+            });
+            if let Some(block) = block {
                 if let Some(opening) = nomo_syntax::html_tag(source, range.start) {
                     let mut child_context = context.clone();
+                    child_context.paged_object = None;
                     for (label, target) in parser_definitions(&source[from..], options) {
                         child_context.references.entry(label).or_insert(target);
                     }
@@ -201,7 +272,9 @@ pub fn events(
                         reference_keys,
                     ));
                     result.push((
-                        Event::Html(source[block.body_to..block.end].to_owned().into()),
+                        // Close the layout frame at EOF even while its source tag is unfinished.
+                        Event::Html(if block.body_to == block.end { "</details>".into() }
+                            else { source[block.body_to..block.end].to_owned().into() }),
                         offset + block.body_to..offset + block.end,
                     ));
                     result.push((Event::End(TagEnd::HtmlBlock), absolute));

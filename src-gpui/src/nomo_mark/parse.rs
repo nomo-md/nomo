@@ -46,6 +46,16 @@ pub struct ParsedWindow {
     /// 原文中额外空行对应的可编辑空段落锚点；普通块间分隔换行不额外占行。
     pub blank_paragraphs: Vec<usize>,
 }
+/// Whole-object parsing runs on the document worker. Moving a ready window onto the UI
+/// thread only assigns the actual view identity, so stale jobs cannot replace a new revision.
+#[derive(Clone)]
+pub struct PreparedWindow(pub(super) Arc<ParsedWindow>);
+impl std::fmt::Debug for PreparedWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.identity.fmt(f) }
+}
+impl PartialEq for PreparedWindow { fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) } }
+impl Eq for PreparedWindow {}
+
 impl ParsedWindow {
     pub fn parse(
         window: DocumentWindow,
@@ -54,6 +64,16 @@ impl ParsedWindow {
         context: WindowContext,
     ) -> Result<Self, ControlError> {
         let mut context = match context {
+            WindowContext::Prepared(prepared) => {
+                let identity = WindowIdentity::from_window(&window, window_id, generation);
+                if prepared.0.identity.revision != identity.revision || prepared.0.identity.document_id != identity.document_id
+                    || prepared.0.identity.from_byte != identity.from_byte || prepared.0.identity.to_byte != identity.to_byte {
+                    return Err(ControlError::Stale);
+                }
+                let mut parsed = Arc::unwrap_or_clone(prepared.0);
+                parsed.identity = identity;
+                return Ok(parsed);
+            }
             WindowContext::Complete => ParseContext {
                 structural_boundary: true,
                 ..Default::default()
@@ -138,7 +158,7 @@ impl ParsedWindow {
         let mut details = Vec::new();
         let mut unresolved = Vec::new();
         let mut reference_keys = std::collections::BTreeSet::new();
-        for (event, range) in super::dialect::events(
+        for (event, range) in super::dialect::window_events(
             &masked,
             0,
             identity.from_byte == 0,
@@ -282,7 +302,10 @@ impl ParsedWindow {
         let mut html_fragments = Vec::new();
         for (event, range) in &events {
             if matches!(event, Event::Start(Tag::HtmlBlock)) {
-                if let Some(table) = super::html_table::HtmlTable::parse(&source, range.clone()) {
+                let table = if let Some(slice) = context.table_slice.as_ref().filter(|s| s.html) {
+                    super::html_table::HtmlTable::parse_page(&source, &context.table_header, slice)
+                } else { super::html_table::HtmlTable::parse(&source, range.clone()) };
+                if let Some(table) = table {
                     inline.extend(table.cells.iter().flat_map(|cell| cell.spans.clone()));
                     html_tables.push(table);
                 }
@@ -328,7 +351,9 @@ impl ParsedWindow {
     }
 
     pub fn estimated_bytes(&self) -> usize {
-        self.source.len()
+        self.source.len() + self.context.table_header.len() + std::mem::size_of_val(self.context.table_sample_widths.as_ref())
+            + std::mem::size_of_val(self.context.table_fixed_widths.as_ref())
+            + self.context.code_slice.as_ref().map_or(0, |s| s.language.capacity())
             + self.html_fragments.iter().map(super::html_table::HtmlFragment::estimated_bytes).sum::<usize>()
             + self.context.reference_keys.capacity() * std::mem::size_of::<String>()
             + self.context.reference_keys.iter().map(String::capacity).sum::<usize>()
@@ -539,7 +564,7 @@ impl ParsedWindow {
         let mut blanks = self.blank_paragraphs.iter().copied().peekable();
         let mut depth = 0usize;
         let mut covered = 0usize;
-        let mut quotes: Vec<(usize, usize, bool)> = Vec::new();
+        let mut quotes: Vec<QuoteProjection> = Vec::new();
         let append = |at: usize, output: &mut Vec<_>| {
             output.push((Event::Start(Tag::Paragraph), at..at));
             let end = at + self.source[at..].bytes().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
@@ -550,19 +575,16 @@ impl ParsedWindow {
         };
         for (event, range) in input {
             if matches!(event, Event::End(TagEnd::BlockQuote(_))) {
-                if let Some((_, tail, empty_callout)) = quotes.pop() {
-                    // 空引用和只有提示标记的块都没有段落事件，落点必须留在引用内部。
-                    let end = tail + self.source[tail..range.end].trim_end_matches(['\r', '\n']).len();
-                    let line = self.source[tail..end].rsplit('\n').next().unwrap_or("");
-                    if empty_callout || (line.contains('>') && line.bytes().all(|byte| matches!(byte, b'>' | b' ' | b'\t'))) {
-                        append(end, &mut output);
-                    }
+                if let Some(quote) = quotes.pop() {
+                    quote.blank_anchors(&self.source, range.end, true, |at| append(at, &mut output));
                 }
-            } else if let Some((quote_depth, tail, empty_callout)) = quotes.last_mut() {
-                if depth == *quote_depth { *tail = range.end; *empty_callout = false; }
+            } else if let Some(quote) = quotes.last_mut().filter(|quote| quote.depth == depth) {
+                quote.blank_anchors(&self.source, range.start, false, |at| append(at, &mut output));
+                quote.tail = range.end;
+                quote.has_child = true;
             }
             if let Event::Start(Tag::BlockQuote(kind)) = &event {
-                quotes.push((depth + 1, range.start, kind.is_some()));
+                quotes.push(QuoteProjection { depth: depth + 1, tail: range.start, has_child: false, callout: kind.is_some() });
             }
             if depth == 0 {
                 while blanks.peek().is_some_and(|at| *at <= range.start) {
@@ -598,6 +620,50 @@ impl ParsedWindow {
             append(at, &mut output);
         }
         output
+    }
+}
+
+struct QuoteProjection {
+    depth: usize,
+    tail: usize,
+    has_child: bool,
+    callout: bool,
+}
+
+impl QuoteProjection {
+    /// 只扫描直接子块之间的间隙。正文前的空行逐行显示，正文后的引用标记行交替充当分隔行和输入行。
+    fn blank_anchors(&self, source: &str, end: usize, closing: bool, mut append: impl FnMut(usize)) {
+        let Some(gap) = source.get(self.tail..end) else { return; };
+        let mut offset = self.tail;
+        let mut separator = self.has_child;
+        let mut last_separator = None;
+        let mut saw_blank = false;
+        for line in gap.split_inclusive('\n') {
+            if !closing && !line.ends_with('\n') { break; } // 下个子块所在行的前缀。
+            let text = line.trim_end_matches(['\r', '\n']);
+            let anchor = offset + text.len();
+            offset += line.len();
+            if !text.contains('>') || !text.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t')) {
+                last_separator = None;
+                separator = self.has_child;
+                continue;
+            }
+            saw_blank = true;
+            if separator {
+                last_separator = Some(anchor);
+            } else {
+                append(anchor);
+                last_separator = None;
+            }
+            if self.has_child { separator = !separator; }
+        }
+        if closing {
+            if let Some(anchor) = last_separator {
+                append(anchor);
+            } else if self.callout && !self.has_child && !saw_blank {
+                append(self.tail + gap.trim_end_matches(['\r', '\n']).len());
+            }
+        }
     }
 }
 

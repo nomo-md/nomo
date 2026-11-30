@@ -505,6 +505,10 @@ impl DocumentHost {
     fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         if let Err(error)=self.ready(cx) { self.report(error,cx); return; }
         self.remember_resources(cx);
+        if !self.hidden {
+            // hide 会释放排版几何；关闭后台标签时仍需知道最后看见的正文位置。
+            self.panes[self.active_pane].last_visible_position = self.workspace_reading_position(cx);
+        }
         self.hidden=!self.hidden;
         if self.hidden {self.quick.cancel();self.metadata.front_matter_entry=None;}
         for pane in 0..self.panes.len() {

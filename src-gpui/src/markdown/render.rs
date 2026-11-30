@@ -67,7 +67,7 @@ pub enum DisplayItem {
     TableCell { x: f32, y: f32, w: f32, h: f32, table: usize, row: usize, column: usize, rowspan: usize, colspan: usize, source: Range<usize> },
     ImplicitTableCell { x: f32, y: f32, w: f32, h: f32, caret: (f32, f32, f32), table: usize, row: usize, cell: ImplicitCell },
     /// 宽表格及无法拆开的段落只在自己的矩形内横向滚动，宿主纵向调度保持原位。
-    Horizontal {x:f32,y:f32,w:f32,h:f32,content_width:f32,source:Range<usize>,offset:std::cell::Cell<f32>,layout:Box<BlockLayout>},
+    Horizontal {x:f32,y:f32,w:f32,h:f32,content_width:f32,source:Range<usize>,offset:Rc<std::cell::Cell<f32>>,layout:Box<BlockLayout>},
     Text { x: f32, y: f32, layout: Rc<TextLayout>, map: Vec<MapSeg> },
     Rect { x: f32, y: f32, w: f32, h: f32, paint: Paint, radius: f32, border: Option<Paint> },
     Image { x: f32, y: f32, w: f32, h: f32, path: Option<PathBuf>, source: Range<usize> },
@@ -648,7 +648,7 @@ pub struct RenderEnv<'a> {
     pub comment_edit: Option<(Range<usize>, &'a str)>,
     pub math_edit: Option<(Range<usize>, &'a str)>,
     pub object_edit: Option<(Range<usize>, f32)>,
-    pub empty_comment: &'a str,
+    pub(crate) locale: crate::ui::toolbar_i18n::ToolbarLocale,
     /// 查询公式或图表的渲染状态（返回缓存键与状态）；未请求过的条目由调用方登记后台渲染，此处视为渲染中。
     pub embed: &'a dyn Fn(EmbedKind, &str) -> (u64, EmbedState),
 }
@@ -965,6 +965,8 @@ struct Builder<'a> {
     /// `<p align="...">` 包裹图片时的对齐方式。
     html_align: Option<String>,
     controlled: bool,
+    code_slice: Option<(u64, u64, bool)>,
+    html_page: Option<&'a crate::nomo_mark::protocol::ParseContext>,
     details:Vec<usize>,
     details_frames: Vec<(usize, f32)>,
     closed_details:std::collections::HashSet<usize>,
@@ -990,6 +992,8 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
     events: impl Iterator<Item=(Event<'a>, Range<usize>)>, revealed: &[Range<usize>],context:Option<&crate::nomo_mark::protocol::ParseContext>,closed_details:&[usize],html_tables:&[crate::nomo_mark::html_table::HtmlTable],html_fragments:&[crate::nomo_mark::html_table::HtmlFragment]) -> BlockLayout {
     let metrics = env.metrics;
     let mut builder = Builder {
+        html_page: context.filter(|ctx| ctx.table_slice.as_ref().is_some_and(|s| s.html)),
+        code_slice: context.and_then(|ctx| ctx.code_slice.as_ref()).map(|slice| (slice.line_offset, slice.preceding_bytes, slice.continues)),
         env,
         window,
         width,
@@ -1021,6 +1025,27 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
             },
             AncestorContainer::Details{..}=>builder.indent+=16.0*metrics.zoom,
         }}
+    }
+    if let Some(kind) = context.and_then(|ctx| ctx.paged_object.as_deref()) {
+        match kind {
+            "front_matter" => builder.front_matter(0..source.len()),
+            "fence" | "math_display" | "unclosed_math_display" | "unclosed_front_matter" => {
+                let message = match kind {
+                    "unclosed_math_display" => env.locale.app_text("editor.mathUnclosed").to_owned(),
+                    "unclosed_front_matter" => env.locale.app_text("editor.metadataUnclosed").to_owned(),
+                    _ => env.locale.app_format("editor.embedTooLarge", &[
+                        ("kind", if kind == "fence" { env.locale.app_text("preview.diagram") } else { env.locale.text("formula") }),
+                        ("size", &(crate::embeds::MAX_SPEC_BYTES / 1024 / 1024).to_string()),
+                    ]),
+                };
+                let note = builder.note_layout(&message, ColorRole::Caution, width);
+                let height = note.height();
+                builder.items.push(DisplayItem::Text { x: builder.indent, y: builder.y, layout: note.into(), map: vec![] });
+                builder.y += height;
+            }
+            _ => {}
+        }
+        if matches!(kind, "front_matter" | "fence" | "math_display" | "unclosed_math_display" | "unclosed_front_matter") { return builder.finish(true); }
     }
     if context.is_none()&&source.starts_with("---") && (source.ends_with("---") || source.ends_with("...")) && source.lines().count() >= 2 {
         builder.front_matter(0..source.len());
@@ -1090,7 +1115,7 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                         empty_start += tail.len() - tail.trim_start_matches([' ', '\t', '>']).len();
                     }
                     // 未闭合围栏末尾的真实换行属于正文，删除末行文字后仍须保留该行的光标落点。
-                    let open_tail = matches!(kind, CodeBlockKind::Fenced(_))
+                    let open_tail = !builder.code_slice.is_some_and(|(_,_,more)| more) && matches!(kind, CodeBlockKind::Fenced(_))
                         && text_map.last().is_some_and(|seg| seg.source_end == range.end)
                         && source[..range.end].ends_with('\n');
                     let body = if open_tail { text.as_str() } else { text.strip_suffix('\n').unwrap_or(&text) };
@@ -1149,7 +1174,7 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                 Tag::Table(alignments) => {
                     builder.flush_paragraph();
                     let table = collect_table(&mut events, alignments, source,range,env,context,revealed,window);
-                    builder.table(table, revealed);
+                    builder.table(table, revealed, context);
                 }
                 Tag::Emphasis => builder.inline.italic += 1,
                 Tag::Strong => builder.inline.bold += 1,
@@ -1164,7 +1189,7 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
 
                     let label = if image.alt.is_empty() { &image.src } else { &image.alt };
                     let style = InlineStyle { color: ColorRole::Link, ..Default::default() };
-                    builder.para.push(&format!("［图片：{label}］"), style, Some((image_source.start, false)));
+                    builder.para.push(&env.locale.app_format("editor.imageLabel", &[("label", label)]), style, Some((image_source.start, false)));
                     if let Some(map) = builder.para.map.last_mut() { map.source_end = image_source.end; }
 
                     if !pending {
@@ -1350,7 +1375,7 @@ struct TableData {
 fn push_comment(para: &mut ParaBuilder, content: &str, range: Range<usize>, font_size: f32, env: &RenderEnv, window: &Window) {
     let edit = env.comment_edit.as_ref().filter(|(target, _)| *target == range);
     let content = edit.map_or(content, |(_, text)| *text);
-    let object = crate::nomo_mark::comments::object(content, env.empty_comment, edit.is_some(), font_size, env.metrics.zoom, window);
+    let object = crate::nomo_mark::comments::object(content, env.locale.text("empty_comment"), edit.is_some(), font_size, env.metrics.zoom, window);
     para.push_object(object, InlineStyle::default(), range.start);
     if let Some(map) = para.map.last_mut() { map.source_end = range.end; }
 }
@@ -1632,7 +1657,7 @@ impl Builder<'_> {
             self.items.push(DisplayItem::Horizontal {
                 x, y: self.y, w: available, h: height + 8.0,
                 content_width: content_width + crate::layout::CARET_WIDTH + 1.0 / self.window.scale_factor(),
-                source, offset: std::cell::Cell::new(0.0),
+                source, offset: Rc::default(),
                 layout: Box::new(BlockLayout { height, items: vec![DisplayItem::Text { x: 0.0, y: 0.0, layout, map }] }),
             });
             self.y += height + 8.0;
@@ -1718,11 +1743,11 @@ impl Builder<'_> {
         self.y += 8.0 * zoom;
         if let (Some(kind), Some(role)) = (kind, role) {
             let title = match kind {
-                BlockQuoteKind::Note => "提醒",
-                BlockQuoteKind::Tip => "建议",
-                BlockQuoteKind::Important => "重要",
-                BlockQuoteKind::Warning => "警告",
-                BlockQuoteKind::Caution => "风险",
+                BlockQuoteKind::Note => self.env.locale.text("callout_note"),
+                BlockQuoteKind::Tip => self.env.locale.text("callout_tip"),
+                BlockQuoteKind::Important => self.env.locale.text("callout_important"),
+                BlockQuoteKind::Warning => self.env.locale.text("callout_warning"),
+                BlockQuoteKind::Caution => self.env.locale.text("callout_caution"),
             };
             let header_height = (14.0 * self.env.metrics.line_height).max(24.0) * zoom;
             let spec = ParaSpec::plain(title.into(), InlineStyle { bold: true, color: role, ..Default::default() }, Family::Text, 14.0 * zoom, header_height, Wrap::Greedy);
@@ -1755,7 +1780,7 @@ impl Builder<'_> {
 
     fn code_block(&mut self, lang: &str, text: &str, text_start: usize, text_map:&[MapSeg], block_start: usize) {
         self.flush_paragraph();
-        if self.controlled { self.gap(18.0 * self.env.metrics.zoom); }
+        if self.controlled && self.code_slice.is_none_or(|(_, bytes, _)| bytes == 0) { self.gap(18.0 * self.env.metrics.zoom); }
         self.apply_gap();
         let mut failure = None;
         if lang == "mermaid" && !text.trim().is_empty() {
@@ -1827,7 +1852,7 @@ impl Builder<'_> {
         }
         if line_count > 24 && self.env.block_open.is_some() {
             self.items.push(DisplayItem::Disclosure { x: x + pad, y, size: 16.0 * metrics.zoom, source: block_start, open: expanded });
-            let label = if expanded { "收起代码".to_string() } else { format!("展开其余 {} 行", line_count - 24) };
+            let label = if expanded { self.env.locale.text("code_collapse").to_owned() } else { self.env.locale.app_format("editor.expandLines", &[("count", &(line_count - 24).to_string())]) };
             let spec = ParaSpec::plain(label, InlineStyle { color: ColorRole::Muted, ..Default::default() }, Family::Text, 12.0 * metrics.zoom, 22.0 * metrics.zoom, Wrap::Greedy);
             let label = self.env.layout(&spec, width - pad * 3.0, self.window);
             self.items.push(DisplayItem::Text { x: x + pad + 20.0 * metrics.zoom, y, layout: label, map: Vec::new() });
@@ -1861,9 +1886,12 @@ impl Builder<'_> {
                 self.para.push_object(object, style, source);
             }
             state => {
-                let color = if matches!(state, EmbedState::Failed(_)) { ColorRole::Caution } else { ColorRole::Accent };
-                let style = InlineStyle { mono: true, italic: true, color, ..self.base.clone() };
-                self.para.push(tex, style, Some((source, true)));
+                let (label, color) = match &state {
+                    EmbedState::Failed(reason) => (reason.as_ref(), ColorRole::Caution),
+                    _ => (self.env.locale.app_text("editor.mathRendering"), ColorRole::Muted),
+                };
+                let style = InlineStyle { italic: true, color, ..self.base.clone() };
+                self.para.push(label, style, Some((source, false)));
             }
         }
     }
@@ -1876,11 +1904,12 @@ impl Builder<'_> {
         let width = self.width - self.indent;
         if tex.trim().is_empty() {
             // 空公式保留可点击的输入落点，不向排版引擎请求空位图。
-            let note = Rc::new(self.note_layout("输入公式…", ColorRole::Muted, width));
+            let placeholder = self.env.locale.app_text("editor.mathInput");
+            let note = Rc::new(self.note_layout(placeholder, ColorRole::Muted, width));
             let h = note.height();
             self.items.push(DisplayItem::Text { x: self.indent + (width - note.max_line_width()) / 2.0,
                 y: self.y + 8.0 * metrics.zoom, layout: note,
-                map: vec![MapSeg { text: 0.."输入公式…".len(), source, source_end: source + tex.len(), exact: false }] });
+                map: vec![MapSeg { text: 0..placeholder.len(), source, source_end: source + tex.len(), exact: false }] });
             self.y += h + 16.0 * metrics.zoom;
             self.gap(metrics.paragraph_gap());
             return;
@@ -1897,7 +1926,8 @@ impl Builder<'_> {
             self.gap(metrics.paragraph_gap());
             return;
         }
-        let spec = ParaSpec::plain(tex.trim().to_string(), InlineStyle { mono: true, italic: true, color: ColorRole::Accent, ..Default::default() }, Family::Text, metrics.body_size() * 1.05, metrics.body_line_height(), Wrap::Greedy);
+        let label = if matches!(state, EmbedState::Failed(_)) { self.env.locale.app_text("editor.mathFailed") } else { self.env.locale.app_text("editor.mathRendering") };
+        let spec = ParaSpec::plain(label.to_owned(), InlineStyle { italic: true, color: ColorRole::Muted, ..Default::default() }, Family::Text, metrics.body_size() * 1.05, metrics.body_line_height(), Wrap::Greedy);
         let layout = self.env.layout(&spec, width - 32.0, self.window);
         let text_width = layout.max_line_width();
         let note = match &state {
@@ -1939,7 +1969,7 @@ impl Builder<'_> {
         let metrics = self.env.metrics;
         let width = self.width - self.indent;
         let (key, state) = (self.env.embed)(EmbedKind::Mermaid, text);
-        if self.controlled && !matches!(&state, EmbedState::Failed(_)) {
+        if self.controlled {
             // 工具栏属于节点容器，不随位图居中或横向滚动移动，也不遮住图表内容。
             let height = 32.0 * metrics.zoom;
             self.items.push(DisplayItem::BlockControls { x: self.indent, y: self.y, w: width, h: height,
@@ -1957,16 +1987,21 @@ impl Builder<'_> {
                 self.wrap_horizontal(first, source..source + text.len(), top, width, w);
                 Ok(())
             }
-            EmbedState::Pending => {
+            EmbedState::Pending | EmbedState::Failed(_) if self.controlled || matches!(&state, EmbedState::Pending) => {
+                let (label, color) = match &state {
+                    EmbedState::Failed(reason) => (reason.as_ref(), ColorRole::Caution),
+                    _ => (self.env.locale.app_text("editor.diagramRendering"), ColorRole::Muted),
+                };
                 let h = 120.0 * metrics.zoom;
                 self.items.push(DisplayItem::Rect { x: self.indent, y: self.y, w: width, h, paint: Paint::CodeBg, radius: 8.0, border: Some(Paint::CodeBorder) });
-                let note = Rc::new(self.note_layout("正在渲染 Mermaid 图表…", ColorRole::Muted, width - 32.0));
+                let note = Rc::new(self.note_layout(label, color, width - 32.0));
                 let note_width = note.max_line_width();
                 self.items.push(DisplayItem::Text { x: self.indent + (width - note_width) / 2.0, y: self.y + (h - note.height()) / 2.0, layout: note, map: Vec::new() });
                 self.y += h;
                 Ok(())
             }
             EmbedState::Failed(message) => Err(message.to_string()),
+            EmbedState::Pending => unreachable!(),
         }
     }
 
@@ -2122,8 +2157,10 @@ impl Builder<'_> {
             }
             (path, _) => {
                 let note = match path {
-                    Some(path) => format!("{}：{alt}", (self.env.image_failure)(&path).unwrap_or("图片未就绪")),
-                    None => format!("远程图片未加载：{url}"),
+                    Some(path) => self.env.locale.app_format("editor.imageStatus", &[
+                        ("status", (self.env.image_failure)(&path).unwrap_or_else(|| self.env.locale.app_text("editor.imagePending"))), ("alt", alt),
+                    ]),
+                    None => self.env.locale.app_format("editor.remoteImage", &[("url", url)]),
                 };
                 let h = 64.0 * metrics.zoom;
                 self.items.push(DisplayItem::Image { x: self.indent, y: self.y, w: available, h, path: None, source });
@@ -2233,11 +2270,11 @@ impl Builder<'_> {
     fn front_matter(&mut self,range:Range<usize>) {
         if self.controlled {
             let data = crate::nomo_mark::front_matter::read(&self.source[range.clone()]);
-            let title = if data.title.is_empty() { "文档属性" } else { &data.title };
+            let title = if data.title.is_empty() { self.env.locale.app_text("menu.editFrontMatter") } else { &data.title };
             let mut rows = Vec::new();
-            if !data.created.is_empty() { rows.push(format!("创建于 {}", data.created)); }
-            if !data.updated.is_empty() { rows.push(format!("更新于 {}", data.updated)); }
-            if data.extra > 0 { rows.push(format!("另有 {} 项属性", data.extra)); }
+            if !data.created.is_empty() { rows.push(self.env.locale.app_format("editor.metadataCreated", &[("date", &data.created)])); }
+            if !data.updated.is_empty() { rows.push(self.env.locale.app_format("editor.metadataUpdated", &[("date", &data.updated)])); }
+            if data.extra > 0 { rows.push(self.env.locale.app_format("editor.metadataExtra", &[("count", &data.extra.to_string())])); }
             self.metadata_card(title, &data.status, &rows.join("  ·  "), &data.tags, data.warning, range);
             return;
         }
@@ -2266,10 +2303,11 @@ impl Builder<'_> {
     fn block_comment(&mut self, content: &str, range: Range<usize>) {
         self.flush_paragraph(); self.apply_gap();
         let zoom = self.env.metrics.zoom;
-        let top = self.y; let pad = 10.0 * zoom; let label_width = 48.0 * zoom;
+        let top = self.y; let pad = 10.0 * zoom;
         let width = self.width - self.indent;
-        let text = if content.is_empty() { "填写注释…" } else { content };
-        let label = Rc::new(self.note_layout("注释", ColorRole::Success, label_width));
+        let text = if content.is_empty() { self.env.locale.app_text("editor.commentPlaceholder") } else { content };
+        let label = Rc::new(self.note_layout(self.env.locale.text("comment"), ColorRole::Success, (width * 0.4).max(48.0 * zoom)));
+        let label_width = (label.max_line_width() + pad).max(48.0 * zoom);
         let spec = ParaSpec::plain(text.to_owned(), InlineStyle { color: ColorRole::Muted, ..Default::default() },
             Family::Text, self.font_size * 0.9, self.line_height, Wrap::Greedy);
         let layout = self.env.layout(&spec, (width - label_width - pad * 2.0 - 60.0 * zoom).max(32.0), self.window);
@@ -2319,7 +2357,7 @@ impl Builder<'_> {
             self.y += row;
         }
         if warning {
-            let layout = Rc::new(self.note_layout("部分属性包含复杂值，请在编辑时查看原文", ColorRole::Warning, (width - pad * 2.0).max(32.0)));
+            let layout = Rc::new(self.note_layout(self.env.locale.app_text("editor.metadataComplex"), ColorRole::Warning, (width - pad * 2.0).max(32.0)));
             self.items.push(DisplayItem::Text { x: self.indent + pad, y: self.y + 6.0 * zoom, layout: layout.clone(), map: Vec::new() });
             self.y += layout.height() + 6.0 * zoom;
         }
@@ -2337,7 +2375,7 @@ impl Builder<'_> {
         let top_pad = 14.0 * zoom;
         let width = self.width - self.indent;
         let mut content = Vec::new();
-        let title = ParaSpec::plain("目录".into(), InlineStyle { bold: true, color: ColorRole::Heading, ..Default::default() },
+        let title = ParaSpec::plain(self.env.locale.app_text("chrome.toc").into(), InlineStyle { bold: true, color: ColorRole::Heading, ..Default::default() },
             Family::Text, 17.0 * zoom, 24.0 * zoom, Wrap::Greedy);
         let title = self.env.layout(&title, width, self.window);
         content.push(DisplayItem::Text { x: self.indent + pad, y: top + top_pad, layout: title.clone(), map: Vec::new() });
@@ -2369,7 +2407,7 @@ impl Builder<'_> {
             self.y += h + 4.0 * zoom;
         }
         if number == 0 {
-            let spec = ParaSpec::plain("文档暂无标题".into(), InlineStyle { color: ColorRole::Muted, ..Default::default() },
+            let spec = ParaSpec::plain(self.env.locale.app_text("outline.empty").into(), InlineStyle { color: ColorRole::Muted, ..Default::default() },
                 Family::Text, self.env.metrics.body_size() * 0.9, self.line_height, Wrap::Greedy);
             let label = self.env.layout(&spec, width - pad * 2.0, self.window);
             let y = self.y;
@@ -2391,7 +2429,9 @@ impl Builder<'_> {
     fn html_table(&mut self,table:&crate::nomo_mark::html_table::HtmlTable,revealed:&[Range<usize>]) {
         use crate::nomo_mark::parse::InlineFormat;
         use std::hash::{Hash, Hasher};
-        self.flush_paragraph();self.apply_table_gap();let first_item=self.items.len();let top=self.y;
+        self.flush_paragraph();
+        if self.html_page.is_none_or(|ctx| ctx.table_slice.as_ref().unwrap().preceding_bytes == 0) { self.apply_table_gap(); }
+        let first_item=self.items.len();let top=self.y;
         let zoom=self.env.metrics.zoom;let em=self.env.metrics.source_size();let line_height=em*1.55;let pad_x=11.0*zoom;let pad_y=9.0*zoom;
         let border = zoom;
         let viewport_width = (self.width - self.indent).max(1.0);
@@ -2410,7 +2450,7 @@ impl Builder<'_> {
         let mut measures = ColumnMeasures::new(if held.is_none() { table.columns } else { 0 });
         let mut inline=InlineState::default();let mut inline_cursor=table.source.start;
         for cell in &table.cells {
-            let measure_cell = held.is_none();
+            let measure_cell = held.is_none() && self.html_page.is_none();
             let base=table_layout::header_style(InlineStyle::default(), cell.header);
             let font_size = if cell.header { em * (13.0 / 14.0) } else { em };
             let mut pieces: Vec<_> = cell.runs.iter().map(|run| (
@@ -2457,6 +2497,13 @@ impl Builder<'_> {
             }
             prepared.push(specs);
         }
+        if let Some(page) = self.html_page {
+            for column in 0..table.columns {
+                let width = page.table_sample_widths.get(column).copied().unwrap_or(0) as f32 * em * 0.55;
+                let fixed = page.table_fixed_widths.get(column).copied().filter(|&w| w > 0).map(|w| w as f32 * zoom);
+                measures.cell(column, 1, width, fixed.into_iter());
+            }
+        }
         let widths = held.unwrap_or_else(|| tables.record(anchor, key, self.env.table_measure_revision, source, measures.allocate(key.available, em, pad_x * 2.0 + border)));
         drop(tables);
         let mut xs=vec![self.indent+border];for width in widths.iter(){xs.push(xs.last().unwrap()+width);}
@@ -2496,10 +2543,11 @@ impl Builder<'_> {
         }
         self.items.extend(texts);self.y=*ys.last().unwrap();
         self.wrap_horizontal(first_item,table.source.clone(),top,viewport_width,table_width);
-        self.gap(20.0 * zoom);
+        if self.html_page.is_none_or(|ctx| !ctx.table_slice.as_ref().unwrap().continues) { self.gap(20.0 * zoom); }
     }
-    fn table(&mut self, table: TableData, revealed: &[Range<usize>]) {
-        self.apply_table_gap();
+    fn table(&mut self, table: TableData, revealed: &[Range<usize>], context: Option<&crate::nomo_mark::protocol::ParseContext>) {
+        let slice = context.and_then(|context| context.table_slice.as_ref());
+        if slice.is_none_or(|slice| slice.preceding_bytes == 0) { self.apply_table_gap(); }
         let first_item=self.items.len();
         let metrics = self.env.metrics;
         let columns = table.rows.iter().map(|(_, _, cells)| cells.len()).max().unwrap_or(0).max(table.alignments.len());
@@ -2529,7 +2577,13 @@ impl Builder<'_> {
             objects: cell.objects.clone(),
         };
         // NomoMark 使用共享语义约束；旧 Buffer 渲染入口保留原有分配方式。
-        let widths: std::sync::Arc<[f32]> = if self.controlled {
+        let widths: std::sync::Arc<[f32]> = if let Some(context) = context.filter(|ctx| ctx.table_slice.is_some()) {
+            let mut measures = ColumnMeasures::new(columns);
+            for (column, &width) in context.table_sample_widths.iter().take(columns).enumerate() {
+                measures.cell(column, 1, f32::from(width) * font_size * 0.55, std::iter::empty());
+            }
+            measures.allocate(available, font_size, pad_x * 2.0 + border).into()
+        } else if self.controlled {
             // 解析器的表头结束位置位于分隔行起点，不受表头文字或换行符长度影响。
             let separator = table.rows.first().map_or(table.source.start, |row| row.1);
             let anchor = self.env.source_base + separator as u64;
@@ -2640,7 +2694,9 @@ impl Builder<'_> {
         self.items.extend(cells_out);
         self.y = y;
         if self.controlled {self.wrap_horizontal(first_item,table.source,top,viewport_width,table_width);}
-        self.gap(if self.controlled { 20.0 * metrics.zoom } else { metrics.paragraph_gap() });
+        if slice.is_none_or(|slice| !slice.continues) {
+            self.gap(if self.controlled { 20.0 * metrics.zoom } else { metrics.paragraph_gap() });
+        }
     }
 
     fn finish(mut self, has_following_block: bool) -> BlockLayout {
@@ -2656,7 +2712,7 @@ impl Builder<'_> {
             DisplayItem::CodeBody{x,y,..}|DisplayItem::CodeHeader{x,y,..}|DisplayItem::CodeLanguage{x,y,..}|DisplayItem::Text{x,y,..}|DisplayItem::Rect{x,y,..}|DisplayItem::Image{x,y,..}|DisplayItem::Checkbox{x,y,..}|DisplayItem::CopyButton{x,y,..}|DisplayItem::Disclosure{x,y,..}|DisplayItem::Embed{x,y,..}|DisplayItem::Horizontal{x,y,..}|DisplayItem::TableCell{x,y,..}|DisplayItem::ImplicitTableCell{x,y,..}|DisplayItem::CalloutHeader{x,y,..}|DisplayItem::BlockControls{x,y,..}|DisplayItem::TocLink{x,y,..}=>{*x-=self.indent;*y-=top;}
         }}
         let height=self.y-top;self.y+=8.0;
-        self.items.push(DisplayItem::Horizontal{x:self.indent,y:top,w:width,h:height+8.0,content_width,source,offset:std::cell::Cell::new(0.0),layout:Box::new(BlockLayout{height,items})});
+        self.items.push(DisplayItem::Horizontal{x:self.indent,y:top,w:width,h:height+8.0,content_width,source,offset:Rc::default(),layout:Box::new(BlockLayout{height,items})});
     }
 }
 

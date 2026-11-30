@@ -106,6 +106,7 @@ pub struct DocumentTransaction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowContext {
     Complete,
+    Prepared(super::parse::PreparedWindow),
     Resolved(ParseContext),
     Missing { reason: String },
 }
@@ -121,6 +122,16 @@ impl Default for WindowContext {
 pub struct ParseContext {
     /// 只有宿主明确保证片段位于可独立解析的边界时才允许语义编辑。
     pub structural_boundary: bool,
+    pub table_slice: Option<crate::text_document::TableSlice>,
+    pub list_start: Option<u64>,
+    pub heading_level: Option<u8>,
+    /// 已超过完整对象工作量预算，视口仅接收当前页。
+    pub paged_object: Option<String>,
+    pub code_slice: Option<crate::text_document::CodeSlice>,
+    /// Header and delimiter used only to interpret rows of a continuation.
+    pub table_header: std::sync::Arc<str>,
+    pub table_sample_widths: std::sync::Arc<[u16]>,
+    pub table_fixed_widths: std::sync::Arc<[u32]>,
     /// 超大或未完整解析的结构只提供有界原文，不把截断片段当成独立 Markdown。
     pub source_only: bool,
     /// 当前完整结构窗口后还有正文；末尾分隔空行不是文档末尾的空段落。

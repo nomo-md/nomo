@@ -24,6 +24,11 @@ pub struct ViewportPolicy {
     pub group_bytes: u64,
     pub group_blocks: usize,
 }
+impl ViewportPolicy {
+    pub fn extends_group(&self, current: u64, next: u64) -> bool {
+        current < self.group_bytes && next <= crate::text_document::MAX_EXTENDED_BYTES as u64
+    }
+}
 pub fn policy() -> &'static ViewportPolicy {
     static POLICY: std::sync::OnceLock<ViewportPolicy> = std::sync::OnceLock::new();
     POLICY.get_or_init(|| {
@@ -42,7 +47,14 @@ struct Block {
     kind: String,
     semantic_complete: bool,
     references: Vec<String>,
+    #[serde(default)]
+    table_slice: Option<crate::text_document::TableSlice>,
+    #[serde(default)]
+    list_start: Option<u64>,
+    #[serde(default)]
+    code_slice: Option<crate::text_document::CodeSlice>,
 }
+pub(super) enum SegmentContent { Table, CodeBody }
 pub struct LoadedWindow {
     pub input: DocumentWindow,
     pub context: WindowContext,
@@ -82,6 +94,43 @@ pub(super) fn structure_error(error: crate::text_document::TextDocumentError) ->
 }
 
 impl NativeWindowPort {
+    pub(super) fn delete_edge_heading(&self, revision: u64, heading: Range<u64>, total: u64)
+        -> Result<Option<super::commands::EditResult>, ControlError> {
+        let before = self.read_window(revision, heading.start.saturating_sub(5)..heading.start)?;
+        let after = self.read_window(revision, heading.end..heading.end.saturating_add(5).min(total))?;
+        if (!before.text.is_empty() && !before.text.ends_with('\n'))
+            || (!after.text.is_empty() && !after.text.starts_with(['\r', '\n'])) {
+            // 窗口截在一条长行中，局部看见的标记不能代表完整空标题。
+            return Ok(None);
+        }
+        Ok(Some(super::editing_rules::remove_heading_line(heading, &before.text, &after.text)))
+    }
+
+    /// A single indexed block can exceed a response page (e.g. a long heading
+    /// or many references). Assemble just that item on the requesting worker.
+    fn block_page(&self, index: &StructureIdentity, range: Range<u64>, mut cursor: Option<crate::text_document::StructureCursor>,
+        request: &WindowRequest) -> Result<crate::text_document::StructureResponse, ControlError> {
+        let mut json = String::new();
+        loop {
+            request.check()?;
+            let mut page = self.manager.query_structure(&self.owner, index.clone(), StructureQuery::Blocks {
+                from_byte: range.start, to_byte: range.end, cursor,
+            }).map_err(structure_error)?;
+            let Some(part) = page.fragment.take() else { return Ok(page); };
+            if json.len() + part.len() > 32 * 1024 * 1024 {
+                return Err(ControlError::NeedsContext("单个结构项超过元数据预算".into()));
+            }
+            json.push_str(&part);
+            let next = page.next.as_ref().ok_or(ControlError::InvalidRange)?;
+            if next.offset == 0 {
+                page.items.push(serde_json::from_str(&json).map_err(host_error)?);
+                return Ok(page);
+            }
+            if next.offset != json.len() { return Err(ControlError::InvalidRange); }
+            cursor = page.next;
+        }
+    }
+
     /// 读取索引分页，给原文结构补充分片几何；每个切分点至多探测一个 UTF-8/CRLF 边界。
     pub fn window_groups(&self, revision: u64, retained: &[(u64, u64)], request: &WindowRequest) -> Result<Vec<super::viewport_model::Group>, ControlError> {
         let index = self.ready_index(revision, request)?;
@@ -113,10 +162,7 @@ impl NativeWindowPort {
         let mut bytes = 0usize;
         loop {
             request.check()?;
-            let page = self.manager.query_structure(&self.owner, index.clone(), StructureQuery::Blocks { from_byte: range.start, to_byte: range.end, cursor }).map_err(structure_error)?;
-            if page.fragment.is_some() {
-                return Err(ControlError::NeedsContext("结构元数据需要续取，保留当前可编辑窗口".into()));
-            }
+            let page = self.block_page(&index, range.clone(), cursor, request)?;
             for value in page.items {
                 let block: super::viewport_model::BlockSummary = serde_json::from_value(value).map_err(host_error)?;
                 bytes += std::mem::size_of_val(&block) + block.id.len() + block.kind.len() + block.mode.len();
@@ -131,7 +177,12 @@ impl NativeWindowPort {
         let mut bounded = Vec::new();
         let chunk_bytes = policy().group_bytes.saturating_sub(8).max(8);
         let mut source_bytes = 0usize;
-        for block in blocks {
+        for mut block in blocks {
+            if block.mode == "object" {
+                block.mode = "semantic".into();
+                block.kind = "node_slice".into();
+                block.semantic_complete = true;
+            }
             if block.mode == "semantic" && block.semantic_complete && block.kind != "native_region" {
                 if block.from_byte < range.start || block.to_byte > range.end { return Err(ControlError::Stale); }
                 source_bytes += std::mem::size_of_val(&block) + block.id.len() + block.kind.len() + block.mode.len();
@@ -169,12 +220,14 @@ impl NativeWindowPort {
                 }
                 let span = block.to_byte - block.from_byte;
                 let lines = block.to_line.saturating_sub(block.from_line);
+                let object = block.mode == "object_pages";
                 bounded.push(super::viewport_model::BlockSummary {
                     id, from_byte: from, to_byte: to,
                     from_line: block.from_line + lines.saturating_mul(from - block.from_byte) / span,
                     to_line: block.from_line + lines.saturating_mul(to - block.from_byte) / span,
-                    mode: "raw".into(), kind: "source_window".into(), semantic_complete: false,
-                    layout_units: 1,
+                    mode: if object { "semantic" } else { "raw" }.into(),
+                    kind: if object { "node_slice" } else { "source_window" }.into(), semantic_complete: object,
+                    layout_units: 1, table_slice: None, code_slice: None, list_start: None,
                 });
                 from = to;
             }
@@ -298,7 +351,12 @@ impl NativeWindowPort {
         let index = self.wait_index(revision, Some(end.saturating_add(1).min(total)), request)?;
         Ok((self.group_from_index(revision, end, None, request, index)?, end))
     }
-    /// byte/limit 属于宿主需求；语义窗口保留完整结构，超大结构返回有界原文窗口。
+    pub(crate) fn load_reading_position(&self, revision: u64, byte: u64, request: &WindowRequest) -> Result<(LoadedWindow, u64), ControlError> {
+        let byte = self.source_boundary(revision, byte)?;
+        let index = self.wait_index(revision, Some(byte.saturating_add(policy().group_bytes)), request)?;
+        Ok((self.group_from_index(revision, byte, None, request, index)?, byte))
+    }
+    /// byte/limit 属于宿主需求。按索引装载完整节点、带上下文的续页或旧索引的原文窗口。
     pub fn load_group(
         &self,
         revision: u64,
@@ -331,23 +389,7 @@ impl NativeWindowPort {
             });
         }
         let byte = byte.min(status.byte_length - 1);
-        let response = self
-            .manager
-            .query_structure(
-                &self.owner,
-                index.clone(),
-                StructureQuery::Blocks {
-                    from_byte: byte,
-                    to_byte: (byte + policy().group_bytes).min(status.byte_length),
-                    cursor: None,
-                },
-            )
-            .map_err(structure_error)?;
-        if response.fragment.is_some() {
-            return Err(ControlError::NeedsContext(
-                "原版结构项需要分页续取，当前窗口暂缓挂载".into(),
-            ));
-        }
+        let response = self.block_page(&index, byte..(byte + policy().group_bytes).min(status.byte_length), None, request)?;
         let blocks = response
             .items
             .into_iter()
@@ -357,6 +399,35 @@ impl NativeWindowPort {
         let first = blocks
             .first()
             .ok_or_else(|| ControlError::NeedsContext("目标结构尚未发布".into()))?;
+        if first.mode == "object" {
+            let range = first.from_byte..first.to_byte;
+            let bytes = range.end - range.start;
+            if bytes > crate::text_document::object_budget(&first.kind) as u64 { return Err(ControlError::InvalidRange); }
+            let input = if bytes <= crate::text_document::MAX_OBJECT_BYTES as u64 { self.read_window(revision, range.clone())? }
+                else { DocumentWindow { document_id: self.document_id.clone(), revision, from_byte: range.start,
+                    to_byte: range.end, text: self.copy_range(revision, range.clone())?, inline_templates: vec![] } };
+            request.check()?;
+            let context = ParseContext { structural_boundary: true, has_following_block: range.end < status.byte_length,
+                paged_object: (first.kind == "details_open").then(|| first.kind.clone()), ..Default::default() };
+            let mut prepared = super::parse::ParsedWindow::parse(input.clone(), "prepare-node", 0, WindowContext::Resolved(context))?;
+            let unfinished = match first.kind.as_str() {
+                "front_matter" => super::nomo_syntax::front_matter_end(&input.text).is_none(),
+                "math_display" => !prepared.events.iter().any(|(event, _)| matches!(event, pulldown_cmark::Event::DisplayMath(_))),
+                _ => false,
+            };
+            if unfinished { prepared.context.paged_object = Some(format!("unclosed_{}", first.kind)); }
+            request.check()?;
+            return Ok(LoadedWindow { input, context: WindowContext::Prepared(super::parse::PreparedWindow(Arc::new(prepared))),
+                total_bytes: status.byte_length, index });
+        }
+        if first.mode == "object_pages" {
+            let mut loaded = self.load_source_group(revision, byte, first.from_byte..first.to_byte, limit, request, index)?;
+            loaded.context = WindowContext::Resolved(ParseContext {
+                structural_boundary: true, has_following_block: loaded.input.to_byte < status.byte_length,
+                paged_object: Some(first.kind.clone()), ..Default::default()
+            });
+            return Ok(loaded);
+        }
         if first.mode != "semantic" || !first.semantic_complete || first.kind == "native_region" {
             return self.load_source_group(revision, byte, first.from_byte..first.to_byte, limit, request, index);
         }
@@ -368,7 +439,10 @@ impl NativeWindowPort {
                 && (i >= policy().group_blocks
                     || block.mode != "semantic"
                     || !block.semantic_complete
-                    || block.to_byte - from > policy().group_bytes
+                    || first.table_slice.is_some() || block.table_slice.is_some() || first.code_slice.is_some() || block.code_slice.is_some()
+                    || first.list_start.is_some() || block.list_start.is_some()
+                    || crate::text_document::continued_heading_level(&first.kind).is_some() || crate::text_document::continued_heading_level(&block.kind).is_some()
+                    || !policy().extends_group(to - from, block.to_byte - from)
                     || limit.is_some_and(|limit| block.to_byte > limit))
             {
                 break;
@@ -386,7 +460,19 @@ impl NativeWindowPort {
                 "完整结构超过原版单次窗口限制".into(),
             ));
         }
+        let (table_header, table_sample_widths, table_fixed_widths) = if let Some(slice) = &first.table_slice {
+            let start = first.from_byte.checked_sub(slice.preceding_bytes).ok_or(ControlError::InvalidRange)?;
+            let sample = self.read_window(revision, start..(start + slice.header_bytes as u64 + 4096).min(status.byte_length))?;
+            let header = sample.text.get(..slice.header_bytes).ok_or(ControlError::Stale)?;
+            let (widths, fixed) = if slice.html { super::table_widths::html_sample(&sample.text) }
+                else { (super::table_widths::sample_widths(&sample.text), Arc::from([])) };
+            let header = if slice.html || slice.preceding_bytes == 0 { Arc::from(header) }
+                else { Arc::from(crate::text_document::projection_header(header, slice.nested)) };
+            (header, widths, fixed)
+        } else { (Arc::from(""), Arc::from([]), Arc::from([])) };
         let context = ParseContext {
+            list_start: first.list_start, heading_level: crate::text_document::continued_heading_level(&first.kind),
+            code_slice: first.code_slice.clone(), table_slice: first.table_slice.clone(), table_header, table_sample_widths, table_fixed_widths,
             structural_boundary: true,
             has_following_block: to < status.byte_length,
             reference_keys: references.into_iter().collect(),
@@ -396,12 +482,12 @@ impl NativeWindowPort {
         let context = self.reference_context(revision, index.clone(), context, request)?;
         request.check()?;
         let input = self.read_window(revision, from..to)?;
-        Ok(LoadedWindow {
-            input,
-            context: WindowContext::Resolved(context),
-            total_bytes: status.byte_length,
-            index,
-        })
+        let context = if input.text.len() > crate::text_document::MAX_EXTENDED_BYTES {
+            let parsed = super::parse::ParsedWindow::parse(input.clone(), "prepare-table-header", 0, WindowContext::Resolved(context))?;
+            request.check()?;
+            WindowContext::Prepared(super::parse::PreparedWindow(Arc::new(parsed)))
+        } else { WindowContext::Resolved(context) };
+        Ok(LoadedWindow { input, context, total_bytes: status.byte_length, index })
     }
     /// 只补齐当前窗口的引用元数据；不等待完整索引，也不重新读取正文。
     pub(crate) fn refresh_references(&self, revision: u64, context: ParseContext, request: &WindowRequest) -> Result<ParseContext, ControlError> {
@@ -479,6 +565,54 @@ impl NativeWindowPort {
             })
             .ok_or_else(|| ControlError::NeedsContext(format!("未找到锚点 {anchor}")))
     }
+    pub(super) fn table_for_edit(&self, revision: u64, range: Range<u64>, semantic: bool) -> Result<super::parse::ParsedWindow, ControlError> {
+        let request = WindowRequest::default();
+        let input = DocumentWindow { document_id: self.document_id.clone(), revision, from_byte: range.start, to_byte: range.end,
+            text: self.copy_range(revision, range)?, inline_templates: Vec::new() };
+        let parsed = super::parse::ParsedWindow::parse(input, "table-edit", 0, WindowContext::Resolved(ParseContext {
+            structural_boundary: true, source_only: !semantic, ..Default::default()
+        }))?;
+        if parsed.context.reference_keys.is_empty() { return Ok(parsed); }
+        let index = self.ready_index(revision, &request)?;
+        let context = self.reference_context(revision, index, parsed.context, &request)?;
+        Ok(super::parse::ParsedWindow::from_source_with_context(parsed.identity, parsed.source, context))
+    }
+
+    pub(super) fn segment_range(&self, revision: u64, start: u64, content: SegmentContent, request: &WindowRequest) -> Result<Range<u64>, ControlError> {
+        let total = self.status()?.byte_length;
+        let mut at = start;
+        let mut body = start..start;
+        while at < total {
+            let through = (at + 256 * 1024).min(total);
+            let index = self.wait_index(revision, Some(through), request)?;
+            let page = self.block_page(&index, at..through, None, request)?;
+            let before = at;
+            for value in page.items {
+                let block: Block = serde_json::from_value(value).map_err(host_error)?;
+                let part = match content {
+                    SegmentContent::Table => block.table_slice.map(|s| (s.preceding_bytes, 0, block.to_byte - block.from_byte, s.continues)),
+                    SegmentContent::CodeBody => block.code_slice.map(|s| (s.preceding_bytes, s.body_start as u64, s.body_end as u64, s.continues)),
+                };
+                let Some((_, from, to, continues)) = part.filter(|(previous, ..)| block.from_byte.checked_sub(*previous) == Some(start)) else {
+                    if at == start { return Err(ControlError::Stale); }
+                    return Ok(body);
+                };
+                if at == start { body.start = block.from_byte + from; }
+                body.end = block.from_byte + to;
+                at = block.to_byte;
+                if !continues {
+                    if matches!(content, SegmentContent::CodeBody) && body.end < block.to_byte && !body.is_empty() {
+                        let last = self.read_window(revision, body.end.saturating_sub(4).max(body.start)..body.end)?;
+                        body.end -= if last.text.ends_with("\r\n") { 2 } else { u64::from(last.text.ends_with(['\r','\n'])) };
+                    }
+                    return Ok(body);
+                }
+            }
+            if at <= before { return Err(ControlError::Stale); }
+        }
+        Ok(body)
+    }
+
     /// 全文复制读取同一个快照，分片大小遵守原版 read_window 上限。
     /// 剪切由调用方先验证系统剪贴板成功，再提交与该快照修订绑定的删除事务。
     pub fn copy_range(&self, revision: u64, range: Range<u64>) -> Result<String, ControlError> {
@@ -527,6 +661,116 @@ impl NativeWindowPort {
 mod tests {
     use super::*;
     #[test]
+    fn semantic_keys_delete_heading_across_window_boundary() {
+        let text = "上一段\r\n\r\n### \r\n下一段";
+        let root = std::env::temp_dir().join(format!("nomo-heading-edge-{}", std::process::id()));
+        let port = NativeWindowPort::open(root.clone(), "heading-edge".into(), None, Some(text.into())).unwrap();
+        let start = text.find('#').unwrap() as u64;
+        let caret = DocumentSelection::caret(start + 4);
+        let input = port.read_window(0, start..caret.head_byte).unwrap();
+        let parsed = super::super::parse::ParsedWindow::parse(input, "heading", 0,
+            WindowContext::Resolved(ParseContext { structural_boundary: true, has_following_block: true, ..Default::default() })).unwrap();
+        let heading = super::super::editing_rules::window_edge_heading(&parsed, caret).unwrap();
+        let edit = port.delete_edge_heading(0, heading, text.len() as u64).unwrap().unwrap();
+        assert_eq!(edit.selection.head_byte, "上一段".len() as u64);
+        let revision = port.submit(DocumentTransaction { base_revision: 0, operation_id: "remove".into(), history_group_id: "remove".into(),
+            edits: edit.edits, selection_before: caret, selection_after: edit.selection, template_update: None }).unwrap();
+        assert_eq!(port.read_window(revision, 0..port.status().unwrap().byte_length).unwrap().text, "上一段\r\n\r\n下一段");
+        let (revision, restored) = port.history(revision, false).unwrap();
+        assert_eq!(restored, Some(caret));
+        assert_eq!(port.read_window(revision, 0..text.len() as u64).unwrap().text, text);
+        port.close(true).unwrap();
+        drop(port);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn long_tables_keep_source_and_semantics_in_the_middle_and_after_the_last_row() {
+        use super::super::parse::ParsedWindow;
+        let body = (0..1400).map(|i| format!("| R{i} | **{}** |\r\n", "资料".repeat(10))).collect::<String>();
+        let html = (0..1400).map(|i| format!("<tr><td><p>R{i}</p></td><td><p><strong>资料</strong></p></td></tr>")).collect::<String>();
+        for (kind, table) in [("gfm", format!("| ID | 内容 |\r\n| --- | --- |\r\n{body}")),
+                ("html", format!("<table data-nomo-table=\"semantic\"><tbody>{html}</tbody></table>\r\n"))] {
+            let text = format!("{table}\r\n# After\r\n");
+            let root = std::env::temp_dir().join(format!("nomo-semantic-pages-{}-{kind}", std::process::id()));
+            let port = NativeWindowPort::open(root.clone(), kind.into(), None, Some(text.clone())).unwrap();
+            let request = WindowRequest::default();
+            let groups = port.window_groups(0, &[], &request).unwrap();
+            assert!(groups.len() > 10);
+            for i in [0, groups.len()/2, groups.len()-2] {
+                let group = &groups[i];
+                assert!(group.semantic);
+                let loaded = port.load_group(0, group.from, Some(group.to), &request).unwrap();
+                assert_eq!(loaded.input.text, text[group.from as usize..group.to as usize]);
+                let parsed = ParsedWindow::parse(loaded.input, "test", 0, loaded.context).unwrap();
+                let slice = parsed.context.table_slice.as_ref().unwrap();
+                assert_eq!(slice.preceding_bytes, group.from);
+                if !slice.continues {
+                    let addition = super::super::table::append_slice_row(&parsed, 2, parsed.source.len()).unwrap();
+                    let edit = &addition.edits[0];
+                    let caret = (addition.selection.head_byte - edit.from_byte) as usize;
+                    assert!(if kind == "html" { edit.inserted_text[..caret].ends_with("<td><p>") }
+                        else { edit.inserted_text[..caret].ends_with("| ") });
+                }
+                if kind == "html" {
+                    let t = parsed.html_tables.first().unwrap();
+                    assert_eq!(t.columns, 2);
+                    assert!(t.cells.iter().all(|c| c.content.end <= parsed.source.len()));
+                } else {
+                    assert!(parsed.nodes.iter().any(|n| n.kind == "table"));
+                    assert_eq!(parsed.events.iter().filter(|(e, _)| matches!(e, pulldown_cmark::Event::Start(pulldown_cmark::Tag::TableHead))).count(), usize::from(i == 0));
+                }
+            }
+            let range = port.segment_range(0, 0, SegmentContent::Table, &request).unwrap();
+            assert_eq!(range, 0..table.len() as u64);
+            if kind == "gfm" {
+                let parsed = port.table_for_edit(0, range, true).unwrap();
+                let grid = super::super::table::Table::at(&parsed, 0).unwrap();
+                let converted = grid.edit(&parsed, DocumentSelection::caret(0), super::super::table::TableIntent::Header { enabled: false }).unwrap();
+                let markup = &converted.edits[0].inserted_text;
+                assert!(markup.contains("R1399") && markup.contains("<strong>资料"));
+            }
+            port.close(true).unwrap();
+            drop(port);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn long_header_heading_and_unclosed_details_keep_their_semantic_windows() {
+        let label = "长🙂".repeat(14_000);
+        let text = format!("| {label} | B |\n| :--- | ---: |\n| body | **tail** |\n\n### {label}\n\n<details open>\n<summary>标题</summary>\n\n{}",
+            "**正文**\n\n".repeat(9_000));
+        let root = std::env::temp_dir().join(format!("nomo-oversized-leaves-{}", std::process::id()));
+        let port = NativeWindowPort::open(root.clone(), "leaves".into(), None, Some(text.clone())).unwrap();
+        let request = WindowRequest::default();
+        let groups = port.window_groups(0, &[], &request).unwrap();
+        let mut saw = [false; 4];
+        for group in &groups {
+            let w = port.load_group(0, group.from, Some(group.to), &request).unwrap();
+            let p = super::super::parse::ParsedWindow::parse(w.input, "leaf", 0, w.context).unwrap();
+            assert_eq!(&*p.source, &text[group.from as usize..group.to as usize]);
+            if let Some(slice) = &p.context.table_slice {
+                assert!(p.nodes.iter().any(|n| n.kind == "table"));
+                saw[usize::from(slice.preceding_bytes > 0)] = true;
+            }
+            if p.context.heading_level == Some(3) {
+                assert!(p.events.iter().any(|(e,_)| matches!(e, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading { .. }))));
+                saw[2] = true;
+            }
+            if let Some(d) = p.details.first() {
+                assert_eq!(&p.source[d.title(&p.source)], "标题");
+                assert_eq!(d.body.end, p.source.len());
+                saw[3] = true;
+            }
+        }
+        assert_eq!(saw, [true; 4]);
+        port.close(true).unwrap();
+        drop(port);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn incremental_groups_publish_before_eof_and_cover_unicode_raw_boundaries() {
         for (name,text) in [
             ("paragraphs","中文 😀 paragraph\r\n\r\n".repeat(90_000)),
@@ -555,7 +799,7 @@ mod tests {
             for group in &groups {
                 assert!(text.is_char_boundary(group.from as usize) && text.is_char_boundary(group.to as usize));
                 assert!(!text[..group.to as usize].ends_with('\r'));
-                assert!(group.to-group.from<=policy().group_bytes);
+                assert!(group.to-group.from<=crate::text_document::MAX_EXTENDED_BYTES as u64);
             }
             for group in [groups.first().unwrap(),&groups[groups.len()/2],groups.last().unwrap()] {
                 let loaded=if group.semantic {port.load_group(0,group.from,Some(group.to),&request)}

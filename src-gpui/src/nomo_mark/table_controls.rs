@@ -140,8 +140,18 @@ impl NomoMark {
                 .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                     if view.host.parsed.identity != identity || view.host.interaction.protected() || !source.contains(&view.local_cursor()) { return; }
                     match action {
-                        Action::Edit(intent) => view.table_command(intent, cx),
+                        Action::Edit(intent) => {
+                            let intent = if view.host.parsed.context.table_slice.is_some() {
+                                match utility {
+                                    Some(0) => TableIntent::InsertRowBefore { row: usize::MAX },
+                                    Some(2) => TableIntent::InsertRow { after: usize::MAX },
+                                    _ => intent,
+                                }
+                            } else { intent };
+                            view.table_command(intent, cx);
+                        }
                         Action::Size => { view.table_size_picker = !view.table_size_picker; view.table_size_hover = None; cx.notify(); }
+                        Action::Delete if view.host.parsed.context.table_slice.is_some() => view.spanning_table_command(None, cx),
                         Action::Delete => {
                             let base = identity.from_byte;
                             view.select(DocumentSelection { anchor_byte: base + source.start as u64, head_byte: base + source.end as u64 }, cx);
