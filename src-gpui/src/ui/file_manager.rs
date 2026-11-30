@@ -65,7 +65,7 @@ fn reveal_in_explorer(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn explorer_path(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
+pub(crate) fn explorer_path(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
     use std::{
         os::windows::ffi::OsStrExt,
         path::{Component, Prefix},

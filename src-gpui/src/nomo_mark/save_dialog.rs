@@ -5,6 +5,10 @@ use crate::nomo_mark::session_window::WindowRequest;
 use crate::text_document::StructureQuery;
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
+#[cfg(windows)]
+#[path = "save_dialog_windows.rs"]
+mod windows;
+
 #[derive(Default)]
 pub(super) struct SaveDialog {
     directory: Option<PathBuf>,
@@ -116,7 +120,7 @@ impl DocumentHost {
                     let worker = request.clone();
                     let filename = cx.background_executor().spawn(async move { suggested_filename(&port, revision, &worker, locale) }).await;
                     request.check()?;
-                    let response = this.update_in(cx, |host, _, cx| {
+                    let response = this.update_in(cx, |host, _window, cx| {
                         if host.path() != path { return Err(ControlError::Stale); }
                         if host.status().revision != revision || host.control.read(cx).host.pending_count() > 0 { return Ok(None); }
                         host.ready(cx)?;
@@ -132,7 +136,11 @@ impl DocumentHost {
                         let directory = host.path().as_deref().and_then(Path::parent).map(Path::to_path_buf)
                             .or_else(|| host.metadata.save_dialog.directory.clone())
                             .map(Ok).unwrap_or_else(std::env::current_dir).map_err(|error| dialog_error(error, locale))?;
-                        Ok(Some(cx.prompt_for_new_path(&directory, Some(&filename))))
+                        #[cfg(windows)]
+                        let response = windows::prompt(_window, directory, filename, locale, request.clone())?;
+                        #[cfg(not(windows))]
+                        let response = cx.prompt_for_new_path(&directory, Some(&filename));
+                        Ok(Some(response))
                     }).map_err(|error| dialog_error(error, locale))??;
                     let Some(response) = response else { continue; };
                     let path = response.await.map_err(|error| dialog_error(error, locale))?.map_err(|error| dialog_error(error, locale))?;
