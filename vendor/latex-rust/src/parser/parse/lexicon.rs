@@ -80,19 +80,6 @@ pub(super) fn bare_identifier(word: &str, in_cases: bool) -> Option<MathNode> {
     if word == "zeta" {
         return Some(MathNode::Symbol("zeta".into()));
     }
-    let limits = operator_limits(word)?;
+    let limits = crate::parser::ast::operator_limits(word)?;
     Some(MathNode::Operator(word.to_string(), limits))
-}
-
-fn operator_limits(word: &str) -> Option<bool> {
-    Some(match word {
-        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh"
-        | "cosh" | "tanh" | "coth" | "log" | "ln" | "lg" | "exp" | "limsup" | "liminf" | "sup"
-        | "inf" | "max" | "min" | "det" | "dim" | "ker" | "deg" | "gcd" | "lcm" | "Pr" | "arg" => {
-            false
-        }
-        "coprod" | "bigcup" | "bigcap" | "bigsqcup" | "bigvee" | "bigwedge" | "bigoplus"
-        | "bigotimes" | "biguplus" => true,
-        _ => return None,
-    })
 }

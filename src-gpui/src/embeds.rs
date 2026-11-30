@@ -384,7 +384,7 @@ fn render(spec: &EmbedSpec) -> Result<(EmbedInfo, RenderImage, usize), String> {
     let source = spec.source.trim();
     match spec.kind {
         EmbedKind::Math { display } => {
-            let (svg, depth_ratio) = math_svg(source, display, spec.color)?;
+            let (svg, depth_ratio) = native::math_svg_for_document(source, display, spec.color)?;
             let (image, width, height, bytes) = rasterize(&svg, scale_to_em, None)?;
             Ok((EmbedInfo { width, height, depth: height * depth_ratio }, image, bytes))
         }

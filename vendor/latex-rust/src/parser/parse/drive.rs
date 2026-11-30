@@ -13,6 +13,8 @@ use std::mem;
 use crate::color::Color;
 use crate::dim::Dim;
 use crate::error::ParseError;
+use crate::layout::MathStyle;
+use crate::parser::ast::{operator_limits, LimitPlacement};
 use crate::parser::ast::{
     AccentKind, AtomKind, ColSpec, Delimiter, EnvRow, EqNumber, FracStyle, IntegralKind, MathNode,
     MatrixStyle, PhantomKind, SpaceKind, TextStyle,
@@ -245,9 +247,6 @@ enum Cmd {
     },
     Delim {
         open: Delimiter,
-        phase: One,
-    },
-    Tail {
         phase: One,
     },
     Substack(Box<SubstackState>),
@@ -520,31 +519,7 @@ fn step_atom(
             }
         }
         AtomPhase::GotNucleus => {
-            let mut nucleus = take_node(ready)?;
-            let mut limits = None;
-            loop {
-                let look = match parser.peek_ws() {
-                    Some(Token::Command(n)) if n == "limits" => 1,
-                    Some(Token::Command(n)) if n == "nolimits" => 2,
-                    _ => 0,
-                };
-                match look {
-                    1 => {
-                        parser.bump();
-                        limits = Some(true);
-                    }
-                    2 => {
-                        parser.bump();
-                        limits = Some(false);
-                    }
-                    _ => break,
-                }
-            }
-            if let Some(flag) = limits {
-                if let MathNode::Operator(_, slot) = &mut nucleus {
-                    *slot = flag;
-                }
-            }
+            let nucleus = take_node(ready)?;
             *phase = AtomPhase::GotScripts;
             Ok(Step::Call(Kind::scripts(nucleus), false))
         }
@@ -777,6 +752,30 @@ fn step_scripts(
             return Ok(Step::Again);
         }
         ScriptPhase::Scan => {}
+    }
+    // A limits modifier can occur on either side of a script. Keeping the
+    // nucleus separate until both scripts are read also lets the last modifier win.
+    let mut placement = None;
+    while let Some(Token::Command(name)) = parser.peek_ws() {
+        let Some(mode) = LimitPlacement::from_command(name) else {
+            break;
+        };
+        placement = Some(mode);
+        parser.bump();
+    }
+    if let Some(placement) = placement {
+        let nucleus = st
+            .nucleus
+            .as_deref_mut()
+            .ok_or_else(|| internal("script nucleus"))?;
+        let op = nucleus.bare_operator().ok_or_else(|| {
+            ParseError::Malformed("limits modifier requires a math operator".into())
+        })?;
+        *nucleus = MathNode::ConfiguredOperator {
+            name: op.name.to_owned(),
+            custom: op.custom,
+            placement,
+        };
     }
     let sig = match parser.peek_ws() {
         Some(Token::Subscript) => 1,
@@ -1014,10 +1013,6 @@ fn step_cmd(
                 Box::new(body),
                 AccentKind::Not,
             ))),
-        },
-        Cmd::Tail { phase } => match one_call(phase, ready, false, Kind::nucleus)? {
-            OneOut::Step(step) => Ok(step),
-            OneOut::Node(body) => Ok(Step::Done(body)),
         },
         Cmd::Font { style, phase } => match one_call(phase, ready, true, Kind::arg)? {
             OneOut::Step(step) => Ok(step),
@@ -1322,6 +1317,12 @@ fn finish_begin(parser: &mut super::Parser, st: &mut BeginState) -> Result<Step,
 
 #[inline(never)]
 fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseError> {
+    if let Some(display) = operator_limits(name) {
+        return Ok(Classified::Node(MathNode::Operator(
+            name.to_owned(),
+            display,
+        )));
+    }
     match name {
         "frac" | "dfrac" | "tfrac" | "cfrac" => {
             let style = match name {
@@ -1433,8 +1434,16 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
         "xleftarrow" => start_xarrow(parser, "longleftarrow"),
         "text" | "mbox" => Ok(Classified::Node(parser.parse_text(TextStyle::Text)?)),
         "operatorname" => {
-            let op = parser.collect_group_text()?;
-            Ok(Classified::Node(MathNode::Operator(op, false)))
+            let star = matches!(parser.peek_ws(), Some(Token::Char('*')));
+            if star {
+                parser.bump();
+            }
+            let name = parser.collect_group_text()?;
+            Ok(Classified::Node(MathNode::ConfiguredOperator {
+                name,
+                custom: true,
+                placement: LimitPlacement::default_for(star),
+            }))
         }
         "," => Ok(Classified::Node(MathNode::Space(SpaceKind::Thin))),
         ":" | ">" => Ok(Classified::Node(MathNode::Space(SpaceKind::Medium))),
@@ -1516,18 +1525,6 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
             None,
         ))),
         "lim" => Ok(Classified::Node(MathNode::Limit(None))),
-        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh"
-        | "cosh" | "tanh" | "coth" | "log" | "ln" | "lg" | "exp" | "limsup" | "liminf" | "sup"
-        | "inf" | "max" | "min" | "det" | "dim" | "ker" | "deg" | "gcd" | "lcm" | "Pr" | "arg" => {
-            Ok(Classified::Node(MathNode::Operator(
-                name.to_string(),
-                false,
-            )))
-        }
-        "coprod" | "bigcup" | "bigcap" | "bigsqcup" | "bigvee" | "bigwedge" | "bigoplus"
-        | "bigotimes" | "biguplus" => {
-            Ok(Classified::Node(MathNode::Operator(name.to_string(), true)))
-        }
         "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl" | "biggr"
         | "Biggl" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
             Ok(Classified::Node(parser.parse_sized_delim(name)?))
@@ -1562,8 +1559,13 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
             lines: Vec::new(),
             phase: SubPhase::Open,
         })))),
-        "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "limits"
-        | "nolimits" => Ok(Classified::Cmd(Cmd::Tail { phase: One::Need })),
+        "displaystyle" => Ok(Classified::Node(MathNode::Style(MathStyle::Display))),
+        "textstyle" => Ok(Classified::Node(MathNode::Style(MathStyle::Text))),
+        "scriptstyle" => Ok(Classified::Node(MathNode::Style(MathStyle::Script))),
+        "scriptscriptstyle" => Ok(Classified::Node(MathNode::Style(MathStyle::ScriptScript))),
+        "limits" | "nolimits" | "displaylimits" => Err(ParseError::Malformed(
+            "limits modifier requires a math operator".into(),
+        )),
         "{" | "}" => {
             let (ch, kind) = if name == "{" {
                 ('{', AtomKind::Open)

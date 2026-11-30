@@ -861,7 +861,7 @@ fn trim_spaces(tokens: &[Token]) -> &[Token] {
 }
 
 fn wrap_row(mut items: Vec<MathNode>) -> MathNode {
-    if items.len() == 1 {
+    if items.len() == 1 && !matches!(items[0], MathNode::Style(_)) {
         items.remove(0)
     } else {
         MathNode::Row(items)
@@ -993,7 +993,7 @@ fn apply_scripts(mut nucleus: MathNode, sub: Option<MathNode>, sup: Option<MathN
         MathNode::Sum(None, None) => Base::Sum,
         MathNode::Product(None, None) => Base::Product,
         MathNode::Integral(k, None, None) => Base::Integral(*k),
-        MathNode::Limit(None) => Base::Limit,
+        MathNode::Limit(None) if sup.is_none() => Base::Limit,
         MathNode::Accent(_, k @ (AccentKind::Overbrace | AccentKind::Underbrace)) => {
             Base::Brace(*k)
         }
@@ -1003,13 +1003,7 @@ fn apply_scripts(mut nucleus: MathNode, sub: Option<MathNode>, sup: Option<MathN
         Base::Sum => MathNode::Sum(sub.map(Box::new), sup.map(Box::new)),
         Base::Product => MathNode::Product(sub.map(Box::new), sup.map(Box::new)),
         Base::Integral(k) => MathNode::Integral(k, sub.map(Box::new), sup.map(Box::new)),
-        Base::Limit => {
-            let lim = MathNode::Limit(sub.map(Box::new));
-            match sup {
-                Some(s) => MathNode::Superscript(Box::new(lim), Box::new(s)),
-                None => lim,
-            }
-        }
+        Base::Limit => MathNode::Limit(sub.map(Box::new)),
         Base::Brace(k) => {
             let body = if let MathNode::Accent(body, _) = &mut nucleus {
                 std::mem::replace(body, Box::new(MathNode::Hline))

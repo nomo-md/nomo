@@ -2,10 +2,56 @@
 
 use crate::color::Color;
 use crate::dim::Dim;
+use crate::layout::MathStyle;
 use crate::parser::group_rules;
 use crate::parser::parse::lexicon::is_superscript_char;
 use crate::parser::parse::{option_ends_early, paren_script_match, ParseOptions, Stop};
 use crate::parser::token::{tokenize, Token};
+
+/// Placement of an operator's scripts, independent of its glyph size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitPlacement {
+    /// Stack only in display style.
+    Display,
+    /// Stack in every style.
+    AboveBelow,
+    /// Place scripts alongside the operator.
+    Side,
+}
+
+impl LimitPlacement {
+    pub(crate) fn from_command(name: &str) -> Option<Self> {
+        match name {
+            "displaylimits" => Some(Self::Display),
+            "limits" => Some(Self::AboveBelow),
+            "nolimits" => Some(Self::Side),
+            _ => None,
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::Display => "displaylimits",
+            Self::AboveBelow => "limits",
+            Self::Side => "nolimits",
+        }
+    }
+
+    pub(crate) fn default_for(display_limits: bool) -> Self {
+        if display_limits {
+            Self::Display
+        } else {
+            Self::Side
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OperatorSpec<'a> {
+    pub name: &'a str,
+    pub custom: bool,
+    pub placement: LimitPlacement,
+}
 
 /// TeX math atom class (Appendix G).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -502,7 +548,7 @@ pub enum IntegralKind {
 }
 
 impl IntegralKind {
-    fn gold(self) -> &'static str {
+    pub(crate) fn gold(self) -> &'static str {
         match self {
             Self::Int => "int",
             Self::Iint => "iint",
@@ -716,8 +762,19 @@ pub enum MathNode {
     Text(TextRun, TextStyle),
     /// Explicit math skip.
     Space(SpaceKind),
-    /// Named operator (`\sin`). The flag is `\limits` vs `\nolimits`.
+    /// Built-in operator and whether its default uses limits in display style.
     Operator(String, bool),
+    /// An explicitly configured built-in or a user-named operator.
+    ConfiguredOperator {
+        /// Control sequence name or the literal custom name.
+        name: String,
+        /// Custom names use upright text even when they match a built-in glyph.
+        custom: bool,
+        /// Effective script placement.
+        placement: LimitPlacement,
+    },
+    /// Change the style of following atoms in this math list.
+    Style(MathStyle),
     /// Named glyph (`\alpha`, `\times`). The string is the control-sequence name.
     Symbol(String),
     /// `\color` applied to a following math list.
@@ -764,6 +821,33 @@ fn push_opt(out: &mut Vec<MathNode>, slot: &mut Option<Box<MathNode>>) {
 }
 
 impl MathNode {
+    pub(crate) fn bare_operator(&self) -> Option<OperatorSpec<'_>> {
+        let (name, placement) = match self {
+            Self::ConfiguredOperator {
+                name,
+                custom,
+                placement,
+            } => {
+                return Some(OperatorSpec {
+                    name,
+                    custom: *custom,
+                    placement: *placement,
+                });
+            }
+            Self::Operator(name, display) => (name.as_str(), LimitPlacement::default_for(*display)),
+            Self::Sum(None, None) => ("sum", LimitPlacement::Display),
+            Self::Product(None, None) => ("prod", LimitPlacement::Display),
+            Self::Integral(kind, None, None) => (kind.gold(), LimitPlacement::Side),
+            Self::Limit(None) => ("lim", LimitPlacement::Display),
+            _ => return None,
+        };
+        Some(OperatorSpec {
+            name,
+            custom: false,
+            placement,
+        })
+    }
+
     fn drain_children(&mut self, out: &mut Vec<MathNode>) {
         match self {
             Self::Fraction(_, a, b) | Self::Superscript(a, b) | Self::Subscript(a, b) => {
@@ -819,6 +903,8 @@ impl MathNode {
             | Self::Hline
             | Self::Text(_, _)
             | Self::Space(_)
+            | Self::ConfiguredOperator { .. }
+            | Self::Style(_)
             | Self::Operator(_, _)
             | Self::Symbol(_)
             | Self::Strut(_, _) => {}
@@ -959,6 +1045,18 @@ fn schedule_clone<'a>(
         MathNode::Hline => done.push(MathNode::Hline),
         MathNode::Text(text, style) => done.push(MathNode::Text(text.clone(), *style)),
         MathNode::Space(kind) => done.push(MathNode::Space(kind.clone())),
+        MathNode::Style(style) => done.push(MathNode::Style(*style)),
+        MathNode::ConfiguredOperator {
+            name,
+            custom,
+            placement,
+        } => {
+            done.push(MathNode::ConfiguredOperator {
+                name: name.clone(),
+                custom: *custom,
+                placement: *placement,
+            });
+        }
         MathNode::Operator(name, limits) => {
             done.push(MathNode::Operator(name.clone(), *limits));
         }
@@ -1670,6 +1768,15 @@ fn gold_expand<'a>(node: &'a MathNode, buf: &mut Vec<GoldOp<'a>>) {
         MathNode::Space(SpaceKind::Hspace(d)) => {
             gold_text(buf, format!("(space hspace {})", dim_gold(d)));
         }
+        MathNode::Style(style) => gold_text(buf, format!("(style {})", style.gold())),
+        MathNode::ConfiguredOperator {
+            name,
+            custom,
+            placement,
+        } => {
+            let kind = if *custom { "operatorname" } else { "op" };
+            gold_text(buf, format!("({kind} {name} {})", placement.command()));
+        }
         MathNode::Operator(name, false) => gold_text(buf, format!("(op {name})")),
         MathNode::Operator(name, true) => gold_text(buf, format!("(op {name} limits)")),
         MathNode::Symbol(name) => gold_text(buf, format!("(symbol {name})")),
@@ -1942,6 +2049,28 @@ fn write_node<'a>(out: &mut LatexBuf<'a>, node: &'a MathNode) {
             }
         }
         MathNode::Space(kind) => write_space(out, kind),
+        MathNode::Style(style) => write_cmd(out, style.declaration()),
+        MathNode::ConfiguredOperator {
+            name,
+            custom,
+            placement,
+        } => {
+            if *custom {
+                write_cmd(out, "operatorname");
+                if *placement == LimitPlacement::Display {
+                    out.push('*');
+                }
+                out.push('{');
+                push_escaped(out, name);
+                out.push('}');
+                if *placement == LimitPlacement::AboveBelow {
+                    write_cmd(out, "limits");
+                }
+            } else {
+                write_cmd(out, name);
+                write_cmd(out, placement.command());
+            }
+        }
         MathNode::Operator(name, limits) => write_operator(out, name, *limits),
         MathNode::Symbol(name) => write_cmd(out, name),
         MathNode::Color(color, body) => {
@@ -2013,6 +2142,7 @@ fn write_scripts<'a>(
         {
             out.node(base)
         }
+        MathNode::ConfiguredOperator { .. } => out.node(base),
         // A lone bracket is a nucleus here, though not as an argument.
         MathNode::Atom('(' | ')' | '[', _) => out.node(base),
         _ if bare_arg(base) => out.node(base),
@@ -2294,7 +2424,9 @@ fn bare_arg(node: &MathNode) -> bool {
                         '(' | ')' | '[' | '\'' | '^' | '_' | '&' | '#' | '~' | '$'
                     )
             }
-            MathNode::Row(_)
+            MathNode::Style(_)
+            | MathNode::ConfiguredOperator { .. }
+            | MathNode::Row(_)
             | MathNode::Superscript(..)
             | MathNode::Subscript(..)
             | MathNode::SubSup(..)
@@ -2600,14 +2732,13 @@ fn write_operator(out: &mut LatexBuf<'_>, name: &str, limits: bool) {
     }
 }
 
-fn operator_limits(name: &str) -> Option<bool> {
+pub(crate) fn operator_limits(name: &str) -> Option<bool> {
     Some(match name {
         "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh"
-        | "cosh" | "tanh" | "coth" | "log" | "ln" | "lg" | "exp" | "limsup" | "liminf" | "sup"
-        | "inf" | "max" | "min" | "det" | "dim" | "ker" | "deg" | "gcd" | "lcm" | "Pr" | "arg" => {
-            false
-        }
-        "coprod" | "bigcup" | "bigcap" | "bigsqcup" | "bigvee" | "bigwedge" | "bigoplus"
+        | "cosh" | "tanh" | "coth" | "log" | "ln" | "lg" | "exp" | "dim" | "ker" | "deg"
+        | "arg" => false,
+        "limsup" | "liminf" | "sup" | "inf" | "max" | "min" | "det" | "gcd" | "lcm" | "Pr"
+        | "coprod" | "bigcup" | "bigcap" | "bigsqcup" | "bigvee" | "bigwedge" | "bigoplus"
         | "bigotimes" | "biguplus" => true,
         _ => return None,
     })

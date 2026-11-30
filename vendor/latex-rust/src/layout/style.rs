@@ -96,13 +96,13 @@ impl MathStyle {
         }
     }
 
-    /// Numerator style (TeX: display → text, otherwise one script tighter; not cramped).
+    /// Numerator style (one level smaller, preserving crampedness).
     #[must_use]
     pub fn numerator(self) -> Self {
-        if self.is_display() {
-            Self::Text
-        } else {
-            self.into_script()
+        match self {
+            Self::Display => Self::Text,
+            Self::DisplayCramped => Self::TextCramped,
+            _ => self.into_script(),
         }
     }
 
@@ -110,6 +110,15 @@ impl MathStyle {
     #[must_use]
     pub fn denominator(self) -> Self {
         self.numerator().cramp()
+    }
+
+    pub(crate) fn declaration(self) -> &'static str {
+        match self {
+            Self::Display | Self::DisplayCramped => "displaystyle",
+            Self::Text | Self::TextCramped => "textstyle",
+            Self::Script | Self::ScriptCramped => "scriptstyle",
+            Self::ScriptScript | Self::ScriptScriptCramped => "scriptscriptstyle",
+        }
     }
 
     /// Gold name.

@@ -366,8 +366,8 @@ impl Engine<'_> {
         let mut jobs = Vec::new();
         match node {
             MathNode::Row(items) => {
-                for item in items {
-                    jobs.push(tree(item, style));
+                for (item, local_style) in super::styled_atoms(items, style) {
+                    jobs.push(tree(item, local_style));
                 }
             }
             MathNode::Fraction(kind, num, den) => {
@@ -411,23 +411,10 @@ impl Engine<'_> {
                 jobs.push(tree(expr, style));
                 jobs.push(tree(value, style.into_script()));
             }
-            MathNode::Sum(lo, hi) | MathNode::Product(lo, hi) => {
-                plan_large_limits(style, true, lo, hi, &mut jobs);
+            MathNode::Sum(lo, hi) | MathNode::Product(lo, hi) | MathNode::Integral(_, lo, hi) => {
+                plan_limits(style, lo.as_deref(), hi.as_deref(), &mut jobs);
             }
-            MathNode::Integral(_, lo, hi) => {
-                let script = style.into_script();
-                if let Some(hi) = hi {
-                    jobs.push(tree(hi, script.cramp()));
-                }
-                if let Some(lo) = lo {
-                    jobs.push(tree(lo, script));
-                }
-            }
-            MathNode::Limit(sub) => {
-                if let Some(sub) = sub {
-                    jobs.push(tree(sub, style.into_script()));
-                }
-            }
+            MathNode::Limit(sub) => plan_limits(style, sub.as_deref(), None, &mut jobs),
             MathNode::OverUnder(base, over, under) => {
                 jobs.push(tree(base, style));
                 let script = style.into_script();
@@ -456,6 +443,8 @@ impl Engine<'_> {
             | MathNode::SizedDelim(_, _, _)
             | MathNode::Space(_)
             | MathNode::Strut(_, _)
+            | MathNode::ConfiguredOperator { .. }
+            | MathNode::Style(_)
             | MathNode::Operator(_, _)
             | MathNode::Ref(_)
             | MathNode::Label(_)
@@ -668,31 +657,24 @@ fn plan_scripts<'a>(
     exp: Option<&'a MathNode>,
     jobs: &mut Vec<ChildJob<'a>>,
 ) {
-    jobs.push(tree(base, style));
-    let script = style.into_script();
-    if let Some(exp) = exp {
-        jobs.push(tree(exp, script.cramp()));
+    if base.bare_operator().is_none() {
+        jobs.push(tree(base, style));
     }
-    if let Some(sub) = sub {
-        jobs.push(tree(sub, script));
-    }
+    plan_limits(style, sub, exp, jobs);
 }
 
-fn plan_large_limits<'a>(
+fn plan_limits<'a>(
     style: MathStyle,
-    limits_in_display: bool,
-    lo: &'a Option<Box<MathNode>>,
-    hi: &'a Option<Box<MathNode>>,
+    lower: Option<&'a MathNode>,
+    upper: Option<&'a MathNode>,
     jobs: &mut Vec<ChildJob<'a>>,
 ) {
     let script = style.into_script();
-    let use_limits = limits_in_display && style.is_display();
-    if let Some(hi) = hi {
-        let hi_style = if use_limits { script } else { script.cramp() };
-        jobs.push(tree(hi, hi_style));
+    if let Some(upper) = upper {
+        jobs.push(tree(upper, script));
     }
-    if let Some(lo) = lo {
-        jobs.push(tree(lo, script));
+    if let Some(lower) = lower {
+        jobs.push(tree(lower, script.cramp()));
     }
 }
 

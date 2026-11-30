@@ -18,8 +18,8 @@ use crate::layout::style::MathStyle;
 use crate::layout::{BoxContent, GlyphFallback, MathBox};
 use crate::parser::DEFAULT_MAX_NESTING_DEPTH;
 use crate::parser::{
-    AccentKind, AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, FracStyle, IntegralKind, MathNode,
-    MatrixStyle, PhantomKind, SpaceKind, TextItem, TextRun, TextStyle,
+    AccentKind, AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, FracStyle, LimitPlacement,
+    MathNode, MatrixStyle, OperatorSpec, PhantomKind, SpaceKind, TextItem, TextRun, TextStyle,
 };
 use crate::style_map::styled_char;
 use crate::symbols::lookup;
@@ -416,25 +416,55 @@ impl Engine<'_> {
                 })
             }
             MathNode::Text(run, ts) => self.text_items(run, *ts, style),
-            MathNode::Operator(name, limits) => self.operator(name, *limits, style),
-            MathNode::Sum(lo, hi) => self.large_op('∑', lo.as_deref(), hi.as_deref(), style, true),
-            MathNode::Product(lo, hi) => {
-                self.large_op('∏', lo.as_deref(), hi.as_deref(), style, true)
+            MathNode::Operator(name, display) => self.builtin_operator(
+                name,
+                LimitPlacement::default_for(*display),
+                None,
+                None,
+                style,
+            ),
+            MathNode::ConfiguredOperator {
+                name,
+                custom,
+                placement,
+            } => self.operator(
+                OperatorSpec {
+                    name,
+                    custom: *custom,
+                    placement: *placement,
+                },
+                None,
+                None,
+                style,
+            ),
+            MathNode::Sum(lo, hi) => self.builtin_operator(
+                "sum",
+                LimitPlacement::Display,
+                lo.as_deref(),
+                hi.as_deref(),
+                style,
+            ),
+            MathNode::Product(lo, hi) => self.builtin_operator(
+                "prod",
+                LimitPlacement::Display,
+                lo.as_deref(),
+                hi.as_deref(),
+                style,
+            ),
+            MathNode::Integral(kind, lo, hi) => self.builtin_operator(
+                kind.gold(),
+                LimitPlacement::Side,
+                lo.as_deref(),
+                hi.as_deref(),
+                style,
+            ),
+            MathNode::Limit(lo) => {
+                self.builtin_operator("lim", LimitPlacement::Display, lo.as_deref(), None, style)
             }
-            MathNode::Integral(k, lo, hi) => {
-                self.integral_op(*k, lo.as_deref(), hi.as_deref(), style)
-            }
-            MathNode::Limit(sub) => {
-                let op = self.text_run("lim", TextStyle::Rm, style)?;
-                if let Some(s) = sub {
-                    self.attach_limits(op.bx, None, Some(s), style, true)
-                } else {
-                    Ok(Item {
-                        bx: op.bx,
-                        class: Some(AtomKind::Op),
-                    })
-                }
-            }
+            MathNode::Style(_) => Ok(Item {
+                bx: MathBox::empty(),
+                class: None,
+            }),
             MathNode::OverUnder(_base, over, under) => {
                 let mut b = self.take_box()?;
                 let mut needed = b.width.clone();
@@ -445,7 +475,7 @@ impl Engine<'_> {
                     needed = needed.max(&self.take_box()?.width);
                 }
                 b = self.stretch_h(b, &needed, style)?;
-                self.attach_limits(b, over.as_deref(), under.as_deref(), style, true)
+                self.attach_annotation(b, over.as_deref(), under.as_deref(), style)
             }
             MathNode::Accent(base, kind) => self.accent(base, *kind, style),
             MathNode::CancelTo(value, expr) => self.cancelto(value, expr, style),
@@ -663,58 +693,109 @@ impl Engine<'_> {
         })
     }
 
-    fn operator(&self, name: &str, limits: bool, style: MathStyle) -> Result<Item, Error> {
-        if let Some(ch) = single_glyph(name) {
-            if !ch.is_ascii_alphabetic() {
-                return self.large_op(ch, None, None, style, limits);
+    fn builtin_operator(
+        &self,
+        name: &str,
+        placement: LimitPlacement,
+        lower: Option<&MathNode>,
+        upper: Option<&MathNode>,
+        style: MathStyle,
+    ) -> Result<Item, Error> {
+        self.operator(
+            OperatorSpec {
+                name,
+                custom: false,
+                placement,
+            },
+            lower,
+            upper,
+            style,
+        )
+    }
+
+    fn operator(
+        &self,
+        spec: OperatorSpec<'_>,
+        lower: Option<&MathNode>,
+        upper: Option<&MathNode>,
+        style: MathStyle,
+    ) -> Result<Item, Error> {
+        let stacked = match spec.placement {
+            LimitPlacement::Display => style.is_display(),
+            LimitPlacement::AboveBelow => true,
+            LimitPlacement::Side => false,
+        };
+        let glyph = if spec.custom {
+            None
+        } else {
+            operator_glyph(spec.name)
+        };
+        let mut op = match glyph {
+            Some(ch) => {
+                let min_height = if style.is_display() {
+                    self.params.display_operator_min_height.clone() * self.params.scale(style)
+                } else {
+                    Dim::zero()
+                };
+                self.sized_glyph(ch, &min_height, style)?
             }
+            None => self.text_run(spec.name, TextStyle::Rm, style)?.bx,
+        };
+        if glyph.is_some() {
+            let axis = &self.params.axis_height * &self.params.scale(style);
+            op.shift = &axis - &((&op.height - &op.depth) / &Dim::from_i64(2));
         }
-        self.text_run(name, TextStyle::Rm, style).map(|mut it| {
-            it.class = Some(AtomKind::Op);
-            it
-        })
+        if lower.is_none() && upper.is_none() {
+            if !op.shift.is_zero() {
+                op = shifted_hpack(vec![op]);
+            }
+            return Ok(Item {
+                bx: op,
+                class: Some(AtomKind::Op),
+            });
+        }
+        if stacked {
+            return self.attach_large_op_limits(op, upper, lower, style);
+        }
+        if glyph.is_some() {
+            return self.attach_large_op_scripts(op, lower, upper, style);
+        }
+        self.attach_scripts_to_box(op, Some(AtomKind::Op), lower, upper, style)
     }
 
     fn row(&self, items: &[MathNode], style: MathStyle) -> Result<Item, Error> {
-        if items.is_empty() {
-            return Ok(Item {
-                bx: MathBox::empty(),
-                class: Some(AtomKind::Ord),
-            });
+        let mut laid = Vec::with_capacity(items.len());
+        for (node, local_style) in styled_atoms(items, style) {
+            laid.push((node, local_style, self.take_item()?));
         }
-        let mut laid = Vec::new();
-        for _n in items {
-            laid.push(self.take_item()?);
+        let mut classes = Vec::with_capacity(laid.len());
+        for (i, (_, _, item)) in laid.iter().enumerate() {
+            let prev = i.checked_sub(1).and_then(|j| laid[j].2.class);
+            let next = laid.get(i + 1).and_then(|x| x.2.class);
+            classes.push(item.class.map(|c| convert_bin(prev, c, next)));
         }
-        let n = laid.len();
-        let mut classes: Vec<Option<AtomKind>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let prev = if i == 0 { None } else { laid[i - 1].class };
-            let next = if i + 1 < n { laid[i + 1].class } else { None };
-            classes.push(laid[i].class.map(|c| convert_bin(prev, c, next)));
-        }
+        let class = match classes.as_slice() {
+            [only] => *only,
+            _ => Some(AtomKind::Ord),
+        };
         let mut out = Vec::new();
-        for i in 0..n {
-            if i > 0 {
-                if let (Some(l), Some(r)) = (classes[i - 1], classes[i]) {
-                    let mu = atom_space_mu(l, r, style);
-                    let w = space_width(mu, &self.params, style);
-                    if !w.is_zero() {
-                        out.push(MathBox::kern(w));
-                    }
+        let mut previous = None;
+        for ((node, local_style, item), current) in laid.into_iter().zip(classes) {
+            if let (Some(left), Some(right)) = (previous, current) {
+                let mu = atom_space_mu(left, right, local_style);
+                let width = space_width(mu, &self.params, local_style);
+                if !width.is_zero() {
+                    out.push(MathBox::kern(width));
                 }
             }
-            out.push(laid[i].bx.clone());
-
-            if row_needs_math_italic_kern(&items[i]) && !laid[i].bx.italic.is_zero() {
-                out.push(MathBox::kern(laid[i].bx.italic.clone()));
+            previous = current;
+            let italic = (row_needs_math_italic_kern(node) && !item.bx.italic.is_zero())
+                .then(|| item.bx.italic.clone());
+            out.push(item.bx);
+            if let Some(kern) = italic {
+                out.push(MathBox::kern(kern));
             }
         }
-        let class = if n == 1 {
-            classes[0]
-        } else {
-            Some(AtomKind::Ord)
-        };
         Ok(Item {
             bx: MathBox::hpack(out),
             class,
@@ -861,11 +942,14 @@ impl Engine<'_> {
 
     fn scripts(
         &self,
-        _base: &MathNode,
+        base: &MathNode,
         sub: Option<&MathNode>,
         sup: Option<&MathNode>,
         style: MathStyle,
     ) -> Result<Item, Error> {
+        if let Some(op) = base.bare_operator() {
+            return self.operator(op, sub, sup, style);
+        }
         let base_it = self.take_item()?;
         self.attach_scripts_to_box(base_it.bx, base_it.class, sub, sup, style)
     }
@@ -1180,64 +1264,9 @@ impl Engine<'_> {
         Some(MathBox::hpack(kids))
     }
 
-    fn large_op(
+    fn attach_large_op_scripts(
         &self,
-        ch: char,
-        lo: Option<&MathNode>,
-        hi: Option<&MathNode>,
-        style: MathStyle,
-        limits_in_display: bool,
-    ) -> Result<Item, Error> {
-        let min_h = if style.is_display() {
-            self.params.display_operator_min_height.clone() * self.params.scale(style)
-        } else {
-            Dim::zero()
-        };
-        let mut op = self.sized_glyph(ch, &min_h, style)?;
-        let use_limits = limits_in_display && style.is_display();
-        if !use_limits {
-            return self.attach_limits(op, hi, lo, style, false);
-        }
-
-        // Displayed large operators with limits are
-        // boxed on the OpenType MATH axis before their limits are positioned.
-        let axis = &self.params.axis_height * &self.params.scale(style);
-        let center = &(&op.height - &op.depth) / &Dim::from_i64(2);
-        op.shift = &axis - &center;
-        self.attach_large_op_limits(op, hi, lo, style)
-    }
-
-    fn integral_op(
-        &self,
-        kind: IntegralKind,
-        lo: Option<&MathNode>,
-        hi: Option<&MathNode>,
-        style: MathStyle,
-    ) -> Result<Item, Error> {
-        let ch = match kind {
-            IntegralKind::Int => '∫',
-            IntegralKind::Iint => '∬',
-            IntegralKind::Iiint => '∭',
-            IntegralKind::Oint => '∮',
-            IntegralKind::Oiint => '∯',
-        };
-        let min_h = if style.is_display() {
-            self.params.display_operator_min_height.clone() * self.params.scale(style)
-        } else {
-            Dim::zero()
-        };
-        let op = self.sized_glyph(ch, &min_h, style)?;
-
-        if !style.is_display() || (lo.is_none() && hi.is_none()) {
-            return self.attach_limits(op, hi, lo, style, false);
-        }
-
-        self.attach_integral_scripts(op, lo, hi, style)
-    }
-
-    fn attach_integral_scripts(
-        &self,
-        mut op: MathBox,
+        op: MathBox,
         sub: Option<&MathNode>,
         sup: Option<&MathNode>,
         style: MathStyle,
@@ -1253,15 +1282,8 @@ impl Engine<'_> {
             None => None,
         };
 
-        // Display integrals are enlarged
-        // no-limits operators. Center the nucleus on the MATH axis,
-        // then use the OpenType baseline-drop constants for side scripts.
-        // Italic correction offsets only the superscript branch and is
-        // removed from the common operator width.
-        let axis = &self.params.axis_height * &scale;
-        let center = &(&op.height - &op.depth) / &Dim::from_i64(2);
-        op.shift = &axis - &center;
-
+        // The glyph already sits on the math axis. Apply its italic
+        // correction to the upper branch and remove it from the common width.
         let base_height = (&op.height + &op.shift).clamp_nonneg();
         let base_depth = (&op.depth - &op.shift).clamp_nonneg();
 
@@ -1378,18 +1400,22 @@ impl Engine<'_> {
             None => None,
         };
 
+        // TeX shifts stacked limits by half the nucleus italic correction
+        // in opposite directions. Include this overhang in the SVG bounds.
+        let italic = op.italic.abs();
+        let slant = &op.italic / &Dim::from_i64(2);
         let mut width = op.width.clone();
         if let Some(ref o) = over_b {
-            width = width.max(&o.width);
+            width = width.max(&(&o.width + &italic));
         }
         if let Some(ref u) = under_b {
-            width = width.max(&u.width);
+            width = width.max(&(&u.width + &italic));
         }
 
         let mut height = op_h.clone();
         let mut depth = op_d.clone();
 
-        let mut centered_op = center_in(op, &width);
+        let mut centered_op = center_in(op.with_shift(Dim::zero()), &width);
         centered_op.shift = op_shift;
         let mut kids = vec![centered_op];
 
@@ -1404,7 +1430,8 @@ impl Engine<'_> {
             let sh = &op_h + &offset;
 
             height = height.max(&(&sh + &ob.height));
-            kids.push(center_in(ob, &width).with_shift(sh));
+            let x = &((&width - &ob.width) / &Dim::from_i64(2)) + &slant;
+            kids.push(shift_x(ob, x).with_shift(sh));
         }
 
         if let Some(ub) = under_b {
@@ -1417,7 +1444,8 @@ impl Engine<'_> {
             let sh = &op_d + &offset;
 
             depth = depth.max(&(&sh + &ub.depth));
-            kids.push(center_in(ub, &width).with_shift(-sh));
+            let x = &((&width - &ub.width) / &Dim::from_i64(2)) - &slant;
+            kids.push(shift_x(ub, x).with_shift(-sh));
         }
 
         Ok(Item {
@@ -1433,17 +1461,13 @@ impl Engine<'_> {
         })
     }
 
-    fn attach_limits(
+    fn attach_annotation(
         &self,
         op: MathBox,
         over: Option<&MathNode>,
         under: Option<&MathNode>,
         style: MathStyle,
-        as_limits: bool,
     ) -> Result<Item, Error> {
-        if !as_limits {
-            return self.attach_scripts_to_box(op, Some(AtomKind::Op), under, over, style);
-        }
         let s = self.params.scale(style);
         let op_h = op.height.clone();
         let op_d = op.depth.clone();
@@ -3022,7 +3046,8 @@ fn class_of(n: &MathNode) -> Option<AtomKind> {
         match n {
             MathNode::Atom(_, k) => return Some(*k),
             MathNode::Symbol(s) => return Some(symbol_class(s)),
-            MathNode::Operator(_, _)
+            MathNode::ConfiguredOperator { .. }
+            | MathNode::Operator(_, _)
             | MathNode::Sum(_, _)
             | MathNode::Product(_, _)
             | MathNode::Integral(_, _, _)
@@ -3049,12 +3074,40 @@ fn class_of(n: &MathNode) -> Option<AtomKind> {
             MathNode::Text(_, _) | MathNode::Ref(_) => return Some(AtomKind::Ord),
             MathNode::Row(v) if v.len() == 1 => n = &v[0],
             MathNode::Row(_) => return Some(AtomKind::Ord),
-            MathNode::Space(_)
+            MathNode::Style(_)
+            | MathNode::Space(_)
             | MathNode::Strut(_, _)
             | MathNode::Label(_)
             | MathNode::NoNumber
             | MathNode::Hline => return None,
         }
+    }
+}
+
+// Declarations affect later atoms within this list and consume no box or spacing slot.
+fn styled_atoms(
+    items: &[MathNode],
+    mut style: MathStyle,
+) -> impl Iterator<Item = (&MathNode, MathStyle)> {
+    items.iter().filter_map(move |node| match node {
+        MathNode::Style(next) => {
+            style = *next;
+            None
+        }
+        _ => Some((node, style)),
+    })
+}
+
+fn operator_glyph(name: &str) -> Option<char> {
+    match name {
+        "sum" => Some('∑'),
+        "prod" => Some('∏'),
+        "int" => Some('∫'),
+        "iint" => Some('∬'),
+        "iiint" => Some('∭'),
+        "oint" => Some('∮'),
+        "oiint" => Some('∯'),
+        _ => single_glyph(name).filter(|ch| !ch.is_ascii_alphabetic()),
     }
 }
 

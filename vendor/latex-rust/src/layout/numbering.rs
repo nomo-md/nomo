@@ -243,6 +243,8 @@ fn push_collect<'a>(node: &'a MathNode, stack: &mut Vec<Collect<'a>>) {
         | MathNode::SizedDelim(_, _, _)
         | MathNode::Text(_, _)
         | MathNode::Space(_)
+        | MathNode::ConfiguredOperator { .. }
+        | MathNode::Style(_)
         | MathNode::Operator(_, _)
         | MathNode::Symbol(_)
         | MathNode::Strut(_, _)
@@ -311,7 +313,10 @@ fn node_plain(n: &MathNode) -> String {
         match n {
             MathNode::Atom(c, _) => out.push(*c),
             MathNode::Text(s, _) => out.push_str(&s.to_plain_string()),
-            MathNode::Symbol(name) => out.push_str(name),
+            MathNode::Style(_) => {}
+            MathNode::Symbol(name)
+            | MathNode::Operator(name, _)
+            | MathNode::ConfiguredOperator { name, .. } => out.push_str(name),
             MathNode::Row(v) => {
                 for child in v.iter().rev() {
                     stack.push(child);

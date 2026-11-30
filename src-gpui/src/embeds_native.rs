@@ -16,6 +16,10 @@ fn math_font() -> Result<&'static latex_rust::MathFont, String> {
 /// 公式转 SVG，并返回基线以下部分占总高度的比例。
 pub(crate) fn math_svg(source: &str, display: bool, color: [u8; 3]) -> Result<(String, f32), String> {
     if source.len() > 64 * 1024 { return Err("公式超出 64 KiB 渲染预算；原文已保留".into()); }
+    math_svg_for_document(source, display, color)
+}
+
+pub(crate) fn math_svg_for_document(source: &str, display: bool, color: [u8; 3]) -> Result<(String, f32), String> {
     let font = math_font()?;
     let ast = latex_rust::parse(source.trim()).map_err(|error| format!("公式解析失败：{error}"))?;
     let style = if display { latex_rust::MathStyle::Display } else { latex_rust::MathStyle::Text };
