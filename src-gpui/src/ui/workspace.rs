@@ -10,7 +10,7 @@ use crate::theme::Theme;
 use crate::ui::components::{ButtonKind, IconName, button, floating_card, icon, slider, small_icon_button, tooltip};
 use crate::ui::components::{SIDEBAR_ROW_CONTENT_HEIGHT as TREE_ROW_CONTENT_HEIGHT, SIDEBAR_ROW_GAP as TREE_ROW_GAP, SIDEBAR_ROW_HEIGHT as TREE_ROW_HEIGHT, SIDEBAR_ROW_HOVER as TREE_ROW_HOVER, SIDEBAR_ROW_ICON_SIZE as TREE_ROW_ICON_SIZE, sidebar_row};
 use crate::ui::file_tree::FileTree;
-use crate::ui::home::{self, Home, HomeEvent, library::{Library, Change as LibraryChange}};
+use crate::ui::home::{self, Home, HomeEvent, library::{Library, Change as LibraryChange, ReadingPosition}};
 use crate::nomo_mark::{link_edit::LinkDraft, protocol::ControlError};
 use crate::ui::editor_popovers::{EditorPopover, EditorPopoverEvent, EditorPopoverKind};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -103,6 +103,11 @@ struct OpeningDocument {
     request: WindowRequest,
     preview: bool,
     anchor: Option<String>,
+}
+
+enum FileStart {
+    FirstLineEnd(u64),
+    Reading(ReadingPosition),
 }
 
 const TREE_ROW_PADDING: f32 = 8.0;
@@ -761,6 +766,8 @@ impl Workspace {
         let owner=match &source { application_dialogs::OpenSource::Reload(document,_) | application_dialogs::OpenSource::DiskRecovery(_,Some(document),_) | application_dialogs::OpenSource::Recovery(_,false,Some(document),_) => document.read(cx).port().owner, _ => format!("{}:document-{}",self.owner,id) };
         let first_file_open = path.is_some() && anchor.is_none()
             && matches!(&source, application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile);
+        let reading_position = path.as_ref().filter(|_| first_file_open && matches!(source, application_dialogs::OpenSource::File))
+            .map(|path| self.library.update(cx, |library, cx| library.reading_position(path.clone(), cx)));
         self.opening.push(OpeningDocument {id,generation,path:path.clone(),request:request.clone(),preview,anchor});
         let requested=path.clone();
         let recovery=match &source {application_dialogs::OpenSource::Recovery(candidate,copy,_,_)=>Some((candidate.clone(),*copy)),application_dialogs::OpenSource::Layout(_,Some(candidate))=>Some((candidate.clone(),false)),_=>None};
@@ -775,6 +782,13 @@ impl Workspace {
                 _ => NativeWindowPort::open_in(manager,owner,path.clone(),path.is_none().then(String::new))?,
             };
             if let Some(profile)=&loading_profile {profile.stage("session_ready_ms");}
+            let position = match reading_position {
+                Some(receive) => receive.await.unwrap_or_else(|error| {
+                    crate::app_logger::warn("Home", &format!("未能取得文档阅读位置：{error}"));
+                    None
+                }),
+                None => None,
+            };
             let loaded=(|| {
                 if let Some(saved)=&mut restored_layout {if let Some(line)=saved.legacy_line.take() {
                     let byte=port.manager.legacy_line_byte(&port.owner,&port.document_id,line,||request.check().is_err()).map_err(|error|ControlError::HostFailure(error.to_string()))?;
@@ -782,8 +796,15 @@ impl Workspace {
                     if saved.selection==crate::nomo_mark::protocol::DocumentSelection::default() {saved.selection=crate::nomo_mark::protocol::DocumentSelection::caret(byte);}
                 }}
                 let status = port.status()?;
+                if let Some(position) = position {
+                    match port.load_reading_position(status.revision, position.byte.min(status.byte_length), &request) {
+                        Ok((loaded, byte)) => return Ok((loaded, Some(FileStart::Reading(ReadingPosition { byte, ..position })))),
+                        Err(ControlError::Stale) => return Err(ControlError::Stale),
+                        Err(error) => crate::app_logger::warn("Workspace", &format!("无法加载上次阅读处：{error}")),
+                    }
+                }
                 if first_file_open {
-                    return port.load_first_line_end(status.revision, &request).map(|(loaded, byte)| (loaded, Some(byte)));
+                    return port.load_first_line_end(status.revision, &request).map(|(loaded, byte)| (loaded, Some(FileStart::FirstLineEnd(byte))));
                 }
                 let loaded = match restored_layout.as_ref().map(|doc| doc.byte) {
                     Some(byte) if byte > 0 => port.load_group(status.revision, byte.min(status.byte_length), None, &request)?,
@@ -819,7 +840,7 @@ impl Workspace {
                 let anchor=opening.anchor.clone();
                 let generation=opening.generation;
                 match result {
-                    Ok((port,(loaded, first_line_end)))=> {
+                    Ok((port,(loaded, file_start)))=> {
                         let mode=match &source {application_dialogs::OpenSource::Layout(_,_)=>layout_doc.as_ref().map(|doc|doc.mode).unwrap_or(EditorMode::Semantic),application_dialogs::OpenSource::Reload(previous,_)|application_dialogs::OpenSource::DiskRecovery(_,Some(previous),_)|application_dialogs::OpenSource::Recovery(_,false,Some(previous),_)=>workspace.tabs.iter().find(|tab|tab.document==*previous).map(|tab|tab.mode).unwrap_or(cx.global::<Settings>().default_mode),_=>cx.global::<Settings>().default_mode};
                         let mut status=match port.status(){Ok(status)=>status,Err(e)=>{workspace.notice=Some(e.to_string().into());return false;}};
                         let lock_on_open = match &source {
@@ -840,7 +861,9 @@ impl Workspace {
                         let mut adapter=match crate::nomo_mark::host::WindowHostAdapter::new(loaded.input,format!("workspace-window-{id}"),0,loaded.context) {
                             Ok(adapter)=>adapter,Err(e)=>{workspace.notice=Some(e.to_string().into());return false;}
                         };
-                        if let Some(byte) = first_line_end.filter(|_| anchor.is_none()) {
+                        let file_start = file_start.filter(|_| anchor.is_none());
+                        if let Some(start) = &file_start {
+                            let byte = match start { FileStart::FirstLineEnd(byte) => *byte, FileStart::Reading(position) => position.byte };
                             adapter.selection = crate::nomo_mark::protocol::DocumentSelection::caret(byte);
                         }
                         let focus_before_open=workspace.tab().map(|tab|tab.key);
@@ -876,6 +899,9 @@ impl Workspace {
                         if mode==EditorMode::Split {if let Err(e)=document.update(cx,|host,cx|host.change_mode(mode,cx)) {workspace.notice=Some(e.to_string().into());return false;}}
                         let subscriptions=workspace.subscribe_document(&document,window,cx);
                         let _=document.update(cx,|host,cx|host.set_active(false,cx));
+                        if let Some(FileStart::Reading(position)) = file_start {
+                            document.update(cx, |host, cx| host.restore_file_viewport(position.byte, position.fraction, cx));
+                        }
                         if matches!(&source, application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile) {
                             if let Some(path) = document.read(cx).path() {
                                 workspace.library.update(cx, |library, cx| library.change(LibraryChange::Opened(path), cx));
@@ -1116,10 +1142,24 @@ impl Workspace {
             });
         }).detach();
     }
+    fn file_reading_position(host: &DocumentHost, cx: &App) -> Option<(PathBuf, ReadingPosition)> {
+        let path = host.path()?;
+        let (byte, fraction) = host.workspace_reading_position(cx)?;
+        Some((path, ReadingPosition { byte, fraction }))
+    }
+
+    fn remember_positions(&self, positions: Vec<(PathBuf, ReadingPosition)>, cx: &mut Context<Self>) {
+        if !positions.is_empty() {
+            self.library.update(cx, |library, cx| library.change(LibraryChange::RememberPositions(positions), cx));
+        }
+    }
+
     fn remove_tab(&mut self,document:&Entity<DocumentHost>,discard:bool,window:&mut Window,cx:&mut Context<Self>) {
         if !self.tabs.iter().any(|tab|tab.document==*document) {return;}
         self.cancel_export_for(document);
+        let position = Self::file_reading_position(document.read(cx), cx);
         if let Err(e)=document.update(cx,|host,cx|host.close_document(discard,cx)) {self.notice=Some(e.to_string().into());self.cancel_close(cx);cx.notify();return;}
+        if let Some(position) = position { self.remember_positions(vec![position], cx); }
         let previous=self.tabs.get(self.active).map(|tab|tab.key);
         if let Some(position)=self.remove_closed_tab(document,discard,cx) {
             self.finish_tab_removal(previous,position,window,cx);

@@ -1,7 +1,8 @@
-//! 主页只持久化目录入口、收藏、最近路径和可再生缩略图；不保存正文或编辑会话。
+//! 主页持久化目录入口、收藏、最近文件及其阅读位置和可再生缩略图。
 use crate::ui::toolbar_i18n::UiMessage;
 use gpui::{App, AppContext, Context, Entity, Global, Task};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use tokio::sync::oneshot;
 use std::{collections::VecDeque, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 #[path = "library_order.rs"]
 mod order;
@@ -60,10 +61,17 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadingPosition {
+    pub byte: u64,
+    pub fraction: f32,
+}
+
 pub(crate) enum Change {
     Refresh,
     Opened(PathBuf),
     Saved(PathBuf),
+    RememberPositions(Vec<(PathBuf, ReadingPosition)>),
     SetFavorite { path: PathBuf, favorite: bool },
     SetFolderFavorite { path: PathBuf, favorite: bool },
     AddFolder(PathBuf),
@@ -75,12 +83,17 @@ pub(crate) enum Change {
     Place { placement: crate::ui::tree_drag::Placement, path: PathBuf },
 }
 
+enum Request {
+    Change(Change),
+    ReadPosition(PathBuf, oneshot::Sender<Option<ReadingPosition>>),
+}
+
 pub(crate) struct Library {
     pub snapshot: Arc<Snapshot>,
     pub error: Option<UiMessage>,
     pub loaded: bool,
     pub generation: u64,
-    pending: VecDeque<Change>,
+    pending: VecDeque<Request>,
     worker: Option<Task<()>>,
 }
 
@@ -104,18 +117,41 @@ impl Library {
 
     pub(crate) fn change(&mut self, change: Change, cx: &mut Context<Self>) {
         // 刷新是可合并的读请求；文件事件按发生顺序提交，避免晚到的读取覆盖新记录。
-        if matches!(change, Change::Refresh) && self.pending.iter().any(|item| matches!(item, Change::Refresh)) { return; }
+        if matches!(change, Change::Refresh) && self.pending.iter().any(|item| matches!(item, Request::Change(Change::Refresh))) { return; }
+        self.enqueue(Request::Change(change), cx);
+    }
+
+    pub(crate) fn reading_position(&mut self, path: PathBuf, cx: &mut Context<Self>) -> oneshot::Receiver<Option<ReadingPosition>> {
+        let (send, receive) = oneshot::channel();
+        self.enqueue(Request::ReadPosition(path, send), cx);
+        receive
+    }
+
+    fn enqueue(&mut self, request: Request, cx: &mut Context<Self>) {
         if self.pending.len() >= 256 {
             self.error = Some(UiMessage::new("home.queueFull"));
             cx.notify();
             return;
         }
-        self.pending.push_back(change);
+        self.pending.push_back(request);
         if self.worker.is_some() { return; }
         self.worker = Some(cx.spawn(async move |this, cx| {
             loop {
-                let change = this.update(cx, |library, _| library.pending.pop_front()).ok().flatten();
-                let Some(change) = change else { break; };
+                let request = this.update(cx, |library, _| library.pending.pop_front()).ok().flatten();
+                let change = match request {
+                    None => break,
+                    Some(Request::Change(change)) => change,
+                    Some(Request::ReadPosition(path, send)) => {
+                        // 与关闭、清空和重命名共用队列。立即重开也能读到前一次提交。
+                        let position = cx.background_executor().spawn(async move { read_position(&path) }).await
+                            .unwrap_or_else(|error| {
+                                crate::app_logger::warn("Home", &format!("读取文档阅读位置失败：{error}"));
+                                None
+                            });
+                        let _ = send.send(position);
+                        continue;
+                    }
+                };
                 let saved = match &change { Change::Saved(path) => Some(path.clone()), _ => None };
                 let result = cx.background_executor().spawn(async move { apply(change) }).await;
                 if this.update(cx, |library, cx| {
@@ -156,18 +192,28 @@ fn path_key_message(path: &Path) -> Result<String, UiMessage> {
     Ok(path.to_owned())
 }
 
+fn move_entry(connection: &Connection, old: &str, new: &str, folder: bool) -> Result<(), UiMessage> {
+    if old == new { return Ok(()); }
+    connection.execute(
+        "INSERT INTO entries(path,folder,opened,reading_byte,reading_fraction)
+         SELECT ?2,folder,opened,reading_byte,reading_fraction FROM entries WHERE path=?1 AND folder=?3
+         ON CONFLICT(path,folder) DO UPDATE SET opened=MAX(opened,excluded.opened),
+             reading_byte=excluded.reading_byte, reading_fraction=excluded.reading_fraction",
+        params![old, new, folder],
+    ).map_err(|e| e.to_string())?;
+    connection.execute("DELETE FROM entries WHERE path=?1 AND folder=?2", params![old, folder]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn normalize_entries(connection: &Connection) -> Result<(), UiMessage> {
     let entries = {
-        let mut query = connection.prepare("SELECT path,folder,opened FROM entries").map_err(|e| e.to_string())?;
-        query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)))
+        let mut query = connection.prepare("SELECT path,folder FROM entries").map_err(|e| e.to_string())?;
+        query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))
             .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
-    for (old, folder, opened) in entries {
+    for (old, folder) in entries {
         let key = path_key_message(Path::new(&old))?;
-        if key == old { continue; }
-        connection.execute("DELETE FROM entries WHERE path=?1 AND folder=?2", params![old, folder]).map_err(|e| e.to_string())?;
-        connection.execute("INSERT INTO entries(path,folder,opened) VALUES (?1,?2,?3) ON CONFLICT(path,folder) DO UPDATE SET opened=MAX(opened,excluded.opened)",
-            params![key, folder, opened]).map_err(|e| e.to_string())?;
+        move_entry(connection, &old, &key, folder)?;
     }
     Ok(())
 }
@@ -188,7 +234,7 @@ fn connect() -> Result<Connection, UiMessage> {
 
 fn initialize(connection: &Connection) -> Result<(), UiMessage> {
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS entries (path TEXT NOT NULL, folder INTEGER NOT NULL, opened INTEGER NOT NULL, PRIMARY KEY(path, folder));
+        "CREATE TABLE IF NOT EXISTS entries (path TEXT NOT NULL, folder INTEGER NOT NULL, opened INTEGER NOT NULL, reading_byte INTEGER, reading_fraction REAL, PRIMARY KEY(path, folder));
          CREATE TABLE IF NOT EXISTS favorites (path TEXT PRIMARY KEY, added INTEGER NOT NULL, folder INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS thumbnails (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, png BLOB NOT NULL, touched INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY);
@@ -198,21 +244,36 @@ fn initialize(connection: &Connection) -> Result<(), UiMessage> {
     Ok(())
 }
 
-fn upgrade_favorites(connection: &Connection) -> Result<(), UiMessage> {
-    let has_favorite_kind = |db: &Connection| -> Result<bool, UiMessage> {
-        db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('favorites') WHERE name='folder')", [], |row| row.get(0))
+fn upgrade_library(connection: &Connection) -> Result<(), UiMessage> {
+    let missing_columns = |db: &Connection| -> Result<(bool, bool), UiMessage> {
+        db.query_row("SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('favorites') WHERE name='folder'),
+                             NOT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name='reading_byte')",
+            [], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|error| error.to_string().into())
     };
-    if !has_favorite_kind(connection)? {
-        // 检查与升级共用写锁，旧库中的收藏默认仍为文档。
+    if missing_columns(connection)? != (false, false) {
         let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
-        if !has_favorite_kind(&transaction)? {
+        let (favorite_kind, reading_position) = missing_columns(&transaction)?;
+        if favorite_kind {
             transaction.execute("ALTER TABLE favorites ADD COLUMN folder INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|error| error.to_string())?;
+        }
+        if reading_position {
+            transaction.execute_batch("ALTER TABLE entries ADD COLUMN reading_byte INTEGER;
+                                       ALTER TABLE entries ADD COLUMN reading_fraction REAL;")
                 .map_err(|error| error.to_string())?;
         }
         transaction.commit().map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+fn read_position(path: &Path) -> Result<Option<ReadingPosition>, UiMessage> {
+    connect()?.query_row(
+        "SELECT reading_byte,reading_fraction FROM entries WHERE path=?1 AND folder=0
+         AND reading_byte>=0 AND reading_fraction BETWEEN 0 AND 1",
+        [path_key_message(path)?], |row| Ok(ReadingPosition { byte: row.get(0)?, fraction: row.get(1)? }),
+    ).optional().map_err(|e| e.to_string().into())
 }
 
 fn read_entries(connection: &Connection, folder: bool) -> Result<Vec<Entry>, String> {
@@ -316,7 +377,7 @@ fn apply(change: Change) -> Result<(Snapshot, Option<UiMessage>), UiMessage> {
 }
 
 fn apply_with_connection(connection: &mut Connection, change: Change) -> Result<(Snapshot, Option<UiMessage>), UiMessage> {
-    upgrade_favorites(connection)?;
+    upgrade_library(connection)?;
     let mut transaction = connection.transaction().map_err(|e| e.to_string())?;
     // 升级兼容失败只回滚导入，不阻止正常打开、保存或清除原生记录。
     let warning = if matches!(&change, Change::Refresh) {
@@ -330,6 +391,22 @@ fn apply_with_connection(connection: &mut Connection, change: Change) -> Result<
     let result = (|| -> Result<(), UiMessage> {
         match change {
             Change::Refresh => normalize_entries(&transaction)?,
+            Change::RememberPositions(positions) => {
+                let mut update = transaction.prepare(
+                    "UPDATE entries SET reading_byte=?2,reading_fraction=?3 WHERE path=?1 AND folder=0"
+                ).map_err(|e| e.to_string())?;
+                for (path, position) in positions {
+                    let key = match path_key_message(&path) {
+                        Ok(key) => key,
+                        Err(error) => {
+                            crate::app_logger::warn("Home", &format!("此路径无法保存阅读位置：{error}"));
+                            continue;
+                        }
+                    };
+                    update.execute(params![key, position.byte, position.fraction])
+                        .map_err(|e| e.to_string())?;
+                }
+            },
             Change::Opened(path) => {
                 let key = path_key_message(&path)?;
                 let opened = next_opened(&transaction)?;
@@ -379,8 +456,7 @@ fn apply_with_connection(connection: &mut Connection, change: Change) -> Result<
                         if let Some(next) = paths.iter().find_map(|(old, new)| entry.path.strip_prefix(old).ok().map(|suffix| new.join(suffix))) {
                             let old = path_key(&entry.path)?;
                             let next = path_key(&next)?;
-                            transaction.execute("DELETE FROM entries WHERE path=?1 AND folder=?2", params![old, folder]).map_err(|e| e.to_string())?;
-                            transaction.execute("INSERT INTO entries(path,folder,opened) VALUES (?1,?2,?3) ON CONFLICT(path,folder) DO UPDATE SET opened=MAX(opened,excluded.opened)", params![next, folder, entry.opened as i64]).map_err(|e| e.to_string())?;
+                            move_entry(&transaction, &old, &next, folder)?;
                         }
                     }
                 }

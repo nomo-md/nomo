@@ -169,6 +169,7 @@ impl Workspace {
             return;
         }
         let mut documents = Vec::new();
+        let mut positions = Vec::new();
         for &(key, revision, decision) in &close.decisions {
             let Some(doc) = self.host_for(key) else {
                 self.cancel_close(cx);
@@ -186,6 +187,7 @@ impl Workspace {
                 return;
             }
             let port = host.port();
+            if let Some(position) = Self::file_reading_position(host, cx) { positions.push(position); }
             documents.push((
                 crate::text_document::markdown_session::SessionMember {
                     document_id: port.document_id,
@@ -213,6 +215,7 @@ impl Workspace {
                 return;
             }
         };
+        self.remember_positions(positions, cx);
         self.register_kept_drafts(kept, cx);
         let close = self.comparison.closing.take().unwrap();
         let pos = pair.and_then(|p| self.comparison.position(p.left));
