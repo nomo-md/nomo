@@ -1,6 +1,12 @@
 //! 文档属性菜单按需加载文首，新增模板和后续编辑都沿用主会话历史。
 use super::*;
-use crate::nomo_mark::{nomo_syntax, session_window::{LoadedWindow, WindowRequest}};
+use crate::nomo_mark::{front_matter, nomo_syntax, session_window::{LoadedWindow, WindowRequest, policy}};
+
+fn local_date() -> Result<String, ControlError> {
+    rusqlite::Connection::open_in_memory()
+        .and_then(|connection| connection.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0)))
+        .map_err(|error| ControlError::HostFailure(format!("无法生成文档属性日期：{error}")))
+}
 
 fn prepare_front_matter(
     port: &NativeWindowPort,
@@ -20,10 +26,7 @@ fn prepare_front_matter(
         return Err(ControlError::NeedsContext("文档属性超出当前语义窗口或边界尚不完整，请在源码模式编辑；原文已保留".into()));
     }
     let eol = if loaded.input.text.contains("\r\n") { "\r\n" } else { "\n" };
-    // 复用已链接的 SQLite 本地日期函数；连接只存活于本次显式插入，不落盘。
-    let date: String = rusqlite::Connection::open_in_memory()
-        .and_then(|connection| connection.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0)))
-        .map_err(|error| ControlError::HostFailure(format!("无法生成文档属性日期：{error}")))?;
+    let date = local_date()?;
     let mut template = ["---", "title: 文档标题", &format!("created: {date}"), &format!("updated: {date}"),
         "tags:", "  - 笔记", "  - Markdown", "status: draft", "---", ""].join(eol);
     if loaded.total_bytes > 0 { template.push_str(eol); }
@@ -40,6 +43,23 @@ fn prepare_front_matter(
 }
 
 impl DocumentHost {
+    pub(super) fn updated_date_edit(&self) -> Result<Option<SourceEdit>, ControlError> {
+        let status = self.status();
+        if !status.dirty { return Ok(None); }
+        let limit = status.byte_length.min(policy().group_bytes);
+        let mut prefix = self.port.read_window(status.revision, 0..limit.min(512))?.text;
+        if !prefix.starts_with("---\n") && !prefix.starts_with("---\r\n") { return Ok(None); }
+        let mut end = nomo_syntax::front_matter_end(&prefix);
+        if end.is_none() && (prefix.len() as u64) < limit {
+            prefix = self.port.read_window(status.revision, 0..limit)?.text;
+            end = nomo_syntax::front_matter_end(&prefix);
+        }
+        let Some(range) = end.and_then(|end| front_matter::updated_date_range(&prefix[..end])) else { return Ok(None); };
+        let date = local_date()?;
+        if prefix[range.clone()] == date { return Ok(None); }
+        Ok(Some(SourceEdit { from_byte: range.start as u64, to_byte: range.end as u64, inserted_text: date }))
+    }
+
     pub(crate) fn edit_front_matter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), ControlError> {
         self.ready(cx)?;
         if self.hidden { return Err(ControlError::Busy); }

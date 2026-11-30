@@ -628,20 +628,17 @@ impl DocumentHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.control.read(cx).prepare_unmount() {
-            self.message = error.to_string();
-            cx.notify();
-            return;
-        }
-        self.saving = true;
+        let (port, snapshot) = match self.begin_save(cx) {
+            Ok(captured) => captured,
+            Err(error) => { self.report(error, cx); return; }
+        };
         if close_after {
             self.control
                 .update(cx, |view, _| view.host.set_readonly(true));
         }
-        let port = self.port.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { port.save_to(path) });
+            .spawn(async move { port.save_captured(snapshot, Some(path), false) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |host, window, cx| {

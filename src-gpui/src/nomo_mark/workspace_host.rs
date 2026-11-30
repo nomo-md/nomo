@@ -264,32 +264,39 @@ impl DocumentHost {
     ) -> Result<(NativeWindowPort, crate::text_document::markdown_session::SnapshotHandle), ControlError> {
         self.ready(cx)?;
         if !self.editing_locked() {
-            self.clean_empty_templates(cx)?;
+            let ranges = self.port.manager.empty_template_ranges(&self.port.owner, &self.port.document_id, self.status().revision)
+                .map_err(|e| ControlError::HostFailure(e.to_string()))?;
+            if !ranges.is_empty() {
+                let edits = ranges.into_iter().map(|r| SourceEdit { from_byte: r.start, to_byte: r.end, inserted_text: String::new() }).collect();
+                self.apply_save_edits(edits, false, cx)?;
+            }
+            if let Some(date) = self.updated_date_edit()? {
+                self.apply_save_edits(vec![date], true, cx)?;
+            }
         }
         let snapshot = self.port.capture_for_save(self.status().revision)?;
         self.saving = true;
         cx.notify();
         Ok((self.port.clone(), snapshot))
     }
-    fn clean_empty_templates(&mut self, cx: &mut Context<Self>) -> Result<(), ControlError> {
+    fn apply_save_edits(&mut self, edits: Vec<SourceEdit>, derived_date: bool, cx: &mut Context<Self>) -> Result<(), ControlError> {
         let revision = self.status().revision;
-        let ranges = self.port.manager.empty_template_ranges(&self.port.owner, &self.port.document_id, revision)
-            .map_err(|e| ControlError::HostFailure(e.to_string()))?;
-        if ranges.is_empty() { return Ok(()); }
-        let edits = ranges.into_iter().map(|r| SourceEdit { from_byte: r.start, to_byte: r.end, inserted_text: String::new() }).collect::<Vec<_>>();
+        // 日期的十个 ASCII 字节等长替换，日期内的光标也应保留原位。
+        let map = |selection| if derived_date { selection } else { super::super::commands::map_selection(selection, &edits) };
         let selection = self.selection(cx);
-        let after = super::super::commands::map_selection(selection, &edits);
-        let id = format!("empty-templates-{}-{}", self.port.document_id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-        let revision = self.port.submit(DocumentTransaction { base_revision: revision, operation_id: id.clone(), history_group_id: id,
-            edits: edits.clone(), selection_before: selection, selection_after: after, template_update: None })?;
+        let after = map(selection);
+        let id = format!("prepare-save-{}-{revision}", self.port.document_id);
+        let transaction = DocumentTransaction { base_revision: revision, operation_id: id.clone(), history_group_id: id,
+            edits: edits.clone(), selection_before: selection, selection_after: after, template_update: None };
+        let revision = if derived_date { self.port.submit_derived(transaction)? } else { self.port.submit(transaction)? };
+        self.refresh_status(cx);
         let install = (|| -> Result<(), ControlError> { for pane in 0..self.panes.len() {
             let control = self.panes[pane].control.clone();
             let parsed = control.read(cx).host.parsed.clone();
             let old = control.read(cx).host.selection;
-            let bounds = super::super::commands::map_selection(DocumentSelection {
-                anchor_byte: parsed.identity.from_byte, head_byte: parsed.identity.to_byte }, &edits);
+            let bounds = map(DocumentSelection { anchor_byte: parsed.identity.from_byte, head_byte: parsed.identity.to_byte });
             let input = self.port.read_window(revision, bounds.range())?;
-            let selected = super::super::commands::map_selection(old, &edits);
+            let selected = map(old);
             control.update(cx, |view, cx| {
                 view.update_window(input, parsed.identity.view_generation + 1, WindowContext::Resolved(parsed.context.clone()), cx)?;
                 view.restore_selection(selected, cx);
@@ -297,14 +304,13 @@ impl DocumentHost {
             })?;
             self.pane_edited(pane, &edits, cx);
         } Ok(()) })();
-        self.refresh_status(cx);
         if let Err(error) = install {
             self.invalidate_other_panes(cx);
             self.panes[self.active_pane].stale = true;
             self.load_at(after.head_byte, Some(after), cx);
             return Err(error);
         }
-        self.schedule_metadata(cx);
+        self.refresh_edit_queries(cx);
         Ok(())
     }
     pub(crate) fn finish_save(
@@ -420,8 +426,12 @@ impl DocumentHost {
             return;
         }
         self.invalidate_other_panes(cx);
-        self.schedule_metadata(cx);
+        self.refresh_edit_queries(cx);
         self.schedule_toc(300, false, cx);
+        cx.emit(DocumentEvent::Changed);
+    }
+    fn refresh_edit_queries(&mut self, cx: &mut Context<Self>) {
+        self.schedule_metadata(cx);
         if !self.queries.search.query.is_empty() {
             self.set_search(
                 self.queries.search.query.clone(),
@@ -430,7 +440,6 @@ impl DocumentHost {
                 cx,
             );
         }
-        cx.emit(DocumentEvent::Changed);
     }
     pub(crate) fn report(&mut self, error: ControlError, cx: &mut Context<Self>) {
         self.message = crate::ui::toolbar_i18n::ToolbarLocale::current(cx).error(&error);
