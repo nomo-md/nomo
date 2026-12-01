@@ -11,7 +11,6 @@ pub enum Control {
     Number { unit: &'static str },
     ThemePicker,
     Action(&'static str),
-    Info,
 }
 
 pub enum Support {
@@ -161,7 +160,6 @@ pub const CATEGORIES: &[Category] = &[
             ]),
             group("settings.group.developer", &[
                 item("developerMode", "settings.developerMode.label", "settings.developerMode.description", Control::Toggle, Support::None("settings.developerMode.support")),
-                item("exportSettings", "settings.exportSettings.label", "settings.exportSettings.description", Control::Info, Support::Full),
             ]),
             group("settings.group.data", &[
                 item("resetSettings", "settings.resetSettings.label", "settings.resetSettings.description", Control::Action("settings.resetSettings.action"), Support::Full),
