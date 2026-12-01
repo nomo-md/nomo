@@ -8,7 +8,7 @@ use crate::ui::motion::ScalarMotion;
 use crate::ui::settings_schema::{CATEGORIES, Control, Item, Page, Support};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toolbar_i18n::{ToolbarLocale, UiMessage};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::ui::window_chrome::{self, CaptionAction};
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
@@ -101,6 +101,8 @@ pub fn open(cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some(ToolbarLocale::current(cx).app_text("settings.windowTitle").into()), appears_transparent: true, traffic_light_position: Some(point(px(14.0), px(14.0))) }),
         window_min_size: Some(size(px(760.0), px(520.0))),
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(gpui::WindowDecorations::Client),
         ..Default::default()
     };
     if let Ok(handle) = cx.open_window(options, |window, cx| {
@@ -118,7 +120,7 @@ pub fn open(cx: &mut App) {
 
 pub struct SettingsWindow {
     focus: FocusHandle,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     caption_focus: window_chrome::CaptionFocus,
     category: usize,
     category_transition: Option<(Instant, f32)>,
@@ -194,7 +196,7 @@ impl SettingsWindow {
     fn new(window: &Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             caption_focus: window_chrome::CaptionFocus::new(cx, false),
             title_locale: ToolbarLocale::current(cx),
             category: 0, category_transition: None, open_select: None, font_picker: None, dragging: None,
@@ -547,21 +549,27 @@ impl Render for SettingsWindow {
             .when(!compact, |el| el.child(div().text_size(px(14.0)).font_weight(FontWeight::BOLD).child(locale.app_text("settings.title"))));
         #[cfg(target_os = "windows")]
         { nav_drag = nav_drag.child(window_chrome::drag_surface("settings-nav-drag")); }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        { nav_drag = window_chrome::titlebar_drag(nav_drag, &self.caption_focus, false); }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         { nav_drag = nav_drag.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move()); }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let header = div().id("settings-header").relative().h(px(42.0)).flex_none().flex().items_center()
-            .pl(px(16.0)).border_b_1().border_color(theme.border)
-            .child(window_chrome::drag_surface("settings-header-drag"))
-            .child(div().flex_1().min_w(px(0.0)).text_size(px(16.0)).font_weight(FontWeight::BOLD)
+            .pl(px(16.0)).border_b_1().border_color(theme.border);
+        #[cfg(target_os = "windows")]
+        let header = header.child(window_chrome::drag_surface("settings-header-drag"));
+        #[cfg(target_os = "linux")]
+        let header = window_chrome::titlebar_drag(header, &self.caption_focus, false);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let header = header.child(div().flex_1().min_w(px(0.0)).text_size(px(16.0)).font_weight(FontWeight::BOLD)
                 .text_color(theme.heading).child(category_title))
-            .child(window_chrome::caption_controls(&theme, window, &self.caption_focus, 46.0, |action, window, _| match action {
+            .when(window_chrome::uses_caption_controls(window), |bar| bar.child(window_chrome::caption_controls(&theme, window, &self.caption_focus, 46.0, |action, window, _| match action {
                 CaptionAction::Minimize => window.minimize_window(),
                 CaptionAction::Maximize => {}
                 CaptionAction::Close => window.remove_window(),
-            }));
-        #[cfg(not(target_os = "windows"))]
+            })));
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let header = div().h(px(if has_traffic_lights { 76.0 } else { 56.0 }))
             .flex_none().flex().items_end().px(px(24.0)).pb(px(10.0))
             .text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(theme.heading)
@@ -615,6 +623,8 @@ impl Render for SettingsWindow {
         if !window.is_maximized() && !window.is_fullscreen() {
             root = root.child(window_chrome::top_resize_guard(window));
         }
+        #[cfg(target_os = "linux")]
+        { root = root.children(window_chrome::resize_edges(window)); }
         root
     }
 }

@@ -152,7 +152,7 @@ pub(crate) use view_menu::{ViewMenuState, native_edit_lock_item, native_view_men
 
 pub struct Chrome {
     focus: FocusHandle,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     caption_focus: window_chrome::CaptionFocus,
     restore_focus: Option<FocusHandle>,
     state: ChromeState,
@@ -174,7 +174,7 @@ impl Chrome {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(), restore_focus: None, state: ChromeState::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             caption_focus: window_chrome::CaptionFocus::new(cx, true),
             menu: None, submenu: None, selected: None, subselected: None,
             menu_scroll: ScrollHandle::new(), submenu_scroll: ScrollHandle::new(), context_position: None,
@@ -506,13 +506,16 @@ impl Render for Chrome {
             .bg(theme.titlebar_bg).text_color(theme.titlebar_fg).text_size(px(13.0)).occlude()
             .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| el.pl(px(88.0)))
             .on_key_down(cx.listener(Self::on_key))
-            .when(!cfg!(target_os = "windows"), |el| el.on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+            .when(cfg!(target_os = "macos"), |el| el.on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 this.dismiss(window, cx);
                 if event.click_count == 2 { window.titlebar_double_click(); } else { window.start_window_move(); }
             })))
             .when(!cfg!(target_os = "windows"), |el| el.on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 this.open(Menu::Window, window, cx); this.context_position = Some(event.position); cx.stop_propagation();
             })));
+        #[cfg(target_os = "linux")]
+        { root = window_chrome::titlebar_drag(root, &self.caption_focus, true)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.dismiss(window, cx))); }
         #[cfg(target_os = "windows")]
         {
             root = root.child(window_chrome::drag_surface("chrome-drag")
@@ -551,7 +554,7 @@ impl Render for Chrome {
             }
             root = root.child(nav.child(div().id("chrome-settings").h(px(TITLEBAR_BUTTON_HEIGHT)).px(px(8.0)).flex().items_center()
                 .rounded(px(TITLEBAR_BUTTON_RADIUS)).cursor_pointer()
-                .hover(|style| if cfg!(target_os = "windows") { style.bg(gpui::rgba(TITLEBAR_HOVER)) } else { style.bg(theme.hover) })
+                .hover(|style| if cfg!(any(target_os = "windows", target_os = "linux")) { style.bg(gpui::rgba(TITLEBAR_HOVER)) } else { style.bg(theme.hover) })
                 .child(locale.app_text("chrome.settings"))
                 .when(cfg!(target_os = "windows"), |el| el.occlude())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -587,8 +590,8 @@ impl Render for Chrome {
         right = right.child(self.icon_button("chrome-theme", if theme.dark { IconName::Sun } else { IconName::Moon }, &theme)
                 .tooltip(tooltip(locale.app_text("chrome.switchTheme")))
                 .on_click(cx.listener(|this, _, window, cx| { this.dismiss(window, cx); window.dispatch_action(Box::new(action::ToggleTheme), cx); })));
-        #[cfg(target_os = "windows")]
-        {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if window_chrome::uses_caption_controls(window) {
             use window_chrome::CaptionAction;
             let on_action = cx.listener(|this, action: &CaptionAction, window, cx| {
                 this.dismiss(window, cx);

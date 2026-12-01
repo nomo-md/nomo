@@ -11,6 +11,10 @@ mod scan;
 
 type Seed = (String, bool, bool);
 
+fn query_placeholder(locale: ToolbarLocale, root: Option<&Path>) -> &'static str {
+    locale.app_text(if root.is_some() { "globalSearch.inFolder" } else { "globalSearch.inTabs" })
+}
+
 #[derive(Clone, PartialEq)]
 struct Target {
     path: Option<PathBuf>,
@@ -57,6 +61,8 @@ impl Jump {
 
 pub(super) struct SearchWindow {
     owner: WindowHandle<Workspace>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    caption_focus: crate::ui::window_chrome::CaptionFocus,
     root: Option<PathBuf>,
     field: Entity<TextField>,
     case: bool,
@@ -161,15 +167,23 @@ impl Workspace {
                 cx,
             ))),
             window_min_size: Some(size(px(350.), px(225.))),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
             titlebar: Some(TitlebarOptions {
                 title: Some(ToolbarLocale::current(cx).app_text("globalSearch.title").into()),
-                ..Default::default()
+                appears_transparent: cfg!(any(target_os = "windows", target_os = "macos")),
+                traffic_light_position: Some(gpui::point(px(14.), px(14.))),
             }),
             ..Default::default()
         };
         match cx.open_window(options, |window, cx| {
             cx.new(|cx| {
-                let field = cx.new(|cx| TextField::new(ToolbarLocale::current(cx).text("find"), cx));
+                let locale = ToolbarLocale::current(cx);
+                let field = cx.new(|cx| {
+                    let mut field = TextField::new(query_placeholder(locale, root.as_deref()), cx);
+                    field.set_settings_style();
+                    field
+                });
                 let events = cx.subscribe_in(&field, window, |s: &mut SearchWindow, _, event, w, cx| match event {
                     FieldEvent::Changed => s.restart(cx),
                     FieldEvent::Cancel => w.remove_window(),
@@ -179,12 +193,16 @@ impl Workspace {
                     let next = owner.read(cx).global_root();
                     if next != s.root.as_deref() {
                         s.root = next.map(Path::to_owned);
+                        let placeholder = query_placeholder(s.locale, next);
+                        s.field.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
                         s.restart(cx);
                     }
                 });
                 let close = cx.observe_release_in(&owner_entity, window, |_, _, w, _| w.remove_window());
                 let mut view = SearchWindow {
                     owner,
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    caption_focus: crate::ui::window_chrome::CaptionFocus::new(cx, true),
                     root,
                     field,
                     case: false,
@@ -201,7 +219,7 @@ impl Workspace {
                     search_task: None,
                     running: false,
                     notice: None,
-                    locale: ToolbarLocale::current(cx),
+                    locale,
                     _subscriptions: vec![events, scope, close],
                 };
                 view.focus(seed, window, cx);

@@ -2,6 +2,8 @@ fn main() {
     #[cfg(windows)]
     {
         use std::{env, fs, path::PathBuf};
+        // 构建脚本运行在宿主机上；仅 Windows 目标可以链接下方的 Win32 资源。
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
         println!("cargo:rerun-if-changed=assets/app/icon.ico");
         println!("cargo:rerun-if-changed=assets/app/taskbar.ico");
         println!("cargo:rerun-if-changed=assets/app/tray");

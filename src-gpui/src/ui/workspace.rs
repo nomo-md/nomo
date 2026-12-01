@@ -2102,7 +2102,7 @@ impl Render for Workspace {
         #[cfg(windows)]
         let root = root.capture_any_mouse_up(Self::remember_tab_release)
             .on_mouse_up_out(MouseButton::Left, Self::remember_tab_release);
-        root
+        let root = root
             .relative()
             .key_context("Workspace")
             .track_focus(&self.focus)
@@ -2279,8 +2279,10 @@ impl Render for Workspace {
                             .children(status),
                     ).into_any_element()
                 },
-            )
-            // 帧采样终点：作为根节点最后一个子元素在常规绘制末尾执行（延迟弹层除外）。
-            .child(gpui::canvas(|_, _, _| (), |_, _, _, _| crate::frame_profile::frame_end()).absolute().size_0())
+            );
+        #[cfg(target_os = "linux")]
+        let root = root.when(!mini, |root| root.children(super::window_chrome::resize_edges(window)));
+        // 帧采样终点：作为根节点最后一个子元素在常规绘制末尾执行（延迟弹层除外）。
+        root.child(gpui::canvas(|_, _, _| (), |_, _, _, _| crate::frame_profile::frame_end()).absolute().size_0())
     }
 }

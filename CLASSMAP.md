@@ -22,7 +22,7 @@
 | 原生自动化测试 | `test-lab/runner/`、`scripts/automation/run.mjs`、`src-gpui/src/automation.rs`、`ui/workspace/automation.rs`、`nomo_mark/automation.rs` | 独立 automation feature、隔离文件 RPC、正式编辑入口和有界诊断；固定语料、Windows 进程采样与 Release 报告，详见 `test-lab/README.md` |
 | 打开体验采样 | `test-lab/runner/opening.mjs`、`opening-capture.cs`、`opening-capture.ps1` | 显式 `opening` 命令；前台桌面像素、首屏资源及真实按键回显，短时有界采样与独立汇总，不影响普通产品构建 |
 | 文件树 | `src-gpui/src/ui/file_tree.rs`、`ui/path_drag.rs`、`ui/tree_drag.rs`、`ui/workspace/explorer.rs`、`explorer_ui.rs`、`explorer_label.rs`、`explorer_actions.rs`、`explorer_search.rs`、`explorer_delete.rs` | 目录快照预算、后台按需刷新、虚拟滚动、名称省略、交互和键盘搜索；主页／侧栏共用拖放预览、插入让位与整组落点，重命名与文件移动同步会话，删除协调跨窗标签与草稿 |
-| 标题栏和菜单 | `src-gpui/src/ui/chrome.rs`、`ui/chrome/view_menu.rs`、`ui/window_chrome.rs` | 应用内菜单和 macOS 系统菜单共用显示菜单分组；窗口拖动、按钮和菜单焦点恢复 |
+| 标题栏和菜单 | `src-gpui/src/ui/chrome.rs`、`ui/chrome/view_menu.rs`、`ui/window_chrome.rs`、`ui/window_chrome/` | 主窗口、设置和全局搜索共用 Windows／Linux 标题栏按钮；Linux 按实际窗口装饰处理拖动、缩放和系统回退；应用内菜单和 macOS 系统菜单共用显示菜单分组 |
 | NomoMark 正式文档宿主 | `src-gpui/src/nomo_mark/document_host.rs`、`workspace_host.rs`、`save_dialog.rs`、`save_dialog_windows.rs` | 每标签窗口生命周期、控件事件、正式错误恢复；保存框按当前目录和首个 H1 提供默认值，不持有全文。Windows 原生保存框支持 Markdown 和所有文件类型 |
 | 文档元数据入口 | `src-gpui/src/nomo_mark/metadata_commands.rs`、`object_ui.rs` | 按需加载文首、已有属性原位编辑、缺少时通过主会话插入模板；复用窗口预算、取消与撤销历史 |
 | NomoMark 剪贴板 | `src-gpui/src/clipboard.rs`、`clipboard_rich.rs`、`clipboard_images.rs`、`clipboard_{native,macos,linux,x11}.rs`、`nomo_mark/clipboard_content.rs`、`nomo_mark/clipboard_fragment.rs`、`nomo_mark/html_style.rs`、`session_actions.rs` | 三平台局部及跨窗口语义复制、可配置的可读文本／Markdown、HTML 与有界内部片段、独立 Markdown 复制、受限 HTML 粘贴及有界图片输入；成功写入后才删除原文，跨窗口输出限制 64 MiB；非 Windows 所有者按需创建并在退出时释放 |

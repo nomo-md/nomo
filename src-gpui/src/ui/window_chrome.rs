@@ -1,4 +1,4 @@
-//! 主窗口与设置窗口共用的原生窗口操作和 Windows 标题栏控件。
+//! 主窗口、设置和搜索共用的标题栏控件与平台窗口操作。
 
 use gpui::Window;
 
@@ -35,74 +35,31 @@ pub(crate) fn toggle_maximize(window: &Window) {
 }
 
 #[cfg(target_os = "windows")]
-mod windows {
+mod windows;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{disable_maximize, drag_surface, top_resize_guard};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{titlebar_drag, resize_edges};
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) fn uses_caption_controls(window: &Window) -> bool {
+    cfg!(target_os = "windows") || matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod caption {
     use super::{TITLEBAR_BUTTON_HEIGHT, TITLEBAR_BUTTON_RADIUS, TITLEBAR_HOVER};
     use super::super::components::tooltip;
     use crate::theme::Theme;
     use gpui::{
         AnyElement, App, ClickEvent, Div, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-        ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
+        ParentElement, StatefulInteractiveElement, Styled, Window, WindowControlArea,
         div, point, prelude::*, px, rgba,
     };
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::rc::Rc;
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        UI::{
-            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-            WindowsAndMessaging::{
-                GWL_STYLE, GetWindowLongPtrW, HTCAPTION, SC_MAXIMIZE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
-                SetWindowPos, WM_NCDESTROY, WM_NCLBUTTONDBLCLK, WM_SYSCOMMAND, WS_MAXIMIZEBOX,
-            },
-        },
-    };
-
-    const NO_MAXIMIZE_SUBCLASS: usize = 0x4e4f4d58;
-
-    pub(crate) fn disable_maximize(window: &Window) -> Result<(), String> {
-        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
-            .map_err(|error| error.to_string())?.as_raw()
-        else {
-            return Err("不是 Windows 窗口".into());
-        };
-        let hwnd = handle.hwnd.get() as HWND;
-        // GPUI 将缩放边框与最大化一起开启。只移除最大化样式，并拦截系统命令和标题栏双击。
-        // SAFETY: 只在创建窗口的 UI 线程调用，回调不引用 Rust 状态。
-        unsafe {
-            if SetWindowSubclass(hwnd, Some(block_maximize), NO_MAXIMIZE_SUBCLASS, 0) == 0 {
-                return Err("注册窗口回调失败".into());
-            }
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            // 创建时的样式包含 WS_MAXIMIZEBOX，写入成功时返回非零的旧样式。
-            if SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZEBOX as isize)) == 0 {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            if SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-        }
-        Ok(())
-    }
-
-    unsafe extern "system" fn block_maximize(
-        hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize,
-    ) -> LRESULT {
-        if (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_MAXIMIZE as usize)
-            || (message == WM_NCLBUTTONDBLCLK && wparam == HTCAPTION as usize)
-        {
-            return 0;
-        }
-        // SAFETY: 使用系统传入的窗口句柄和消息，销毁时移除这个窗口的回调。
-        unsafe {
-            if message == WM_NCDESTROY {
-                RemoveWindowSubclass(hwnd, Some(block_maximize), id);
-            }
-            DefSubclassProc(hwnd, message, wparam, lparam)
-        }
-    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum CaptionAction { Minimize, Maximize, Close }
@@ -111,6 +68,8 @@ mod windows {
         minimize: FocusHandle,
         maximize: Option<FocusHandle>,
         close: FocusHandle,
+        #[cfg(target_os = "linux")]
+        pub(super) drag_origin: Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
     }
 
     impl CaptionFocus {
@@ -119,6 +78,8 @@ mod windows {
                 minimize: cx.focus_handle().tab_index(0).tab_stop(true),
                 maximize: allow_maximize.then(|| cx.focus_handle().tab_index(0).tab_stop(true)),
                 close: cx.focus_handle().tab_index(0).tab_stop(true),
+                #[cfg(target_os = "linux")]
+                drag_origin: Rc::default(),
             }
         }
     }
@@ -153,25 +114,6 @@ mod windows {
         }).size(px(16.0)).flex_none().into_any_element()
     }
 
-    /// 将空白标题栏交给 Windows；遮挡父视图避免焦点处理阻止系统拖动。
-    pub(crate) fn drag_surface(id: &'static str) -> Stateful<Div> {
-        div().id(id).absolute().top_0().right_0().bottom_0().left_0()
-            .occlude().window_control_area(WindowControlArea::Drag)
-    }
-
-    /// GPUI 的 Windows 命中测试把客户区顶部作为缩放边缘；不能让标题栏焦点吞掉该事件。
-    pub(crate) fn top_resize_guard(window: &Window) -> Stateful<Div> {
-        use windows_sys::Win32::UI::{HiDpi::GetSystemMetricsForDpi, WindowsAndMessaging::SM_CYFRAME};
-
-        let scale = window.scale_factor().max(0.1);
-        let dpi = (96.0 * scale).round() as u32;
-        // SAFETY: 查询当前 DPI 的系统指标不持有窗口或其他资源。
-        let frame = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
-        let height = if frame > 0 { (frame as f32 + 1.0) / scale } else { 9.0 };
-        div().id("window-top-resize-guard").absolute().top_0().right_0().left_0()
-            .h(px(height)).occlude()
-    }
-
     pub(crate) fn caption_controls(
         theme: &Theme,
         window: &Window,
@@ -191,7 +133,7 @@ mod windows {
                     .group_active(id, |style| style.bg(rgba(0x80808033)))
                     .child(window_glyph(glyph)))
                 // 保留 Windows 对最大化按钮的命中信息；动作仍只由下方点击处理一次。
-                .child(div().absolute().top_0().right_0().bottom_0().left_0().window_control_area(area))
+                .when(cfg!(target_os = "windows"), |el| el.child(div().absolute().inset_0().window_control_area(area)))
                 .tooltip(move |window, cx| tooltip(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text(label))(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -202,9 +144,10 @@ mod windows {
                     on_action(action, window, cx);
                 })
         };
+        let available = window.window_controls();
         div().flex().h_full().flex_none().tab_group()
-            .child(button("window-minimize", CaptionAction::Minimize, WindowGlyph::Minimize, WindowControlArea::Min, "window.minimize", &focus.minimize))
-            .when_some(focus.maximize.as_ref(), |el, focus| {
+            .when(available.minimize, |el| el.child(button("window-minimize", CaptionAction::Minimize, WindowGlyph::Minimize, WindowControlArea::Min, "window.minimize", &focus.minimize)))
+            .when_some(focus.maximize.as_ref().filter(|_| available.maximize), |el, focus| {
                 let maximized = window.is_maximized();
                 el.child(button("window-maximize", CaptionAction::Maximize,
                     if maximized { WindowGlyph::Restore } else { WindowGlyph::Maximize },
@@ -214,5 +157,5 @@ mod windows {
     }
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) use windows::{CaptionAction, CaptionFocus, caption_controls, disable_maximize, drag_surface, top_resize_guard};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) use caption::{CaptionAction, CaptionFocus, caption_controls};

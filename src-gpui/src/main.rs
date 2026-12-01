@@ -333,6 +333,8 @@ fn try_open_workspace(paths: Vec<PathBuf>, cx: &mut App) -> Result<gpui::WindowH
         app_id: Some("com.nomo.desktop".into()),
         window_bounds: Some(window_bounds),
         display_id,
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(gpui::WindowDecorations::Client),
         titlebar: Some(TitlebarOptions { title: Some("Nomo".into()), appears_transparent: true, traffic_light_position: Some(point(px(14.0), px(13.0))) }),
         window_min_size: Some(size(px(640.0), px(420.0))),
         ..Default::default()

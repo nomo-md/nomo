@@ -116,41 +116,8 @@ impl Render for MiniBar {
             .child(hover)
             .child(div().relative().size_full().top(px(if reduced { 0.0 } else { -5.0 * (1.0 - reveal) })).opacity(reveal).child(row));
         #[cfg(target_os = "linux")]
-        { div().absolute().inset_0().child(bar).children(resize_edges(window)) }
+        { div().absolute().inset_0().child(bar).children(super::window_chrome::resize_edges(window)) }
         #[cfg(not(target_os = "linux"))]
         { bar }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn resize_edges(window: &Window) -> Vec<gpui::AnyElement> {
-    use gpui::{CursorStyle as Cursor, Decorations, ResizeEdge as Edge};
-    let Decorations::Client { tiling } = window.window_decorations() else { return Vec::new(); };
-    if window.is_maximized() || window.is_fullscreen() { return Vec::new(); }
-    // 没有服务端边框的合成器仍可调整小窗；命中区只占边缘，不遮挡正文。
-    [
-        (Edge::Top, !tiling.top, Cursor::ResizeUpDown),
-        (Edge::Bottom, !tiling.bottom, Cursor::ResizeUpDown),
-        (Edge::Left, !tiling.left, Cursor::ResizeLeftRight),
-        (Edge::Right, !tiling.right, Cursor::ResizeLeftRight),
-        (Edge::TopLeft, !tiling.top && !tiling.left, Cursor::ResizeUpLeftDownRight),
-        (Edge::BottomRight, !tiling.bottom && !tiling.right, Cursor::ResizeUpLeftDownRight),
-        (Edge::TopRight, !tiling.top && !tiling.right, Cursor::ResizeUpRightDownLeft),
-        (Edge::BottomLeft, !tiling.bottom && !tiling.left, Cursor::ResizeUpRightDownLeft),
-    ].into_iter().enumerate().filter(|(_, (_, enabled, _))| *enabled).map(|(index, (edge, _, cursor))| {
-        let region = div().id(("mini-resize", index)).absolute().cursor(cursor).occlude();
-        let region = match edge {
-            Edge::Top => region.top_0().left(px(6.0)).right(px(6.0)).h(px(5.0)),
-            Edge::Bottom => region.bottom_0().left(px(6.0)).right(px(6.0)).h(px(5.0)),
-            Edge::Left => region.left_0().top(px(6.0)).bottom(px(6.0)).w(px(5.0)),
-            Edge::Right => region.right_0().top(px(6.0)).bottom(px(6.0)).w(px(5.0)),
-            Edge::TopLeft => region.top_0().left_0().size(px(6.0)),
-            Edge::TopRight => region.top_0().right_0().size(px(6.0)),
-            Edge::BottomLeft => region.bottom_0().left_0().size(px(6.0)),
-            Edge::BottomRight => region.bottom_0().right_0().size(px(6.0)),
-        };
-        region.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation(); window.start_window_resize(edge);
-        }).into_any_element()
-    }).collect()
 }

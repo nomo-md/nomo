@@ -1,6 +1,41 @@
 use super::*;
 
 impl SearchWindow {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn titlebar(&self, theme: &Theme, window: &Window) -> gpui::Div {
+        let bar = div().relative().h(px(42.)).w_full().flex_none().flex().items_center()
+            .gap(px(8.)).pl(px(14.)).bg(theme.titlebar_bg).text_color(theme.titlebar_fg)
+            .border_b_1().border_color(theme.titlebar_border)
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| el.pl(px(88.)))
+            .child(gpui::img("app/128x128.png").size(px(20.)).flex_none())
+            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD)
+                .child(self.locale.app_text("globalSearch.title")));
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            use crate::ui::window_chrome::{self, CaptionAction};
+            #[cfg(target_os = "windows")]
+            let bar = bar.child(window_chrome::drag_surface("global-search-drag"));
+            #[cfg(target_os = "linux")]
+            let bar = window_chrome::titlebar_drag(bar, &self.caption_focus, true);
+            let bar = bar.child(window_chrome::caption_controls(theme, window, &self.caption_focus, 42., |action, window, _| {
+                    match action {
+                        CaptionAction::Minimize => window.minimize_window(),
+                        CaptionAction::Maximize => window_chrome::toggle_maximize(window),
+                        CaptionAction::Close => window.remove_window(),
+                    }
+                }));
+            #[cfg(target_os = "windows")]
+            let bar = bar.when(!window.is_maximized() && !window.is_fullscreen(), |bar| bar.child(window_chrome::top_resize_guard(window)));
+            bar
+        }
+        #[cfg(target_os = "macos")]
+        {
+            bar.on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 { window.titlebar_double_click(); } else { window.start_window_move(); }
+            })
+        }
+    }
+
     fn key(&mut self, e: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.field.read(cx).is_composing() || e.keystroke.modifiers.modified() {
             return;
@@ -158,8 +193,8 @@ impl Render for SearchWindow {
         if self.locale != locale {
             self.locale = locale;
             window.set_window_title(locale.app_text("globalSearch.title"));
-            self.field
-                .update(cx, |field, cx| field.set_placeholder(locale.text("find"), cx));
+            let placeholder = query_placeholder(locale, self.root.as_deref());
+            self.field.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
         }
         let scope = self
             .root
@@ -169,53 +204,49 @@ impl Render for SearchWindow {
         let pending = self.groups.last().filter(|_| self.preview_group);
         let files = self.file_count + usize::from(pending.is_some());
         let matches = self.match_count + pending.map_or(0, |g| g.found.total);
-        let mut status = if self.field.read(cx).content.is_empty() {
-            String::new()
-        } else {
-            locale.app_format(
+        let has_query = !self.field.read(cx).content.is_empty();
+        let no_matches = has_query && matches == 0 && !self.running && self.unreadable == 0 && self.notice.is_none();
+        let mut status = Vec::new();
+        if matches > 0 {
+            status.push(locale.app_format(
                 "globalSearch.count",
                 &[("files", &files.to_string()), ("count", &matches.to_string())],
-            )
-        };
-        if self.match_count > MAX_HITS as u64 {
-            status.push_str(" · ");
-            status.push_str(locale.app_text("globalSearch.limited"));
-        }
-        if self.unreadable > 0 {
-            status.push_str(" · ");
-            status.push_str(&locale.app_format("globalSearch.failed", &[("count", &self.unreadable.to_string())]));
+            ));
         }
         if self.running {
-            status.push_str(" …");
+            status.push(locale.app_text("globalSearch.searching").into());
         }
+        let status = status.join(" · ");
+        let toggle = |id, active| {
+            div().id(id).h(px(28.)).min_w(px(28.)).px(px(6.)).rounded(px(5.)).flex_none()
+                .flex().items_center().justify_center().cursor_pointer().text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM).text_color(if active { theme.accent_strong } else { theme.muted })
+                .when(active, |el| el.bg(theme.sidebar_active))
+                .when(!active, |el| el.hover(|style| style.bg(theme.hover)))
+        };
         let options = div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(2.))
             .child(
-                small_icon_button("global-case", IconName::CaseSensitive, self.case, &theme)
+                toggle("global-case", self.case)
+                    .child(icon(IconName::CaseSensitive, 16., if self.case { theme.accent_strong } else { theme.muted }))
                     .tooltip(tooltip(locale.text("match_case")))
-                    .on_click(cx.listener(|s, _, _, cx| {
+                    .on_click(cx.listener(|s, _, w, cx| {
                         s.case = !s.case;
+                        w.focus(&s.field.focus_handle(cx), cx);
                         s.restart(cx);
                     })),
             )
             .child(
-                button(
-                    "global-word",
-                    locale.text("whole_word"),
-                    None,
-                    if self.whole {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Ghost
-                    },
-                    &theme,
-                )
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.whole = !s.whole;
-                    s.restart(cx);
-                })),
+                toggle("global-word", self.whole)
+                    .child(locale.text("whole_word"))
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.whole = !s.whole;
+                        w.focus(&s.field.focus_handle(cx), cx);
+                        s.restart(cx);
+                    })),
             );
         let list = uniform_list(
             "global-results",
@@ -228,41 +259,63 @@ impl Render for SearchWindow {
         .track_scroll(&self.scroll)
         .flex_1()
         .min_h_0();
-        div()
+        let font = cx.global::<Settings>().string("uiFontFamily");
+        let root = div()
             .size_full()
             .flex()
             .flex_col()
+            .children(Theme::ui_transition_active(cx).then(motion::theme_frame))
             .bg(theme.surface)
             .text_color(theme.fg)
             .text_size(px(14.))
+            .font_family(if font.trim().is_empty() { crate::theme::ui_font_family() } else { font })
             .key_context("Workspace")
             .on_key_down(cx.listener(Self::key))
-            .on_action(cx.listener(|s, _: &GlobalFind, w, cx| s.focus(None, w, cx)))
+            .on_action(cx.listener(|s, _: &GlobalFind, w, cx| s.focus(None, w, cx)));
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let root = root.child(self.titlebar(&theme, window));
+        #[cfg(target_os = "linux")]
+        let root = root.when(crate::ui::window_chrome::uses_caption_controls(window), |bar| bar.child(self.titlebar(&theme, window)));
+        let root = root
             .child(
-                div()
-                    .flex()
+                div().flex_none().bg(theme.rail_bg).flex()
                     .items_center()
                     .gap(px(8.))
-                    .px(px(12.))
-                    .pt(px(10.))
+                    .px(px(16.))
+                    .pt(px(12.))
                     .child(div().flex_1().min_w_0().child(self.field.clone()))
                     .child(options),
             )
             .child(
-                div()
-                    .flex()
+                div().flex_none().bg(theme.rail_bg).flex()
                     .items_center()
                     .gap(px(6.))
-                    .px(px(12.))
-                    .py(px(6.))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_b_1().border_color(theme.workspace_edge)
                     .text_size(px(12.))
                     .text_color(theme.muted)
-                    .child(div().min_w_0().flex_1().truncate().child(scope))
-                    .child(status),
+                    .child(icon(if self.root.is_some() { IconName::Folder } else { IconName::FileText }, 14., theme.muted))
+                    .child(div().id("global-scope").min_w_0().flex_1().truncate()
+                        .child(locale.app_format("globalSearch.scope", &[("scope", &scope)]))
+                        .tooltip(tooltip(self.root.as_ref().map_or(scope, |root| root.display().to_string()))))
+                    .when(!status.is_empty(), |row| row.child(
+                        div().id("global-status").flex_none().max_w(gpui::relative(0.6)).truncate()
+                            .child(status.clone()).tooltip(tooltip(status)),
+                    )),
             )
-            .when_some(self.notice, |el, key| {
-                el.child(div().px(px(12.)).text_size(px(12.)).child(locale.app_text(key)))
+            .children([
+                self.notice.map(|key| locale.app_text(key).to_owned()),
+                (self.unreadable > 0).then(|| locale.app_format("globalSearch.failed", &[("count", &self.unreadable.to_string())])),
+                (matches > MAX_HITS as u64).then(|| locale.app_text("globalSearch.limited").to_owned()),
+            ].into_iter().flatten().map(|note| div().flex_none().px(px(16.)).pt(px(4.)).text_size(px(12.)).text_color(theme.muted).child(note)))
+            .when(no_matches, |el| {
+                el.child(div().flex_1().flex().items_center().justify_center().text_size(px(13.)).text_color(theme.muted)
+                    .child(locale.app_text("globalSearch.noMatches")))
             })
-            .child(list)
+            .when(!self.rows.is_empty(), |el| el.child(list));
+        #[cfg(target_os = "linux")]
+        let root = root.children(crate::ui::window_chrome::resize_edges(window));
+        root
     }
 }
