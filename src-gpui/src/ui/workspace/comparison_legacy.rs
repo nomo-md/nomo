@@ -8,28 +8,45 @@ fn mode(value: &Value) -> EditorMode {
 }
 
 pub(super) fn load(root: &Path) -> Result<(Vec<SavedLayout>, Option<String>), String> {
-    let config = legacy_records::read_config(root)?;
+    let config = legacy_records::import_config(root)?;
     let records = legacy_records::workspaces(&config)?;
     if records.is_empty() {return Ok((Vec::new(),None));}
-    let default_mode = mode(&legacy_records::setting(&config,"editorMode")?);
-    let positions = legacy_records::setting(&config,"readingPositions")?;
+    let setting = |key| legacy_records::setting(&config, key).unwrap_or_else(|error| {
+        legacy_records::log_workspace(root, &error);
+        Value::Null
+    });
+    let default_mode = mode(&setting("editorMode"));
+    let positions = setting("readingPositions");
     let mut output = Vec::new();
     let mut signatures = HashSet::new();
     let mut warning = None;
+    let mut remaining = legacy_records::MAX_RECORDS;
+    let mut limited = false;
     // 文件夹缓存和窗口记录常指向同一份工作区；从较新的记录开始去重。
-    for record in records.into_iter().rev() {
+    'workspace: for (ordinal, record) in records.into_iter().rev().enumerate() {
+        if ordinal == legacy_records::MAX_RECORDS || remaining == 0 {
+            limited = true;
+            break;
+        }
         let value = &record.value;
         let signature = serde_json::to_string(value).map_err(|e|e.to_string())?;
         if !signatures.insert(legacy_records::session_id(&signature)) {continue;}
         let mut keys = HashMap::new();
         let mut documents = BTreeMap::new();
         let mut order = Vec::new();
-        for (index,tab) in value["tabs"].as_array().unwrap().iter().enumerate() {
+        for (index,tab) in record.draft_tabs().enumerate() {
+            if remaining == 0 {
+                limited = true;
+                break;
+            }
+            remaining -= 1;
+            if tab["id"].as_str().is_some_and(|id| keys.contains_key(id)) { continue; }
             let key = index as u64 + 1;
             let path = legacy_records::absolute_path(&tab["nativePath"]);
             let draft = match Draft::for_tab(root,&record.key,index,tab) {
                 Ok(draft)=>draft,
-                Err(error)=>{warning.get_or_insert(error);None},
+                // 保留这个窗口的原始布局，待草稿可读时再整组导入；其他窗口继续。
+                Err(error)=>{warning.get_or_insert(error);continue 'workspace},
             };
             if draft.as_ref().is_some_and(|draft|draft.handled()) && path.is_none() {continue;}
             let tab_id = tab["id"].as_str().map(str::to_owned).unwrap_or_else(||format!("tab-{index}"));
@@ -74,8 +91,9 @@ pub(super) fn load(root: &Path) -> Result<(Vec<SavedLayout>, Option<String>), St
         let id = u64::from_str_radix(&legacy_records::session_id(&record.key)[10..26],16).map_err(|e|e.to_string())?;
         let mut layout = SavedLayout {id,items,documents,active,folder:legacy_records::absolute_path(&value["currentFolderPath"]),inferred_folder:false};
         layout.normalize();
-        if !layout.items.is_empty() {output.push(layout);}
+        if !layout.items.is_empty() || layout.folder.is_some() {output.push(layout);}
     }
     output.reverse();
+    if limited { legacy_records::log_workspace(root, "旧工作区超过导入容量，超出部分保留在旧记录中"); }
     Ok((output,warning))
 }

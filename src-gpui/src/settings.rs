@@ -392,8 +392,16 @@ fn read_config() -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+pub(crate) fn config_lock_file(root: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(root)?;
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(root.join("gpui-config.lock"))
+}
+
 fn write_setting(key: &str, value: &Value, zoom_control_visible: bool) -> std::io::Result<()> {
     let path = config_path().ok_or_else(|| std::io::Error::other("无法确定配置目录"))?;
+    let lock = config_lock_file(path.parent().ok_or_else(|| std::io::Error::other("配置目录无效"))?)?;
+    lock.lock()?;
     let mut config = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str::<Value>(&text).map_err(|error| std::io::Error::other(format!("配置文件格式错误，未写入：{error}")))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
@@ -413,9 +421,6 @@ fn write_setting(key: &str, value: &Value, zoom_control_visible: bool) -> std::i
         settings.entry("zoomControlVisible").or_insert_with(|| record("zoomControlVisible", &json!(zoom_control_visible)));
     }
     settings.insert(key.to_string(), record(key, value));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let bytes = serde_json::to_vec_pretty(&config).map_err(std::io::Error::other)?;
     crate::file_system::write_file_atomically(&path, &bytes).map_err(std::io::Error::other)
 }

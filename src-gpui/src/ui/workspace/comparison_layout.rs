@@ -94,6 +94,26 @@ impl Default for LayoutState {
     }
 }
 impl Store {
+    fn merge_legacy(&mut self, mut layouts: Vec<SavedLayout>, retry: bool) -> Result<bool, UiMessage> {
+        // 原生布局和已导入的窗口优先。重试单个窗口时不会重复插入其他窗口。
+        layouts.retain(|layout| !self.book.windows.iter().any(|saved| saved.id == layout.id));
+        let capacity = CLOSED_WINDOWS.saturating_sub(self.book.windows.len());
+        let excess = layouts.len().saturating_sub(capacity);
+        layouts.drain(..excess);
+        let mut imported = layouts.len();
+        if retry && imported == 0 { return Ok(excess != 0); }
+        layouts.extend(self.book.windows.iter().cloned());
+        let mut next = LayoutBook { windows: layouts, legacy_imported: !retry };
+        let mut limited = excess != 0;
+        while imported > 0 && serde_json::to_vec(&next).map_err(UiMessage::raw)?.len() > MAX_BYTES {
+            next.windows.remove(0);
+            imported -= 1;
+            limited = true;
+        }
+        self.persist(next)?;
+        Ok(limited)
+    }
+
     fn available(&self) -> Option<&SavedLayout> {
         self.book.windows.iter().rev().find(|s| {
             (!s.items.is_empty() || s.folder.is_some())
@@ -202,31 +222,18 @@ impl Workspace {
                 let _ = cx.update(|cx| {
                     let store = cx.global_mut::<Store>();
                     store.importing = false;
-                    let mut limited = false;
-                    let result = result.map_err(UiMessage::raw).and_then(|(mut layouts, warning)| {
-                        // 原生记录优先；旧布局只取预算内最新的一批，原配置及草稿不删除。
-                        layouts.retain(|layout| !store.book.windows.iter().any(|saved| saved.id == layout.id));
-                        let capacity = CLOSED_WINDOWS.saturating_sub(store.book.windows.len());
-                        let excess = layouts.len().saturating_sub(capacity);
-                        limited = excess > 0;
-                        layouts.drain(..excess);
-                        let mut imported = layouts.len();
-                        layouts.extend(store.book.windows.clone());
-                        let mut next = LayoutBook { windows: layouts, legacy_imported: true };
-                        while serde_json::to_vec(&next)
-                            .map_err(|e| UiMessage::raw(e.to_string()))?.len() > MAX_BYTES && imported > 0 {
-                            next.windows.remove(0);
-                            imported -= 1;
-                            limited = true;
-                        }
-                        store.persist(next)?;
-                        Ok(warning)
+                    let root = path.parent().unwrap();
+                    let result = result.map_err(UiMessage::raw).and_then(|(layouts, warning)| {
+                        let limited = store.merge_legacy(layouts, warning.is_some())?;
+                        if limited { crate::legacy_records::log_workspace(root, "旧布局超过容量，仅导入容量内的记录"); }
+                        if let Some(warning) = warning { crate::legacy_records::log_workspace(root, &warning); }
+                        Ok(())
                     });
+                    if let Err(error) = result {
+                        crate::legacy_records::log_workspace(root, &error.render(ToolbarLocale::current(cx)));
+                    }
                     for handle in cx.windows().into_iter().filter_map(|handle|handle.downcast::<Workspace>()) {
                         let _ = handle.update(cx, |workspace, window, cx| {
-                            if let Err(error) = &result {workspace.failure_notice=Some(ToolbarLocale::current(cx).app_format("layout.legacyFailed", &[("error", &error.render(ToolbarLocale::current(cx)))]).into());}
-                            if let Ok(Some(warning)) = &result {workspace.failure_notice=Some(ToolbarLocale::current(cx).app_format("layout.legacyPartial", &[("error", warning)]).into());}
-                            if matches!(&result, Ok(None)) && limited {workspace.notice=Some(ToolbarLocale::current(cx).app_text("layout.legacyLimited").into());}
                             workspace.continue_folder_open(window, cx);
                             workspace.drain_open_requests(window, cx);
                             workspace.restore_startup_drafts(window, cx);

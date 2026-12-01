@@ -1,4 +1,5 @@
-//! 旧 Web/Tauri 记录的只读兼容层；不改写 config.json 或 drafts。
+//! 旧 Web/Tauri 记录兼容；仅启动迁移清理损坏的布局，草稿按需读取。
+mod workspace_cleanup;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, HashSet}, fs::{self, File}, io::{Read, Write}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
@@ -7,16 +8,43 @@ pub(crate) const MAX_RECORDS: usize = 512;
 const CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const DRAFT_BYTES: u64 = 256 * 1024 * 1024;
 
-pub(crate) fn read_config(root: &Path) -> Result<Value, String> {
+// Windows 图形版通常没有终端。只保留最近一条迁移诊断，相同结果不重复写盘。
+pub(crate) fn log_workspace(root: &Path, message: &str) {
+    let path = root.join("gpui-legacy-workspace.log");
+    let line: String = message.chars().take(512).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let mut last = Vec::new();
+    if File::open(&path).and_then(|f| f.take(2049).read_to_end(&mut last)).is_ok() && last == line.as_bytes() { return; }
+    crate::app_logger::warn("legacy-workspace", &line);
+    if let Err(error) = crate::file_system::write_file_atomically(&path, line.as_bytes()) {
+        crate::app_logger::warn("legacy-workspace", &format!("迁移日志无法写入：{error}"));
+    }
+}
+
+fn config_bytes(root: &Path) -> Result<Option<Vec<u8>>, String> {
     let file = match File::open(root.join("config.json")) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
     let mut bytes = Vec::new();
     file.take(CONFIG_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > CONFIG_BYTES { return Err("旧版配置超过 16 MiB，原记录已保留".into()); }
-    serde_json::from_slice(&bytes).map_err(|e| format!("旧版配置无效：{e}"))
+    Ok(Some(bytes))
+}
+
+fn decode_config(bytes: Option<&[u8]>) -> Result<Value, String> {
+    match bytes {
+        Some(bytes) => {
+            let config: Value = serde_json::from_slice(bytes).map_err(|e| format!("旧版配置无效：{e}"))?;
+            if !config.is_object() { return Err("旧版配置根节点不是对象，原文件已保留".into()); }
+            Ok(config)
+        }
+        None => Ok(Value::Null),
+    }
+}
+
+pub(crate) fn read_config(root: &Path) -> Result<Value, String> {
+    decode_config(config_bytes(root)?.as_deref())
 }
 
 pub(crate) fn setting(config: &Value, key: &str) -> Result<Value, String> {
@@ -32,11 +60,25 @@ pub(crate) struct WorkspaceRecord {
     pub updated: u64,
 }
 
+pub(crate) fn import_config(root: &Path) -> Result<Value, String> {
+    workspace_cleanup::load(root, true)
+}
+
+impl WorkspaceRecord {
+    pub(crate) fn draft_tabs(&self) -> impl Iterator<Item = &Value> {
+        self.value["tabs"].as_array().into_iter().flatten().chain(
+            self.value["pendingCloses"].as_array().into_iter().flatten()
+                .filter(|close| close["phase"] != "readyToRelease")
+                .flat_map(|close| close["tabs"].as_array().into_iter().flatten())
+                .filter(|tab| workspace_cleanup::readable_tab(tab)))
+    }
+}
+
 pub(crate) fn workspaces(config: &Value) -> Result<Vec<WorkspaceRecord>, String> {
     let mut records = BTreeMap::new();
     if let Some(settings) = config["app"]["settings"].as_object() {
         for (key, record) in settings {
-            if key == "workspaceTabs" || key.starts_with("workspaceTabs:") {
+            if workspace_cleanup::is_workspace_key(key) {
                 records.insert(key.clone(), WorkspaceRecord { key: key.clone(), value: setting(config, key)?, updated: record["updated_at"].as_u64().unwrap_or(0) });
             }
         }
@@ -47,16 +89,17 @@ pub(crate) fn workspaces(config: &Value) -> Result<Vec<WorkspaceRecord>, String>
             records.entry(key.clone()).or_insert_with(|| WorkspaceRecord { key, value: value.clone(), updated: 0 });
         }
     }
-    if records.len() > MAX_RECORDS { return Err("旧版工作区记录过多，原记录已保留".into()); }
-    let mut count = 0;
-    for record in records.values() {
-        let tabs = record.value["tabs"].as_array().ok_or("旧版工作区缺少标签列表，原记录已保留")?;
-        if record.value["version"].as_u64().is_some_and(|v| !matches!(v, 1..=4)) { return Err("无法识别旧版工作区版本，原记录已保留".into()); }
-        count += tabs.len();
-        if count > MAX_RECORDS { return Err("旧版工作区超过 512 个标签记录，原记录已保留".into()); }
-    }
     let mut records: Vec<_> = records.into_values().collect();
     records.sort_by_key(|record| record.updated);
+    Ok(records)
+}
+
+fn draft_workspaces(root: &Path) -> Result<Vec<WorkspaceRecord>, String> {
+    let mut config = workspace_cleanup::load(root, false)?;
+    let mut records = workspaces(&config)?;
+    if let Some(tabs) = workspace_cleanup::take_recovered_tabs(&mut config) {
+        records.push(WorkspaceRecord { key: "gpui-recovered-drafts".into(), value: serde_json::json!({"tabs": tabs}), updated: 0 });
+    }
     Ok(records)
 }
 
@@ -154,9 +197,9 @@ impl Draft {
                 Ok(result)
             }
             Content::Inline { workspace, index, digest } => {
-                let config = read_config(&self.root)?;
-                let records = workspaces(&config)?;
-                let text = records.iter().find(|r| &r.key == workspace).and_then(|r| r.value["tabs"][*index]["markdown"].as_str()).ok_or("旧内嵌草稿已不存在")?;
+                let records = draft_workspaces(&self.root)?;
+                let text = records.iter().find(|r| &r.key == workspace).and_then(|r| r.draft_tabs().nth(*index))
+                    .and_then(|tab| tab["markdown"].as_str()).ok_or("旧内嵌草稿已不存在")?;
                 if format!("{:x}", Sha256::digest(text.as_bytes())) != *digest { return Err("旧内嵌草稿已变化，请重启后重新检查恢复记录".into()); }
                 read(&mut text.as_bytes())
             }
@@ -169,10 +212,12 @@ pub(crate) fn drafts(root: &Path) -> Result<(Vec<Draft>, Option<String>), String
     let mut seen = HashSet::new();
     let mut referenced = HashSet::new();
     let mut warning = None;
-    let records = read_config(root).and_then(|config| workspaces(&config));
+    let records = draft_workspaces(root);
+    let mut remaining = MAX_RECORDS;
     match records {
-        Ok(records) => for record in records {
-            for (index, tab) in record.value["tabs"].as_array().unwrap().iter().enumerate() {
+        Ok(records) => for record in records.into_iter().rev() {
+            for (index, tab) in record.draft_tabs().take(remaining).enumerate() {
+                remaining -= 1;
                 if let Some(id) = tab["draftId"].as_str() { referenced.insert(id.to_owned()); }
                 match Draft::for_tab(root, &record.key, index, tab) {
                     Ok(Some(draft)) if !draft.handled() && seen.insert(draft.id.clone()) => output.push(draft),

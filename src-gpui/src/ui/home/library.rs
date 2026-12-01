@@ -346,7 +346,14 @@ fn import_legacy_recent(connection: &Connection) -> Result<(), String> {
     let imported = connection.query_row("SELECT 1 FROM migrations WHERE name='legacy-recent-v1'", [], |_| Ok(())).optional().map_err(|e|e.to_string())?.is_some();
     if imported { return Ok(()); }
     let root = crate::settings::config_path().and_then(|p|p.parent().map(PathBuf::from)).ok_or("无法确定旧记录目录")?;
-    let config = crate::legacy_records::read_config(&root)?;
+    let config = match crate::legacy_records::read_config(&root) {
+        Ok(config) => config,
+        Err(error) => {
+            // 与旧工作区共用一个配置；本次跳过并留待重试，主页仍可正常使用。
+            crate::app_logger::warn("legacy-recent", &error);
+            return Ok(());
+        }
+    };
     if let Some(entries) = config["recent"]["entries"].as_array() {
         let mut entries: Vec<_> = entries.iter().collect();
         entries.sort_by_key(|entry|std::cmp::Reverse(entry["opened_at"].as_u64().unwrap_or(0)));
