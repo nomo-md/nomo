@@ -37,14 +37,18 @@ pub(crate) fn init(cx: &mut App) {
     });
 }
 
+fn unsaved_title(document: &UiMessage, locale: ToolbarLocale) -> String {
+    locale.text("dialog_unsaved_title").replace("{name}", &document.render(locale))
+}
+
 pub(crate) fn confirm_save(title: UiMessage, window: &mut Window, cx: &mut App)
     -> impl Future<Output = SaveChoice> + use<>
 {
     let response = if window.has_active_prompt() { None } else {
         let locale = ToolbarLocale::current(cx);
-        let rendered_title = title.render(locale);
+        let rendered_title = unsaved_title(&title, locale);
         cx.global_mut::<NextPrompt>().0 = Some(DialogKind::Unsaved(title));
-        Some(window.prompt(PromptLevel::Warning, &rendered_title, Some(locale.text("dialog_unsaved_message")), &[
+        Some(window.prompt(PromptLevel::Warning, &rendered_title, None, &[
             PromptButton::ok(locale.text("dialog_save")),
             PromptButton::new(locale.text("dialog_discard")),
             PromptButton::cancel(locale.text("cancel")),
@@ -148,6 +152,7 @@ impl Confirmation {
     fn new(kind: DialogKind, level: PromptLevel, title: &str, message: Option<&str>, actions: &[PromptButton], cx: &mut Context<Self>) -> Self {
         let release_notes=match &kind {DialogKind::Secondary(dialog)=>dialog.notes.as_deref().map(secondary::parse_notes).unwrap_or_default(),_=>Vec::new()};
         let keyboard_choice = match &kind {
+            DialogKind::Unsaved(_) => Some(0),
             DialogKind::Secondary(dialog) if matches!(dialog.kind, SecondaryKind::Update | SecondaryKind::UpdateSuccess) => Some(actions.len()),
             DialogKind::Delete { dirty, .. } if !dirty.is_empty() => actions.iter().position(PromptButton::is_cancel),
             _ => None,
@@ -227,18 +232,24 @@ impl Confirmation {
         let cancel = self.actions[index].is_cancel();
         let unsaved = matches!(self.kind, DialogKind::Unsaved(_));
         let delete = matches!(self.kind, DialogKind::Delete { .. });
-        let destructive = !cancel && ((unsaved && index == 1) || (delete && index == 0) || matches!(self.level, PromptLevel::Critical));
-        let save = (unsaved && index == 0) || (delete && index == 1 && !cancel);
-        let color = if destructive { if delete || matches!(self.level, PromptLevel::Critical) { theme.danger } else { theme.warning } } else if save { theme.accent_strong } else { theme.fg };
-        let foreground = if destructive { rgb(0xffffff).into() } else { color };
-        let background = if destructive { color } else if save { motion::color(theme.surface, theme.accent, 0.1) }
-            else if cancel { gpui::transparent_black() } else { theme.surface };
-        let border = if destructive { color } else if save { motion::color(theme.border, theme.accent, 0.42) } else { theme.border };
-        let hover_background = if save { motion::color(theme.surface, theme.accent, 0.16) } else { motion::color(background, theme.fg, 0.06) };
-        let hover_border = if save { theme.accent } else { motion::color(theme.border, theme.fg, 0.2) };
+        let destructive = !cancel && ((delete && index == 0) || matches!(self.level, PromptLevel::Critical));
+        let primary = unsaved && index == 0;
+        let save_copies = delete && index == 1 && !cancel;
+        let (foreground, background, border) = if primary {
+            (theme.on_accent, theme.accent_fill, theme.accent_fill)
+        } else if destructive {
+            (rgb(0xffffff).into(), theme.danger, theme.danger)
+        } else if save_copies {
+            (theme.accent_strong, motion::color(theme.surface, theme.accent, 0.1), motion::color(theme.border, theme.accent, 0.42))
+        } else {
+            let background = if cancel && !unsaved { gpui::transparent_black() } else { theme.surface };
+            (theme.fg, background, theme.border)
+        };
+        let hover_background = if save_copies { motion::color(theme.surface, theme.accent, 0.16) } else { motion::color(background, theme.fg, 0.06) };
+        let hover_border = if save_copies { theme.accent } else { motion::color(border, theme.fg, 0.2) };
         let hover = self.hover[index].value();
-        let leading = if cancel { IconName::Close } else if save { IconName::Save }
-            else if delete { IconName::Trash2 } else if destructive { IconName::AlertTriangle } else { IconName::Check };
+        let leading = if cancel { IconName::Close } else if primary || save_copies { IconName::Save }
+            else if delete { IconName::Trash2 } else if unsaved || destructive { IconName::AlertTriangle } else { IconName::Check };
         let mut button = div().id(("confirmation-action", index)).relative().h(px(if unsaved { 36.0 } else { 32.0 }))
             .min_w(px(0.0)).px(px(if unsaved { 12.0 } else { 14.0 })).flex().items_center().justify_center()
             .gap(px(if unsaved { 7.0 } else { 6.0 })).rounded(px(4.0)).border_1().border_color(border)
@@ -302,20 +313,19 @@ impl Render for Confirmation {
             .child(icon(if matches!(self.level, PromptLevel::Info) { IconName::Info } else { IconName::AlertTriangle },
                 if unsaved { 18.0 } else { 20.0 }, accent));
         let title_text: SharedString = match &self.kind {
-            DialogKind::Unsaved(title) => title.render(locale).into(),
+            DialogKind::Unsaved(document) => unsaved_title(document, locale).into(),
             DialogKind::Delete { .. } => locale.text("dialog_delete_title").into(),
             _ => self.title.clone(),
         };
         let message: Option<SharedString> = match &self.kind {
-            DialogKind::Unsaved(_) => Some(locale.text("dialog_unsaved_message").into()),
             DialogKind::Delete { path, dirty } => Some(delete_message(Path::new(path.as_ref()), dirty, locale).into()),
             _ => self.message.clone(),
         };
         let title = div().text_color(theme.heading).text_size(px(if unsaved { 15.0 } else { 14.5 }))
             .font_weight(if unsaved { gpui::FontWeight::BOLD } else { gpui::FontWeight::SEMIBOLD })
-            .line_height(relative(1.35)).when(unsaved, |el| el.mt(px(1.0))).child(title_text);
-        let description = message.map(|message| div().text_size(px(if unsaved { 12.5 } else { 13.0 }))
-            .text_color(if unsaved { theme.muted } else { theme.fg }).line_height(relative(if unsaved { 1.5 } else { 1.6 })).child(message));
+            .line_height(relative(1.35)).child(title_text);
+        let description = message.map(|message| div().text_size(px(13.0))
+            .text_color(theme.fg).line_height(relative(1.6)).child(message));
         let mut order: Vec<_> = (0..self.actions.len()).collect();
         if delete { order.reverse(); }
         let buttons = order.into_iter().map(|index| self.action(index, vertical, &theme, cx)).collect::<Vec<_>>();
@@ -330,8 +340,8 @@ impl Render for Confirmation {
                 .max_h((viewport.height - inset * 2.0 - px(32.0)).max(px(0.0))).opacity(panel_alpha);
         } else if unsaved {
             panel = panel.p(px(18.0))
-                .child(div().flex().flex_none().gap(px(12.0)).items_start().child(badge)
-                    .child(div().flex_1().min_w(px(0.0)).child(title).children(description.map(|description| description.mt(px(4.0))))))
+                .child(div().flex().flex_none().gap(px(12.0)).items_center().child(badge)
+                    .child(div().flex_1().min_w(px(0.0)).child(title)))
                 .child(div().mt(px(18.0)).flex().flex_none().gap(px(10.0)).when(vertical, |el| el.flex_col()).children(buttons));
         } else {
             panel = panel.child(div().flex().flex_none().items_center().gap(px(10.0)).px(px(20.0)).pt(px(16.0)).pb(px(12.0))
