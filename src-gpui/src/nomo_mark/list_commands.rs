@@ -120,6 +120,31 @@ fn siblings(parsed: &ParsedWindow, list: usize) -> Vec<Item> {
         .collect()
 }
 
+/// 单个列表项贴到另一项的正文起点时，复用目标标记。整块列表仍按 Markdown 粘贴。
+pub(super) fn pasted_item_prefix(parsed: &ParsedWindow, selection: DocumentSelection, text: &str) -> Option<usize> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let marker = text.trim_start_matches(' ');
+    let first = marker.as_bytes().first()?;
+    if !matches!(first, b'-' | b'+' | b'*' | b'0'..=b'9') { return None; }
+    let range = super::mapping::local_range(&parsed.source, parsed.identity.from_byte, selection.range()).ok()?;
+    let target = containing(parsed, range.start)?;
+    if range.start != target.body || range.end > line_end(&parsed.source, target.body) { return None; }
+
+    let line = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
+    if line.contains(['\r', '\n']) { return None; }
+    let mut events = Parser::new_ext(line, Options::ENABLE_TASKLISTS).into_offset_iter();
+    let (Event::Start(Tag::List(_)), _) = events.next()? else { return None; };
+    let (Event::Start(Tag::Item), _) = events.next()? else { return None; };
+    let mut separator = text.len() - marker.len() + marker.find([' ', '\t'])?;
+    if target.task && let Some((Event::TaskListMarker(_), checkbox)) = events.next() {
+        separator = checkbox.end;
+    }
+    if !matches!(line.as_bytes().get(separator), Some(b' ' | b'\t')) { return None; }
+    let target_has_space = parsed.source[..target.body].ends_with([' ', '\t']);
+    Some(separator + usize::from(target_has_space))
+}
+
 /// 键盘入口与列表命令共用包含末尾落点的判断，不能退回替换选区的普通 Tab。
 pub(super) fn tab(
     parsed: &ParsedWindow,
@@ -450,13 +475,19 @@ fn lift(
             ));
         }
         for it in selected {
-            shifted_lines(parsed, it, -(delta as isize), &mut edits)?;
             // 提升后的项采用外层列表类型，保留已有任务状态。
             let parent_marker = &parsed.source[parent.marker..parent.marker_end];
             let marker_end = it.marker_end;
-            edits.push(edit(parsed, it.marker..marker_end, parent_marker.into()));
             let next = parsed.source[it.start..].find('\n').map_or(it.end, |offset| it.start + offset + 1);
-            reindent_tail(parsed, it, next, parent_marker.len() as isize - (marker_end - it.marker) as isize, &mut edits);
+            if it.start == parent.start {
+                // “- - 正文”的父子标记共用首行；提升时保留父标记，只删除内层前缀。
+                edits.push(edit(parsed, parent.marker_end..marker_end, String::new()));
+                reindent_tail(parsed, it, next, parent.marker_end as isize - marker_end as isize, &mut edits);
+            } else {
+                shifted_lines(parsed, it, -(delta as isize), &mut edits)?;
+                edits.push(edit(parsed, it.marker..marker_end, parent_marker.into()));
+                reindent_tail(parsed, it, next, parent_marker.len() as isize - (marker_end - it.marker) as isize, &mut edits);
+            }
             if clear_empty_task && it.task {
                 edits.push(edit(parsed, marker_end..it.body, String::new()));
             }

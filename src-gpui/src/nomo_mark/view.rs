@@ -1148,22 +1148,27 @@ impl NomoMark {
                 Ok(None) => {}
             }
         }
-        let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        let text: String = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
         let at = self.local_cursor();
         let semantic = self.effective_mode() == ViewMode::Semantic && !self.auxiliary_input;
         let html = if semantic && !plain { crate::clipboard::read_html() } else { None };
         let literal_context = self.host.parsed.nodes.iter().any(|n| n.kind == "code" && n.source.contains(&at))
             || self.host.parsed.inline.iter().any(|s| s.format == InlineFormat::Code && s.content.start <= at && at <= s.content.end);
-        if semantic && !plain && !literal_context && !implicit && self.paste_cells(&text, html.as_deref(), cx) { return; }
+        let rich_paste = semantic && !plain && !literal_context && !implicit;
+        if rich_paste && self.paste_cells(&text, html.as_deref(), cx) { return; }
         let html_cell = super::table_inline::html_cell(&self.host.parsed, &(at..at)).is_some();
-        let inserted = if !semantic || literal_context || html_cell { text }
+        let mut inserted = if !semantic || literal_context || html_cell { text }
             else if plain { super::clipboard_content::literal_paragraphs(&text) }
             else if let Some(html) = html { super::clipboard_content::from_rich_clipboard(&text, &html) }
             else if (text.starts_with("---\n") || text.starts_with("---\r\n")) && !self.host.parsed.source.trim().is_empty() { super::clipboard_content::literal(&text) }
             else { text };
-        if !inserted.is_empty() {
-            self.command(EditIntent::Replace(inserted), cx);
+        if inserted.is_empty() { return; }
+        if rich_paste && !html_cell
+            && let Some(prefix) = super::list_commands::pasted_item_prefix(&self.host.parsed, self.host.selection, &inserted)
+        {
+            inserted.drain(..prefix);
         }
+        self.command(EditIntent::Replace(inserted), cx);
     }
     pub fn open_menu(&mut self, cx: &mut Context<Self>) {
         self.dismiss_quick_insert(cx);

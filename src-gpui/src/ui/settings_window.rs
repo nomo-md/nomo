@@ -417,8 +417,6 @@ impl SettingsWindow {
                 self.render_shell_action(key, locale.app_text(label), theme, cx)
             }
             Control::Action(label) => unavailable_action(key, locale.app_text(label), theme, locale).into_any_element(),
-            Control::Info => div().px(px(9.0)).py(px(5.0)).rounded_full().border_1().border_color(theme.border)
-                .text_size(px(13.0)).text_color(theme.muted).child(locale.app_text("settings.future")).into_any_element(),
             Control::ThemePicker => div().into_any_element(),
         }
     }
