@@ -367,7 +367,7 @@ impl NativeWindowPort {
         let index = self.wait_index(revision, limit, request)?;
         self.group_from_index(revision, byte, limit, request, index)
     }
-    fn group_from_index(
+    pub(super) fn group_from_index(
         &self,
         revision: u64,
         byte: u64,

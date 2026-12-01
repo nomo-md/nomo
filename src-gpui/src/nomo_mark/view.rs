@@ -1519,6 +1519,11 @@ impl NomoMark {
         if event.click_count == 2 && !self.host.editing_locked() && self.effective_mode() == ViewMode::Semantic
             && !self.host.parsed.context.reference_pending(&(at..at))
         {
+            // 带链接的图片先按命中的位图定位，避免外层链接截走双击。
+            if object_at.is_some() && let Some(range) = self.image_range_at(at) {
+                self.begin_object(range, super::widgets::ObjectKind::Image, window, cx);
+                return;
+            }
             if let Some((range, kind)) = super::table_inline::atom_at(&self.host.parsed, at).and_then(|run| {
                     use super::html_table::InlineAtom;
                     let kind = match run.atom.as_ref()? { InlineAtom::Image { .. } => super::widgets::ObjectKind::Image,

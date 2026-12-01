@@ -2,13 +2,19 @@
 use super::*;
 use crate::nomo_mark::widgets::{BlockFrame, ObjectDraft, ObjectKind};
 use crate::nomo_mark::resources::ResourceRequest;
-use crate::ui::text_field::TextField;
+use crate::nomo_mark::{image_gallery::ImageList, session_window::WindowRequest};
 use gpui::Subscription;
 
-struct ImageForm {
-    original: super::super::image_properties::ImageProperties,
-    fields: Vec<Entity<TextField>>,
-    inline: bool,
+struct ImageGallery {
+    list: ImageList,
+    selected: usize,
+    request: WindowRequest,
+}
+
+impl Drop for ImageGallery {
+    fn drop(&mut self) {
+        self.request.cancel();
+    }
 }
 
 pub(super) struct ObjectEditor {
@@ -21,10 +27,8 @@ pub(super) struct ObjectEditor {
     _blur: Subscription,
     _viewer_keys: Subscription,
     child_bytes: usize,
-    image: Option<ImageForm>,
+    gallery: Option<Box<ImageGallery>>,
     payload: Option<super::super::html_table::InlineAtom>,
-    property_bytes: usize,
-    _field_subscriptions: Vec<Subscription>,
     preview_task: Option<gpui::Task<()>>,
     preview_key: Option<u64>,
     image_preview: bool,
@@ -46,7 +50,7 @@ impl ObjectEditor {
             + self.draft.estimated_bytes()
             + self.frame.as_ref().map_or(0, BlockFrame::estimated_bytes)
             + self.child_bytes
-            + self.property_bytes
+            + self.gallery.as_ref().map_or(0, |gallery| std::mem::size_of::<ImageGallery>() + gallery.list.estimated_bytes())
             + self
                 .payload
                 .as_ref()
@@ -471,82 +475,21 @@ impl NomoMark {
             }
             cx.notify();
         });
-        let image = if kind == ObjectKind::Image {
-            super::super::image_properties::ImageProperties::read(&draft.text)
-                .or_else(|| super::super::table_inline::image_properties(&self.host.parsed, &draft.range)).map(|original| {
-                let values = [
-                    &original.src,
-                    &original.alt,
-                    &original.title,
-                    &original.width,
-                    &original.align,
-                ];
-                let fields = values
-                    .into_iter()
-                    .map(|text| {
-                        cx.new(|cx| {
-                            let mut field = TextField::new("", cx);
-                            field.set_text(text, cx);
-                            field
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let inline = self.host.parsed.nodes.iter().any(|n| {
-                    matches!(n.kind, "heading" | "cell")
-                        && n.source.start <= draft.range.start
-                        && draft.range.end <= n.source.end
-                }) || self
-                    .host
-                    .parsed
-                    .html_tables
-                    .iter()
-                    .any(|t| t.cell_at(draft.range.start).is_some());
-                ImageForm {
-                    original,
-                    fields,
-                    inline,
-                }
-            })
-        } else {
-            None
-        };
-        let mut field_subscriptions = Vec::new();
-        let property_bytes = image.as_ref().map_or(0, |form| {
-            form.fields
-                .iter()
-                .map(|f| f.read(cx).content.len() * 3 + 128)
-                .sum()
-        });
-        if let Some(form) = &image {
-            for field in &form.fields {
-                field_subscriptions.push(cx.subscribe_in(
-                    field,
-                    window,
-                    |parent, _, event, window, cx| {
-                        match event {
-                            crate::ui::text_field::FieldEvent::Submit { .. } => {
-                                parent.finish_object(true, window, cx);
-                                return;
-                            }
-                            crate::ui::text_field::FieldEvent::Cancel => {
-                                parent.finish_object(false, window, cx);
-                                return;
-                            }
-                            _ => {}
-                        }
-                        if let Some(object) = &mut parent.object {
-                            object.property_bytes = object.image.as_ref().map_or(0, |form| {
-                                form.fields
-                                    .iter()
-                                    .map(|f| f.read(cx).content.len() * 3 + 128)
-                                    .sum()
-                            });
-                        }
-                        cx.notify();
-                    },
-                ));
-            }
-        }
+        let gallery = if kind == ObjectKind::Image {
+            let parsed = &self.host.parsed;
+            let html = draft.text.trim_start().starts_with('<')
+                .then(|| crate::nomo_mark::image_properties::html_image_tag(&parsed.source, draft.range.clone())).flatten();
+            let target = if let Some((span, tag)) = html {
+                Some((span.start, html_escape::decode_html_entities(&tag.attrs["src"]).into_owned()))
+            } else {
+                self.context_image_properties(&draft.range).map(|image| (draft.range.start, image.src))
+            };
+            target.map(|(at, src)| Box::new(ImageGallery {
+                list: ImageList::single(parsed.identity.from_byte + at as u64, src),
+                selected: 0,
+                request: WindowRequest::default(),
+            }))
+        } else { None };
         self.host.interaction.draft = true;
         self.host.set_readonly(true);
         let blur = cx.on_focus_out(&self.focus.clone(), window, |view, _, window, cx| {
@@ -564,9 +507,9 @@ impl NomoMark {
                 }
             });
         });
-        window.focus(&if image.is_some() { self.focus.clone() } else { child.focus_handle(cx) }, cx);
+        window.focus(&if gallery.is_some() { self.focus.clone() } else { child.focus_handle(cx) }, cx);
         self.object = Some(ObjectEditor {
-            image_preview: image.is_some(),
+            image_preview: gallery.is_some(),
             preview_return: false,
             image_scale: None,
             image_offset: point(px(0.0), px(0.0)),
@@ -580,18 +523,14 @@ impl NomoMark {
             _subscription: subscription,
             _blur: blur,
             _viewer_keys: viewer_keys,
-            image,
+            gallery,
             payload,
-            property_bytes,
-            _field_subscriptions: field_subscriptions,
             preview_task: None,
             preview_key: None,
         });
         self.request_object_preview(true, cx);
         if self.inline_editing() || self.block_editing() { self.invalidate(); }
-        if let Some(path) = self.preview_image_path() {
-            cx.emit(ControlEvent::ResourceDemand { identity: self.host.parsed.identity.clone(), requests: vec![ResourceRequest::Image(path)] });
-        }
+        self.load_gallery(cx);
         cx.emit(ControlEvent::DraftChanged {
             identity: self.host.parsed.identity.clone(),
             active: true,
@@ -601,8 +540,7 @@ impl NomoMark {
 
     pub(crate) fn has_composition(&self, cx: &App) -> bool {
         self.host.interaction.composing || self.external_composition.is_some()
-            || self.object.as_ref().is_some_and(|object| object.child.read(cx).has_composition(cx)
-                || object.image.as_ref().is_some_and(|form| form.fields.iter().any(|field| field.read(cx).is_composing())))
+            || self.object.as_ref().is_some_and(|object| object.child.read(cx).has_composition(cx))
     }
 
     /// 用户离开编辑区时提交当前输入；异步确认尚未完成时由宿主接续原操作。
@@ -624,11 +562,6 @@ impl NomoMark {
         self.horizontal_drag = None;
         if let Some(object) = &self.object {
             if !object.child.update(cx, |child, cx| child.finish_input(window, cx))? { return Ok(false); }
-            if let Some(form) = &object.image {
-                for field in &form.fields {
-                    field.update(cx, |field, cx| field.unmark_text(window, cx));
-                }
-            }
             self.try_finish_object(true, window, cx)?;
         }
         Ok(self.host.pending_count() == 0)
@@ -655,49 +588,11 @@ impl NomoMark {
         cx: &mut Context<Self>,
     ) -> Result<(), ControlError> {
         let refocus = self.focus.contains_focused(window, cx);
-        if confirm {
-            let image = self
-                .object
-                .as_ref()
-                .and_then(|object| object.image.as_ref());
-            if let Some(form) = image {
-                if form
-                    .fields
-                    .iter()
-                    .any(|field| field.read(cx).is_composing())
-                {
-                    return Err(ControlError::Busy);
-                }
-                let mut properties = form.original.clone();
-                let values: Vec<_> = form
-                    .fields
-                    .iter()
-                    .map(|field| field.read(cx).content.clone())
-                    .collect();
-                properties.src = values[0].clone();
-                properties.alt = values[1].clone();
-                properties.title = values[2].clone();
-                properties.width = values[3].clone();
-                properties.align = values[4].clone();
-                let object = self.object.as_ref().unwrap();
-                match properties.write(
-                    &object.draft.text,
-                    form.inline,
-                    commands::line_ending(&self.host.parsed.source, object.draft.range.start),
-                ) {
-                    Ok(text) => {
-                        let text = if text != object.draft.text && super::super::table_inline::markdown_cell(&self.host.parsed, &object.draft.range) {
-                            super::super::table_inline::escape_html_in_markdown(&properties.html(true))
-                        } else { text };
-                        self.object.as_mut().unwrap().draft.text = text;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
         let Some(object) = &self.object else {
             return Ok(());
         };
+        // 浏览图片始终保留打开时的正文选区，即使由切换标签触发关闭。
+        let confirm = confirm && object.gallery.is_none();
         object.child.read(cx).prepare_unmount()?;
         let mut spanning_resize = None;
         let result = if confirm && matches!(object.draft.kind,ObjectKind::InsertBlockMath|ObjectKind::InsertBlockComment) {
@@ -1018,9 +913,52 @@ impl NomoMark {
         }));
     }
     fn preview_image_path(&self) -> Option<PathBuf> {
-        let src = &self.object.as_ref()?.image.as_ref()?.original.src;
+        let gallery = self.object.as_ref()?.gallery.as_ref()?;
+        let src = &gallery.list.images.get(gallery.selected)?.src;
         crate::images::resolve_source(src, self.base_dir.as_deref())
     }
+
+    fn load_gallery(&self, cx: &mut Context<Self>) {
+        let Some(object) = &self.object else { return; };
+        let Some(gallery) = &object.gallery else { return; };
+        let request = gallery.request.clone();
+        let opened = self.host.parsed.clone();
+        let port = self.code_view_port.clone();
+        let child = object.child.entity_id();
+        let task = cx.background_executor().spawn(async move {
+            ImageList::collect(port.as_ref(), &opened, &request)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(object) = view.object.as_mut().filter(|o| o.child.entity_id() == child && o.draft.identity == view.host.parsed.identity) else { return; };
+                let Some(gallery) = &mut object.gallery else { return; };
+                match result {
+                    Ok(list) => {
+                        let byte = gallery.list.images[gallery.selected].byte;
+                        if let Ok(selected) = list.images.binary_search_by_key(&byte, |image| image.byte) {
+                            gallery.selected = selected;
+                            gallery.list = list;
+                            cx.notify();
+                        } else { view.error(ControlError::NeedsContext("无法定位当前预览图片".into()), cx); }
+                    }
+                    Err(ControlError::Stale) => {}
+                    Err(error) => view.error(error, cx),
+                }
+            });
+        }).detach();
+    }
+
+    fn step_gallery(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(object) = &mut self.object else { return; };
+        let Some(gallery) = &mut object.gallery else { return; };
+        let next = if forward { gallery.selected + 1 } else { gallery.selected.saturating_sub(1) };
+        if next == gallery.selected || next >= gallery.list.images.len() { return; }
+        gallery.selected = next;
+        object.reset_viewer();
+        cx.notify();
+    }
+
     pub(super) fn open_diagram_viewer(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let returning = self.object.is_some();
         if !returning { self.begin_object(range, ObjectKind::Mermaid, window, cx); }
@@ -1070,6 +1008,10 @@ impl NomoMark {
             "escape" => { self.close_viewer(window, cx); }
             "+" | "=" => self.zoom_viewer(0.1, None, window, cx),
             "-" => self.zoom_viewer(-0.1, None, window, cx),
+            "left" | "right" if keys.modifiers == Default::default() => self.step_gallery(keys.key == "right", cx),
+            "up" | "down" if keys.modifiers == Default::default() && self.object.as_ref().is_some_and(|o| o.gallery.is_some()) => {
+                self.zoom_viewer(if keys.key == "up" { 0.1 } else { -0.1 }, None, window, cx);
+            }
             "0" => if let Some(object) = &mut self.object {
                 object.reset_viewer();
                 cx.notify();
@@ -1123,8 +1065,34 @@ impl NomoMark {
                 crate::embeds::EmbedState::Failed(message) => Some(message), _ => None });
             let message = embed_failure.as_deref().or_else(|| path.as_deref().and_then(|path| store.failure_key(path).map(|key| locale.app_text(key))))
                 .or_else(|| object.preview_key.map(|key| locale.app_text(cx.global::<EmbedStore>().notice_key(key))))
-                .unwrap_or_else(|| locale.app_text("preview.loading"));
+                .unwrap_or_else(|| locale.app_text(if object.gallery.is_some() && path.is_none() { "preview.inaccessible" } else { "preview.loading" }));
             contents = contents.child(message.to_string());
+            // 队列满或位图已淘汰时，下一次解码完成会刷新窗口，再为仍在看的图片排队。
+            if let Some(path) = path.filter(|path| !store.is_pending_or_known(path)) {
+                cx.emit(ControlEvent::ResourceDemand { identity: self.host.parsed.identity.clone(), requests: vec![ResourceRequest::Image(path)] });
+            }
+        }
+        if let Some(gallery) = object.gallery.as_ref().filter(|gallery| gallery.list.images.len() > 1) {
+            let total = gallery.list.images.len();
+            contents = contents.child(div().absolute().left(px(16.0)).top(px(16.0)).rounded(px(8.0))
+                .px(px(10.0)).py(px(6.0)).bg(theme.surface.opacity(0.92)).text_color(theme.muted)
+                .child(format!("{} / {total}", gallery.selected + 1)));
+            for forward in [false, true] {
+                let enabled = if forward { gallery.selected + 1 < total } else { gallery.selected > 0 };
+                let glyph = icon(IconName::ChevronRight, 20.0, theme.fg)
+                    .when(!forward, |s| s.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI))));
+                let label = locale.app_text(if forward { "preview.nextImage" } else { "preview.previousImage" });
+                let button = div().id(("gallery-arrow", usize::from(forward))).absolute()
+                    .top((viewport.height / 2.0 - px(20.0)).max(px(0.0)))
+                    .when(forward, |s| s.right(px(12.0))).when(!forward, |s| s.left(px(12.0)))
+                    .size(px(40.0)).rounded_full().flex().items_center().justify_center()
+                    .bg(theme.surface).border_1().border_color(theme.border).opacity(if enabled { 0.72 } else { 0.32 })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(enabled, |s| s.cursor_pointer().hover(|s| s.opacity(1.0).bg(theme.hover))
+                        .tooltip(tooltip(label)).on_click(cx.listener(move |view, _, _, cx| view.step_gallery(forward, cx))))
+                    .child(glyph);
+                contents = contents.child(button);
+            }
         }
         let mut controls = div().absolute().top(px(16.0)).right(px(16.0)).flex().gap(px(6.0)).items_center().p(px(5.0)).rounded(px(8.0)).bg(theme.surface)
             .child(format!("{}%", (scale * 100.0).round() as u32));
@@ -1337,22 +1305,7 @@ impl NomoMark {
             .h(px(if local.is_some() { (panel_height - 112.0 - if preview.is_some() { 190.0 } else { 0.0 }).max(32.0) }
                 else if preview.is_some() { 190.0 } else { 280.0 }))
             .overflow_y_scroll();
-        if let Some(form) = &object.image {
-            for (label, field) in [
-                locale.text("image_src"),
-                locale.text("image_alt"),
-                locale.text("image_title"),
-                locale.text("image_width"),
-                locale.text("image_align"),
-            ]
-            .into_iter()
-            .zip(&form.fields)
-            {
-                input = input.child(div().mt_2().child(label).child(field.clone()));
-            }
-        } else {
-            input = input.child(object.child.clone());
-        }
+        input = input.child(object.child.clone());
         Some(
             div()
                 .absolute()

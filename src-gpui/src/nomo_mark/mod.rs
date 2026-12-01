@@ -22,6 +22,7 @@ pub mod emoji;
 pub mod host;
 pub mod html_table;
 pub(crate) mod html_style;
+mod image_gallery;
 pub(crate) mod image_properties;
 pub mod interaction;
 mod inline_commands;
