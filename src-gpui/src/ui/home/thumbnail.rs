@@ -127,12 +127,19 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
 
 pub(super) fn load(path: &Path, palette: &Palette, known: Option<&str>, cancel: &AtomicBool) -> Result<ThumbnailLoad, UiMessage> {
     check(cancel)?;
+    let (bytes, metadata) = if crate::webdav::is_remote(path) {
+        let Ok(bytes) = crate::webdav::offline::Offline::for_path(path).and_then(|dav| dav.prefix(path, HEAD_BYTES))
+            else { return Ok(ThumbnailLoad::Unavailable); };
+        (bytes, None)
+    } else {
     if !path.is_file() { return Ok(ThumbnailLoad::Unavailable); }
     let Ok(file) = File::open(path) else { return Ok(ThumbnailLoad::Unavailable); };
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() { return Ok(ThumbnailLoad::Unavailable); }
     let mut bytes = Vec::new();
     file.take(HEAD_BYTES).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    (bytes, Some(metadata))
+    };
     check(cancel)?;
     let text = decode_head(&bytes);
     let markdown = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
@@ -150,8 +157,10 @@ pub(super) fn load(path: &Path, palette: &Palette, known: Option<&str>, cancel: 
     hash.update(RENDER_VERSION);
     palette.fingerprint(&mut hash);
     hash.update(&bytes);
-    hash.update(metadata.len().to_le_bytes());
-    hash.update(metadata.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos()).to_le_bytes());
+    if let Some(metadata) = metadata {
+        hash.update(metadata.len().to_le_bytes());
+        hash.update(metadata.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos()).to_le_bytes());
+    }
     // 图片变化也会使文档预览失效；只检查页首至多两个本地资源。
     for block in &blocks {
         if let Block::Image { path: Some(path), .. } = block {
@@ -197,6 +206,11 @@ fn decode_head(bytes: &[u8]) -> String {
 }
 
 fn local_image(document: &Path, destination: &str) -> Option<PathBuf> {
+    if crate::webdav::is_remote(document) {
+        if url::Url::parse(destination).is_ok() { return None; }
+        let path=crate::webdav::resolve(document.parent()?,destination)?;
+        return crate::webdav::offline::local_path(&path).ok();
+    }
     let base = url::Url::from_file_path(document).ok()?;
     let url = base.join(destination).ok()?;
     if url.scheme() != "file" || url.host_str().is_some_and(|host| !host.is_empty() && host != "localhost") { return None; }

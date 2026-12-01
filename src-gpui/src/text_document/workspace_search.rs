@@ -72,7 +72,11 @@ impl Pattern {
         cancel: &AtomicBool,
         progress: Progress<'_>,
     ) -> TextDocumentResult<FileMatches> {
-        let mut file = File::open(path)?;
+        let mut file = if crate::webdav::is_remote(path) {
+            let mirror = crate::webdav::offline::Offline::for_path(path)?;
+            let _location = crate::webdav::offline::LOCATION.read().unwrap();
+            mirror.read_file(path)?
+        } else { File::open(path)? };
         let mut prefix = [0; 3];
         let n = file.read(&mut prefix)?;
         let bom = Encoding::for_bom(&prefix[..n]);

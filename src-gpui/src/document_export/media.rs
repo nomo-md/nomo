@@ -3,7 +3,7 @@ use super::{Appearance, ExportReport, Job, MAX_OUTPUT_BYTES, MAX_RESOURCE_BYTES,
 use base64::Engine;
 use image::{ImageDecoder, ImageEncoder, RgbaImage};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fs::File, io::{Cursor, Read, Seek, SeekFrom, Write}, ops::Range, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{collections::HashMap, io::{Cursor, Read, Seek, SeekFrom, Write}, ops::Range, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use tempfile::SpooledTempFile;
 
 pub(super) struct Placement {
@@ -83,6 +83,7 @@ pub(super) fn link(value: &str, path: Option<&Path>) -> Option<String> {
         if !Path::new(value).is_absolute() { return None; }
     }
     if Path::new(value).is_absolute() { return url::Url::from_file_path(value).ok().map(String::from); }
+    if let Some(path) = path.filter(|p| crate::webdav::is_remote(p)) { return url::Url::from_file_path(crate::webdav::offline::local_path(path).ok()?).ok()?.join(value).ok().map(String::from); }
     url::Url::from_file_path(path?).ok()?.join(&value.replace('\\', "/")).ok().filter(|url| url.scheme() == "file").map(String::from)
 }
 pub(super) fn prepare(model: &mut Model, path: Option<&Path>, appearance: &Appearance, job: &Job, report: &mut ExportReport) -> Result<PreparedMedia, String> {
@@ -206,10 +207,7 @@ impl Media<'_> {
             base64::engine::general_purpose::STANDARD.decode(content).map_err(|e| e.to_string())?
         } else {
             let path = crate::images::resolve_source(source, self.path.and_then(Path::parent)).ok_or("无法定位图片")?;
-            let file = File::open(path).map_err(|e| e.to_string())?;
-            let meta = file.metadata().map_err(|e| e.to_string())?;
-            if !meta.is_file() || meta.len() > MAX_RESOURCE_BYTES as u64 { return Err("图片不是普通文件或超过预算".into()); }
-            let mut bytes = Vec::new(); file.take(MAX_RESOURCE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?; bytes
+            super::resources::read_image(&path)?
         };
         if bytes.len() > MAX_RESOURCE_BYTES { return Err("图片超过 8 MiB".into()); }
         self.job.check()?;

@@ -24,6 +24,9 @@ pub(super) struct StatusUi {
     anchors: [Rc<Cell<Option<Bounds<Pixels>>>>; 3],
     controls_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     triggers: [FocusHandle; 3],
+    cloud: Option<(PathBuf,crate::webdav::offline::Progress)>,
+    cloud_open:bool,
+    cloud_focus:FocusHandle,
     edit_lock_focus: FocusHandle,
     focus: FocusHandle,
     hover: [bool; 3],
@@ -50,6 +53,7 @@ impl StatusUi {
             anchors: std::array::from_fn(|_| Rc::new(Cell::new(None))),
             controls_bounds: Rc::new(Cell::new(None)),
             triggers: std::array::from_fn(|_| cx.focus_handle()), edit_lock_focus: cx.focus_handle(),
+            cloud:None, cloud_open:false, cloud_focus:cx.focus_handle(),
             focus: cx.focus_handle(),
             hover: [false; 3], motion: [ScalarMotion::default(); 3],
             metric_hover: [false; 4], metric_motion: [ScalarMotion::default(); 4],
@@ -223,6 +227,237 @@ impl Workspace {
         cx.notify();
     }
 
+    fn cloud_path(&self, cx: &App) -> Option<PathBuf> {
+        self.document()
+            .and_then(|doc| doc.read(cx).path())
+            .and_then(|p| crate::webdav::workspace_for(&p))
+            .or_else(|| {
+                self.tree
+                    .as_ref()
+                    .and_then(|t| crate::webdav::workspace_for(&t.root))
+            })
+    }
+    pub(super) fn update_sync_indicator(&mut self, foreground: bool, cx: &mut Context<Self>) {
+        let current = self.cloud_path(cx).and_then(|path| {
+            let state = if foreground {
+                crate::webdav::offline::poll(&path)
+            } else {
+                crate::webdav::offline::status(&path)
+            };
+            state.map(|progress| (path, progress))
+        });
+        if self.status_ui.cloud != current {
+            let finished = self.status_ui.cloud.as_ref().is_some_and(|(_, p)| p.busy)
+                && current.as_ref().is_some_and(|(_, p)| !p.busy);
+            self.status_ui.cloud = current;
+            if finished {
+                self.refresh_tree(cx);
+            }
+            cx.notify();
+        }
+    }
+    fn toggle_cloud_details(&mut self, cx: &mut Context<Self>) {
+        self.status_ui.cloud_open = !self.status_ui.cloud_open;
+        if !self.status_ui.cloud_open
+            && let Some((root, state)) = &self.status_ui.cloud
+            && let Some(copy) = state.conflict.clone()
+        {
+            let root = root.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = crate::webdav::offline::reviewed(&root, &copy) {
+                        crate::app_logger::warn("WebDAV", &e.to_string());
+                    }
+                })
+                .detach();
+        }
+        cx.notify();
+    }
+    fn sync_control(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let path = self.cloud_path(cx)?;
+        let state = crate::webdav::offline::status(&path).unwrap_or_else(|| {
+            crate::webdav::offline::Progress {
+                busy: true,
+                ..Default::default()
+            }
+        });
+        let locale = ToolbarLocale::current(cx);
+        let title = locale.app_text(if state.busy {
+            "dav.syncing"
+        } else if state.offline {
+            "dav.offline"
+        } else if state.error.is_some() {
+            "dav.syncError"
+        } else if state.conflict.is_some() {
+            "dav.conflicts"
+        } else if state.pending > 0 {
+            "dav.uploadPending"
+        } else {
+            "dav.synced"
+        });
+        let focus = self.status_ui.cloud_focus.clone();
+        let mut control = div()
+            .id("cloud-sync-control")
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .role(gpui::Role::Button)
+            .aria_label(title)
+            .track_focus(&focus)
+            .tab_index(0)
+            .focus_visible(|style| style.border_color(theme.accent))
+            .tooltip(tooltip(title))
+            .on_click(cx.listener(|workspace, _, _, cx| {
+                workspace.toggle_cloud_details(cx);
+            }))
+            .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    workspace.toggle_cloud_details(cx);
+                    cx.stop_propagation();
+                }
+            }));
+        if state.busy && state.total > 0 {
+            let ratio = (state.done as f32 / state.total as f32).clamp(0., 1.);
+            let color = theme.accent;
+            let track = theme.border;
+            control = control.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        for (fraction, ink) in [(1., track), (ratio, color)] {
+                            let mut ring = gpui::PathBuilder::stroke(px(1.7));
+                            for i in 0..=32 {
+                                let angle =
+                                    (i as f32 / 32. * fraction - 0.25) * std::f32::consts::TAU;
+                                let p = point(
+                                    bounds.center().x + px(angle.cos() * 6.),
+                                    bounds.center().y + px(angle.sin() * 6.),
+                                );
+                                if i == 0 {
+                                    ring.move_to(p);
+                                } else {
+                                    ring.line_to(p);
+                                }
+                            }
+                            if let Ok(path) = ring.build() {
+                                window.paint_path(path, ink);
+                            }
+                        }
+                    },
+                )
+                .size(px(16.)),
+            );
+        } else if state.busy {
+            control = control.child(super::explorer_ui::tree_spinner(
+                "cloud-loading",
+                theme.accent,
+                self.explorer.reduce_motion,
+            ));
+        } else {
+            let badge = if state.offline {
+                IconName::Minus
+            } else if state.error.is_some() || state.conflict.is_some() {
+                IconName::AlertTriangle
+            } else if state.pending > 0 {
+                IconName::Clock3
+            } else {
+                IconName::Check
+            };
+            control = control.child(
+                div()
+                    .relative()
+                    .size(px(18.))
+                    .child(icon(IconName::Cloud, 15., theme.muted))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .rounded_full()
+                            .bg(theme.surface)
+                            .child(icon(
+                                badge,
+                                9.,
+                                if state.error.is_some() && !state.offline {
+                                    theme.warning
+                                } else {
+                                    theme.muted
+                                },
+                            )),
+                    ),
+            );
+        }
+        let pane = self.status_ui.cloud_open.then(|| {
+            let description = state
+                .error
+                .clone()
+                .or_else(|| {
+                    state
+                        .conflict
+                        .as_ref()
+                        .map(|p| format!("{} · {p}", locale.app_text("dav.conflicts")))
+                })
+                .unwrap_or_else(|| title.to_owned());
+            let count = if state.total > 0 {
+                format!("{} / {}", state.done, state.total)
+            } else if state.pending > 0 {
+                format!("{} · {}", locale.app_text("dav.syncing"), state.pending)
+            } else {
+                String::new()
+            };
+            div()
+                .id("cloud-sync-details")
+                .occlude()
+                .absolute()
+                .bottom(px(36.))
+                .right_0()
+                .w(px(238.))
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(8.))
+                .shadow_lg()
+                .text_sm()
+                .child(description)
+                .when(!count.is_empty(), |el| el.child(count))
+                .child(
+                    button(
+                        "cloud-sync-now",
+                        locale.app_text("dav.syncNow"),
+                        Some(IconName::RefreshCw),
+                        ButtonKind::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::webdav::offline::sync_now(&path);
+                        cx.notify();
+                    })),
+                )
+                .on_mouse_down_out(cx.listener(|w, _, _, cx| {
+                    w.status_ui.cloud_open = false;
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .relative()
+                .child(control)
+                .children(pane)
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_status_controls(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let doc = self.document();
         if let Some(document) = &doc { document.update(cx, |host, cx| { host.sync_stats_visibility(cx); host.sync_lint(cx); }); }
@@ -256,9 +491,12 @@ impl Workspace {
             if let Some(document) = &doc { window.focus(&document.focus_handle(cx), cx); }
             else { window.focus(&self.focus, cx); }
         }
+        let cloud = self.sync_control(theme, cx);
+        let has_cloud = cloud.is_some();
         let Some(doc) = doc else {
             self.status_ui.controls_bounds.set(None);
-            return None;
+            return cloud.map(|cloud| gpui::deferred(div().absolute().right(px(16.)).bottom(px(14.)).child(cloud))
+                .with_priority(3).into_any_element());
         };
         let reduced = self.explorer.reduce_motion;
         for (index, visible) in panels.into_iter().enumerate() {
@@ -279,7 +517,7 @@ impl Workspace {
         let edit_lock = edit_lock_visible.then(|| self.edit_lock_button(doc.read(cx).editing_locked(), theme, cx));
         let settings = cx.global::<Settings>();
         let track_controls = self.search.is_some() || (settings.right_outline_open && settings.document_navigation_layout == DocumentNavigationLayout::RightOutline);
-        let controls = div().absolute().right(px(16.0)).bottom(px(14.0)).flex().items_center().gap(px(8.0))
+        let controls = div().absolute().right(px(16.0)).bottom(px(14.0)).flex().items_center().gap(px(8.0)).children(cloud)
             .when(track_controls, |controls| {
                 let measured = self.status_ui.controls_bounds.clone();
                 let workspace = cx.entity().downgrade();
@@ -297,11 +535,11 @@ impl Workspace {
                     }
                 })
             });
-        if !track_controls || (!zoom_visible && !stats_visible && !lint_visible && !edit_lock_visible) {
+        if !track_controls || (!zoom_visible && !stats_visible && !lint_visible && !edit_lock_visible && !has_cloud) {
             self.status_ui.controls_bounds.set(None);
         }
         if !zoom_visible && !stats_visible && !lint_visible {
-            return edit_lock.map(|button| gpui::deferred(controls.child(button)).with_priority(3).into_any_element());
+            return (has_cloud || edit_lock.is_some()).then(||gpui::deferred(controls.children(edit_lock)).with_priority(3).into_any_element());
         }
         let settings = cx.global::<Settings>();
         let percent = (settings.zoom * 100.0).round() as i64;

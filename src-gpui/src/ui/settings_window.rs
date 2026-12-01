@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 #[path = "settings_pages.rs"]
 mod pages;
+#[path = "settings_webdav.rs"]
+mod webdav;
 #[path = "settings_fonts.rs"]
 mod fonts;
 #[path = "settings_shortcuts.rs"]
@@ -125,6 +127,10 @@ pub struct SettingsWindow {
     category: usize,
     category_transition: Option<(Instant, f32)>,
     title_locale: ToolbarLocale,
+    cloud_location: Option<std::path::PathBuf>,
+    cloud_location_error: Option<String>,
+    cloud_migrating: bool,
+    cloud_cards: Option<Vec<(Entity<webdav::CloudCard>, Subscription)>>,
     // 原生窗口后端在窗口生命周期内不变；仅保存静态翻译键，不保留平台句柄。
     tray_unavailable: Option<&'static str>,
     open_select: Option<&'static str>,
@@ -166,6 +172,16 @@ impl Focusable for SettingsWindow {
 
 impl SettingsWindow {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(CATEGORIES[self.category].page, Page::WebDav)
+            && let Some(cards) = &self.cloud_cards {
+            for (card, _) in cards {
+                if card.read(cx).provider_open {
+                    card.update(cx, |card, cx| { card.provider_open = false; cx.notify(); });
+                    cx.stop_propagation(); return;
+                }
+                if card.read(cx).composing(window, cx) { cx.propagate(); return; }
+            }
+        }
         if self.shortcut_recording.take().is_some() {
             self.shortcut_errors.clear(); window.focus(&self.shortcut_popup_focus, cx);
             cx.stop_propagation(); cx.notify(); return;
@@ -199,6 +215,8 @@ impl SettingsWindow {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             caption_focus: window_chrome::CaptionFocus::new(cx, false),
             title_locale: ToolbarLocale::current(cx),
+            cloud_cards: None,
+            cloud_location:None, cloud_location_error:None, cloud_migrating:false,
             category: 0, category_transition: None, open_select: None, font_picker: None, dragging: None,
             tray_unavailable: crate::ui::tray::unavailable_reason_key(window),
             toggles: HashMap::new(), fields: HashMap::new(), field_errors: HashMap::new(), shortcut_errors: HashMap::new(),
@@ -527,6 +545,7 @@ impl Render for SettingsWindow {
             Page::Groups(groups) => self.render_groups(groups, &theme, viewport, cx),
             Page::About => self.render_about(&theme, viewport, cx),
             Page::Shortcuts => Vec::new(),
+            Page::WebDav => self.render_webdav(&theme, window, cx),
         };
         let body = if matches!(category.page, Page::Shortcuts) {
             self.render_shortcuts(&theme, viewport, cx)
@@ -552,6 +571,8 @@ impl Render for SettingsWindow {
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         { nav_drag = nav_drag.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move()); }
 
+        let heading = div().flex().items_center().gap(px(8.0)).child(category_title)
+            .when(matches!(category.page, Page::WebDav), |el| el.child(pages::settings_badge("Beta", &theme)));
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let header = div().id("settings-header").relative().h(px(42.0)).flex_none().flex().items_center()
             .pl(px(16.0)).border_b_1().border_color(theme.border);
@@ -561,7 +582,7 @@ impl Render for SettingsWindow {
         let header = window_chrome::titlebar_drag(header, &self.caption_focus, false);
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let header = header.child(div().flex_1().min_w(px(0.0)).text_size(px(16.0)).font_weight(FontWeight::BOLD)
-                .text_color(theme.heading).child(category_title))
+                .text_color(theme.heading).child(heading))
             .when(window_chrome::uses_caption_controls(window), |bar| bar.child(window_chrome::caption_controls(&theme, window, &self.caption_focus, 46.0, |action, window, _| match action {
                 CaptionAction::Minimize => window.minimize_window(),
                 CaptionAction::Maximize => {}
@@ -572,7 +593,7 @@ impl Render for SettingsWindow {
             .flex_none().flex().items_end().px(px(24.0)).pb(px(10.0))
             .text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(theme.heading)
             .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move())
-            .child(category_title);
+            .child(heading);
 
         let mut root = div()
             .id("settings")

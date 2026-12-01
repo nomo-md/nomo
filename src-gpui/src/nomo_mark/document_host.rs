@@ -21,7 +21,7 @@ mod workspace_host;
 #[path = "resource_lifecycle.rs"]
 mod resource_lifecycle;
 #[path = "save_dialog.rs"]
-mod save_dialog;
+pub(crate) mod save_dialog;
 #[path = "toolbar_commands.rs"]
 mod toolbar_commands;
 #[path = "metadata_commands.rs"]

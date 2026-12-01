@@ -71,13 +71,20 @@ impl MarkdownDocumentSessionManager {
                 root: session.root.clone(),
                 source_map: session.manifest.source_map.clone(),
             };
+            if crate::webdav::is_remote(&destination) {
+                save_offline_copy(&snapshot, &destination, true).map_err(|cause| error("delete-copy-failed", cause.message))?;
+                continue;
+            }
             crate::file_system::write_new_file_atomically_with(&destination, |output| {
                 write_snapshot(&snapshot, output).map_err(|cause| cause.to_string())
             }).map_err(|cause| error("delete-copy-failed", cause))?;
         }
 
         validate_target()?;
-        let failure = if directory { fs::remove_dir_all(path) } else { fs::remove_file(path) }.err();
+        if crate::webdav::is_remote(path) {
+            crate::webdav::offline::Offline::for_path(path)?.delete(path, directory)?;
+        }
+        let failure = if crate::webdav::is_remote(path) { None } else if directory { fs::remove_dir_all(path).err() } else { fs::remove_file(path).err() };
         // remove_dir_all 可能删除部分子项后失败，只有实际消失的文档可以关闭。
         let removed = |open: &Path| failure.is_none() || path_missing(open);
         let mut missing: HashSet<_> = observed_paths.into_iter().filter(|open| removed(open)).collect();
@@ -101,6 +108,13 @@ fn path_missing(path: &Path) -> bool {
 }
 
 fn copy_destination(destination: &Path, deleting: &Path) -> TextDocumentResult<PathBuf> {
+    if crate::webdav::is_remote(destination) {
+        let dav = crate::webdav::offline::Offline::for_path(destination)?;
+        if destination == dav.root || destination.starts_with(deleting) {
+            return Err(error("delete-copy-inside", "副本须保存到删除范围之外"));
+        }
+        return Ok(destination.to_owned());
+    }
     let parent = destination.parent().ok_or_else(|| error("delete-copy-failed", "副本路径缺少父目录"))?;
     let name = destination.file_name().ok_or_else(|| error("delete-copy-failed", "副本路径缺少文件名"))?;
     let destination = parent.canonicalize().map_err(|cause| error("delete-copy-failed", cause.to_string()))?.join(name);

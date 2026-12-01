@@ -25,7 +25,7 @@ use windows::{
     },
 };
 
-pub(super) fn prompt(
+pub(crate) fn prompt(
     window: &Window,
     directory: PathBuf,
     filename: String,

@@ -36,6 +36,7 @@ pub struct TextField {
     emoji_search_style: bool,
     code_language_style: bool,
     invalid: bool,
+    pub(crate) password: bool,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -66,6 +67,7 @@ impl TextField {
             emoji_search_style: false,
             code_language_style: false,
             invalid: false,
+            password: false,
         }
     }
 
@@ -118,6 +120,22 @@ impl TextField {
     pub fn set_invalid(&mut self, invalid:bool, cx:&mut Context<Self>) {
         self.invalid=invalid;
         cx.notify();
+    }
+
+    fn display_offset(&self, byte: usize) -> usize {
+        if self.password { self.content[..byte].chars().count() * '•'.len_utf8() } else { byte }
+    }
+
+    fn content_offset(&self, display_byte: usize) -> usize {
+        if self.password {
+            self.content.char_indices().nth(display_byte / '•'.len_utf8()).map_or(self.content.len(), |(i, _)| i)
+        } else { display_byte }
+    }
+
+    fn layout_matches(&self, layout: &ShapedLine) -> bool {
+        if self.password {
+            layout.text.chars().all(|c| c == '•') && layout.text.len() == self.display_offset(self.content.len())
+        } else { layout.text.as_ref() == self.content.as_str() }
     }
 
     fn cursor(&self) -> usize {
@@ -192,12 +210,13 @@ impl TextField {
     }
 
     fn on_copy(&mut self, _: &FieldCopy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.password && !self.selected.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected.clone()].to_string()));
         }
     }
 
     fn on_cut(&mut self, _: &FieldCut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.password { return; }
         let expected = self.content[self.selected.clone()].to_string();
         self.on_copy(&FieldCopy, window, cx);
         if cx.read_from_clipboard().and_then(|item| item.text()) != Some(expected) { return; }
@@ -229,8 +248,8 @@ impl TextField {
 
     fn mouse_offset(&self, x: Pixels) -> usize {
         match (&self.last_layout, self.last_bounds) {
-            (Some(layout), Some(bounds)) if layout.text.as_ref() == self.content.as_str() =>
-                layout.closest_index_for_x(x - bounds.left() + self.scroll_x),
+            (Some(layout), Some(bounds)) if self.layout_matches(layout) =>
+                self.content_offset(layout.closest_index_for_x(x - bounds.left() + self.scroll_x)),
             _ => self.content.len(),
         }
     }
@@ -283,7 +302,7 @@ impl EntityInputHandler for TextField {
     fn text_for_range(&mut self, range_utf16: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        Some(if self.password { "*".repeat(self.content[range].encode_utf16().count()) } else { self.content[range].to_string() })
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
@@ -330,20 +349,20 @@ impl EntityInputHandler for TextField {
     fn bounds_for_range(&mut self, range_utf16: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let bounds = self.last_bounds.unwrap_or(bounds);
         if self.content.is_empty() { return Some(Bounds::new(bounds.origin, size(px(0.), bounds.size.height))); }
-        let layout = self.last_layout.as_ref().filter(|line| line.text.as_ref() == self.content.as_str())?;
+        let layout = self.last_layout.as_ref().filter(|line| self.layout_matches(line))?;
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
-            point(bounds.left() - self.scroll_x + layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() - self.scroll_x + layout.x_for_index(range.end), bounds.bottom()),
+            point(bounds.left() - self.scroll_x + layout.x_for_index(self.display_offset(range.start)), bounds.top()),
+            point(bounds.left() - self.scroll_x + layout.x_for_index(self.display_offset(range.end)), bounds.bottom()),
         ))
     }
 
     fn character_index_for_point(&mut self, position: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         if self.content.is_empty() { return Some(0); }
         let bounds = self.last_bounds?;
-        let layout = self.last_layout.as_ref().filter(|layout| layout.text.as_ref() == self.content.as_str())?;
+        let layout = self.last_layout.as_ref().filter(|layout| self.layout_matches(layout))?;
         let index = layout.index_for_x(position.x - bounds.left() + self.scroll_x)?;
-        Some(self.utf8_to_utf16(index))
+        Some(self.utf8_to_utf16(self.content_offset(index)))
     }
 }
 
@@ -439,13 +458,14 @@ impl Element for FieldElement {
         let (text, color): (SharedString, Hsla) = if field.content.is_empty() {
             (field.placeholder.clone(), theme.muted)
         } else {
-            (field.content.clone().into(), theme.fg)
+            let text = if field.password { "•".repeat(field.content.chars().count()) } else { field.content.clone() };
+            (text.into(), theme.fg)
         };
         let font = if field.settings_mono {font_for(Family::Mono, false, false)}
             else if field.settings_style {gpui::font(window.text_style().font_family.clone())}
             else if field.popover_style {gpui::font(crate::theme::ui_font_family())}else{font_for(Family::Text, false, false)};
         let base = TextRun { len: text.len(), font, color, background_color: None, underline: None, strikethrough: None };
-        let runs = match field.marked.as_ref().filter(|_| !field.content.is_empty()) {
+        let runs = match field.marked.as_ref().filter(|_| !field.content.is_empty()).map(|r| field.display_offset(r.start)..field.display_offset(r.end)) {
             Some(marked) => vec![
                 TextRun { len: marked.start, ..base.clone() },
                 TextRun { len: marked.end - marked.start, underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.0), wavy: false }), ..base.clone() },
@@ -457,15 +477,15 @@ impl Element for FieldElement {
             None => vec![base],
         };
         let line = window.text_system().shape_line(text, px(if field.code_language_style {12.0}else if field.popover_style {14.0}else{13.0}), &runs, None);
-        let caret_x = line.x_for_index(field.cursor());
+        let caret_x = line.x_for_index(field.display_offset(field.cursor()));
         let width = (bounds.size.width - px(2.)).max(px(0.));
         let scroll_x = if field.content.is_empty() { px(0.) } else {
             field.scroll_x.min(caret_x).max(caret_x - width).clamp(px(0.), (line.width - width).max(px(0.)))
         };
         let origin_x = bounds.left() - scroll_x;
-        let selected = field.selected.clone();
+        let selected = field.display_offset(field.selected.start)..field.display_offset(field.selected.end);
         let (selection, cursor) = if selected.is_empty() || field.content.is_empty() {
-            let x = if field.content.is_empty() { px(0.0) } else { line.x_for_index(field.cursor()) };
+            let x = if field.content.is_empty() { px(0.0) } else { line.x_for_index(field.display_offset(field.cursor())) };
             (None, Some(fill(Bounds::new(point(origin_x + x, bounds.top() + px(2.0)), size(px(1.5), bounds.size.height - px(4.0))), theme.caret)))
         } else {
             (

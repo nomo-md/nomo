@@ -3,6 +3,20 @@ use super::{MAX_RESOURCE_BYTES, MAX_RESOURCE_TOTAL, html::{Renderer, color}};
 use crate::nomo_mark::image_properties::ImageProperties;
 use std::{fs::File, io::Read, path::Path};
 
+pub(super) fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    if crate::webdav::is_remote(path) {
+        crate::webdav::offline::Offline::for_path(path).and_then(|dav| dav.download(path, &mut bytes, MAX_RESOURCE_BYTES as u64))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.len() > MAX_RESOURCE_BYTES as u64 { return Err("图片不是普通文件或超过 8 MiB".into()); }
+        file.take(MAX_RESOURCE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(bytes)
+}
+
 impl Renderer<'_, '_> {
     pub(super) fn link(&self, value: &str) -> Option<String> {
         let value = value.trim();
@@ -15,6 +29,7 @@ impl Renderer<'_, '_> {
             if !Path::new(value).is_absolute() { return None; }
         }
         if Path::new(value).is_absolute() { return url::Url::from_file_path(value).ok().map(String::from); }
+        if let Some(path) = self.path.filter(|p| crate::webdav::is_remote(p)) { return url::Url::from_file_path(crate::webdav::offline::local_path(path).ok()?).ok()?.join(value).ok().map(String::from); }
         let base = self.path.and_then(|p| url::Url::from_file_path(p).ok())?;
         base.join(&value.replace('\\', "/")).ok().filter(|url| url.scheme() == "file").map(String::from)
     }
@@ -41,12 +56,7 @@ impl Renderer<'_, '_> {
                 self.remote.read(url.clone(), || self.output.check(), self.report)?
             } else {
                 let path = crate::images::resolve_source(src, self.path.and_then(Path::parent)).ok_or("无法定位本地图片")?;
-                let file = File::open(path).map_err(|e| e.to_string())?;
-                let metadata = file.metadata().map_err(|e| e.to_string())?;
-                if !metadata.is_file() || metadata.len() > MAX_RESOURCE_BYTES as u64 { return Err("图片不是普通文件或超过 8 MiB".into()); }
-                let mut bytes = Vec::new();
-                file.take(MAX_RESOURCE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                bytes
+                read_image(&path)?
             };
             if bytes.len() > MAX_RESOURCE_BYTES { return Err("图片超过 8 MiB".into()); }
             let mime = match image::guess_format(&bytes) {

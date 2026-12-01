@@ -49,6 +49,20 @@ pub(crate) enum EntryKind { File, Folder }
 impl EntryKind {
     /// 点击时重新检查实际读取权限，允许暂时离线的入口在恢复后直接打开。
     pub(crate) fn check_access(self, path: &Path) -> Result<(), UiMessage> {
+        if crate::webdav::is_remote(path) {
+            let check = || -> std::io::Result<bool> {
+                let mirror = crate::webdav::offline::Offline::for_path(path)?;
+                match self {
+                    Self::Folder => mirror.directory_entry(path).map(|entry| entry.directory),
+                    Self::File => mirror.read_file(path)?.metadata().map(|entry| entry.is_file()),
+                }
+            };
+            return match check() {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(self.access_error(path, std::io::ErrorKind::NotFound)),
+                Err(error) => Err(self.access_error(path, error.kind())),
+            };
+        }
         let access = match self {
             Self::Folder => std::fs::read_dir(path).map(|_| true),
             Self::File => path.metadata().and_then(|metadata| {
@@ -814,6 +828,7 @@ fn document_name(path: &Path) -> SharedString {
 }
 
 pub(crate) fn entry_name(path: &Path) -> SharedString {
+    if let Some(name) = crate::webdav::root_name(path) { return name.into(); }
     path.file_name().unwrap_or_else(|| path.as_os_str()).to_string_lossy().chars().map(|ch|if ch.is_control(){' '}else{ch}).collect::<String>().into()
 }
 

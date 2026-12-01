@@ -22,6 +22,9 @@ impl MarkdownDocumentSessionManager {
     }
 
     fn existing_document_path(&self, path: &Path) -> TextDocumentResult<DocumentPath> {
+        let normalized = crate::webdav::document_path(path);
+        if crate::webdav::is_remote(&normalized) { return Ok(DocumentPath::new(normalized)); }
+        let path = normalized.as_path();
         match fs::canonicalize(path) {
             Ok(path) => Ok(DocumentPath::new(path)),
             #[cfg(windows)]
@@ -78,6 +81,9 @@ impl MarkdownDocumentSessionManager {
     }
 
     pub(super) fn save_target_path(&self, target: &Path) -> TextDocumentResult<DocumentPath> {
+        let normalized = crate::webdav::document_path(target);
+        if crate::webdav::is_remote(&normalized) { return Ok(DocumentPath::new(normalized)); }
+        let target = normalized.as_path();
         match fs::symlink_metadata(target) {
             Ok(_) => self.existing_document_path(target),
             Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {

@@ -67,7 +67,7 @@ impl Workspace {
         &mut self, path: PathBuf, foreground: bool, window: &mut Window, cx: &mut Context<Self>,
     ) {
         if !foreground { return; }
-        if !path.is_dir() {
+        if !crate::webdav::is_remote(&path) && !path.is_dir() {
             self.failure_notice = Some(favorite_folder_unavailable(&path, cx).into());
             cx.notify();
             return;
@@ -104,6 +104,7 @@ impl Workspace {
     ) {
         if self.tab_interaction_busy(window) { return; }
         if self.tree.as_ref().is_some_and(|tree| matches_folder(&tree.root, &root)) {
+            crate::webdav::offline::request(&root);
             self.library.update(cx, |library, cx| library.change(LibraryChange::AddFolder(root), cx));
             self.show_folder_workspace(window, cx);
             if let Some(path) = reveal { self.reveal_tree_folder(path, cx); }
@@ -126,9 +127,9 @@ impl Workspace {
             return;
         }
         let root = pending.root.clone();
-        let error = if !root.is_dir() {
+        let error = if !crate::webdav::is_remote(&root) && !root.is_dir() {
             Some(ToolbarLocale::current(cx).app_text("layout.folderUnavailable").to_owned())
-        } else if let Some(path) = pending.reveal.as_ref().filter(|path| !path.is_dir()) {
+        } else if let Some(path) = pending.reveal.as_ref().filter(|path| !crate::webdav::is_remote(path) && !path.is_dir()) {
             Some(favorite_folder_unavailable(path, cx))
         } else {
             cx.try_global::<Store>().and_then(|store| store.error.as_ref())

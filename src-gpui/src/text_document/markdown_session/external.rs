@@ -10,7 +10,8 @@ pub(crate) struct ExternalChange {
     content_digest: Option<[u8; 32]>,
 }
 pub(super) fn identity(path: &std::path::Path) -> TextDocumentResult<Option<BaselineIdentity>> {
-    match File::open(path) {
+    let disk = if crate::webdav::is_remote(path) { crate::webdav::offline::local_path(path)? } else { path.to_owned() };
+    match File::open(disk) {
         Ok(file) => BaselineIdentity::read_file(path, &file).map(Some),
         Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(cause) => Err(cause.into()),
@@ -35,10 +36,11 @@ impl ExternalChange {
 impl MarkdownDocumentSessionManager {
     pub(crate) fn external_change(&self, owner: &str, document_id: &str, previous: Option<ExternalChange>) -> TextDocumentResult<Option<ExternalChange>> {
         let session = self.session(document_id)?;
-        let (path, expected, revision) = { let session = lock(&session)?; session.owner(owner)?; (session.manifest.path.clone(), session.manifest.identity.clone(), session.manifest.revision) };
+        let (path, expected, revision, legacy) = { let session = lock(&session)?; session.owner(owner)?; (session.manifest.path.clone(), session.manifest.identity.clone(), session.manifest.revision,session.manifest.legacy_unconfirmed) };
         let Some(path) = path else { return Ok(None); };
+
         let current = identity(&path)?;
-        if current == expected { return Ok(None); }
+        if current == expected && !legacy { return Ok(None); }
         // 已提示的同一磁盘状态继续使用当时的摘要；实际覆盖前才再次读取。
         if let Some(mut previous) = previous.filter(|old| old.path == path && old.token == token(&current)) {
             previous.revision = revision;

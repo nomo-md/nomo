@@ -34,6 +34,7 @@ pub struct Entry {
     pub search_name: String,
     pub is_dir: bool,
     pub has_children: bool,
+    pub pending_download: bool,
 }
 
 impl Entry {
@@ -115,6 +116,7 @@ impl FileTree {
     }
 
     pub fn root_name(&self) -> String {
+        if let Some(name) = crate::webdav::root_name(&self.root) { return name; }
         self.root.file_name().map_or_else(
             || self.root.display().to_string(),
             |name| name.to_string_lossy().nfc().collect(),
@@ -360,6 +362,24 @@ pub fn scan_directory(root: &Path, dir: &Path, cancel: &AtomicBool) -> Result<Di
 
 pub(crate) fn scan_directory_message(root: &Path, dir: &Path, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError<UiMessage>> {
     check_cancel(cancel)?;
+    if crate::webdav::is_remote(root) {
+        let list = crate::webdav::offline::Offline::for_path(dir).and_then(|dav| dav.list(dir, true))
+            .map_err(|cause| ScanError::Failed(UiMessage::raw(cause)))?;
+        let mut entries = Vec::new();
+        let mut bytes = path_cost(dir);
+        for item in list {
+            check_cancel(cancel)?;
+            let path = dir.join(&item.name);
+            if !item.directory && !supported_document(&path) { continue; }
+            let name = item.name;
+            let search_name = name.to_lowercase().nfc().collect::<String>();
+            bytes += path_cost(&path) + name.len() + search_name.len() + std::mem::size_of::<Entry>() + 128;
+            if bytes > DIRECTORY_SNAPSHOT_BYTES { return Err(ScanError::Failed(UiMessage::new("tree.snapshotBudget").arg("size", "16 MiB"))); }
+            entries.push(Arc::new(Entry { path, resolved_path: None, name, search_name, is_dir: item.directory, has_children: item.directory, pending_download: item.pending }));
+        }
+        entries.sort_by(|a,b| a.cmp_sibling(b.is_dir, &b.name, &b.path));
+        return Ok(DirectorySnapshot { entries: entries.into(), bytes, unchanged_from: None });
+    }
     let iter = std::fs::read_dir(dir).map_err(|error| ScanError::DirectoryUnavailable(UiMessage::new("tree.readDirectory").arg("error", error)))?;
     let rules = IgnoreRules::load(root, dir)?;
     let mut entries = Vec::new();
@@ -397,7 +417,7 @@ pub(crate) fn scan_directory_message(root: &Path, dir: &Path, cancel: &AtomicBoo
         if bytes > DIRECTORY_SNAPSHOT_BYTES {
             return Err(ScanError::Failed(UiMessage::new("tree.snapshotBudget").arg("size", "16 MiB")));
         }
-        entries.push((Entry { path, resolved_path, name, search_name, is_dir, has_children: false }, cyclic));
+        entries.push((Entry { path, resolved_path, name, search_name, is_dir, has_children: false, pending_download:false }, cyclic));
     }
     // 先释放父目录迭代器，再探测子目录，避免长时间占用目录句柄。
     for (entry, cyclic) in &mut entries {

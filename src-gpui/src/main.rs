@@ -37,6 +37,7 @@ mod window_placement;
 mod text_document;
 mod models;
 mod file_system;
+mod webdav;
 mod app_logger {
     pub fn warn(scope: &str, message: &str) { eprintln!("[{scope}] {message}"); }
 }
@@ -233,7 +234,9 @@ fn main() {
         // 先放浅色主题占位，窗口创建后按系统外观立即校正。
         cx.set_global(theme::Theme::light());
         cx.set_global(ui::motion::MotionPreference::default());
-        cx.set_global(settings::Settings::load());
+        let settings = settings::Settings::load();
+        webdav::activate(webdav::saved(settings.value("webdav")));
+        cx.set_global(settings);
         theme::catalog::init(cx);
         cx.set_global(images::ImageStore::default());
         cx.set_global(embeds::EmbedStore::default());

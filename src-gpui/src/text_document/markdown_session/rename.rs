@@ -94,6 +94,26 @@ impl MarkdownDocumentSessionManager {
                 }
             }
         }
+        if crate::webdav::is_remote(source) {
+            // Path operations serialize saves and moves; editing can continue during the request.
+            rename()?;
+            let mut warnings = Vec::new();
+            for handle in affected {
+                let mut session = lock(&handle).map_err(|e| e.message)?;
+                let Some(path) = session.manifest.path.as_ref().and_then(|old| remap(old, source, destination)) else { continue };
+                let display = path.to_string_lossy().into_owned();
+                if let Some(identity)=&mut session.manifest.identity{identity.path=display.clone();}
+                session.manifest.path = Some(path);
+                for (_, status) in session.ack.values_mut() { status.path = Some(display.clone()); }
+                for (_, result) in &mut session.search_ack { result.status.path = Some(display.clone()); }
+                for (_, _, status) in &mut session.toc_ack { status.path = Some(display.clone()); }
+                if let Err(error) = session.persist(&session.manifest) {
+                    session.persistence_warning = Some(error.message.clone());
+                    warnings.push(error.message);
+                }
+            }
+            return Ok(RenameOutcome { warning: (!warnings.is_empty()).then(|| warnings.join("；")) });
+        }
         // 与批量会话移交使用相同顺序，避免同时持有多个会话锁时死锁。
         let mut sessions = affected.iter().map(|handle| lock(handle).map_err(|error| error.message)).collect::<Result<Vec<_>, _>>()?;
         let mut plans = Vec::new();

@@ -35,9 +35,13 @@ pub(super) fn item_is_visible(item: &Item, settings: &Settings) -> bool {
 pub(super) fn section_heading(title: &'static str, badge: &'static str, theme: &Theme) -> Div {
     div().pb(px(12.0)).flex().items_center().gap(px(8.0)).text_size(px(14.0))
         .font_weight(FontWeight(750.0)).text_color(theme.heading).child(title)
-        .when(!badge.is_empty(), |el| el.child(div().px(px(6.0)).py(px(1.0)).rounded_full()
-            .border_1().border_color(theme.accent.opacity(0.42)).text_color(theme.accent)
-            .text_size(px(10.0)).child(badge)))
+        .when(!badge.is_empty(), |el| el.child(settings_badge(badge, theme)))
+}
+
+pub(super) fn settings_badge(label: &'static str, theme: &Theme) -> Div {
+    div().flex_none().px(px(6.0)).py(px(1.0)).rounded_full()
+        .border_1().border_color(theme.accent.opacity(0.42)).text_color(theme.accent)
+        .text_size(px(10.0)).child(label)
 }
 
 pub(super) fn readonly_input(value: impl Into<SharedString>, width: f32, theme: &Theme) -> Div {

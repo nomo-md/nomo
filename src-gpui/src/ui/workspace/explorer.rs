@@ -108,6 +108,7 @@ impl Workspace {
     }
 
     pub(super) fn replace_tree(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        crate::webdav::offline::request(&root);
         self.explorer.drag = Default::default();
         self.explorer.drag_rows = None;
         self.explorer.generation = self.explorer.generation.wrapping_add(1);
@@ -124,6 +125,7 @@ impl Workspace {
         self.explorer.search_focused = None;
         self.explorer.scroll_dragging = false;
         self.tree_scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.explorer.refresh_task.take();
         self.tree = Some(FileTree::new(root.clone()));
         if let Some(tree) = &mut self.tree { tree.set_order(self.library.read(cx).snapshot.order.clone()); }
         self.tree_animation = None;

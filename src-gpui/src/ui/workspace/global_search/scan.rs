@@ -158,7 +158,8 @@ impl Scanner {
         let mut directory = Some(root.to_path_buf());
         while !self.cancel.load(Ordering::Acquire) {
             if let Some(dir) = directory.take() {
-                match (fs::read_dir(&dir), IgnoreRules::load(root, &dir)) {
+                let disk_dir = if crate::webdav::is_remote(&dir) { crate::webdav::offline::local_path(&dir) } else { Ok(dir.clone()) };
+                match (disk_dir.and_then(fs::read_dir), IgnoreRules::load(root, &dir)) {
                     (Ok(entries), Ok(rules)) => {
                         let mut visited = HashSet::new();
                         for doc in open_dirs.remove(&dir).unwrap_or_default() {
@@ -205,7 +206,7 @@ impl Scanner {
             if kind.is_dir() && name.starts_with('.') {
                 continue;
             }
-            let path = entry.path();
+            let path = if crate::webdav::is_remote(root) { crate::webdav::document_path(&entry.path()) } else { entry.path() };
             if rules.is_ignored(root, &path, &name, kind.is_dir()) {
                 continue;
             }

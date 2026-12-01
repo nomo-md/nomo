@@ -169,7 +169,7 @@ impl Workspace {
                     2 if named=>{
                         let path=candidate.path.clone().expect("named recovery");
                         let previous=workspace.tabs.iter().find(|tab|tab.document.read(cx).path().as_ref()==Some(&path)).map(|tab|tab.document.clone());
-                        if !path.is_file() || previous.as_ref().is_some_and(|document|document.read(cx).is_dirty(cx)) {
+                        if (!crate::webdav::is_remote(&path) && !path.is_file()) || previous.as_ref().is_some_and(|document|document.read(cx).is_dirty(cx)) {
                             workspace.failure_notice=Some(ToolbarLocale::current(cx).app_text("recovery.diskUnavailable").into());cx.notify();return;
                         }
                         let revision=previous.as_ref().map_or(0,|document|document.read(cx).status().revision);

@@ -23,6 +23,23 @@ pub(crate) fn resolve(href: &str, document: Option<&Path>) -> Result<LinkTarget,
     if let Some(anchor) = href.strip_prefix('#') {
         return Ok(LinkTarget::Anchor(decode(anchor)?));
     }
+    if let Some(base) = document.filter(|p| crate::webdav::is_remote(p)).and_then(Path::parent) {
+        if let Ok(url) = Url::parse(href) {
+            return match url.scheme() {
+                "http" | "https" | "mailto" => Ok(LinkTarget::External(url.into())),
+                _ => Err(invalid()),
+            };
+        }
+        let (relative, anchor) = href.split_once('#').map_or((href, None), |(p, a)| (p, Some(a)));
+        let path = crate::webdav::resolve(base, relative).ok_or_else(invalid)?;
+        if path.extension().and_then(|ext| ext.to_str()).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "md" | "markdown")) {
+            return Ok(LinkTarget::Markdown { path, anchor: anchor.map(decode).transpose()? });
+        }
+        if is_attachment(&path) {
+            return crate::webdav::offline::local_path(&path).ok().map(LinkTarget::Attachment).ok_or_else(invalid);
+        }
+        return Err(invalid());
+    }
     let drive = href.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && href.as_bytes().get(1) == Some(&b':')
         && href.as_bytes().get(2).is_some_and(|byte| matches!(byte, b'/' | b'\\'));

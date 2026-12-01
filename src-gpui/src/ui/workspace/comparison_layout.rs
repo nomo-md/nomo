@@ -429,7 +429,7 @@ impl Workspace {
     }
     fn apply_saved_layout(&mut self, mut saved: SavedLayout, window: &mut Window, cx: &mut Context<Self>) {
         saved.normalize();
-        let folder = saved.folder.as_ref().filter(|path| path.is_dir()).cloned();
+        let folder = saved.folder.as_ref().filter(|path| crate::webdav::is_remote(path) || path.is_dir()).cloned();
         if saved.documents.is_empty() && folder.is_none() {
             if saved.folder.is_some() {
                 self.failure_notice = Some(ToolbarLocale::current(cx).app_text("layout.folderUnavailable").into());
@@ -660,7 +660,7 @@ impl Workspace {
                 }
             };
             if candidate.is_none()
-                && (saved.path.as_ref().is_some_and(|p| !p.is_file())
+                && (saved.path.as_ref().is_some_and(|p| !crate::webdav::is_remote(p) && !p.is_file())
                     || saved.dirty)
             {
                 self.failure_notice =
@@ -720,7 +720,7 @@ impl Workspace {
                 .pending
                 .get(&key)
                 .is_some_and(|saved| {
-                    saved.path.as_ref().is_some_and(|p| p.is_file())
+                    saved.path.as_ref().is_some_and(|p| crate::webdav::is_remote(p) || p.is_file())
                         || self
                             .layout_recovery_candidate(&saved.session, cx)
                             .ok()

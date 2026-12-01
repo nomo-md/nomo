@@ -100,6 +100,7 @@ pub fn default_value(key: &str) -> Value {
         "developerMode" => json!(false),
         "softwareUpdateAutoCheckEnabled" => json!(true),
         "nativeReleaseNotesVersion" => json!(""),
+        "webdav" => json!({}),
         "softwareUpdateDismissedVersion" => json!(""),
         _ => Value::Null,
     }
@@ -240,6 +241,16 @@ impl Settings {
     }
 
     /// 修改一项设置：更新内存、刷新派生字段、写回配置文件并重绘所有窗口。
+    pub(crate) fn set_webdav(cx: &mut App, configs: Vec<crate::webdav::Config>) -> std::io::Result<()> {
+        let value = json!(configs);
+        write_setting("webdav", &value, cx.global::<Settings>().zoom_control_visible)?;
+        crate::webdav::activate(configs);
+        Self::set_with(cx, "webdav", value, false);
+        let library = crate::ui::home::library::shared(cx);
+        library.update(cx, |library, cx| library.change(crate::ui::home::library::Change::Refresh, cx));
+        Ok(())
+    }
+
     pub fn set(cx: &mut App, key: &str, value: Value) {
         Self::set_with(cx, key, value, true);
     }

@@ -167,7 +167,7 @@ impl Workspace {
                         (false, _) => IconName::FileText,
                     };
                     let target = workspace.explorer.drag.is_target(&path);
-                    let file_icon = if target { tree_drag::receiving_icon(&theme) } else if row.loading { tree_spinner(("tree-spinner", index), theme.muted, reduce_motion) }
+                    let file_icon = if target { tree_drag::receiving_icon(&theme) } else if row.entry.pending_download && !row.entry.is_dir { icon(IconName::Download, TREE_ROW_ICON_SIZE, theme.muted).into_any_element() } else if row.loading { tree_spinner(("tree-spinner", index), theme.muted, reduce_motion) }
                         else { icon(kind, TREE_ROW_ICON_SIZE, if active { theme.accent } else { theme.muted }).into_any_element() };
                     let marker = active.then(|| tree_selection_marker(display_index, row.depth, selection_animation.as_ref(), theme.accent));
                     let controls = (is_dir && hovered.as_ref() == Some(&path))
@@ -187,7 +187,7 @@ impl Workspace {
                     let indent = TREE_ROW_INDENT * (row.depth + 1) as f32 + TREE_CHEVRON_SLOT + TREE_ROW_GAP;
                     let animated_path = path.clone();
                     let button = tree_row(if is_dir { indent - TREE_CHEVRON_SLOT - TREE_ROW_GAP } else { indent })
-                        .id(("tree", index)).relative().cursor_pointer().text_color(if active { theme.accent } else { theme.fg })
+                        .id(("tree", index)).when(row.entry.pending_download, |el|{let hint=ToolbarLocale::current(cx).app_text("dav.pending");el.aria_label(format!("{} · {hint}",row.entry.name)).tooltip(tooltip(hint))}).relative().cursor_pointer().text_color(if active { theme.accent } else { theme.fg })
                         .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                         .when((active || highlighted_path.as_ref() == Some(&path)) && !target, |el| el.bg(theme.sidebar_active))
                         .when(target, |el| el.child(div().absolute().left(px(row.depth as f32 * 12.0 + 3.0)).right(px(3.0)).top_0().bottom_0().rounded(px(9.0)).bg(theme.sidebar_active)))
@@ -412,7 +412,7 @@ impl Workspace {
     }
 }
 
-fn tree_spinner(id: impl Into<gpui::ElementId>, color: gpui::Hsla, reduce_motion: bool) -> AnyElement {
+pub(super) fn tree_spinner(id: impl Into<gpui::ElementId>, color: gpui::Hsla, reduce_motion: bool) -> AnyElement {
     let spinner = div().id(id).w(px(16.0)).flex_none();
     if reduce_motion { return spinner.child(icon(IconName::RotateCcw, 12.0, color)).into_any_element(); }
     spinner.child(icon(IconName::RotateCcw, 12.0, color)

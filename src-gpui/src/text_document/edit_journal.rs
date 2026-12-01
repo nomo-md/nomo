@@ -38,7 +38,11 @@ impl BaselineIdentity {
 
     pub(super) fn read(path: &Path) -> TextDocumentResult<Self> {
         // 路径身份也通过句柄读取，Windows 才能获得稳定 file index 与 ChangeTime。
-        let file = File::open(path)?;
+        let file = if crate::webdav::is_remote(path) {
+            File::open(crate::webdav::offline::local_path(path)?)?
+        } else {
+            File::open(path)?
+        };
         Self::read_file(path, &file)
     }
 
@@ -47,7 +51,10 @@ impl BaselineIdentity {
         let metadata = file.metadata();
         #[cfg(windows)]
         let metadata = metadata.or_else(|error| {
-            if unsupported_file_info(&error) { std::fs::metadata(path) } else { Err(error) }
+            if unsupported_file_info(&error) {
+                let disk = if crate::webdav::is_remote(path) { crate::webdav::offline::local_path(path)? } else { path.to_owned() };
+                std::fs::metadata(disk)
+            } else { Err(error) }
         });
         let metadata = metadata?;
         let modified = metadata.modified();
@@ -72,14 +79,55 @@ impl BaselineIdentity {
                 )
             })?
             .as_nanos() as u64;
-        Ok(Self {
+        let mut result = Self {
             path: path.to_string_lossy().into_owned(),
             physical_len: metadata.len(),
             modified_nanos,
             file_id: platform_file_id(file, &metadata)?,
             change_stamp: platform_change_stamp(file, &metadata)?,
-        })
+        };
+        if crate::webdav::is_remote(path) {
+            // Cache only the digest, keyed by the native identity. A verified cross-volume
+            // migration changes inode and timestamps but keeps the saved content identity.
+            use std::{
+                collections::VecDeque,
+                io::{Seek, SeekFrom},
+                sync::{LazyLock, Mutex},
+            };
+            static HASHES: LazyLock<Mutex<VecDeque<(BaselineIdentity, String)>>> =
+                LazyLock::new(Default::default);
+            let cached = HASHES
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key == &result)
+                .map(|(_, digest)| digest.clone());
+            let digest = match cached {
+                Some(digest) => digest,
+                None => {
+                    let mut reader = file.try_clone()?;
+                    let position = reader.stream_position()?;
+                    reader.rewind()?;
+                    let mut hash = Sha256::new();
+                    let read = std::io::copy(&mut reader, &mut hash);
+                    reader.seek(SeekFrom::Start(position))?;
+                    read?;
+                    let digest = format!("{:x}", hash.finalize());
+                    let mut cache = HASHES.lock().unwrap();
+                    if cache.len() >= 128 {
+                        cache.pop_front();
+                    }
+                    cache.push_back((result.clone(), digest.clone()));
+                    digest
+                }
+            };
+            result.file_id = None;
+            result.modified_nanos = 0;
+            result.change_stamp = Some(digest);
+        }
+        Ok(result)
     }
+
 }
 
 #[cfg(unix)]

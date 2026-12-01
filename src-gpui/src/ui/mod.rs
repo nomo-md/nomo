@@ -24,6 +24,7 @@ pub(crate) mod toolbar_i18n;
 pub mod window_chrome;
 pub mod workspace;
 pub mod workspace_surface;
+pub(crate) mod webdav_picker;
 
 /// gpui-pre 的静态 KeyBinding::new 不再解析 secondary，须根据实际平台加载。
 pub(crate) fn key_binding<A: gpui::Action>(

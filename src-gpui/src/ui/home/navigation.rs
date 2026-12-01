@@ -5,6 +5,16 @@ use library::FavoriteEntry;
 
 const REFLOW_ARRIVAL_DURATION: Duration = Duration::from_millis(150);
 
+fn entry_icon(path: &Path, directory: bool) -> IconName {
+    if !directory {
+        IconName::FileText
+    } else if crate::webdav::is_remote(path) {
+        IconName::Cloud
+    } else {
+        IconName::Folder
+    }
+}
+
 fn favorite_base_name(entry: &FavoriteEntry) -> &std::ffi::OsStr {
     if entry.directory {
         entry.path.file_name().unwrap_or_else(|| entry.path.as_os_str())
@@ -45,7 +55,7 @@ impl Home {
                     });
                 }).detach();
                 PathDragPreview { item: item.clone(), document: document.clone(), document_motion, folder: folder.clone(), folder_fx: folder_fx.clone(), size, row,
-                    row_icon: if item.directory { IconName::Folder } else { IconName::FileText },
+                    row_icon: entry_icon(&item.path, item.directory),
                     lift: motion::Spring::new([0.0], 520.0, 24.0), last: Instant::now() }
             })
         }))
@@ -72,16 +82,16 @@ impl Home {
             .text_color(theme.fg).when(!target, |el| el.hover(|el| el.bg(theme.hover)))
             .when(target, |el| el.child(div().absolute().left(px(3.0)).right(px(3.0)).top(px(1.0)).bottom(px(1.0)).rounded(px(9.0)).bg(theme.sidebar_active)))
             .tooltip(tooltip(title.clone()))
-            .child(if target { crate::ui::tree_drag::receiving_icon(theme) } else { icon(if directory { IconName::Folder } else { IconName::FileText }, SIDEBAR_ROW_ICON_SIZE, theme.muted).into_any_element() })
+            .child(if target { crate::ui::tree_drag::receiving_icon(theme) } else { icon(entry_icon(&path, directory), SIDEBAR_ROW_ICON_SIZE, theme.muted).into_any_element() })
             .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
-            .child(small_icon_button((gpui::ElementId::Path(remove_path.as_path().into()), "home-remove"), IconName::Close, false, theme)
+            .when(!crate::webdav::is_root(&remove_path), |row| row.child(small_icon_button((gpui::ElementId::Path(remove_path.as_path().into()), "home-remove"), IconName::Close, false, theme)
                 .absolute().right(px(4.0)).top(px(3.0)).bg(theme.hover)
                 .invisible().group_hover("home-tree-row", |el| el.visible())
                 .tooltip(tooltip(ToolbarLocale::current(cx).app_text(if directory { "home.removeFolder" } else { "home.removeRecent" })))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |home, _, _, cx| {
                     cx.stop_propagation(); home.library.update(cx, |library, cx| library.change(Change::Remove { path: remove_path.clone(), folder: directory }, cx));
-                })))
+                }))))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(HomeEvent::Open { path: open.clone(), directory })));
         let row = self.draggable(row, node, None, None, width, cx);
         row.into_any_element()
@@ -92,7 +102,7 @@ impl Home {
         let remove_path = path.clone();
         let directory = entry.directory;
         let title = if directory { entry_name(&path) } else { document_name(&path) };
-        let icon_name = if directory { IconName::Folder } else { IconName::FileText };
+        let icon_name = entry_icon(&path, directory);
         let open = if directory { HomeEvent::OpenFavoriteFolder(path.clone()) } else { HomeEvent::Open { path: path.clone(), directory: false } };
         let base_name = favorite_base_name(entry);
         let duplicate = self.snapshot.favorites.iter().any(|other| other.path != path && favorite_base_name(other) == base_name);
@@ -123,10 +133,11 @@ impl Home {
     fn folder_cover(&self, node: &Node, cx: &App) -> folder_card::FolderCover {
         let path = &node.entry.path;
         let locale = ToolbarLocale::current(cx);
-        let summary = self.browser.entries(path).map(|entries| {
+        let is_remote = crate::webdav::is_remote(path);
+        let summary = if is_remote { "WebDAV".to_owned() } else { self.browser.entries(path).map(|entries| {
             if entries.is_empty() { locale.app_text("home.emptyFolder").to_owned() }
             else { locale.app_format("home.folderItems", &[("count", &entries.len().to_string())]) }
-        }).unwrap_or_else(|| "…".to_owned());
+        }).unwrap_or_else(|| "…".to_owned()) };
         let document = self.browser.cover_document(path);
         let preview = document.and_then(|entry| self.previews.get(&entry.path)).map(|entry| &entry.preview);
         let document_title = match preview {
@@ -134,7 +145,7 @@ impl Home {
             _ => document.map(|entry| document_name(&entry.path)).unwrap_or_default(),
         };
         folder_card::FolderCover {
-            title: entry_name(path), summary: summary.into(), document_title,
+            title: entry_name(path), summary: summary.into(), document_title, is_remote,
             image: match preview { Some(Preview::Ready { image, .. }) => Some(image.clone()), _ => None },
             error: match preview { Some(Preview::Failed(error)) => Some(error.render(locale).into()), _ => None },
             papers: self.browser.cover_papers(path), font_family: self.preview_theme.font_family.clone().into(),

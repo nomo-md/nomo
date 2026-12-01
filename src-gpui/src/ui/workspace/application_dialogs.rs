@@ -106,6 +106,7 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
                 if this.update_in(cx,|workspace,window,cx| {
                     if workspace.application_dialogs.busy || window.has_active_prompt() || workspace.closing_window || workspace.comparison.closing.is_some() || !workspace.opening.is_empty() {return;}
+                    workspace.update_sync_indicator(window.is_window_active(),cx);
                     workspace.continue_folder_open(window, cx);
                     workspace.drain_open_requests(window,cx);
                     if workspace.application_dialogs.busy || window.has_active_prompt() || !workspace.opening.is_empty() || workspace.pending_document_transition.is_some() || workspace.folder_open_pending() {return;}
@@ -125,6 +126,7 @@ impl Workspace {
             self.open_favorite_folder(path, foreground, window, cx);
             return;
         }
+        let path = crate::webdav::document_path(&path);
         let path = self.services.as_ref().and_then(|manager| manager.resolve_document_path(&path).ok()).unwrap_or(path);
         request.path=Some(path.clone());
         if path.is_dir() {

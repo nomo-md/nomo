@@ -64,7 +64,11 @@ sys-locale = "=0.3.2"
 regex = { version = "1" }
 rusqlite = { version = "=0.40.2", features = ["bundled", "fallible_uint", "hooks"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "time"] }
-reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls", "blocking"] }
+rustls = { version = "0.23", default-features = false }
+roxmltree = "=0.21.2"
+percent-encoding = "=2.3.2"
+keyring = { version = "=3.6.3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust", "vendored"] }
 unicode-properties = { version = "0.1" }
 html-escape = "=0.2.15"
 web_atoms = { version = "0.2" }
