@@ -781,6 +781,7 @@ fn document_name(path: &Path) -> SharedString {
 }
 
 pub(crate) fn entry_name(path: &Path) -> SharedString {
+    if let Some(name) = crate::webdav::root_name(path) { return name.into(); }
     path.file_name().unwrap_or_else(|| path.as_os_str()).to_string_lossy().chars().map(|ch|if ch.is_control(){' '}else{ch}).collect::<String>().into()
 }
 

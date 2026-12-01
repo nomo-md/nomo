@@ -365,7 +365,7 @@ impl MarkdownDocumentSessionManager {
                 "打开文档必须且只能指定路径或初始正文",
             ));
         }
-        let path = path.map(fs::canonicalize).transpose()?;
+        let path = path.map(|p|crate::webdav::document_path(&p)).map(|path| if crate::webdav::is_remote(&path) { Ok(path) } else { fs::canonicalize(path) }).transpose()?;
         if let Some(path) = &path {
             let sessions: Vec<_> = lock(&self.sessions)?.values().cloned().collect();
             for session in sessions {
@@ -389,7 +389,7 @@ impl MarkdownDocumentSessionManager {
         };
         let raw_path = root.join("raw");
         let identity = if let Some(path) = &path {
-            let mut source = File::open(path)?;
+            let mut source=if crate::webdav::is_remote(path){let mirror=crate::webdav::offline::Offline::for_path(path)?;let _loc=crate::webdav::offline::LOCATION.read().unwrap(); mirror.read_file(path)?}else{File::open(path)?};
             let before = BaselineIdentity::read_file(path, &source)?;
             let mut output = File::create(&raw_path)?;
             std::io::copy(&mut source, &mut output)?;
@@ -521,6 +521,7 @@ impl MarkdownDocumentSessionManager {
                 manifest.legacy_unconfirmed = false;
             }
         }
+        if manifest.identity.is_none() && manifest.path.as_deref().is_some_and(crate::webdav::is_remote) { manifest.legacy_unconfirmed=true; }
         if as_copy { manifest.path = None; manifest.identity = None; manifest.legacy_unconfirmed = false; }
         if let Some(path) = &manifest.path {
             let sessions = lock(&self.sessions)?.values().cloned().collect::<Vec<_>>();
@@ -1100,7 +1101,13 @@ impl MarkdownDocumentSessionManager {
                 session.manifest.path.clone().ok_or_else(|| error("invalid-save-path", "文档尚未指定保存路径"))?
             }
         };
-        let target = if target.exists() {
+        let target=crate::webdav::document_path(&target);
+        let remote = crate::webdav::is_remote(&target);
+        let mirror=if remote{Some(crate::webdav::offline::Offline::for_path(&target)?)}else{None};
+        let _location=remote.then(||crate::webdav::offline::LOCATION.read().unwrap());
+        let _disk=remote.then(||crate::webdav::offline::DISK.lock().unwrap());
+        let disk_path=if remote{crate::webdav::offline::local_path(&target)?}else{target.clone()};
+        let target = if remote { target } else if target.exists() {
             fs::canonicalize(target)?
         } else {
             let parent = target
@@ -1154,42 +1161,44 @@ impl MarkdownDocumentSessionManager {
             }
             Ok(())
         };
+        let create=remote && !follow_current && lock(&handle)?.manifest.path.as_ref()!=Some(&target);
+        if create {mirror.as_ref().unwrap().require_new_name(&target)?;}
         verify()?;
-        if snapshot_before_save && target.exists() {
-            crate::snapshots::write_snapshot(&target).map_err(|cause| error("snapshot-failed", format!("创建保存前快照失败：{cause}")))?;
+        if snapshot_before_save && disk_path.exists() {
+            crate::snapshots::write_snapshot(&disk_path).map_err(|cause| error("snapshot-failed", format!("创建保存前快照失败：{cause}")))?;
         }
         // 编码、保存点和意图均先成功落盘，再碰目标文件。写入失败保留原文和历史。
-        let mut digest = DigestWriter(Sha256::new());
-        write_snapshot(&snapshot, &mut digest)?;
         let saved_tree = id("saved");
         let pieces = extract_pieces(&snapshot.content.tree, 0, snapshot.content.len())?;
         let bytes =
             serde_json::to_vec(&pieces).map_err(|e| error("save-baseline", e.to_string()))?;
         crate::file_system::write_file_atomically(&snapshot.root.join(&saved_tree), &bytes)
             .map_err(|e| error("save-baseline", e))?;
-        let pending = PendingSave {
-            path: target.clone(),
-            saved_tree: saved_tree.clone(),
-            digest: digest.0.finalize().into(),
+        let mut sync_warning=None;
+        let identity = {
+            let mut digest = DigestWriter(Sha256::new());
+            write_snapshot(&snapshot, &mut digest)?;
+            let pending = PendingSave {
+                path: target.clone(),
+                saved_tree: saved_tree.clone(),
+                digest: digest.0.finalize().into(),
+            };
+            let pending_bytes = serde_json::to_vec(&pending).map_err(|e| error("save-intent", e.to_string()))?;
+            crate::file_system::write_file_atomically(&snapshot.root.join("pending-save.json"), &pending_bytes)
+                .map_err(|e| error("save-intent", e))?;
+            let writer = |output:&mut File| {
+                write_snapshot(&snapshot, output).map_err(|e| e.to_string())?;
+                verify().map_err(|e| e.to_string())
+            };
+            if remote {crate::webdav::offline::publish(&disk_path,create,|file|writer(file).map_err(std::io::Error::other)).map_err(|e|e.to_string())} else {write_file_atomically_with(&disk_path,writer)}.map_err(|e|error("save-failed",e))?;
+            if let Some(mirror)=&mirror{sync_warning=crate::webdav::offline::changed(&mirror.root,&target);}
+            Some(BaselineIdentity::read(&target)?)
         };
-        let pending_bytes =
-            serde_json::to_vec(&pending).map_err(|e| error("save-intent", e.to_string()))?;
-        crate::file_system::write_file_atomically(
-            &snapshot.root.join("pending-save.json"),
-            &pending_bytes,
-        )
-        .map_err(|e| error("save-intent", e))?;
-        write_file_atomically_with(&target, |output| {
-            write_snapshot(&snapshot, output).map_err(|e| e.to_string())?;
-            verify().map_err(|e| e.to_string())
-        })
-        .map_err(|e| error("save-failed", e))?;
-        let identity = BaselineIdentity::read(&target)?;
         let mut session = lock(&handle)?;
         session.owner(owner)?;
         let mut manifest = session.manifest.clone();
         manifest.path = Some(target);
-        manifest.identity = Some(identity);
+        manifest.identity = identity;
         manifest.legacy_unconfirmed = false;
         let old_saved_tree = manifest.saved_tree.replace(saved_tree);
         let persisted = session.persist(&manifest);
@@ -1212,6 +1221,7 @@ impl MarkdownDocumentSessionManager {
                 }
             }
         }
+        if let Some(warning)=sync_warning {session.persistence_warning.get_or_insert(warning);}
         Ok(session.status())
     }
     pub(crate) fn transfer_owner(
@@ -2114,8 +2124,16 @@ impl Write for DigestWriter {
         Ok(())
     }
 }
+fn save_offline_copy(snapshot: &CapturedSnapshot, path: &std::path::Path, new: bool) -> TextDocumentResult<()> {
+    let mut file = tempfile::tempfile_in(&snapshot.root)?;
+    write_snapshot(snapshot, &mut file)?;
+    std::io::Seek::rewind(&mut file)?;
+    crate::webdav::offline::Offline::for_path(path)?.put(path, file, new)?;
+    Ok(())
+}
+
 fn digest_file(path: &std::path::Path) -> TextDocumentResult<[u8; 32]> {
-    let mut source = File::open(path)?;
+    let mut source = if crate::webdav::is_remote(path){File::open(crate::webdav::offline::local_path(path)?)?}else{File::open(path)?};
     let mut output = DigestWriter(Sha256::new());
     std::io::copy(&mut source, &mut output)?;
     Ok(output.0.finalize().into())

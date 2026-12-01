@@ -148,7 +148,7 @@ impl NativeWindowPort {
     pub(crate) fn save_captured(&self, snapshot: SnapshotHandle, target: Option<PathBuf>, snapshot_before_save: bool) -> Result<u64, ControlError> {
         let saved = (|| {
             if let Some(path) = target {
-                if snapshot_before_save && path.exists() {
+                if snapshot_before_save && !crate::webdav::is_remote(&path) && path.exists() {
                     crate::snapshots::write_snapshot(&path).map_err(|e| ControlError::HostFailure(format!("创建保存前快照失败：{e}")))?;
                 }
                 self.manager.save(&self.owner, &snapshot.snapshot_id, path, false).map_err(convert_error)

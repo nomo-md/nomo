@@ -309,9 +309,10 @@ fn start_pending(cx: &mut App) {
 pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBuf> {
     if let Ok(url) = url::Url::parse(source) {
         if matches!(url.scheme(), "http" | "https") { return Some(PathBuf::from(url.as_str())); }
-        if url.scheme() == "file" { return url.to_file_path().ok(); }
+        if url.scheme() == "file" { return if base.is_some_and(crate::webdav::is_remote) { None } else { url.to_file_path().ok() }; }
     }
     if source.contains("://") || source.starts_with("data:") { return None; }
+    if let Some(base) = base.filter(|p| crate::webdav::is_remote(p)) { return crate::webdav::resolve(base, source); }
     let decoded = crate::markdown::render::percent_decode(source);
     let path = Path::new(&decoded);
     if path.is_absolute() { Some(path.into()) } else { base.map(|base| base.join(path)) }
@@ -337,6 +338,10 @@ fn decode(path: &Path) -> Result<Loaded, Failure> {
     let encoded = if source.starts_with("http://") || source.starts_with("https://") {
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Failure::Read)?
             .block_on(download(&source))?
+    } else if crate::webdav::is_remote(path) {
+        let mut bytes = Vec::new();
+        crate::webdav::offline::Offline::for_path(path).and_then(|dav| dav.download(path, &mut bytes, MAX_INPUT_BYTES)).map_err(|_| Failure::Read)?;
+        bytes
     } else {
         let file = std::fs::File::open(path).map_err(|_| Failure::Read)?;
         if file.metadata().map_err(|_| Failure::Read)?.len() > MAX_INPUT_BYTES { return Err(Failure::Budget); }

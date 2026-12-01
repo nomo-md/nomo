@@ -55,6 +55,8 @@ impl Workspace {
             OutputCommand::Export(format) => {
                 let directory = snapshot.path.as_deref().and_then(Path::parent)
                     .or_else(|| self.tree.as_ref().map(|tree| tree.root.as_path())).unwrap_or(Path::new("."));
+                let local=crate::webdav::is_remote(directory).then(||crate::webdav::offline::local_path(directory).ok()).flatten();
+                let directory=local.as_deref().unwrap_or(directory);
                 let filename = format!("{}.{}", Path::new(&title).file_stem().unwrap_or_else(|| std::ffi::OsStr::new("未命名")).to_string_lossy(), format.extension());
                 Some((format, cx.prompt_for_new_path(directory, Some(&filename))))
             }

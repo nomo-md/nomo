@@ -198,6 +198,12 @@ fn clear(wait: bool, scope: Scope) -> Result<(), String> {
     let _sessions = lock_sessions(&root)?;
     let pending = sibling(&root, "reset-pending");
     crate::file_system::write_file_atomically(&pending, scope.marker())?;
+    if scope != Scope::Usage {
+        let settings = crate::settings::Settings::load();
+        for config in crate::webdav::saved(settings.value("webdav")) {
+            config.forget_password().map_err(|error| format!("清除 WebDAV 凭据失败：{error}"))?;
+        }
+    }
     if let Some(config) = config {
         crate::file_system::write_file_atomically(&root.join("config.json"), &config)?;
     }
@@ -266,7 +272,7 @@ fn separated_config(root: &Path, scope: Scope) -> Result<Option<Vec<u8>>, String
 fn clear_usage_files(root: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if matches!(entry.file_name().to_str(), Some("config.json" | "themes" | "gpui-window-placement-v1.json")) { continue; }
+        if matches!(entry.file_name().to_str(), Some("config.json" | "themes" | "gpui-window-placement-v1.json" | "webdav-sync.sqlite3" | "webdav-sync.sqlite3-wal" | "webdav-sync.sqlite3-shm" | "webdav-migration.json")) { continue; }
         let meta = fs::symlink_metadata(entry.path())?;
         // remove_dir_all 不跟随目录链接；保留的设置和主题不会被移走再写回。
         if meta.is_dir() { fs::remove_dir_all(entry.path())?; }

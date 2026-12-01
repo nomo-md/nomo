@@ -256,10 +256,17 @@ fn set_favorite(connection: &Connection, path: &Path, folder: bool, favorite: bo
 fn read_snapshot(connection: &Connection) -> Result<Snapshot, UiMessage> {
     let home_order_opened: Option<i64> = connection.query_row("SELECT opened FROM home_order WHERE id=1", [], |row| row.get(0))
         .optional().map_err(|e| e.to_string())?;
+    let remote = crate::webdav::workspaces();
+    let visible = |p: &Path| !crate::webdav::is_remote(p) || remote.iter().any(|(root, _)| p.starts_with(root));
+    let mut folders = read_entries(connection, true)?;
+    folders.retain(|entry| visible(&entry.path));
+    let missing: Vec<_> = remote.iter().filter(|(root, _)| !folders.iter().any(|e| e.path == *root))
+        .map(|(root, _)| Entry { path: root.clone(), opened: 0, revision: 0 }).collect();
+    folders.splice(..0, missing);
     Ok(Snapshot {
-        folders: read_entries(connection, true)?,
-        recent: read_entries(connection, false)?,
-        favorites: read_favorites(connection)?,
+        folders,
+        recent: read_entries(connection, false)?.into_iter().filter(|e| visible(&e.path)).collect(),
+        favorites: read_favorites(connection)?.into_iter().filter(|e| visible(&e.path)).collect(),
         order: Arc::new(order::read(connection)?),
         home_order_opened: home_order_opened.map(|opened| opened.max(0) as u64),
     })

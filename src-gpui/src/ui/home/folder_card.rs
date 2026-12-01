@@ -1,6 +1,7 @@
 //! 灰白档案套：完整背板、低平口前套与同向错层纸页；仅前页读取真实缩略图。
 //! 复用最初参考 Quiet.md 的弹簧积分；MIT 声明见 assets/licenses/LICENSE-Rendering。
 use crate::{theme::Theme, ui::motion::{self, Spring}};
+use crate::ui::components::{IconName, icon};
 use gpui::{div, px, point, size, prelude::*, AnyElement, Bounds, BoxShadow, ContentMask, Corners, Hsla, PathBuilder, Pixels, Point, RenderImage, SharedString};
 use std::{sync::Arc, time::Instant};
 
@@ -9,6 +10,7 @@ pub(crate) struct FolderCover {
     pub title: SharedString,
     pub summary: SharedString,
     pub document_title: SharedString,
+    pub is_remote: bool,
     pub image: Option<Arc<RenderImage>>,
     pub error: Option<SharedString>,
     pub papers: usize,
@@ -176,7 +178,13 @@ impl FolderCover {
             fill.close();
             if let Ok(path) = fill.build() { window.paint_path(path, front); }
         }).absolute().inset_0();
-        div().relative().w(px(w)).h(px(h)).child(back_canvas).children(content).child(front_canvas)
+        div().relative().w(px(w)).h(px(h)).child(back_canvas)
+            .when(self.is_remote && first.is_none(), |card| {
+                card.child(div().absolute().top(px(lift)).left_0().w_full().h(px(front_top))
+                    .flex().items_center().justify_center()
+                    .child(icon(IconName::Cloud, 54.0 * sx.min(sy), theme.muted)))
+            })
+            .children(content).child(front_canvas)
             .child(div().absolute().left(px(21.0 * sx)).right(px(19.0 * sx)).bottom(px(20.0 * sy - lift)).flex().flex_col().gap(px(4.0))
                 .child(div().relative()
                     .child(div().pr(px(24.0)).text_size(px(14.0)).line_height(px(20.0))

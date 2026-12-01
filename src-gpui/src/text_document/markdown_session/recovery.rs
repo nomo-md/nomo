@@ -129,7 +129,8 @@ fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::
         let file=File::open(pending)?;
         if file.metadata()?.len()>1024*1024 {return Err(error("recovery-budget","保存意图较大，请手动恢复检查"));}
         let pending:PendingSave=serde_json::from_reader(file).map_err(|cause|error("recovery-corrupt",cause.to_string()))?;
-        if fs::metadata(&pending.path)?.len()>32*1024*1024 {return Err(error("recovery-budget","待确认保存文件较大，请手动恢复检查"));}
+        let disk_path=if crate::webdav::is_remote(&pending.path){crate::webdav::offline::local_path(&pending.path)?}else{pending.path.clone()};
+        if fs::metadata(disk_path)?.len()>32*1024*1024 {return Err(error("recovery-budget","待确认保存文件较大，请手动恢复检查"));}
         if digest_file(&pending.path).ok()==Some(pending.digest) {saved_tree_name=Some(pending.saved_tree);}
     }
     let saved_tree=if let Some(name)=saved_tree_name {

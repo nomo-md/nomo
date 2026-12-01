@@ -17,3 +17,10 @@ pub(crate) use structure_index::{Identity as StructureIdentity, Query as Structu
 pub(crate) use structure_index::parser::{MAX_SEMANTIC_BYTES, normalize_label as normalize_reference_label};
 pub(crate) use markdown_search::{SearchQuery, SearchMatch, ReplaceQuery};
 pub(crate) use writing_stats::{StatsQuery, DocumentStats, ByteRange};
+
+/// Native identity catches in-place edits even if a tool restores length and mtime.
+pub(crate) fn local_file_stamp(path: &std::path::Path) -> std::io::Result<String> {
+    let id =
+        edit_journal::BaselineIdentity::read(path).map_err(|e| std::io::Error::other(e.message))?;
+    serde_json::to_string(&id).map_err(std::io::Error::other)
+}

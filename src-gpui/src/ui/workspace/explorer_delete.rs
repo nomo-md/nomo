@@ -348,11 +348,11 @@ impl DeleteRequest {
             Some(ext) => format!("{stem}-copy.{}", ext.to_string_lossy()),
             None => format!("{stem}-copy"),
         };
-        let response = self.origin.update(cx, |workspace, _, cx| {
+        let response = self.origin.update(cx, |workspace, window, cx| {
             self.check_current(workspace)?;
-            Ok::<_, UiMessage>(cx.prompt_for_new_path(directory, Some(&filename)))
+            Ok::<_, UiMessage>(crate::ui::webdav_picker::save_path(Some(directory), Some(&self.root), filename, window, cx))
         }).map_err(UiMessage::raw)??;
-        response.await.map_err(UiMessage::raw)?.map_err(UiMessage::raw)
+        response.await.map_err(UiMessage::raw)
     }
 
     fn check_current(&self, workspace: &Workspace) -> Result<(), UiMessage> {
@@ -371,6 +371,10 @@ fn workspaces(app: &App) -> Vec<WindowHandle<Workspace>> {
 
 fn checked_delete_target(root: &Path, path: &Path) -> Result<(PathBuf, bool), UiMessage> {
     let target = checked_existing(root, path)?;
+    if crate::webdav::is_remote(&target) {
+        let entry = crate::webdav::offline::Offline::for_path(&target).and_then(|dav| dav.directory_entry(&target)).map_err(UiMessage::raw)?;
+        return Ok((target, entry.directory));
+    }
     let metadata = std::fs::symlink_metadata(&target)
         .map_err(|error| UiMessage::new("tree.targetAccess").arg("error", error))?;
     Ok((target, metadata.is_dir()))

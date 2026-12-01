@@ -40,6 +40,7 @@ pub enum Page {
     Groups(&'static [Group]),
     About,
     Shortcuts,
+    WebDav,
 }
 
 pub struct Category {
@@ -94,6 +95,7 @@ pub const CATEGORIES: &[Category] = &[
             ] },
         ]),
     },
+    Category { title: "dav.title", icon: IconName::Cloud, page: Page::WebDav },
     Category {
         title: "settings.category.shortcuts", icon: IconName::Keyboard,
         page: Page::Shortcuts,

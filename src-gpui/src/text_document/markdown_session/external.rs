@@ -9,7 +9,8 @@ pub(crate) struct ExternalChange {
     pub token: String,
 }
 pub(super) fn identity(path: &std::path::Path) -> TextDocumentResult<Option<BaselineIdentity>> {
-    match fs::metadata(path) {
+    let file=if crate::webdav::is_remote(path){crate::webdav::offline::local_path(path)?}else{path.to_owned()};
+    match fs::metadata(file) {
         Ok(_) => BaselineIdentity::read(path).map(Some),
         Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(cause) => Err(cause.into()),
@@ -27,10 +28,11 @@ impl ExternalChange {
 impl MarkdownDocumentSessionManager {
     pub(crate) fn external_change(&self, owner: &str, document_id: &str) -> TextDocumentResult<Option<ExternalChange>> {
         let session = self.session(document_id)?;
-        let (path, expected, revision) = { let session = lock(&session)?; session.owner(owner)?; (session.manifest.path.clone(), session.manifest.identity.clone(), session.manifest.revision) };
+        let (path, expected, revision, legacy) = { let session = lock(&session)?; session.owner(owner)?; (session.manifest.path.clone(), session.manifest.identity.clone(), session.manifest.revision,session.manifest.legacy_unconfirmed) };
         let Some(path) = path else { return Ok(None); };
+
         let current = identity(&path)?;
-        if current == expected { return Ok(None); }
+        if current == expected && !legacy { return Ok(None); }
         Ok(Some(ExternalChange { path, revision, deleted: current.is_none(), token: token(&current) }))
     }
     pub(crate) fn save_after_external(&self, owner: &str, snapshot_id: &str, change: &ExternalChange, snapshot_before_save: bool) -> TextDocumentResult<MarkdownStatus> {

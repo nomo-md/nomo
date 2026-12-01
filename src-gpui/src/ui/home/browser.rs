@@ -77,7 +77,7 @@ impl Browser {
     }
 
     pub fn needs_directory(&self, path: &Path) -> bool {
-        self.failed.len() < DIRECTORY_LIMIT && self.directories.get(path).is_none_or(|directory| directory.stale)
+        !crate::webdav::is_remote(path) && self.failed.len() < DIRECTORY_LIMIT && self.directories.get(path).is_none_or(|directory| directory.stale)
             && !self.loading(path) && !self.failed.contains(path)
     }
 
@@ -150,6 +150,7 @@ impl Home {
     }
 
     pub(super) fn queue_directory(&mut self, path: PathBuf, force: bool, cx: &mut Context<Self>) {
+        if crate::webdav::is_remote(&path) { return; }
         if force {
             self.browser.failed.remove(&path);
             if let Some(directory) = self.browser.directories.get_mut(&path) { directory.stale = true; }

@@ -8,12 +8,14 @@ use std::path::PathBuf;
 
 pub(super) struct Metadata {
     pub status: MarkdownStatus,
+    pub webdav_save_error: Option<String>,
+    webdav_save_queued: bool,
     pub save_dialog: super::save_dialog::SaveDialog,
     pub front_matter_entry: Option<(WindowIdentity, bool)>,
 }
 impl Metadata {
     pub fn new(status: MarkdownStatus) -> Self {
-        Self { status, save_dialog: Default::default(), front_matter_entry: None }
+        Self { status, webdav_save_error: None, webdav_save_queued: false, save_dialog: Default::default(), front_matter_entry: None }
     }
 }
 
@@ -307,6 +309,22 @@ impl DocumentHost {
         self.schedule_metadata(cx);
         Ok(())
     }
+    pub(crate) fn queue_webdav_save_if_busy(&mut self) -> bool {
+        if self.saving { self.metadata.webdav_save_queued = true; }
+        self.saving
+    }
+
+    pub(crate) fn finish_workspace_save(&mut self, result: Result<u64, ControlError>, remote: bool, cx: &mut Context<Self>) -> (bool, bool) {
+        if remote {
+            self.metadata.webdav_save_error = result.as_ref().err().map(|cause| match cause {
+                ControlError::HostFailure(reason) => reason.clone(),
+                cause => ToolbarLocale::current(cx).error(cause),
+            });
+        }
+        let queued = std::mem::take(&mut self.metadata.webdav_save_queued);
+        (self.finish_save(result, cx), queued)
+    }
+
     pub(crate) fn finish_save(
         &mut self,
         result: Result<u64, ControlError>,
@@ -314,6 +332,7 @@ impl DocumentHost {
     ) -> bool {
         self.saving = false;
         let success = result.is_ok();
+        if success { self.metadata.webdav_save_error = None; }
         if let Err(error) = result {
             self.report(error, cx);
         }
@@ -587,6 +606,12 @@ impl Render for DocumentHost {
         let animate_theme = Theme::ui_transition_active(cx);
         let failed = self.control.read(cx).host.failure().is_some();
         if !failed { self.edit_failure_details_expanded = false; }
+        let save_error = self.metadata.webdav_save_error.as_ref().map(|message| {
+            let theme = Theme::ui(cx);
+            let text = ToolbarLocale::current(cx).app_format("dav.saveFailed", &[("reason", message)]);
+            div().w_full().flex_none().px_4().py_2().bg(theme.sidebar_active).text_color(theme.fg)
+                .whitespace_normal().child(text)
+        });
         let error_bar = failed.then(|| {
             let theme = Theme::ui(cx);
             let locale = ToolbarLocale::current(cx);
@@ -627,6 +652,6 @@ impl Render for DocumentHost {
         let overlay=self.quick_insert_overlay(cx);
         div().size_full().min_w_0().relative().flex().flex_col().bg(Theme::ui(cx).surface)
             .children(animate_theme.then(crate::ui::motion::theme_frame))
-            .children(error_bar).child(self.render_panes(window,cx)).children(overlay).into_any_element()
+            .children(save_error).children(error_bar).child(self.render_panes(window,cx)).children(overlay).into_any_element()
     }
 }

@@ -333,6 +333,12 @@ impl Workspace {
         let home = cx.new(|cx| Home::new(library.clone(), home_visible, cx));
         let home_subscription = cx.subscribe_in(&home, window, |workspace, _, event, window, cx| match event {
             HomeEvent::Open(path) => {
+                if crate::webdav::is_remote(path) && workspace.library.read(cx).snapshot.folders.iter().any(|entry| &entry.path == path) {
+                    if !workspace.reuse_open_folder(path, None, true, window, cx) && workspace.leave_mini(window, cx) {
+                        workspace.open_folder_workspace(path.clone(), None, window, cx);
+                    }
+                    return;
+                }
                 let root = (!path.is_dir()).then(|| workspace.home.read(cx).root_for_file(path)).flatten();
                 if let Some(root) = root.filter(|root| workspace.tree.as_ref().is_none_or(|tree| &tree.root != root)) { workspace.replace_tree(root, cx); }
                 workspace.open_path(path, window, cx);
@@ -405,6 +411,7 @@ impl Workspace {
                 cx.set_global(crate::LastActiveWorkspace(window.window_handle()));
                 #[cfg(target_os = "macos")]
                 cx.notify();
+                if let Some(tree)=&workspace.tree {crate::webdav::offline::request(&tree.root);}
                 workspace.refresh_system_motion(cx);
                 if let Some(document)=workspace.document(){let _=document.update(cx,|host,cx|host.set_active(true,cx));}
                 if workspace.home_visible { workspace.home.update(cx, |home, cx| home.refresh(cx)); }
@@ -618,7 +625,7 @@ impl Workspace {
         let Some(path) = request.path.take() else { return; };
         let generation = request.generation;
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
-        let metadata = path.metadata().ok();
+        let metadata = if crate::webdav::is_remote(&path) {crate::webdav::offline::local_path(&path).ok().and_then(|p|p.metadata().ok())}else{path.metadata().ok()};
         if request.document_only && metadata.as_ref().is_some_and(|metadata| !metadata.is_file()) {
             let locale = ToolbarLocale::current(cx);
             let message = locale.app_format("workspace.openFailed", &[("error", locale.app_text("preview.notFile"))]);
@@ -628,11 +635,11 @@ impl Workspace {
         }
         if metadata.is_some_and(|metadata| metadata.is_dir()) {
             self.cancel_preview_opens(None);
-            let root=path.canonicalize().unwrap_or_else(|_|path.to_path_buf());
+            let root=crate::webdav::document_path(&path);
             self.open_folder_workspace(root, None, window, cx);
             return;
         }
-        let path=path.canonicalize().unwrap_or_else(|_|path.to_path_buf());
+        let path = crate::webdav::document_path(&path);
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
         let anchor = request.anchor.take();
         if let Some(key)=self.saved_path_key(&path) {
@@ -663,7 +670,7 @@ impl Workspace {
     fn open_tree_file(&mut self,path:PathBuf,click_count:usize,window:&mut Window,cx:&mut Context<Self>) {
         self.pending_tree_click.take();
         self.deferred_open=None;
-        let path=path.canonicalize().unwrap_or(path);
+        let path = crate::webdav::document_path(&path);
         self.cancel_preview_opens(Some(&path));
         if click_count>=2 {
             self.open_path_with_preview(&path,false,window,cx);
@@ -1241,6 +1248,10 @@ impl Workspace {
     }
     fn save_path(&mut self,document:Entity<DocumentHost>,path:PathBuf,follow_current:bool,close_after:bool,window:&mut Window,cx:&mut Context<Self>) {
         if !self.tabs.iter().any(|tab|tab.document==document) {return;}
+        let remote_target = crate::webdav::is_remote(&path);
+        if remote_target && follow_current && !close_after && document.update(cx, |host, _| host.queue_webdav_save_if_busy()) {
+            return;
+        }
         if !document.update(cx,|host,cx|host.toc_ready_for_save(cx)) {
             if let Some(pending)=self.pending_saves.iter_mut().find(|pending|pending.document==document) {
                 pending.close_after |= close_after;
@@ -1257,15 +1268,21 @@ impl Workspace {
         cx.spawn_in(window,async move |this,cx| {
             let result=task.await;
             let _=this.update_in(cx,|workspace,window,cx| {
-                let success=document.update(cx,|host,cx|host.finish_save(result,cx));
+                let (success, queued) = document.update(cx, |host,cx| host.finish_workspace_save(result, remote_target, cx));
                 if success {
                     self::application_dialogs::clear_external_after_save(workspace,&document,cx);
                     if let Some(path) = document.read(cx).path() {
                         workspace.library.update(cx, |library, cx| library.change(LibraryChange::Saved(path), cx));
                     }
-                    workspace.refresh_tree(cx);
+                    if !follow_current || !document.read(cx).path().as_deref().is_some_and(crate::webdav::is_remote) {
+                        workspace.refresh_tree(cx);
+                    }
                     workspace.sync_tree_selection(false,cx);
                     if workspace.document().as_ref()==Some(&document) {window.set_window_title(&format!("{} — Nomo",document.read(cx).display_title(cx)));}
+                    if remote_target && !close_after && document.read(cx).is_dirty(cx) {
+                        if queued { workspace.save_document(&document, false, false, window, cx); }
+                        else { workspace.schedule_autosave(document.clone(), window, cx); }
+                    }
                     if close_after && workspace.comparison.closing.is_some() {workspace.continue_pair_save(&document,window,cx);} else if close_after {if document.read(cx).is_dirty(cx) {workspace.cancel_close(cx);workspace.notice=Some(ToolbarLocale::current(cx).app_text("workspace.saveChanged").into());}else{workspace.remove_tab(&document,false,window,cx);}}
                 }else{workspace.cancel_close(cx);}
                 cx.notify();

@@ -204,8 +204,53 @@ fn import_one(path:&Path,directory:&Path,prefix:&str,cancel:&ImportCancellation)
     }
 }
 
+fn import_webdav(paths: Vec<PathBuf>, root: &Path, directory: &Path, prefix: &str, cancel: &ImportCancellation) -> Result<ImportBatch, String> {
+    let dav = crate::webdav::offline::Offline::for_path(root).map_err(|e| e.to_string())?;
+    cancel.check()?;
+    if directory != root {
+        let folder = directory.file_name().and_then(|name| name.to_str()).ok_or("无效的图片目录")?;
+        if !dav.list(root, true).map_err(|e| e.to_string())?.iter().any(|e| e.directory && e.name == folder) {
+            dav.mkdir(directory).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut batch = ImportBatch { images: Vec::new(), failed: 0, errors: Vec::new() };
+    let mut names: std::collections::HashSet<_> = dav.list(directory, true).map_err(|e| e.to_string())?.into_iter().map(|e| e.name).collect();
+    for path in paths {
+        cancel.check()?;
+        let upload = (|| -> Result<ImportedImage, String> {
+            // Validate the exact bytes to upload, including files supplied by the clipboard.
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let name = safe_segment(path.file_name().and_then(|s| s.to_str()).ok_or("文件名无效")?);
+            let snapshot = temp.path().join(&name);
+            let mut input = File::open(&path).map_err(|e| e.to_string())?.take(crate::images::MAX_INPUT_BYTES + 1);
+            let count = std::io::copy(&mut input, &mut File::create(&snapshot).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            if count > crate::images::MAX_INPUT_BYTES { return Err("图片超过 32 MiB 输入预算".into()); }
+            validate_image(&snapshot)?;
+            let stem = snapshot.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+            let ext = snapshot.extension().and_then(|s| s.to_str()).ok_or("图片扩展名无效")?;
+            for index in 0..10_000 {
+                let candidate = if index == 0 { name.clone() } else { format!("{stem}-{index}.{ext}") };
+                if names.contains(&candidate) { continue; }
+                cancel.check()?;
+                dav.put(&directory.join(&candidate), File::open(&snapshot).map_err(|e| e.to_string())?, true).map_err(|e| e.to_string())?;
+                cancel.record_resource();
+                names.insert(candidate.clone());
+                return Ok(ImportedImage { src: markdown_src(prefix, &candidate), alt: name });
+            }
+            Err("无法生成唯一图片名称".into())
+        })();
+        match upload {
+            Ok(image) => batch.images.push(image),
+            Err(error) => { cancel.check()?; batch.failed += 1; if batch.errors.len() < 4 { batch.errors.push(error); } }
+        }
+    }
+    Ok(batch)
+}
+
 pub(crate) fn import(paths:Vec<PathBuf>,document:&Path,settings:&ImageSettings,cancel:&ImportCancellation)->Result<ImportBatch,String> {
-    let root=document.parent().ok_or("请先保存文档")?.canonicalize().map_err(|e|e.to_string())?;
+    let parent=document.parent().ok_or("请先保存文档")?;
+    let remote = crate::webdav::is_remote(document);
+    let root=if remote { parent.to_owned() } else { parent.canonicalize().map_err(|e|e.to_string())? };
     let stem=safe_segment(document.file_stem().and_then(|s|s.to_str()).unwrap_or("document"));
     let (directory,prefix)=match settings.strategy.as_str() {
         "copy-current-folder"=>(root.clone(),"./".to_string()),
@@ -214,6 +259,7 @@ pub(crate) fn import(paths:Vec<PathBuf>,document:&Path,settings:&ImageSettings,c
         "upload"=>return Err("当前配置为图片上传，请在设置中切换为本地复制策略".into()),
         _=>return Err("图片复制策略无效，请在设置中重新选择".into()),
     };
+    if remote { return import_webdav(paths, &root, &directory, &prefix, cancel); }
     cancel.check()?;fs::create_dir_all(&directory).map_err(|e|format!("创建图片资源目录失败：{e}"))?;
     let directory=directory.canonicalize().map_err(|e|e.to_string())?;
     if !directory.starts_with(&root){return Err("图片资源目录指向文档目录之外，已取消导入".into());}

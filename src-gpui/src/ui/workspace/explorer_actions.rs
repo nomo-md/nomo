@@ -5,7 +5,7 @@ use crate::ui::toolbar_i18n::{ToolbarLocale, UiMessage};
 use std::io::Write;
 
 #[derive(Clone, Copy)]
-pub(super) enum TreeAction { NewFile, NewFolder, Refresh, Collapse, Open, Pin, FolderFavorite(bool), Rename, CopyFile, CopyPath, Reveal, Delete }
+pub(super) enum TreeAction { NewFile, NewFolder, Refresh, Collapse, Open, Pin, FolderFavorite(bool), Rename, Duplicate, CopyFile, CopyPath, Reveal, Delete }
 
 pub(super) struct TreeMenu {
     path: PathBuf,
@@ -94,8 +94,11 @@ impl Workspace {
             items.extend([(TreeAction::Open, "tree.preview"), (TreeAction::Pin, "tree.pin")]);
         }
         if !menu.root { items.push((TreeAction::Rename, "tree.rename")); }
+        let remote = crate::webdav::is_remote(&menu.path);
+        if remote && !menu.root { items.push((TreeAction::Duplicate, "dav.duplicate")); }
         if !menu.directory { items.push((TreeAction::CopyFile, "tree.copyFile")); }
-        items.extend([(TreeAction::CopyPath, "tree.copyPath"), (TreeAction::Reveal, "tree.reveal")]);
+        items.push((TreeAction::CopyPath, "tree.copyPath"));
+        items.push((TreeAction::Reveal, "tree.reveal"));
         if menu.directory { items.push((TreeAction::Refresh, "tree.refresh")); }
         if menu.root { items.push((TreeAction::Collapse, "tree.collapseAll")); }
         else { items.push((TreeAction::Delete, "tree.delete")); }
@@ -131,7 +134,7 @@ impl Workspace {
             TreeAction::NewFile => self.start_tree_edit(EditKind::NewFile, path, window, cx),
             TreeAction::NewFolder => self.start_tree_edit(EditKind::NewFolder, path, window, cx),
             TreeAction::Rename => self.start_tree_edit(EditKind::Rename, path, window, cx),
-            TreeAction::Refresh => self.refresh_tree(cx),
+            TreeAction::Refresh => { crate::webdav::offline::request(&path);self.refresh_tree(cx); },
             TreeAction::Collapse => {
                 if let Some(tree) = &mut self.tree { tree.collapse_all(); }
                 self.cancel_hidden_tree_scan();
@@ -143,16 +146,34 @@ impl Workspace {
             TreeAction::FolderFavorite(favorite) => {
                 self.library.update(cx, |library, cx| library.change(LibraryChange::SetFolderFavorite { path, favorite }, cx));
             }
-            TreeAction::CopyPath => cx.write_to_clipboard(gpui::ClipboardItem::new_string(display_tree_path(&path))),
+            TreeAction::CopyPath => cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                crate::webdav::offline::local_path(&path).ok().map(|p|display_tree_path(&p)).unwrap_or_else(||display_tree_path(&path)),
+            )),
             TreeAction::Reveal => Self::reveal_in_file_manager(path, cx),
             TreeAction::Delete => self.confirm_tree_delete(path, window, cx),
+            TreeAction::Duplicate => {
+                let worker = cx.background_executor().spawn(async move { duplicate_remote(&path) });
+                cx.spawn(async move |this, cx| {
+                    let result = worker.await;
+                    let _ = this.update(cx, |workspace, cx| {
+                        if let Err(error) = result { workspace.notice = Some(error.to_string().into()); }
+                        workspace.refresh_tree(cx);
+                        cx.notify();
+                    });
+                }).detach();
+            }
             TreeAction::CopyFile => {
-                if let Err(error) = copy_file_to_clipboard(&path, cx) { self.notice = Some(error.render(ToolbarLocale::current(cx)).into()); cx.notify(); }
+                let path=crate::webdav::offline::local_path(&path).unwrap_or(path);
+                match copy_file_to_clipboard(&path, cx) {
+                    Err(error) => { self.notice = Some(error.render(ToolbarLocale::current(cx)).into()); cx.notify(); }
+                    Ok(()) => {}
+                }
             },
         }
     }
 
     pub(super) fn reveal_in_file_manager(path: PathBuf, cx: &mut Context<Self>) {
+        let path=crate::webdav::offline::local_path(&path).unwrap_or(path);
         crate::ui::file_manager::reveal(path, cx, |workspace, message, cx| {
             workspace.failure_notice = Some(message.into());
             cx.notify();
@@ -273,7 +294,7 @@ fn move_tree_path(item: &crate::ui::path_drag::PathDrag, root: &Path, directory:
     if source.parent() == Some(parent.as_path()) { return Err(UiMessage::new("home.moveSameFolder")); }
     let name = source.file_name().ok_or_else(|| UiMessage::new("tree.invalidTarget"))?;
     let destination = parent.join(name);
-    let outcome = manager.rename_path(&source, &destination, || rename_no_replace(&source, &destination).map_err(|error| error.to_string()))
+    let outcome = manager.rename_path(&source, &destination, || move_no_replace(&source, &destination))
         .map_err(|error| UiMessage::raw(error).context("home.moveFailed"))?;
     let logical = (item.path.clone(), directory.join(name));
     let mut paths = vec![(source, destination)];
@@ -287,7 +308,7 @@ fn rename_tree_path(root: &Path, path: &Path, name: &str, manager: &MarkdownDocu
     let destination = source.parent().ok_or(UiMessage::new("tree.noParent"))?.join(name);
     if source == destination { return Ok(TreeRenameReport { paths: Vec::new(), warning: None }); }
     let outcome = manager.rename_path(&source, &destination, || {
-        rename_no_replace(&source, &destination).map_err(|error| error.to_string())
+        move_no_replace(&source, &destination)
     }).map_err(|error| UiMessage::raw(error).context("tree.renameFailed"))?;
     let mut paths = vec![(source, destination)];
     let logical = (path.to_path_buf(), path.with_file_name(name));
@@ -341,6 +362,7 @@ fn remap_tree_path(path: &mut PathBuf, paths: &[(PathBuf, PathBuf)]) {
 }
 
 pub(super) fn display_tree_path(path: &Path) -> String {
+    if let Some(label) = crate::webdav::display_path(path) { return label; }
     let value = path.to_string_lossy();
     #[cfg(target_os = "windows")]
     {
@@ -424,6 +446,39 @@ fn copy_file_to_clipboard(path: &Path, cx: &mut App) -> Result<(), UiMessage> {
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn copy_file_to_clipboard(_: &Path, _: &mut App) -> Result<(), UiMessage> { Err(UiMessage::new("tree.copyUnsupported")) }
 
+fn move_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
+    let remote = crate::webdav::is_remote(source);
+    if remote != crate::webdav::is_remote(destination) { return Err("请使用另存为在本机和 WebDAV 之间复制文档".into()); }
+    if remote {
+        return crate::webdav::offline::Offline::for_path(source).and_then(|dav| {
+            let entry = dav.directory_entry(source)?;
+            dav.transfer(source, destination, entry.directory, false)
+        }).map_err(|e| e.to_string());
+    }
+    rename_no_replace(source, destination).map_err(|error| error.to_string())
+}
+
+fn duplicate_remote(path: &Path) -> std::io::Result<()> {
+    let dav = crate::webdav::offline::Offline::for_path(path)?;
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("无父目录"))?;
+    let entries = dav.list(parent, true)?;
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let entry = entries.iter().find(|entry| entry.name == name)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "WebDAV 资源不存在"))?;
+    let (stem, extension) = if entry.directory { (name, String::new()) } else {
+        (path.file_stem().and_then(|s| s.to_str()).unwrap_or(name),
+         path.extension().and_then(|s| s.to_str()).map(|s| format!(".{s}")).unwrap_or_default())
+    };
+    let siblings: std::collections::HashSet<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    for index in 1..10_000 {
+        let name = format!("{stem} ({index}){extension}");
+        if !siblings.contains(name.as_str()) {
+            return dav.transfer(path, &path.with_file_name(name), entry.directory, true);
+        }
+    }
+    Err(std::io::Error::other("无法生成唯一副本名称"))
+}
+
 fn validate_name(name: &str) -> Result<(), UiMessage> {
     if name == "." || name == ".." || name.chars().any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch)) || name.ends_with([' ', '.']) {
         return Err(UiMessage::new("tree.invalidName"));
@@ -432,6 +487,10 @@ fn validate_name(name: &str) -> Result<(), UiMessage> {
 }
 
 fn checked_parent(root: &Path, parent: &Path) -> Result<PathBuf, UiMessage> {
+    if crate::webdav::is_remote(root) {
+        return parent.strip_prefix(root).ok().filter(|p| p.components().all(|part| matches!(part, std::path::Component::Normal(_))))
+            .map(|_| parent.to_path_buf()).ok_or(UiMessage::new("tree.outsideRoot"));
+    }
     let root = root.canonicalize().map_err(|error| UiMessage::new("tree.rootAccess").arg("error", error))?;
     let parent = parent.canonicalize().map_err(|error| UiMessage::new("tree.directoryAccess").arg("error", error))?;
     if !parent.starts_with(&root) { return Err(UiMessage::new("tree.outsideRoot")); }
@@ -443,6 +502,7 @@ pub(super) fn checked_existing(root: &Path, path: &Path) -> Result<PathBuf, UiMe
     let parent = checked_parent(root, path.parent().ok_or(UiMessage::new("tree.noParent"))?)?;
     let name = path.file_name().ok_or(UiMessage::new("tree.invalidTarget"))?;
     let target = parent.join(name);
+    if crate::webdav::is_remote(&target) { return Ok(target); }
     let metadata = std::fs::symlink_metadata(&target).map_err(|error| UiMessage::new("tree.targetAccess").arg("error", error))?;
     if metadata.file_type().is_symlink() { return Err(UiMessage::new("tree.symlink")); }
     Ok(target)
@@ -454,10 +514,24 @@ fn apply_tree_edit(root: &Path, path: &Path, kind: EditKind, name: &str) -> Resu
     let parent = checked_parent(root, path)?;
     let name = if matches!(kind, EditKind::NewFile) && !name.to_ascii_lowercase().ends_with(".md") { format!("{name}.md") } else { name.to_string() };
     let base = if matches!(kind, EditKind::NewFile) { &name[..name.len() - 3] } else { &name };
+    let remote = if crate::webdav::is_remote(&parent) {
+        let dav = crate::webdav::offline::Offline::for_path(&parent).map_err(UiMessage::raw)?;
+        let entries = dav.list(&parent, true).map_err(UiMessage::raw)?;
+        Some((dav, entries.into_iter().map(|e| e.name).collect::<std::collections::HashSet<_>>()))
+    } else { None };
     for suffix in 0..10_000 {
         let candidate = if suffix == 0 { name.clone() } else if matches!(kind, EditKind::NewFile) { format!("{base} ({suffix}).md") } else { format!("{name} ({suffix})") };
         let target = parent.join(&candidate);
-        let result = if matches!(kind, EditKind::NewFolder) {
+        let result = if let Some((dav, entries)) = &remote {
+            if entries.contains(&candidate) { continue; }
+            if matches!(kind, EditKind::NewFolder) { dav.mkdir(&target) } else {
+                tempfile::tempfile().and_then(|mut file| {
+                    file.write_all(format!("# {}\n\n", &candidate[..candidate.len() - 3]).as_bytes())?;
+                    std::io::Seek::rewind(&mut file)?;
+                    dav.put(&target, file, true)
+                })
+            }
+        } else if matches!(kind, EditKind::NewFolder) {
             std::fs::create_dir(&target)
         } else {
             std::fs::OpenOptions::new().write(true).create_new(true).open(&target).and_then(|mut file| {

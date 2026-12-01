@@ -116,7 +116,7 @@ impl DocumentHost {
                     let worker = request.clone();
                     let filename = cx.background_executor().spawn(async move { suggested_filename(&port, revision, &worker, locale) }).await;
                     request.check()?;
-                    let response = this.update_in(cx, |host, _, cx| {
+                    let response = this.update_in(cx, |host, window, cx| {
                         if host.path() != path { return Err(ControlError::Stale); }
                         if host.status().revision != revision || host.control.read(cx).host.pending_count() > 0 { return Ok(None); }
                         host.ready(cx)?;
@@ -129,13 +129,13 @@ impl DocumentHost {
                                     .unwrap_or_else(|| "未命名.md".into())
                             }
                         };
-                        let directory = host.path().as_deref().and_then(Path::parent).map(Path::to_path_buf)
-                            .or_else(|| host.metadata.save_dialog.directory.clone())
-                            .map(Ok).unwrap_or_else(std::env::current_dir).map_err(|error| dialog_error(error, locale))?;
-                        Ok(Some(cx.prompt_for_new_path(&directory, Some(&filename))))
+                        Ok(Some(crate::ui::webdav_picker::save_path(
+                            path.as_deref().and_then(Path::parent), host.metadata.save_dialog.directory.as_deref(),
+                            filename, window, cx,
+                        )))
                     }).map_err(|error| dialog_error(error, locale))??;
                     let Some(response) = response else { continue; };
-                    let path = response.await.map_err(|error| dialog_error(error, locale))?.map_err(|error| dialog_error(error, locale))?;
+                    let path = response.await.map_err(|error| dialog_error(error, locale))?;
                     request.check()?;
                     return Ok(path);
                 }
