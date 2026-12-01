@@ -28,6 +28,7 @@ struct Group {
 }
 #[derive(Clone)]
 pub(super) struct Jump {
+    center: bool,
     target: Target,
     hit: Hit,
     cancel: Arc<AtomicBool>,
@@ -278,7 +279,12 @@ impl Workspace {
                     anchor_byte: jump.hit.range.start,
                     head_byte: jump.hit.range.end,
                 };
-                doc.update(cx, |host, cx| host.navigate(selection.head_byte, Some(selection), cx));
+                let owner = cx.weak_entity();
+                let current = move |cx: &App| {
+                    !jump.cancel.load(Ordering::Acquire)
+                        && owner.upgrade().is_some_and(|workspace| workspace.read(cx).open_requests.generation == generation)
+                };
+                doc.update(cx, |host, cx| host.navigate_workspace_hit(selection, jump.center, current, cx));
             });
         })
         .detach();
@@ -405,7 +411,8 @@ impl SearchWindow {
         let Some(hit) = group.found.hits.get(j) else {
             return;
         };
-        let jump = Jump {
+        let mut jump = Jump {
+            center: false,
             target: group.target.clone(),
             hit: hit.clone(),
             results: cx.weak_entity(),
@@ -417,6 +424,7 @@ impl SearchWindow {
                 return;
             }
             let _ = owner.update(cx, |workspace, win, cx| {
+                jump.center = workspace.home_visible || workspace.document().is_none_or(|d| !jump.belongs_to(d.read(cx)));
                 let saved = workspace
                     .deferred_documents()
                     .find(|(_, d)| jump.target.document.as_ref() == Some(&d.session))

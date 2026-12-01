@@ -85,6 +85,7 @@ pub struct NomoMark {
     cell_selection: Option<table_clipboard::CellSelection>,
     table_drag_anchor: Option<(usize, usize, usize)>,
     implicit_cell: Option<(WindowIdentity, ImplicitCell)>,
+    pub(super) search_hit: Option<DocumentSelection>,
     pub(super) find_marks: Option<Box<search_highlights::VisibleMatches>>,
     pub host: WindowHostAdapter,
     pub mode: ViewMode,
@@ -145,6 +146,7 @@ impl NomoMark {
     }
     pub fn new(host: WindowHostAdapter, cx: &mut Context<Self>) -> Self {
         Self {
+            search_hit: None,
             find_marks: None,
             heading_indicator: Default::default(),
             table_scrolls: Default::default(),
@@ -1702,15 +1704,23 @@ impl NomoMark {
         {
             return;
         }
-        let Some(layout) = &self.layout else {
-            return;
-        };
+        let hit = self.search_hit.filter(|hit| *hit == self.host.selection);
+        let base = self.host.parsed.identity.from_byte;
+        let Some(layout) = &self.layout else { return; };
         let at = self.local_cursor();
         let implicit = self.active_implicit_cell();
         for item in &layout.items {
             if let DisplayItem::CodeBody { source, w, h, body, .. } = item {
-                if source.contains(&at) {
-                    body.reveal(at, *w, *h, self.upstream_caret == Some(self.host.selection.head_byte));
+                if source.contains(&at) || (hit.is_some() && source.contains(&at.saturating_sub(1))) {
+                    if let Some((left, top, right, bottom)) = hit.and_then(|s| search_highlights::match_bounds(&body.code, s, base)) {
+                        let (width, height) = body.viewport(*w, *h);
+                        let (x, y) = body.offset.get();
+                        let next = (search_highlights::centered_offset(x, width, left, right),
+                            search_highlights::centered_offset(y, height, top, bottom));
+                        body.offset.set(body.clamp_offset(*w, *h, next));
+                    } else {
+                        body.reveal(at, *w, *h, self.upstream_caret == Some(self.host.selection.head_byte));
+                    }
                     self.host.interaction.code_offsets.insert(self.host.parsed.identity.from_byte+source.start as u64, body.offset.get());
                 }
             }
@@ -1724,6 +1734,12 @@ impl NomoMark {
             } = item
             {
                 if source.start <= at && at <= source.end {
+                    if let Some((left, _, right, _)) = hit.and_then(|s| search_highlights::match_bounds(layout, s, base)) {
+                        let next = search_highlights::centered_offset(offset.get(), *w, left, right).clamp(0.0, (content_width - w).max(0.0));
+                        offset.set(next);
+                        self.host.interaction.horizontal_offsets.insert(base + source.start as u64, next);
+                        continue;
+                    }
                     let caret = if let Some(cell) = implicit { layout.implicit_table_caret(cell) }
                         else { layout.caret_at_with_affinity(at, self.upstream_caret == Some(self.host.selection.head_byte)) };
                     if let Some((x, _, _)) = caret {
@@ -2368,11 +2384,12 @@ impl NomoMark {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_block(
                 layout,
-                bounds.origin,
+                bounds,
                 clip.clone(),
                 self.cell_selection.is_none().then_some(selected.start.saturating_sub(base) as usize
                     ..selected.end.saturating_sub(base) as usize),
                 &self.selected_cell_ranges(),
+                self.search_hit.filter(|_| self.host.pending_count() == 0).map(|s| s.range()),
                 self.find_marks.as_deref().filter(|marks| marks.revision == self.host.parsed.identity.revision && self.host.pending_count() == 0),
                 base,
                 &theme,

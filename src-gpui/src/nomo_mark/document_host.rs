@@ -462,6 +462,9 @@ impl DocumentHost {
         }));
     }
     pub(super) fn selection_changed(&mut self, reveal: bool, cx:&mut Context<Self>) {
+        if self.queries.search.hit.is_some_and(|(_, hit)| hit != self.control.read(cx).host.selection) {
+            self.queries.search.hit = None;
+        }
         self.panes[self.active_pane].reveal_selection=reveal;
         self.sync_selection(cx);
         self.refresh_toolbar_marks(cx);

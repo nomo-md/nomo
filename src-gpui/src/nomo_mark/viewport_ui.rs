@@ -1,6 +1,7 @@
 //! MarkdownViewportHost 的 GPUI 平台连接。沿用已发布结构组、预取距离和回收门禁。
 //! 仅一个活动输入控件；相邻已挂载控件可以显示/选择，焦点移交后才开放编辑。
 use super::*;
+use gpui::{Bounds, Pixels};
 use crate::nomo_mark::{session_window::WindowRequest, viewport_model::{Group, Heights, ScrollDemand}};
 use std::{collections::BTreeMap, time::{Duration, Instant}};
 use crate::nomo_mark::resident_budget::{Cost, ResidentLease};
@@ -54,46 +55,86 @@ fn caret_scroll_delta(top: f32, caret_height: f32, viewport_height: f32, margin:
     else { 0.0 }
 }
 
+fn search_scroll_delta(rects: &[Bounds<Pixels>], viewport: Bounds<Pixels>, panel: Option<Bounds<Pixels>>, center: bool, min_delta: f32, max_delta: f32) -> f32 {
+    let top = rects.iter().map(|r| r.top()).min().expect("search geometry");
+    let bottom = rects.iter().map(|r| r.bottom()).max().expect("search geometry");
+    let panel = panel.map(|p| viewport.intersect(&p)).filter(|p| !p.is_empty());
+    if !center && top >= viewport.top() && bottom <= viewport.bottom()
+        && panel.is_none_or(|p| rects.iter().all(|r| p.intersect(r).is_empty())) { return 0.0; }
+
+    let middle = f32::from(top + bottom) * 0.5;
+    let centered = |start: Pixels, end: Pixels| (middle - f32::from(start + end) * 0.5).clamp(min_delta, max_delta);
+    let default = centered(viewport.top(), viewport.bottom());
+    let Some(panel) = panel else { return default };
+    let clear = |delta: f32| rects.iter().all(|r| {
+        let mut moved = *r;
+        moved.origin.y -= px(delta);
+        moved.intersect(&panel).is_empty()
+    });
+    if clear(default) { return default; }
+    // 面板可以拖到正文中央；优先选择放得下命中、且受文首文尾限制后仍无遮挡的一侧。
+    let spaces = [(viewport.top(), panel.top()), (panel.bottom(), viewport.bottom())];
+    spaces.into_iter().filter(|(a, b)| *b - *a >= bottom - top)
+        .filter_map(|(a, b)| { let delta = centered(a, b); clear(delta).then_some((b - a, delta)) })
+        .max_by_key(|(height, _)| *height).map_or(default, |(_, delta)| delta)
+}
+
 impl DocumentHost {
     /// 仅在滚动容器及其子控件 prepaint 完成后运行；此时 clamp 和光标几何属于同一帧。
     pub(super) fn reveal_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
         if !self.panes[pane].reveal_selection || self.hidden || self.navigating { return; }
         let view = self.panes[pane].control.read(cx);
-        let Some((identity, caret_y, caret_height)) = view.caret_line(view.host.selection.head_byte) else { return; };
         let bounds = self.panes[pane].scroll.bounds();
         let height = f32::from(bounds.size.height);
         if height <= 0.0 { return; }
-        let group_top = if self.panes[pane].viewport.groups.is_empty() { 0.0 } else {
-            let Ok(index) = self.panes[pane].viewport.groups.binary_search_by_key(&identity.from_byte, |group| group.from) else { return; };
-            // 局部乐观编辑会改变 to；同一起点的当前片段仍可用原高度树定位。
-            self.panes[pane].viewport.heights.top(index)
-        };
-        let actual = view.caret_bounds(view.host.selection.head_byte);
-        let caret_top = actual.as_ref().map_or(
-            group_top + 32.0 + caret_y + f32::from(self.panes[pane].scroll.offset().y),
-            |(_, caret)| f32::from(caret.origin.y - bounds.origin.y),
-        );
-        let in_table = view.host.interaction.table_widths.borrow().contains(view.host.selection.head_byte);
-        let mut delta = caret_scroll_delta(caret_top, caret_height, height, if in_table { 0.0 } else { 16.0 });
-        if let (Some((_, caret)), Some(panel)) = (&actual, self.queries.search.panel_bounds)
-            && self.queries.search.current_range() == Some(view.host.selection.range())
-            && !panel.intersect(caret).is_empty() {
-            let above = f32::from(caret.bottom() - panel.top()) + 8.;
-            let below = f32::from(caret.top() - panel.bottom()) - 8.;
-            let can_above = panel.top() - bounds.top() >= caret.size.height + px(8.);
-            let can_below = bounds.bottom() - panel.bottom() >= caret.size.height + px(8.);
-            if can_below && (!can_above || -below <= above) { delta = below; }
-            else if can_above { delta = above; }
-        }
-        if !delta.is_finite() { return; }
         let before = self.panes[pane].scroll.offset();
         let max = self.panes[pane].scroll.max_offset().y.max(px(0.0));
+        let selection = view.host.selection;
+        let search = self.queries.search.hit == Some((view.host.parsed.identity.revision, selection));
+        let actual = view.caret_bounds(selection.head_byte);
+        let (delta, geometry_ready) = if search {
+            let mut rects = view.search_hit_rects(selection);
+            if selection.anchor_byte < view.host.parsed.identity.from_byte {
+                for mount in &self.panes[pane].viewport.mounts {
+                    if mount.view == self.panes[pane].control { continue; }
+                    let adjacent = mount.view.read(cx);
+                    let id = &adjacent.host.parsed.identity;
+                    if id.revision == view.host.parsed.identity.revision && id.to_byte > selection.anchor_byte
+                        && id.from_byte < view.host.parsed.identity.from_byte {
+                        rects.extend(adjacent.search_hit_rects(selection));
+                    }
+                }
+            }
+            if rects.is_empty() {
+                // 隐藏 Markdown 标记没有文字矩形，沿用其可见插入点。
+                let Some((_, caret)) = actual else { return };
+                rects.push(caret);
+            }
+            let delta = search_scroll_delta(&rects, bounds, self.queries.search.panel_bounds,
+                self.queries.search.center_hit, f32::from(before.y), f32::from(before.y + max));
+            if delta.abs() >= 0.5 { self.queries.search.center_hit = true; }
+            (delta, true)
+        } else {
+            let Some((identity, caret_y, caret_height)) = view.caret_line(selection.head_byte) else { return; };
+            let group_top = if self.panes[pane].viewport.groups.is_empty() { 0.0 } else {
+                let Ok(index) = self.panes[pane].viewport.groups.binary_search_by_key(&identity.from_byte, |group| group.from) else { return; };
+                self.panes[pane].viewport.heights.top(index)
+            };
+            let caret_top = actual.as_ref().map_or(
+                group_top + 32.0 + caret_y + f32::from(before.y),
+                |(_, caret)| f32::from(caret.origin.y - bounds.origin.y),
+            );
+            let in_table = view.host.interaction.table_widths.borrow().contains(selection.head_byte);
+            (caret_scroll_delta(caret_top, caret_height, height, if in_table { 0.0 } else { 16.0 }), actual.is_some())
+        };
+        if !delta.is_finite() { return; }
         let requested = (before.y - px(delta)).clamp(-max, px(0.0));
         if (requested - before.y).abs() < px(0.5) {
             // 输入确认后还会重取结构和邻窗；它们完成前不能把临时占位布局当作最终位置。
-            if actual.is_some() && view.host.pending_count() == 0 && view.table_settle.is_none() && view.measured_height().is_some()
+            if geometry_ready && view.host.pending_count() == 0 && view.table_settle.is_none() && view.measured_height().is_some()
                 && self.pane_visible_ready(pane, cx) {
                 self.panes[pane].reveal_selection = false;
+                self.queries.search.center_hit = false;
             }
             return;
         }

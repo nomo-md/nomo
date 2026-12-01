@@ -176,10 +176,11 @@ pub(super) fn prepaint_cursors(
 
 pub(super) fn paint_block(
     layout: &BlockLayout,
-    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
     clip: Range<f32>,
     selection: Option<Range<usize>>,
     cell_selections: &[Range<usize>],
+    hit: Option<Range<u64>>,
     search: Option<&super::view::search_highlights::VisibleMatches>,
     base: u64,
     theme: &Theme,
@@ -187,8 +188,18 @@ pub(super) fn paint_block(
     window: &mut Window,
     cx: &App,
 ) {
+    let origin = bounds.origin;
     // 选区叠在块与行内底色上，字形随后绘制。
     paint_layer(layout, origin, clip.clone(), true, theme, store, window, cx);
+    let hit_rects = hit.map_or_else(Vec::new, |range| layout.source_ranges_rects(&[range], base, clip.clone()));
+    // 行内格式可将同一视觉行的命中拆成多个矩形；底色只画一次。
+    let mut previous_row = None;
+    for &(_, y, _, h) in &hit_rects {
+        if previous_row != Some((y, h)) {
+            paint_box(Bounds::new(origin + point(px(0.), px(y)), size(bounds.size.width, px(h))), theme.accent.opacity(0.09), 0.0, None, window);
+            previous_row = Some((y, h));
+        }
+    }
     if let Some(marks) = search {
         for (x, y, w, h) in layout.source_ranges_rects(&marks.ranges, base, clip.clone()) {
             paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.callout_warning.opacity(0.28), 2.0, None, window);
@@ -203,11 +214,8 @@ pub(super) fn paint_block(
         if y + h < clip.start || y > clip.end { continue; }
         paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.selection, 0.0, None, window);
     }
-    if let Some(hit) = search.and_then(|marks| marks.current.as_ref()) {
-        let local = hit.start.saturating_sub(base) as usize..hit.end.saturating_sub(base) as usize;
-        for (x, y, w, h) in layout.source_rects_clipped(local, clip.clone()) {
-            paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.accent.opacity(0.20), 2.0, Some((theme.accent_strong, 1.0)), window);
-        }
+    for (x, y, w, h) in hit_rects {
+        paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.accent.opacity(0.20), 2.0, Some((theme.accent_strong, 1.0)), window);
     }
     paint_layer(layout, origin, clip, false, theme, store, window, cx);
 }

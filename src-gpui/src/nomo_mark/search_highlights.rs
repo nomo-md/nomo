@@ -4,7 +4,6 @@ use super::*;
 pub(crate) struct VisibleMatches {
     pub(super) revision: u64,
     pub(crate) task_id: String,
-    pub(crate) current: Option<Range<u64>>,
     requested: Range<u64>,
     pub(crate) ranges: Vec<Range<u64>>,
     generation: u64,
@@ -14,11 +13,38 @@ pub(crate) struct VisibleMatches {
 
 impl VisibleMatches {
     pub(crate) fn new(task_id: String, revision: u64) -> Self {
-        Self { task_id, revision, current: None, requested: 0..0, ranges: Vec::new(), generation: 0, job: None, hint: Default::default() }
+        Self { task_id, revision, requested: 0..0, ranges: Vec::new(), generation: 0, job: None, hint: Default::default() }
     }
 }
 
+// 内层代码块和宽表格使用未裁切的匹配矩形，外层正文再处理面板遮挡。
+pub(super) fn match_bounds(layout: &BlockLayout, hit: DocumentSelection, base: u64) -> Option<(f32, f32, f32, f32)> {
+    layout.source_ranges_rects(&[hit.range()], base, 0.0..layout.height).into_iter()
+        .map(|(x, y, w, h)| (x, y, x + w, y + h))
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+}
+
+pub(super) fn centered_offset(offset: f32, extent: f32, start: f32, end: f32) -> f32 {
+    if start >= offset && end <= offset + extent { offset } else { (start + end - extent) * 0.5 }
+}
+
 impl NomoMark {
+    pub(crate) fn select_search_hit(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) {
+        self.cell_selection = None;
+        self.table_drag_anchor = None;
+        self.search_hit = Some(selection);
+        self.restore_session_selection(selection, cx);
+    }
+
+    pub(crate) fn search_hit_rects(&self, selection: DocumentSelection) -> Vec<Bounds<Pixels>> {
+        let Some(bounds) = self.bounds else { return Vec::new() };
+        let Some(layout) = &self.layout else { return Vec::new() };
+        let id = &self.host.parsed.identity;
+        if self.layout_key.as_ref().is_none_or(|key| key.0.identity != *id) { return Vec::new(); }
+        layout.source_ranges_rects(&[selection.range()], id.from_byte, 0.0..layout.height)
+            .into_iter().map(|(x, y, w, h)| Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)))).collect()
+    }
+
     pub(crate) fn hidden_search_hit(&self, range: Range<u64>) -> Option<&'static str> {
         if self.effective_mode() != ViewMode::Semantic { return None; }
         let parsed = &self.host.parsed;

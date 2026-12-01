@@ -28,6 +28,8 @@ pub struct SearchState {
     feedback_timer: Option<gpui::Task<()>>,
     pub(super) after_replace: Option<(u64, u64, bool)>,
     pub feedback: Option<String>,
+    pub(super) hit: Option<(u64, DocumentSelection)>,
+    pub(super) center_hit: bool,
     pub panel_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     pub(super) replacing: bool,
     request: WindowRequest,
@@ -154,6 +156,7 @@ impl DocumentHost {
         self.queries.search.feedback_timer = None;
         self.queries.search.navigation.cancel();
         self.queries.search.matches.clear();
+        self.queries.search.hit = None;
         self.queries.search.request.cancel();
         if let Some(id) = self.queries.search.task_id.take() {
             let port = self.port.clone();
@@ -285,16 +288,20 @@ impl DocumentHost {
     pub(super) fn sync_search_marks(&self, cx: &mut Context<Self>) {
         let state = &self.queries.search;
         let task_id = state.task_id.as_ref().filter(|_| state.total > 0);
-        let current = task_id.and_then(|_| state.current_range());
+        let current = state.hit;
         for pane in &self.panes {
             for view in std::iter::once(&pane.control).chain(pane.viewport.mounts.iter().map(|m| &m.view).filter(|v| *v != &pane.control)) {
-                let marks = &view.read(cx).find_marks;
-                if marks.as_ref().map(|m| &m.task_id) == task_id && marks.as_ref().and_then(|m| m.current.as_ref()) == current.as_ref() { continue; }
+                let control = view.read(cx);
+                let id = &control.host.parsed.identity;
+                let hit = current.filter(|(revision, selection)| {
+                    *revision == id.revision && selection.anchor_byte < id.to_byte && selection.head_byte > id.from_byte
+                }).map(|(_, selection)| selection);
+                if control.find_marks.as_ref().map(|m| &m.task_id) == task_id && control.search_hit == hit { continue; }
                 view.update(cx, |v, cx| {
                     if v.find_marks.as_ref().map(|m| &m.task_id) != task_id {
                         v.find_marks = task_id.map(|id| Box::new(super::super::view::search_highlights::VisibleMatches::new(id.clone(), state.revision)));
                     }
-                    if let Some(marks) = &mut v.find_marks { marks.current = current.clone(); }
+                    v.search_hit = hit;
                     cx.notify();
                 });
             }
@@ -331,6 +338,7 @@ impl DocumentHost {
         whole_word: bool,
         cx: &mut Context<Self>,
     ) {
+        self.queries.search.hit = None;
         let follow = self.queries.search.after_replace.take();
         let anchor = follow.map(|(_, end, _)| end).or(self.queries.search.anchor)
             .unwrap_or_else(|| self.selection(cx).range().start);
@@ -503,6 +511,109 @@ impl DocumentHost {
         self.navigate_match(index, forward, crossed, cx);
     }
 
+    fn select_mounted_hit(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) -> bool {
+        let pane = &self.panes[self.active_pane];
+        let revision = self.status().revision;
+        let contains = |view: &Entity<NomoMark>| {
+            let id = &view.read(cx).host.parsed.identity;
+            // 活动端归入命中最后一个字节所在片段，另一端可以跨片段。
+            id.revision == revision && id.from_byte < selection.head_byte && selection.head_byte <= id.to_byte
+        };
+        let target = if contains(&self.control) { Some(self.control.clone()) } else {
+            pane.viewport.mounts.iter().find(|mount| contains(&mount.view)).map(|mount| mount.view.clone())
+        };
+        let Some(target) = target else { return false };
+        if !self.promote(&target, cx) { return false; }
+        target.update(cx, |view, cx| view.select_search_hit(selection, cx));
+        self.selection_changed(true, cx);
+        true
+    }
+
+    fn mark_search_hit(&mut self, selection: DocumentSelection, center: bool, focus: bool, cx: &mut Context<Self>) {
+        self.queries.search.hit = Some((self.status().revision, selection));
+        self.queries.search.center_hit = center;
+        self.focus_pending = focus;
+        cx.notify();
+    }
+
+    pub(crate) fn navigate_workspace_hit(
+        &mut self, selection: DocumentSelection, center: bool, current: impl Fn(&App) -> bool + 'static, cx: &mut Context<Self>,
+    ) {
+        if !self.ready_for_session_action(cx) { return; }
+        let state = &mut self.queries.search;
+        state.navigation.cancel();
+        state.navigation_serial += 1;
+        state.target = None;
+        state.navigation = WindowRequest::default();
+        self.reveal_search_selection(selection, center, true, current, |_, _| {}, cx);
+    }
+
+    fn reveal_search_selection(
+        &mut self, selection: DocumentSelection, center: bool, focus: bool,
+        current: impl Fn(&App) -> bool + 'static,
+        finished: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.select_mounted_hit(selection, cx) {
+            self.mark_search_hit(selection, center, focus, cx);
+            finished(self, cx);
+            return;
+        }
+        let revision = self.status().revision;
+        let pane = self.panes[self.active_pane].id;
+        let port = self.port.clone();
+        let request = self.queries.search.navigation.clone();
+        let load_request = request.clone();
+        // 命中的尾边界可能正好落在下一片段的开头。
+        let byte = selection.head_byte.saturating_sub(1).max(selection.anchor_byte);
+        let viewport = &self.panes[self.active_pane].viewport;
+        let group = viewport.groups.get(viewport.groups.partition_point(|g| g.to <= byte))
+            .filter(|g| !viewport.dirty && !g.is_pending() && g.contains(byte)).cloned();
+        let load = cx.background_executor().spawn(async move {
+            if let Some(group) = group {
+                let loaded = if group.semantic {
+                    port.load_group(revision, group.from, Some(group.to), &load_request)?
+                } else {
+                    port.load_source_range(revision, group.from..group.to, &load_request)?
+                };
+                if loaded.input.from_byte == group.from && loaded.input.to_byte == group.to {
+                    return Ok((loaded, None));
+                }
+            }
+            let loaded = port.load_group(revision, byte, None, &load_request)?;
+            let groups = port.window_groups(revision, &[(loaded.input.from_byte, loaded.input.to_byte)], &load_request)?;
+            Ok::<_, ControlError>((loaded, Some(groups)))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = load.await;
+            let _ = this.update(cx, |host, cx| {
+                if request.is_cancelled() || !current(cx) { return; }
+                host.queries.search.target = None;
+                if host.status().revision == revision && host.panes[host.active_pane].id == pane && host.ready_for_session_action(cx) {
+                    let installed = result.and_then(|(loaded, groups)| {
+                        let pane = host.active_pane;
+                        let viewport = &host.panes[pane].viewport;
+                        let keep_groups = groups.is_none() && !viewport.dirty && viewport.groups
+                            .binary_search_by_key(&loaded.input.from_byte, |g| g.from)
+                            .is_ok_and(|i| viewport.groups[i].to == loaded.input.to_byte);
+                        host.install_window(loaded, Some(selection), keep_groups, cx)?;
+                        if let Some(groups) = groups { host.replace_pane_groups(pane, groups, cx); }
+                        Ok(())
+                    });
+                    match installed {
+                        Ok(()) => {
+                            host.mark_search_hit(selection, true, focus, cx);
+                            finished(host, cx);
+                        }
+                        Err(error) => host.report(error, cx),
+                    }
+                }
+                cx.emit(DocumentEvent::Status);
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn navigate_match(&mut self, index: u64, forward: bool, crossed: bool, cx: &mut Context<Self>) {
         if !self.restore_find_pane(cx) || !self.ready_for_session_action(cx) { return; }
         let state = &mut self.queries.search;
@@ -519,7 +630,6 @@ impl DocumentHost {
         let port = self.port.clone();
         let control = self.control.clone();
         let identity = control.read(cx).host.parsed.identity.clone();
-        let loaded_range = identity.from_byte..identity.to_byte;
         let settle = cx.background_executor().timer(Duration::from_millis(10));
         let task = cx.background_executor().spawn(async move {
             settle.await;
@@ -531,9 +641,7 @@ impl DocumentHost {
             let selection = DocumentSelection { anchor_byte: found.from_byte + found.preserved_prefix.len() as u64,
                 head_byte: found.to_byte - found.preserved_suffix.len() as u64 };
             request.check()?;
-            let loaded = if loaded_range.start <= selection.anchor_byte && selection.head_byte <= loaded_range.end { None }
-                else { Some(port.load_group(revision, selection.head_byte, None, &request)?) };
-            Ok::<_, ControlError>((selection, loaded, page))
+            Ok::<_, ControlError>((selection, page))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -546,28 +654,25 @@ impl DocumentHost {
                     cx.emit(DocumentEvent::Status); cx.notify(); return;
                 }
                 match result {
-                    Ok((selection, loaded, page)) => {
-                        if let Some(loaded) = loaded {
-                            if let Err(e) = host.install(loaded, Some(selection), cx) { host.report(e, cx); return; }
-                            host.focus_pending = false;
-                        } else {
-                            control.update(cx, |view, cx| view.restore_session_selection(selection, cx));
-                            host.selection_changed(true, cx);
-                        }
-                        if let Some(page) = page { host.queries.search.matches = page.matches; }
-                        host.queries.search.current = Some(index);
-                        let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
-                        host.queries.search.feedback_timer = None;
-                        host.queries.search.feedback = crossed.then(|| locale.text(if forward { "search_wrap_start" } else { "search_wrap_end" }).into());
-                        if crossed {
-                            let timer = cx.background_executor().timer(Duration::from_millis(1800));
-                            host.queries.search.feedback_timer = Some(cx.spawn(async move |this, cx| {
-                                timer.await;
-                                let _ = this.update(cx, |host, cx| {
-                                    host.queries.search.feedback = None; cx.emit(DocumentEvent::Status); cx.notify();
-                                });
-                            }));
-                        }
+                    Ok((selection, page)) => {
+                        host.queries.search.target = Some(index);
+                        host.reveal_search_selection(selection, false, false, |_| true, move |host, cx| {
+                            host.queries.search.target = None;
+                            if let Some(page) = page { host.queries.search.matches = page.matches; }
+                            host.queries.search.current = Some(index);
+                            let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
+                            host.queries.search.feedback_timer = None;
+                            host.queries.search.feedback = crossed.then(|| locale.text(if forward { "search_wrap_start" } else { "search_wrap_end" }).into());
+                            if crossed {
+                                let timer = cx.background_executor().timer(Duration::from_millis(1800));
+                                host.queries.search.feedback_timer = Some(cx.spawn(async move |this, cx| {
+                                    timer.await;
+                                    let _ = this.update(cx, |host, cx| {
+                                        host.queries.search.feedback = None; cx.emit(DocumentEvent::Status); cx.notify();
+                                    });
+                                }));
+                            }
+                        }, cx);
                     }
                     Err(ControlError::Stale) => {
                         let state = &host.queries.search;

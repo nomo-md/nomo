@@ -41,6 +41,12 @@ impl DocumentHost {
         selection: Option<DocumentSelection>,
         cx: &mut Context<Self>,
     ) -> Result<(), ControlError> {
+        self.install_window(loaded, selection, false, cx)
+    }
+
+    pub(super) fn install_window(
+        &mut self, loaded: LoadedWindow, selection: Option<DocumentSelection>, keep_groups: bool, cx: &mut Context<Self>,
+    ) -> Result<(), ControlError> {
         let generation = self.control.read(cx).host.parsed.identity.view_generation + 1;
         let at = loaded.input.from_byte;
         let selection = selection.map(|mut selection| {
@@ -75,11 +81,16 @@ impl DocumentHost {
         })?;
         self.panes[self.active_pane].stale = false;
         self.panes[self.active_pane].load_error = None;
-        self.panes[self.active_pane].scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        if keep_groups {
+            self.pause_pane(self.active_pane, cx);
+            self.schedule_pane(self.active_pane, 16, cx);
+        } else {
+            self.panes[self.active_pane].scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            self.reset_viewport(cx);
+        }
         self.focus_pending = true;
         self.panes[self.active_pane].reveal_selection = true;
         self.message = format!("原版窗口会话 · 索引代数 {}", loaded.index.index_generation);
-        self.reset_viewport(cx);
         self.document_changed(cx);
         self.selection_changed(true, cx);
         Ok(())
