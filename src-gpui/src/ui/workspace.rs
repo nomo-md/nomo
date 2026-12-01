@@ -1571,8 +1571,8 @@ impl Workspace {
                 .when(tab.is_none(), |el| el.hover(|style| style.text_color(theme.fg).bg(gpui::rgba(0x80808014))))
                 .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                 .child(icon(if row.favorite { IconName::StarFilled } else { IconName::FileText }, 13.0, theme.accent))
-                .child(row.label(tab.is_some_and(|tab| tab.preview), show_tooltips))
-                .when(show_tooltips && row.has_path, |el| el.tooltip(Self::tab_tooltip(key, workspace.clone())))
+                .child(row.label(tab.is_some_and(|tab| tab.preview), show_tooltips, theme.border, |label, _| label))
+                .when(show_tooltips && row.show_member_names, |el| el.tooltip(Self::tab_tooltip(key, workspace.clone())))
                 .children(dirty.then(|| div().size(px(6.0)).rounded_full().bg(theme.accent)))
                 .on_hover(cx.listener(move |workspace, hovered: &bool, _, cx| {
                     let reduced = workspace.explorer.reduce_motion;
@@ -1670,6 +1670,7 @@ impl Workspace {
                         cx.stop_propagation();
                         workspace.close_item(item, window, cx);
                     }));
+                let (min_width, max_width) = if item.pair().is_some() { (200.0, 320.0) } else { (120.0, 180.0) };
                 let tab_element = div()
                     .id(("tab", key))
                     .when(tab.is_none(), |el| el.group("document-tab"))
@@ -1678,8 +1679,8 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(px(8.0))
-                    .min_w(px(120.0))
-                    .max_w(px(180.0))
+                    .min_w(px(min_width))
+                    .max_w(px(max_width))
                     .h(px(30.0))
                     .px(px(12.0))
                     .rounded_t(px(12.0))
@@ -1691,8 +1692,15 @@ impl Workspace {
                     .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .children(tab_id.filter(|_| active).map(|tab_id| surface.tab_marker(tab_id, index, tab_count, tab_scroll.clone())))
                     .child(icon(if row.favorite { IconName::StarFilled } else { IconName::FileText }, 14.0, tab_icon_color.opacity(title_opacity)))
-                    .child(row.label(tab.is_some_and(|tab| tab.preview), show_tooltips))
-                    .when(show_tooltips && row.has_path, |el| el.tooltip(Self::tab_tooltip(key, weak_workspace.clone())))
+                    .child(row.label(tab.is_some_and(|tab| tab.preview), show_tooltips, theme.border, |label, member| {
+                        label.on_mouse_down(MouseButton::Left, cx.listener(move |w, event: &gpui::MouseDownEvent, win, cx| {
+                            if event.modifiers.alt {
+                                cx.stop_propagation();
+                                w.arm_tab_drag(item, Some(member), event.position, win, cx);
+                            }
+                        }))
+                    }))
+                    .when(show_tooltips && row.show_member_names, |el| el.tooltip(Self::tab_tooltip(key, weak_workspace.clone())))
                     .children(Self::drop_marker(highlight,item,index,tab_count,theme))
                     .when(cfg!(windows), |el| el
                         .on_mouse_down(MouseButton::Right,cx.listener(move |w,e:&gpui::MouseDownEvent,win,cx| w.open_tab_context(item,e.position,win,cx)))

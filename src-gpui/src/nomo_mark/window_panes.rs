@@ -1283,13 +1283,12 @@ impl DocumentHost {
         let left=self.panes.iter().position(|p|(p.mode==ViewMode::Source)==source_first).unwrap_or(0);
         let right=1-left;
         let theme=Theme::ui(cx);
-        let divider=div().id("split-divider").w(px(8.0)).h_full().flex_shrink_0().cursor_col_resize()
-            .track_focus(&self.split_focus).bg(theme.border).hover(|s|s.bg(theme.accent))
+        let divider=crate::ui::components::pane_divider("split-divider", &self.split_focus, self.split_dragging, &theme, window)
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(|host,_,window,cx| {
                 cx.stop_propagation();
                 if host.control.read(cx).prepare_unmount().is_err() {return;}
                 for pane in 0..host.panes.len() {host.panes[pane].reading_restore=host.reading_anchor(pane,cx);}
-                host.split_dragging=true;window.focus(&host.split_focus, cx);
+                host.split_dragging=true;window.focus(&host.split_focus, cx);cx.notify();
             }))
             .on_key_down(cx.listener(|host,event:&gpui::KeyDownEvent,_,cx| {
                 let step=if event.keystroke.modifiers.shift {0.1}else{0.02};

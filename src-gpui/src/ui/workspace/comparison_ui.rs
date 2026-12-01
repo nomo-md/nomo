@@ -1,6 +1,7 @@
 use super::*;
-use crate::ui::components::{TOOLTIP_FONT_SIZE, TOOLTIP_HORIZONTAL_PADDING, tooltip_body};
+use crate::ui::components::{TOOLTIP_FONT_SIZE, TOOLTIP_HORIZONTAL_PADDING, pane_divider, tooltip_body};
 use std::collections::{HashMap, HashSet};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(in crate::ui::workspace) struct PaneFocus {
     keys: [u64; 2],
@@ -41,20 +42,97 @@ pub(in crate::ui::workspace) struct TabRow {
     pub item: TabItem,
     pub tab: Option<usize>,
     title: SharedString,
+    right_title: Option<SharedString>,
     pub dirty: bool,
     pub favorite: bool,
-    pub has_path: bool,
+    pub show_member_names: bool,
+}
+
+fn comparison_name_widths(available: gpui::Pixels, [left, right]: [gpui::Pixels; 2]) -> [gpui::Pixels; 2] {
+    let left = left.min((available / 2.).max(available - right));
+    [left, right.min(available - left)]
+}
+
+#[derive(IntoElement)]
+struct ComparisonTabNames {
+    members: [(SharedString, gpui::Div); 2],
+    separator: gpui::Hsla,
+}
+
+impl gpui::RenderOnce for ComparisonTabNames {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let style = window.text_style();
+        let height = style.line_height_in_pixels(window.rem_size());
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let measure = move |text: &str, window: &Window| {
+            let width = window.text_system().layout_line(text, font_size, &[style.to_run(text.len())], None).width;
+            px(width.scale(window.scale_factor()).ceil().as_f32() / window.scale_factor())
+        };
+        let members = self.members.map(|(name, cell)| {
+            let name = if name.contains(['\r', '\n']) { name.replace(['\r', '\n'], " ").into() } else { name };
+            (name, cell)
+        });
+        let natural = members.each_ref().map(|(name, _)| measure(name, window));
+        let gap = px(4.);
+        let rule = px(1.);
+        let separator_space = gap * 2. + rule;
+        let preferred = natural[0] + natural[1] + separator_space;
+        gpui::canvas(move |bounds, window, cx| {
+            // 使用父级排完图标、圆点和关闭键后的实际宽度，也适用于溢出菜单。
+            let widths = comparison_name_widths((bounds.size.width - separator_space).max(px(0.)), natural);
+            let mut row = div().size_full().flex().items_center().gap(gap).overflow_hidden();
+            let ellipsis = (widths != natural).then(|| measure("…", window));
+            for (index, (name, cell)) in members.into_iter().enumerate() {
+                if index == 1 {
+                    row = row.child(div().flex_none().w(rule).h(px(10.)).bg(self.separator));
+                }
+                let width = widths[index];
+                let cell = cell.flex_none().w(width).overflow_hidden().whitespace_nowrap();
+                row = row.child(if let Some(ellipsis) = ellipsis.filter(|_| width < natural[index]) {
+                    let remaining = (width - ellipsis).max(px(0.));
+                    let ends: Vec<_> = name.grapheme_indices(true).map(|(start, _)| start).collect();
+                    let count = ends.partition_point(|&end| measure(&name[..end], window) <= remaining);
+                    let end = ends[count.saturating_sub(1)];
+                    cell.flex().items_center()
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(name[..end].to_owned()))
+                        .child(div().flex_none().w(ellipsis).child("…"))
+                } else {
+                    cell.child(name)
+                });
+            }
+            let mut row = row.into_any_element();
+            row.prepaint_as_root(bounds.origin, bounds.size.map(gpui::AvailableSpace::Definite), window, cx);
+            row
+        }, |_, mut row, window, cx| row.paint(window, cx))
+            .flex_auto().min_w_0().w(preferred).h(height)
+    }
 }
 
 impl TabRow {
-    pub(in crate::ui::workspace) fn label(&self, preview: bool, show_tooltips: bool) -> gpui::Div {
+    pub(in crate::ui::workspace) fn label(
+        &self,
+        preview: bool,
+        show_tooltips: bool,
+        separator: gpui::Hsla,
+        member_label: impl Fn(gpui::Div, u64) -> gpui::Div,
+    ) -> gpui::Div {
         let label = div()
             .flex_1()
             .min_w(px(0.0))
-            .truncate()
             .when(preview, |el| el.italic().opacity(0.85));
+        if let (Some(pair), Some(right)) = (self.item.pair(), &self.right_title) {
+            return label.flex_auto().flex().items_center().font_weight(FontWeight::NORMAL).child(ComparisonTabNames {
+                members: [
+                    (self.title.clone(), member_label(div(), pair.left)),
+                    (right.clone(), member_label(div(), pair.right)),
+                ],
+                separator,
+            });
+        }
+
+        let label = label.truncate();
         let title = self.title.clone();
-        if !show_tooltips || self.has_path {
+        if !show_tooltips || self.show_member_names {
             return label.child(title);
         }
 
@@ -170,12 +248,13 @@ impl Workspace {
             .map(|&item| {
                 let key = item.first();
                 let tab = indices.get(&key).copied();
-                let mut titles = Vec::new();
+                let mut title = SharedString::default();
+                let mut right_title = None;
                 let mut dirty = false;
                 let mut favorite = false;
-                let mut has_path = false;
+                let mut show_member_names = item.pair().is_some();
                 for key in item.keys() {
-                    let (title, path, member_dirty) = if let Some(&index) = indices.get(&key) {
+                    let (name, path, member_dirty) = if let Some(&index) = indices.get(&key) {
                         let doc = self.tabs[index].document.read(cx);
                         (
                             doc.display_title(cx),
@@ -187,20 +266,25 @@ impl Workspace {
                     } else {
                         continue;
                     };
-                    titles.push(title);
+                    if key == item.first() {
+                        title = name.into();
+                    } else {
+                        right_title = Some(name.into());
+                    }
                     dirty |= member_dirty;
                     if let Some(path) = path {
-                        has_path = true;
+                        show_member_names = true;
                         favorite = matches!(item, TabItem::Single(_)) && favorites.contains(path);
                     }
                 }
                 TabRow {
                     item,
                     tab,
-                    title: titles.join("｜").into(),
+                    title,
+                    right_title,
                     dirty,
                     favorite,
-                    has_path,
+                    show_member_names,
                 }
             })
             .collect()
@@ -249,7 +333,6 @@ impl Workspace {
             .tab()
             .map(|tab| tab.mode)
             .unwrap_or(EditorMode::Semantic);
-        let focus = self.comparison.divider_focus.clone();
         let mut panes = Vec::with_capacity(2);
         for (side, key) in keys.into_iter().enumerate() {
             let Some(document) = self.host_for(key) else {
@@ -259,7 +342,6 @@ impl Workspace {
                 host.set_save_directory(self.tree.as_ref().map(|tree| tree.root.as_path()))
             });
             let focused = key == pair.focused;
-            let title = document.read(cx).display_title(cx);
             document.update(cx, |host, cx| host.set_workspace_focus(focused, cx));
             let mut body = div().relative().flex_1().min_h_0().child(document);
             if focused {
@@ -282,29 +364,6 @@ impl Workspace {
                 );
                 body = body.children(self.render_outline_panel(theme, mode, window, cx));
             }
-            let header = div()
-                .id(("comparison-member", key))
-                .h(px(29.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .bg(if focused { theme.hover } else { theme.surface })
-                .border_b_1()
-                .border_color(theme.border)
-                .text_size(px(12.))
-                .text_color(if focused { theme.heading } else { theme.muted })
-                .cursor_grab()
-                .child("⠿")
-                .child(icon(IconName::FileText, 13., theme.muted))
-                .child(div().truncate().child(title))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |w, event: &gpui::MouseDownEvent, win, cx| {
-                        w.arm_tab_drag(TabItem::Pair(pair), Some(key), event.position, win, cx);
-                    }),
-                );
             let pane = div()
                 .id(("comparison-pane", key))
                 .track_focus(&handles[side])
@@ -323,20 +382,13 @@ impl Workspace {
                         }
                     }
                 }))
-                .child(header)
                 .child(body);
             panes.push(pane.into_any_element());
         }
         let bounds = self.comparison.bounds.clone();
-        let divider = div()
-            .id("comparison-divider")
-            .w(px(8.))
-            .h_full()
-            .flex_none()
-            .bg(theme.border)
-            .hover(|s| s.bg(theme.accent))
-            .cursor_col_resize()
-            .track_focus(&focus)
+        let divider = pane_divider(
+            "comparison-divider", &self.comparison.divider_focus, self.comparison.resizing, theme, window,
+        )
             .tab_index(0)
             .on_mouse_down(
                 MouseButton::Left,
@@ -344,6 +396,7 @@ impl Workspace {
                     w.comparison.resizing = true;
                     win.focus(&w.comparison.divider_focus, cx);
                     cx.stop_propagation();
+                    cx.notify();
                 }),
             )
             .on_key_down(cx.listener(|w, e: &gpui::KeyDownEvent, _, cx| {

@@ -226,6 +226,24 @@ pub fn icon(name: IconName, size: f32, color: Hsla) -> Svg {
     svg().path(name.path()).size(px(size)).flex_none().text_color(color)
 }
 
+pub(crate) fn pane_divider(
+    id: &'static str,
+    focus: &gpui::FocusHandle,
+    dragging: bool,
+    theme: &Theme,
+    window: &Window,
+) -> Stateful<Div> {
+    let active = dragging || (focus.is_focused(window) && window.last_input_was_keyboard());
+    let grip = div().absolute().w(px(2.)).h(px(24.)).rounded(px(1.))
+        .when(active, |grip| grip.bg(theme.accent))
+        .when(!active, |grip| grip.group_hover(id, |style| style.bg(theme.muted)));
+    div().id(id).group(id).track_focus(focus).cursor_col_resize()
+        .relative().w(px(8.)).h_full().flex_none().flex().items_center().justify_center()
+        .bg(theme.surface)
+        .child(div().w(px(1.)).h_full().bg(theme.border))
+        .child(grip)
+}
+
 /// 仅绘制下载中的箭头；两份相同的 SVG 在固定裁剪区首尾相接，数字和点击区域不移动。
 /// 帧通知归属图标子视图，不为每帧进度装配整页设置；离开下载状态即释放。
 #[derive(IntoElement)]

@@ -1,8 +1,8 @@
 {
   "zh-CN": {
-    "tab_combine": "与另一标签组合",
+    "tab_combine": "并排对比",
     "tab_swap": "交换左右",
-    "tab_ungroup": "取消组合",
+    "tab_ungroup": "取消对比",
     "tab_move_window": "移到新窗口",
     "tab_close": "关闭标签",
     "tab_close_others": "关闭其他标签",
@@ -286,9 +286,9 @@
     "diagram_erDiagram": "ER 图"
   },
   "zh-TW": {
-    "tab_combine": "與另一標籤組合",
+    "tab_combine": "並排比對",
     "tab_swap": "交換左右",
-    "tab_ungroup": "取消組合",
+    "tab_ungroup": "取消比對",
     "tab_move_window": "移至新視窗",
     "tab_close": "關閉標籤",
     "tab_close_others": "關閉其他標籤",
@@ -572,9 +572,9 @@
     "diagram_erDiagram": "ER 圖"
   },
   "en-US": {
-    "tab_combine": "Combine with another tab",
+    "tab_combine": "Compare side by side",
     "tab_swap": "Swap sides",
-    "tab_ungroup": "Ungroup",
+    "tab_ungroup": "End comparison",
     "tab_move_window": "Move to new window",
     "tab_close": "Close tab",
     "tab_close_others": "Close other tabs",
@@ -858,9 +858,9 @@
     "diagram_erDiagram": "ER diagram"
   },
   "ja-JP": {
-    "tab_combine": "別のタブと組み合わせる",
+    "tab_combine": "並べて比較",
     "tab_swap": "左右を入れ替え",
-    "tab_ungroup": "組み合わせを解除",
+    "tab_ungroup": "比較を終了",
     "tab_move_window": "新しいウィンドウに移動",
     "tab_close": "タブを閉じる",
     "tab_close_others": "他のタブを閉じる",
@@ -1144,9 +1144,9 @@
     "diagram_erDiagram": "ER図"
   },
   "ru-RU": {
-    "tab_combine": "Объединить с другой вкладкой",
+    "tab_combine": "Сравнить вкладки",
     "tab_swap": "Поменять стороны",
-    "tab_ungroup": "Разъединить",
+    "tab_ungroup": "Завершить сравнение",
     "tab_move_window": "Переместить в новое окно",
     "tab_close": "Закрыть вкладку",
     "tab_close_others": "Закрыть другие вкладки",
