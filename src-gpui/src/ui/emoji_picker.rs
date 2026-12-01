@@ -131,8 +131,8 @@ impl Render for EmojiPicker {
             .w(px(352.0).min((window.viewport_size().width - px(16.0)).max(px(0.0))))
             .max_h((window.viewport_size().height - px(16.0)).max(px(0.0))).overflow_hidden()
             .p(px(12.0)).flex().flex_col().gap(px(8.0))
-            .rounded(px(12.0)).border_1().border_color(theme.border).bg(theme.surface)
-            .shadow(vec![gpui::BoxShadow { inset: false, color: theme.fg.opacity(0.12), offset: gpui::point(px(0.0), px(8.0)), blur_radius: px(28.0), spread_radius: px(0.0) }]).occlude()
+            .rounded(px(theme.radius_md)).border_1().border_color(theme.dropdown_border).bg(theme.dropdown_bg)
+            .shadow(vec![theme.floating_shadow.clone()]).occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|picker, event: &gpui::MouseDownEvent, _, cx| {
                 if !picker.popup_anchor.contains_trigger(event.position) {

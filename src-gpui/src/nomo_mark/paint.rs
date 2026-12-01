@@ -239,6 +239,7 @@ fn paint_layer(
             Paint::TocCard => theme.surface,
             Paint::CodeBorder => theme.code_border,
             Paint::QuoteBorder => theme.quote_border,
+            Paint::QuoteBg => theme.quote_bg,
             Paint::TableBorder => theme.table_border,
             Paint::TableHeader => theme.table_header_bg,
             Paint::Surface => theme.surface,
@@ -250,6 +251,14 @@ fn paint_layer(
                 crate::layout::ColorRole::Warning => theme.callout_warning,
                 crate::layout::ColorRole::Caution => theme.callout_caution,
                 _ => role.resolve(theme),
+            },
+            Paint::CalloutBg(role) => match role {
+                crate::layout::ColorRole::Note => theme.callout_note_bg,
+                crate::layout::ColorRole::Tip => theme.callout_tip_bg,
+                crate::layout::ColorRole::Important => theme.callout_important_bg,
+                crate::layout::ColorRole::Warning => theme.callout_warning_bg,
+                crate::layout::ColorRole::Caution => theme.callout_caution_bg,
+                _ => gpui::transparent_black(),
             },
         }
     };
@@ -383,13 +392,16 @@ fn paint_layer(
                         blur_radius: px(8.0), spread_radius: px(0.0),
                     }]);
                 }
-                paint_box(
-                    bounds,
-                    resolve(*paint),
-                    *radius,
-                    border.map(|border| (resolve(border), 1.0)),
-                    window,
-                );
+                let fill = resolve(*paint);
+                if fill.a > 0.0 || border.is_some() {
+                    paint_box(
+                        bounds,
+                        fill,
+                        *radius,
+                        border.map(|border| (resolve(border), 1.0)),
+                        window,
+                    );
+                }
             }
             DisplayItem::Text { x, y, layout, .. } => {
                 if y + layout.height() < clip.start || *y > clip.end {

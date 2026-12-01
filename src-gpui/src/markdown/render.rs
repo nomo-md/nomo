@@ -48,11 +48,13 @@ pub enum Paint {
     TocCard,
     CodeBorder,
     QuoteBorder,
+    QuoteBg,
     TableBorder,
     TableHeader,
     Surface,
     Role(ColorRole),
     CalloutBorder(ColorRole),
+    CalloutBg(ColorRole),
 }
 
 pub enum DisplayItem {
@@ -933,7 +935,7 @@ fn strip_tags(html: &str) -> String {
 enum Container {
     List { next: Option<u64>, depth: usize },
     Item { marker_pending: bool, number: Option<u64>, depth: usize, task: Option<(bool, usize)> },
-    Quote { start_y: f32, x: f32, width: f32, role: Option<ColorRole> },
+    Quote { start_y: f32, x: f32, width: f32, role: Option<ColorRole>, bg_item: usize },
     Footnote { indent: f32, min_bottom: f32 },
 }
 
@@ -1738,7 +1740,10 @@ impl Builder<'_> {
             BlockQuoteKind::Caution => ColorRole::Caution,
         });
         let x = self.indent;
-        self.containers.push(Container::Quote { start_y: self.y, x, width: self.width, role });
+        let bg_item = self.items.len();
+        let bg_paint = role.map_or(Paint::QuoteBg, Paint::CalloutBg);
+        self.items.push(DisplayItem::Rect { x, y: self.y, w: (self.width - x).max(0.0), h: 0.0, paint: bg_paint, radius: 6.0 * zoom, border: None });
+        self.containers.push(Container::Quote { start_y: self.y, x, width: self.width, role, bg_item });
         self.indent += if kind.is_some() { 12.0 * zoom } else { 16.0 * zoom };
         self.y += 8.0 * zoom;
         if let (Some(kind), Some(role)) = (kind, role) {
@@ -1766,8 +1771,11 @@ impl Builder<'_> {
     fn end_quote(&mut self) {
         self.flush_paragraph();
         self.pending_gap = 0.0;
-        if let Some(Container::Quote { start_y, x, width, role }) = self.containers.pop() {
+        if let Some(Container::Quote { start_y, x, width, role, bg_item }) = self.containers.pop() {
             self.y += if role.is_some() { 13.0 * self.env.metrics.zoom } else { 8.0 * self.env.metrics.zoom };
+            if let Some(DisplayItem::Rect { h, .. }) = self.items.get_mut(bg_item) {
+                *h = (self.y - start_y).max(0.0);
+            }
             let paint = role.map_or(Paint::QuoteBorder, Paint::CalloutBorder);
             let inset = 8.0 * self.env.metrics.zoom;
             self.items.push(DisplayItem::Rect { x, y: start_y + inset, w: 4.0 * self.env.metrics.zoom, h: (self.y - start_y - inset * 2.0).max(0.0), paint, radius: 2.0 * self.env.metrics.zoom, border: None });
@@ -2819,7 +2827,7 @@ mod tests {
             assert!(gaps.iter().all(|&gap| gap == 0.0), "{source:?}: {gaps:?}");
         }
         assert_eq!(paragraph_end_gap(&[], 16.0), 16.0);
-        assert_eq!(paragraph_end_gap(&[Container::Quote { start_y: 0.0, x: 0.0, width: 600.0, role: None }], 16.0), 16.0);
+        assert_eq!(paragraph_end_gap(&[Container::Quote { start_y: 0.0, x: 0.0, width: 600.0, role: None, bg_item: 0 }], 16.0), 16.0);
     }
 
     fn tags(source: &str) -> Vec<String> {

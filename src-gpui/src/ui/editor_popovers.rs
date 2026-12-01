@@ -5,9 +5,9 @@ use super::{components::{IconName, tooltip}, text_field::{FieldEvent, FieldSelec
 use super::popup::{popup, reduced_motion, PopupAnchor, PopupPlacement};
 use crate::theme::{Family, Theme, font_for, ui_font_family};
 use gpui::{
-    AnyElement, App, AppContext, BoxShadow, Context, Div, Entity, EventEmitter, FocusHandle,
+    AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Render, SharedString, Stateful, Subscription, Window, div, point, prelude::*, px, rgba,
+    Render, SharedString, Stateful, Subscription, Window, div, point, prelude::*, px,
 };
 
 pub const LINK_POPOVER_WIDTH: f32 = 392.0;
@@ -178,8 +178,8 @@ impl EditorPopover {
 
     fn button(&self, id: &'static str, name: Option<IconName>, primary: bool, theme: &Theme) -> Stateful<Div> {
         div().id(id).group(id).w(px(32.0)).h(px(28.0)).flex_none().flex().items_center().justify_center()
-            .rounded(px(4.0)).border_1().border_color(if primary { theme.accent } else { theme.border })
-            .bg(if primary { theme.accent } else { theme.rail_bg })
+            .rounded(px(theme.radius_sm)).border_1().border_color(if primary { theme.accent_fill } else { theme.border })
+            .bg(if primary { theme.accent_fill } else { theme.rail_bg })
             .text_color(if primary { theme.on_accent } else { theme.muted }).cursor_pointer()
             .hover(|style| style.border_color(theme.accent).text_color(if primary { theme.on_accent } else { theme.accent_strong }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -192,7 +192,7 @@ impl EditorPopover {
         div().id(id).relative().track_focus(&self.focus).key_context("EditorPopover")
             .children(animate_theme.then(crate::ui::motion::theme_frame))
             .font_family(ui_font_family()).text_size(px(14.0)).text_color(theme.fg)
-            .flex().flex_col().flex_none().rounded(px(8.0)).border_1().occlude()
+            .flex().flex_col().flex_none().rounded(px(theme.radius_md)).border_1().occlude()
             .capture_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -203,9 +203,9 @@ impl EditorPopover {
             }))
     }
 
-    fn error_text(&self, _: &Theme) -> Option<AnyElement> {
+    fn error_text(&self, theme: &Theme) -> Option<AnyElement> {
         self.error.as_ref().map(|message| div().mx(px(2.0)).text_size(px(12.0)).line_height(px(16.8))
-            .text_color(gpui::rgb(0xef4444))
+            .text_color(theme.danger)
             .child(message.clone()).into_any_element())
     }
 }
@@ -218,8 +218,8 @@ impl Render for EditorPopover {
         let panel = match &self.content {
             PopoverContent::Link { text, href, can_remove } => {
                 text.update(cx, |field, cx| field.set_placeholder(locale.text("link_text"), cx));
-                let bg = theme.surface.blend(theme.accent.opacity(0.04));
-                let border = theme.border.blend(theme.accent.opacity(0.28));
+                let bg = theme.dropdown_bg;
+                let border = theme.dropdown_border;
                 let mut url_row = div().flex().items_center().gap(px(6.0))
                     .child(div().flex_1().min_w(px(0.0)).child(href.clone()))
                     .child(self.button("link-apply", Some(IconName::Check), true, &theme).tooltip(tooltip(locale.text("link_apply")))
@@ -233,7 +233,7 @@ impl Render for EditorPopover {
                 self.shell("link-popover", &theme, animate_theme, cx)
                     .w(px(LINK_POPOVER_WIDTH).min((window.viewport_size().width - px(24.0)).max(px(0.0))))
                     .p(px(8.0)).gap(px(7.0)).bg(bg).border_color(border)
-                    .shadow(vec![BoxShadow { inset: false, color: rgba(if theme.dark { 0x0000006b } else { 0x00000038 }).into(), offset: point(px(0.0), px(20.0)), blur_radius: px(60.0), spread_radius: px(0.0) }])
+                    .shadow(vec![theme.floating_shadow.clone()])
                     .child(div().flex().flex_col().gap(px(6.0)).child(div().w_full().child(text.clone())).child(url_row))
                     .children(self.error_text(&theme))
             }
@@ -260,8 +260,8 @@ impl Render for EditorPopover {
                     grid = grid.child(grid_row);
                 }
                 self.shell("table-popover", &theme, animate_theme, cx).w(px(TABLE_POPOVER_WIDTH)).p(px(10.0))
-                    .bg(theme.surface).border_color(theme.border)
-                    .shadow(vec![BoxShadow { inset: false, color: rgba(if theme.dark { 0x00000052 } else { 0x16202c14 }).into(), offset: point(px(0.0), px(if theme.dark { 16.0 } else { 14.0 })), blur_radius: px(if theme.dark { 44.0 } else { 34.0 }), spread_radius: px(0.0) }])
+                    .bg(theme.dropdown_bg).border_color(theme.dropdown_border)
+                    .shadow(vec![theme.floating_shadow.clone()])
                     .child(div().flex().items_center().justify_between().min_w(px(214.0)).mb(px(8.0))
                         .text_size(px(13.0)).line_height(px(19.5)).font_weight(FontWeight::BOLD).text_color(theme.muted)
                         .child(locale.text("table_title")).child(div().font_family(font_for(Family::Mono, true, false).family).text_color(theme.accent_strong)

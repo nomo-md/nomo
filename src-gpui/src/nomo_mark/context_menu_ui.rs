@@ -6,10 +6,9 @@ use std::time::Duration;
 
 pub(super) fn panel(theme: &Theme, id: &'static str) -> Stateful<Div> {
     div().id(id).p(px(4.0)).flex().flex_col()
-        .rounded(px(8.0)).border_1().border_color(theme.border).bg(theme.surface).text_color(theme.fg)
+        .rounded(px(theme.radius_md)).border_1().border_color(theme.dropdown_border).bg(theme.dropdown_bg).text_color(theme.fg)
         .text_size(px(13.0)).line_height(px(20.0)).font_family(crate::theme::ui_font_family())
-        .shadow(vec![gpui::BoxShadow { inset: false, color: gpui::rgba(if theme.dark { 0x00000052 } else { 0x16202c14 }).into(),
-            offset: point(px(0.0), px(if theme.dark { 16.0 } else { 14.0 })), blur_radius: px(if theme.dark { 44.0 } else { 34.0 }), spread_radius: px(0.0) }])
+        .shadow(vec![theme.floating_shadow.clone()])
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

@@ -65,8 +65,8 @@ impl UpdateNotice {
     fn button(&self,index:usize,label:&'static str,theme:&Theme,window:&Window,cx:&Context<Self>)->gpui::Stateful<gpui::Div> {
         let primary=index==2;
         div().id(("update-notice-action",index)).relative().track_focus(&self.controls[index]).tab_index(0).h(px(32.0)).px(px(13.0)).rounded(px(7.0)).flex().items_center().justify_center().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).cursor_pointer().border_1()
-            .border_color(if primary{theme.accent}else{gpui::transparent_black()}).bg(if primary{theme.accent}else{gpui::transparent_black()}).text_color(if primary{gpui::white()}else{theme.muted})
-            .hover(|style|style.bg(if primary{motion::color(theme.accent,gpui::black(),0.14)}else{theme.rail_bg}))
+            .border_color(if primary{theme.accent_fill}else{gpui::transparent_black()}).bg(if primary{theme.accent_fill}else{gpui::transparent_black()}).text_color(if primary{theme.on_accent}else{theme.muted})
+            .hover(|style|style.bg(if primary{motion::color(theme.accent_fill,theme.on_accent,0.14)}else{theme.rail_bg}))
             .when(self.controls[index].is_focused(window),|el|el.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(9.0)).border_2().border_color(theme.accent)))
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(move |notice,_,window,cx|window.focus(&notice.controls[index],cx)))
             .on_click(cx.listener(move |notice,_,window,cx|{notice.activate(index,window,cx);cx.stop_propagation();}))

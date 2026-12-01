@@ -2,7 +2,7 @@
 use crate::nomo_mark::quick_insert::{CATEGORIES, QuickInsertSession};
 use crate::theme::{Theme, Family, font_for, ui_font_family};
 use super::{popup::{popup_with_list, PopupAnchor, PopupPlacement, reduced_motion}, toolbar_i18n::ToolbarLocale};
-use gpui::{AnyElement, App, Bounds, BoxShadow, IntoElement, MouseButton, Pixels, Window, div, point, px, prelude::*};
+use gpui::{AnyElement, App, Bounds, IntoElement, MouseButton, Pixels, Window, div, px, prelude::*};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -48,9 +48,9 @@ impl QuickInsertPanel {
             }
             list=list.child(row);
         }
-        let panel=div().id("quick-insert-panel").w(px(286.0)).flex().flex_col().p(px(6.0)).border_1().border_color(theme.border).rounded(px(12.0))
-            .bg(theme.surface).text_color(theme.fg).font_family(ui_font_family()).text_size(px(14.0)).line_height(gpui::relative(1.4))
-            .shadow(vec![BoxShadow{color:theme.fg.opacity(0.12),offset:point(px(0.0),px(8.0)),blur_radius:px(28.0),spread_radius:px(0.0),inset:false}])
+        let panel=div().id("quick-insert-panel").w(px(286.0)).flex().flex_col().p(px(6.0)).border_1().border_color(theme.dropdown_border).rounded(px(theme.radius_md))
+            .bg(theme.dropdown_bg).text_color(theme.fg).font_family(ui_font_family()).text_size(px(14.0)).line_height(gpui::relative(1.4))
+            .shadow(vec![theme.floating_shadow.clone()])
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .on_mouse_down_out(move|_,window,cx|outside(PanelAction::Dismiss,window,cx))
             .child(div().flex_none().flex().items_center().justify_between().pt(px(5.0)).px(px(8.0)).pb(px(8.0)).text_size(px(13.0)).text_color(theme.muted)

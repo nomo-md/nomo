@@ -2,9 +2,9 @@
 use super::{components::{IconName, icon}, motion, popup::reduced_motion, toolbar_i18n::{ToolbarLocale, UiMessage}};
 use crate::{settings::Settings, theme::Theme};
 use gpui::{
-    App, AppContext, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, Global,
+    App, AppContext, Context, EventEmitter, FocusHandle, Focusable, Global,
     IntoElement, KeyDownEvent, MouseButton, PromptButton, PromptLevel, PromptResponse, Render,
-    SharedString, Task, Window, div, point, prelude::*, px, relative, rgb,
+    SharedString, Task, Window, div, prelude::*, px, relative, rgb,
 };
 use std::{future::Future, path::Path, time::{Duration, Instant}};
 mod secondary;
@@ -230,7 +230,7 @@ impl Confirmation {
         let destructive = !cancel && ((unsaved && index == 1) || (delete && index == 0) || matches!(self.level, PromptLevel::Critical));
         let save = (unsaved && index == 0) || (delete && index == 1 && !cancel);
         let color = if destructive { if delete || matches!(self.level, PromptLevel::Critical) { theme.danger } else { theme.warning } } else if save { theme.accent_strong } else { theme.fg };
-        let foreground = if destructive { rgb(0xffffff).into() } else { color };
+        let foreground = if destructive { Theme::contrast_ink(color) } else { color };
         let background = if destructive { color } else if save { motion::color(theme.surface, theme.accent, 0.1) }
             else if cancel { gpui::transparent_black() } else { theme.surface };
         let border = if destructive { color } else if save { motion::color(theme.border, theme.accent, 0.42) } else { theme.border };
@@ -321,9 +321,8 @@ impl Render for Confirmation {
         let buttons = order.into_iter().map(|index| self.action(index, vertical, &theme, cx)).collect::<Vec<_>>();
         let mut panel = div().id("confirmation-panel").w(px(if unsaved { 392.0 } else { 380.0 })).max_w(available_width)
             .max_h((viewport.height - inset * 2.0 - px(32.0)).max(px(0.0))).overflow_y_scroll()
-            .flex().flex_col().rounded(px(8.0)).border_1().border_color(theme.border).bg(theme.app_bg)
-            .text_color(theme.fg).shadow(vec![BoxShadow { color: gpui::black().opacity(if theme.dark { 0.42 } else { 0.22 }),
-                offset: point(px(0.0), px(20.0)), blur_radius: px(60.0), spread_radius: px(0.0), inset: false }])
+            .flex().flex_col().rounded(px(theme.radius_md)).border_1().border_color(theme.border).bg(theme.app_bg)
+            .text_color(theme.fg).shadow(vec![theme.dialog_shadow.clone()])
             .opacity(panel_alpha).on_click(|_, _, cx| cx.stop_propagation());
         if let DialogKind::Secondary(dialog) = &self.kind {
             panel = self.secondary_panel(dialog, &theme, viewport, cx).max_w(available_width)

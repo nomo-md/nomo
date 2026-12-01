@@ -60,17 +60,24 @@ pub(super) fn unavailable_action(key: &str, label: &'static str, theme: &Theme, 
 }
 
 fn preview_variant(variant: &crate::theme::catalog::Variant) -> Div {
-    let [background, surface, accent, foreground] = ["background", "surface", "accent", "foreground"].map(|key| variant.color(key));
-    let radius = variant.length("radiusMd").min(20.0);
-    let spacing = variant.length("spaceMd").clamp(4.0, 22.0);
-    div().relative().flex_1().h_full().bg(background)
-        .child(div().absolute().top(px(spacing)).bottom(px(spacing)).left(px(spacing)).right(px(spacing))
-            .border_1().border_color(foreground.opacity(0.15)).rounded(px(radius)).bg(surface)
-            .shadow(vec![variant.shadow("shadowRaised")]))
-        .child(div().absolute().left(px(spacing + 6.0)).right(px(spacing + 6.0)).bottom(px(33.0))
-            .h(px(3.0)).rounded_full().bg(foreground))
-        .child(div().absolute().left(px(spacing + 6.0)).right(px(spacing + 6.0)).bottom(px(20.0))
-            .h(px(5.0)).rounded_full().bg(accent))
+    let [background, rail, document, border, accent, heading, muted] = [
+        "background", "rail", "documentBackground", "border", "accent", "heading", "mutedForeground",
+    ].map(|key| variant.color(key));
+    let radius = variant.length("radiusMd").min(12.0);
+    div().relative().flex_1().h_full().p(px(8.0)).bg(background).flex().gap(px(5.0))
+        .child(div().w(px(22.0)).h_full().flex_none().rounded(px((radius - 3.0).max(3.0)))
+            .bg(rail).border_1().border_color(border.opacity(0.85)).p(px(4.0)).flex().flex_col().gap(px(4.0))
+            .child(div().w_full().h(px(3.0)).rounded_full().bg(accent.opacity(0.85)))
+            .child(div().w(gpui::relative(0.75)).h(px(2.0)).rounded_full().bg(muted.opacity(0.5)))
+            .child(div().w(gpui::relative(0.6)).h(px(2.0)).rounded_full().bg(muted.opacity(0.35))))
+        .child(div().flex_1().min_w_0().h_full().rounded(px((radius - 2.0).max(4.0)))
+            .bg(document).border_1().border_color(border).shadow(vec![variant.shadow("shadowRaised")])
+            .px(px(7.0)).py(px(7.0)).flex().flex_col().justify_between()
+            .child(div().flex().flex_col().gap(px(4.0))
+                .child(div().w(gpui::relative(0.65)).h(px(3.5)).rounded_full().bg(heading.opacity(0.9)))
+                .child(div().w_full().h(px(2.0)).rounded_full().bg(muted.opacity(0.45)))
+                .child(div().w(gpui::relative(0.82)).h(px(2.0)).rounded_full().bg(muted.opacity(0.32))))
+            .child(div().w(gpui::relative(0.42)).h(px(4.0)).rounded_full().bg(accent)))
 }
 
 impl SettingsWindow {

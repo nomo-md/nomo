@@ -70,10 +70,10 @@ impl Confirmation {
     }
     pub(super) fn secondary_action(&self, dialog: &SecondaryDialog, index: usize, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let action = &dialog.actions[index];
-        let color = match action.tone { Tone::Warning => theme.warning, Tone::Danger | Tone::DangerSoft => theme.danger, _ => theme.accent };
+        let color = match action.tone { Tone::Warning => theme.warning, Tone::Danger | Tone::DangerSoft => theme.danger, Tone::Primary => theme.accent_fill, _ => theme.accent };
         let solid = matches!(action.tone, Tone::Primary | Tone::Warning | Tone::Danger);
         let accent = matches!(action.tone, Tone::Accent | Tone::DangerSoft);
-        let foreground = if solid { rgb(0xffffff).into() } else if matches!(action.tone,Tone::DangerSoft){theme.danger} else if accent || matches!(action.tone,Tone::TextAccent) { theme.accent_strong } else { theme.fg };
+        let foreground = if matches!(action.tone, Tone::Primary) { theme.on_accent } else if solid { Theme::contrast_ink(color) } else if matches!(action.tone,Tone::DangerSoft){theme.danger} else if accent || matches!(action.tone,Tone::TextAccent) { theme.accent_strong } else { theme.fg };
         let background = if solid { color } else if accent { motion::color(theme.surface, color, 0.1) } else if matches!(action.tone,Tone::Quiet){gpui::transparent_black()} else { theme.surface };
         let border=if solid{color}else if accent{motion::color(theme.border,color,0.42)}else{theme.border};
         let hover = self.hover[index].value();
@@ -98,8 +98,8 @@ impl Confirmation {
         let recovery = dialog.kind == SecondaryKind::Recovery;
         let accent = if dialog.kind == SecondaryKind::External || recovery { theme.warning } else { theme.accent };
         let mut panel = div().id("confirmation-panel").w(px(dialog.width())).flex().flex_col().overflow_y_scroll()
-            .rounded(px(if update { 14.0 } else { 8.0 })).border_1().border_color(theme.border).bg(if update { theme.surface } else { theme.app_bg })
-            .shadow(vec![BoxShadow { color: gpui::black().opacity(if theme.dark { 0.42 } else { 0.22 }), offset: point(px(0.0), px(20.0)), blur_radius: px(60.0), spread_radius: px(0.0), inset: false }])
+            .rounded(px(if update { 14.0 } else { theme.radius_md })).border_1().border_color(theme.border).bg(if update { theme.surface } else { theme.app_bg })
+            .shadow(vec![theme.dialog_shadow.clone()])
             .on_click(|_, _, cx| cx.stop_propagation());
         let title = div().text_size(px(if update { 19.0 } else { 15.0 })).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.heading).child(dialog.title.render(locale));
         if folder {
@@ -150,8 +150,8 @@ impl Confirmation {
             .child(div().flex().flex_wrap().min_w_0().justify_end().gap(px(8.0)).children((0..dialog.actions.len()).map(|index|self.secondary_action(dialog,index,theme,cx))));}
         if let Some(label) = &dialog.remember {
             footer = footer.child(div().id("dialog-remember").relative().mt(px(16.0)).flex().items_center().gap(px(8.0)).text_size(px(12.0)).text_color(theme.muted).cursor_pointer()
-                .child(div().relative().size(px(16.0)).flex_none().flex().items_center().justify_center().rounded(px(4.0)).border_1().border_color(if self.remember {theme.accent} else {theme.border}).bg(if self.remember {theme.accent} else {theme.app_bg})
-                    .when(self.remember, |el| el.child(icon(IconName::Check,12.0,rgb(0xffffff).into())))
+                .child(div().relative().size(px(16.0)).flex_none().flex().items_center().justify_center().rounded(px(4.0)).border_1().border_color(if self.remember {theme.accent_fill} else {theme.border}).bg(if self.remember {theme.accent_fill} else {theme.app_bg})
+                    .when(self.remember, |el| el.child(icon(IconName::Check,12.0,theme.on_accent)))
                     .when(self.keyboard_choice==Some(self.actions.len()),|el|el.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(6.0)).border_2().border_color(theme.accent))))
                 .child(label.render(locale))
                 .on_click(cx.listener(|dialog,_,window,cx| { dialog.remember=!dialog.remember; cx.notify(); window.refresh(); cx.stop_propagation(); })));

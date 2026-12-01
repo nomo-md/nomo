@@ -27,6 +27,7 @@ pub struct Theme {
     pub control_height: f32,
     pub raised_shadow: gpui::BoxShadow,
     pub floating_shadow: gpui::BoxShadow,
+    pub dialog_shadow: gpui::BoxShadow,
     pub code_function: Hsla,
     pub code_tag: Hsla,
     pub code_parameter: Hsla,
@@ -56,6 +57,7 @@ pub struct Theme {
     pub link: Hsla,
     pub quote_border: Hsla,
     pub quote_fg: Hsla,
+    pub quote_bg: Hsla,
     pub code_bg: Hsla,
     pub code_border: Hsla,
     pub code_fg: Hsla,
@@ -87,6 +89,11 @@ pub struct Theme {
     pub callout_important_fg: Hsla,
     pub callout_warning_fg: Hsla,
     pub callout_caution_fg: Hsla,
+    pub callout_note_bg: Hsla,
+    pub callout_tip_bg: Hsla,
+    pub callout_important_bg: Hsla,
+    pub callout_warning_bg: Hsla,
+    pub callout_caution_bg: Hsla,
 }
 
 fn c(hex: u32) -> Hsla {
@@ -98,17 +105,28 @@ fn ca(hex: u32) -> Hsla {
 }
 
 impl Theme {
+    /// 按背景相对亮度选择满足 WCAG AA 的深浅前景色，避免深色主题下亮告警/危险色配白字过淡。
+    pub fn contrast_ink(background: Hsla) -> Hsla {
+        let color: gpui::Rgba = background.into();
+        let linear = |channel: f32| {
+            if channel <= 0.03928 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
+        };
+        let luminance = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+        if luminance > 0.183 { c(0x111418) } else { c(0xffffff) }
+    }
+
     pub fn light() -> Self {
         Self {
-            success: c(0x166534),
+            success: c(0x18794e),
             id: "nomo-default".into(), definition_stamp: 0,
-            mermaid: crate::embeds::MermaidPalette { mode: 0, colors: [0; 9] },
-            titlebar_bg: c(0xf3f4f6), titlebar_fg: c(0x333333), titlebar_border: c(0xe5e5e5),
-            document_bg: c(0xffffff), accent_fill: c(0x2f7d6f),
-            dropdown_bg: c(0xffffff), dropdown_border: c(0xd8d8d8),
-            radius_sm: 4.0, radius_md: 8.0, radius_lg: 12.0, space_md: 12.0, control_height: 34.0,
-            raised_shadow: gpui::BoxShadow { inset: false, color: ca(0x16202c14), offset: gpui::point(gpui::px(0.0), gpui::px(1.0)), blur_radius: gpui::px(4.0), spread_radius: gpui::px(0.0) },
-            floating_shadow: gpui::BoxShadow { inset: false, color: ca(0x16202c14), offset: gpui::point(gpui::px(0.0), gpui::px(14.0)), blur_radius: gpui::px(34.0), spread_radius: gpui::px(0.0) },
+            mermaid: crate::embeds::MermaidPalette { mode: 2, colors: [0; 9] },
+            titlebar_bg: c(0xf2f4f7), titlebar_fg: c(0x222730), titlebar_border: c(0xe5e8ee),
+            document_bg: c(0xffffff), accent_fill: c(0x181c24),
+            dropdown_bg: ca(0xfffffffa), dropdown_border: c(0xdce0e8),
+            radius_sm: 6.0, radius_md: 10.0, radius_lg: 12.0, space_md: 12.0, control_height: 34.0,
+            raised_shadow: gpui::BoxShadow { inset: false, color: ca(0x0f172a0f), offset: gpui::point(gpui::px(0.0), gpui::px(1.0)), blur_radius: gpui::px(3.0), spread_radius: gpui::px(0.0) },
+            floating_shadow: gpui::BoxShadow { inset: false, color: ca(0x0f172a17), offset: gpui::point(gpui::px(0.0), gpui::px(12.0)), blur_radius: gpui::px(32.0), spread_radius: gpui::px(0.0) },
+            dialog_shadow: gpui::BoxShadow { inset: false, color: ca(0x0f172a29), offset: gpui::point(gpui::px(0.0), gpui::px(20.0)), blur_radius: gpui::px(56.0), spread_radius: gpui::px(0.0) },
             code_function: c(0x6f42c1),
             code_tag: c(0x22863a),
             code_parameter: c(0xe36209),
@@ -116,127 +134,140 @@ impl Theme {
             code_deleted: c(0xb31d28),
             dark: false,
             app_bg: c(0xf6f7f9),
-            rail_bg: c(0xf3f4f6),
+            rail_bg: c(0xf2f4f7),
             surface: c(0xffffff),
-            fg: c(0x202428),
-            heading: c(0x171a1f),
-            muted: c(0x68707a),
-            border: c(0xdfe3e8),
-            workspace_edge: c(0xdfe3e8).opacity(0.76),
-            workspace_shadow_near: c(0x16202c).alpha(0.04),
-            workspace_shadow_soft: c(0x16202c).alpha(0.06),
-            hover: c(0xedf1f2),
-            accent: c(0x2f7d6f),
-            accent_strong: c(0x174e45),
+            fg: c(0x1a1e26),
+            heading: c(0x0b0e14),
+            muted: c(0x646d7c),
+            border: c(0xe5e8ee),
+            workspace_edge: c(0xe5e8ee).opacity(0.84),
+            workspace_shadow_near: c(0x0f172a).alpha(0.04),
+            workspace_shadow_soft: c(0x0f172a).alpha(0.06),
+            hover: c(0xedf0f4),
+            accent: c(0x181c24),
+            accent_strong: c(0x0b0e14),
             on_accent: c(0xffffff),
-            warning: c(0x9a6700),
-            danger: c(0xb42318),
-            sidebar_active: c(0xe7f0ee),
-            selection: ca(0x2f7d6f2e),
-            caret: c(0x2f7d6f),
-            link: c(0x116d8f),
-            quote_border: c(0x7f9f97),
-            quote_fg: c(0x465753),
-            code_bg: c(0xf5f6f8),
-            code_border: c(0xe0e2e6),
-            code_fg: c(0x24292e),
-            code_keyword: c(0xd73a49),
-            code_string: c(0x032f62),
-            code_number: c(0x005cc5),
+            warning: c(0xa15c07),
+            danger: c(0xc53030),
+            sidebar_active: c(0xe7ebf0),
+            selection: ca(0x181c2421),
+            caret: c(0x181c24),
+            link: c(0x255e8a),
+            quote_border: c(0xaeb7c4),
+            quote_fg: c(0x4d5766),
+            quote_bg: ca(0x00000000),
+            code_bg: c(0xf5f7fa),
+            code_border: c(0xe4e8ef),
+            code_fg: c(0x1e242e),
+            code_keyword: c(0x6941b5),
+            code_string: c(0x1e6e64),
+            code_number: c(0x1760a6),
             code_comment: c(0x6a737d),
-            code_punct: c(0x24292e),
-            inline_code_bg: c(0xeef4f2),
-            inline_code_fg: c(0x174e45),
-            table_border: c(0xdfe3e8),
-            table_header_bg: c(0xf0f2f4),
+            code_punct: c(0x647082),
+            inline_code_bg: c(0xededef),
+            inline_code_fg: c(0x0b0e14),
+            table_border: c(0xe5e8ee),
+            table_header_bg: c(0xf5f7fa),
             search_match: ca(0xf5c34a55),
             search_current: ca(0xf59e0bb0),
             mark_bg: ca(0xffe58f99),
             palette_fg: [c(0xd83931), c(0xde7802), c(0xdc9b04), c(0x2ea121), c(0x245bdb), c(0x6425d0), c(0x646a73)],
             palette_bg: [ca(0xfbbfbcaa), ca(0xfed4a4aa), ca(0xf8e6abcc), ca(0xb7edb1aa), ca(0xbacefdaa), ca(0xcdb2faaa), ca(0xdee0e3cc)],
-            marker: c(0xa3abb3),
-            scrollbar: ca(0x7e8892b8),
-            callout_note: c(0x3b82f6),
-            callout_tip: c(0x22c55e),
-            callout_important: c(0xa855f7),
-            callout_warning: c(0xf59e0b),
-            callout_caution: c(0xef4444),
-            callout_note_fg: c(0x1e40af),
-            callout_tip_fg: c(0x166534),
-            callout_important_fg: c(0x6b21a8),
-            callout_warning_fg: c(0x92400e),
-            callout_caution_fg: c(0x991b1b),
+            marker: c(0x9ca5b2),
+            scrollbar: ca(0x646d7c73),
+            callout_note: c(0x3b7dd8),
+            callout_tip: c(0x1d8a62),
+            callout_important: c(0x7c5cbf),
+            callout_warning: c(0xc27d1a),
+            callout_caution: c(0xcc4747),
+            callout_note_fg: c(0x1e4e8c),
+            callout_tip_fg: c(0x146346),
+            callout_important_fg: c(0x563c8e),
+            callout_warning_fg: c(0x8a530b),
+            callout_caution_fg: c(0x9b2c2c),
+            callout_note_bg: ca(0x3b7dd80e),
+            callout_tip_bg: ca(0x1d8a620e),
+            callout_important_bg: ca(0x7c5cbf0e),
+            callout_warning_bg: ca(0xc27d1a11),
+            callout_caution_bg: ca(0xcc47470e),
         }
     }
 
     pub fn dark() -> Self {
         Self {
-            success: c(0x86efac),
+            success: c(0x52c98a),
             id: "nomo-default".into(), definition_stamp: 0,
-            mermaid: crate::embeds::MermaidPalette { mode: 1, colors: [0; 9] },
-            titlebar_bg: c(0x181d23), titlebar_fg: c(0xcccccc), titlebar_border: c(0x2e2e2e),
-            document_bg: c(0x1f2328), accent_fill: c(0x2f7d6f),
-            dropdown_bg: c(0x1e1e1e), dropdown_border: c(0x3a3a3a),
-            radius_sm: 4.0, radius_md: 8.0, radius_lg: 12.0, space_md: 12.0, control_height: 34.0,
-            raised_shadow: gpui::BoxShadow { inset: false, color: ca(0x0000002e), offset: gpui::point(gpui::px(0.0), gpui::px(1.0)), blur_radius: gpui::px(4.0), spread_radius: gpui::px(0.0) },
-            floating_shadow: gpui::BoxShadow { inset: false, color: ca(0x00000052), offset: gpui::point(gpui::px(0.0), gpui::px(14.0)), blur_radius: gpui::px(34.0), spread_radius: gpui::px(0.0) },
+            mermaid: crate::embeds::MermaidPalette { mode: 2, colors: [0; 9] },
+            titlebar_bg: c(0x101318), titlebar_fg: c(0xc8d0dc), titlebar_border: c(0x20252e),
+            document_bg: c(0x161a20), accent_fill: c(0xe6eaf0),
+            dropdown_bg: ca(0x1f242dfa), dropdown_border: c(0x353d4b),
+            radius_sm: 6.0, radius_md: 10.0, radius_lg: 12.0, space_md: 12.0, control_height: 34.0,
+            raised_shadow: gpui::BoxShadow { inset: false, color: ca(0x00000047), offset: gpui::point(gpui::px(0.0), gpui::px(1.0)), blur_radius: gpui::px(4.0), spread_radius: gpui::px(0.0) },
+            floating_shadow: gpui::BoxShadow { inset: false, color: ca(0x00000075), offset: gpui::point(gpui::px(0.0), gpui::px(14.0)), blur_radius: gpui::px(38.0), spread_radius: gpui::px(0.0) },
+            dialog_shadow: gpui::BoxShadow { inset: false, color: ca(0x00000094), offset: gpui::point(gpui::px(0.0), gpui::px(22.0)), blur_radius: gpui::px(60.0), spread_radius: gpui::px(0.0) },
             code_function: c(0xb392f0),
             code_tag: c(0x85e89d),
             code_parameter: c(0xffab70),
             code_inserted: c(0x85e89d),
             code_deleted: c(0xfdaeb7),
             dark: true,
-            app_bg: c(0x16191d),
-            rail_bg: c(0x1b1f24),
-            surface: c(0x1f2328),
-            fg: c(0xd7dce1),
-            heading: c(0xeef1f4),
-            muted: c(0x8b949e),
-            border: c(0x30363d),
-            workspace_edge: c(0x30363d).opacity(0.9),
-            workspace_shadow_near: c(0x000000).alpha(0.16),
-            workspace_shadow_soft: c(0x000000).alpha(0.22),
-            hover: c(0x2a3037),
-            accent: c(0x4fb3a0),
-            accent_strong: c(0x8fd6c7),
-            on_accent: c(0x0d1117),
-            warning: c(0xd4a72c),
-            danger: c(0xff8a7a),
-            sidebar_active: c(0x23332f),
-            selection: ca(0x4fb3a040),
-            caret: c(0x4fb3a0),
-            link: c(0x58a6ff),
-            quote_border: c(0x6f938b),
-            quote_fg: c(0xc8d8d4),
-            code_bg: c(0x262b31),
-            code_border: c(0x353b42),
-            code_fg: c(0xe1e4e8),
-            code_keyword: c(0xf97583),
-            code_string: c(0x9ecbff),
-            code_number: c(0x79b8ff),
+            app_bg: c(0x0c0e12),
+            rail_bg: c(0x111419),
+            surface: c(0x161a20),
+            fg: c(0xdce1e8),
+            heading: c(0xf4f6f9),
+            muted: c(0x8a93a3),
+            border: c(0x252b35),
+            workspace_edge: c(0x252b35).opacity(0.92),
+            workspace_shadow_near: c(0x000000).alpha(0.20),
+            workspace_shadow_soft: c(0x000000).alpha(0.28),
+            hover: c(0x1f242e),
+            accent: c(0xe6eaf0),
+            accent_strong: c(0xffffff),
+            on_accent: c(0x0e1116),
+            warning: c(0xe0ad46),
+            danger: c(0xe56b63),
+            sidebar_active: c(0x242a35),
+            selection: ca(0xe6eaf030),
+            caret: c(0xe6eaf0),
+            link: c(0x7fb5e6),
+            quote_border: c(0x535d6e),
+            quote_fg: c(0xb0b8c5),
+            quote_bg: ca(0x00000000),
+            code_bg: c(0x11141a),
+            code_border: c(0x242a34),
+            code_fg: c(0xdbe1ea),
+            code_keyword: c(0xc09ef2),
+            code_string: c(0x78cfb8),
+            code_number: c(0x74b9f5),
             code_comment: c(0x6a737d),
-            code_punct: c(0xe1e4e8),
-            inline_code_bg: c(0x263330),
-            inline_code_fg: c(0x8fd6c7),
-            table_border: c(0x353b42),
-            table_header_bg: c(0x262b31),
+            code_punct: c(0x8792a4),
+            inline_code_bg: c(0x2f333b),
+            inline_code_fg: c(0xffffff),
+            table_border: c(0x252b35),
+            table_header_bg: c(0x1c2129),
             search_match: ca(0xd29b2266),
             search_current: ca(0xf59e0bc0),
             mark_bg: ca(0xbb800966),
             palette_fg: [c(0xf76964), c(0xf8a454), c(0xf5c84c), c(0x51c048), c(0x6a9cf5), c(0xa47ef0), c(0xa3a9b1)],
             palette_bg: [ca(0xd8393150), ca(0xde780250), ca(0xdc9b0450), ca(0x2ea12150), ca(0x245bdb60), ca(0x6425d060), ca(0x646a7360)],
-            marker: c(0x6e7781),
-            scrollbar: ca(0x8b949eb0),
-            callout_note: c(0x3b82f6),
-            callout_tip: c(0x22c55e),
-            callout_important: c(0xa855f7),
-            callout_warning: c(0xf59e0b),
-            callout_caution: c(0xef4444),
-            callout_note_fg: c(0x93c5fd),
-            callout_tip_fg: c(0x86efac),
-            callout_important_fg: c(0xd8b4fe),
-            callout_warning_fg: c(0xfcd34d),
-            callout_caution_fg: c(0xfca5a5),
+            marker: c(0x6d7786),
+            scrollbar: ca(0x8a93a37a),
+            callout_note: c(0x5b97e8),
+            callout_tip: c(0x4bb984),
+            callout_important: c(0xa082dc),
+            callout_warning: c(0xdca646),
+            callout_caution: c(0xe26d6d),
+            callout_note_fg: c(0x96bef2),
+            callout_tip_fg: c(0x8bd9b2),
+            callout_important_fg: c(0xc7b3ee),
+            callout_warning_fg: c(0xf0ca7e),
+            callout_caution_fg: c(0xf4a5a5),
+            callout_note_bg: ca(0x5b97e817),
+            callout_tip_bg: ca(0x4bb98417),
+            callout_important_bg: ca(0xa082dc17),
+            callout_warning_bg: ca(0xdca64617),
+            callout_caution_bg: ca(0xe26d6d17),
         }
     }
 
@@ -281,6 +312,7 @@ impl Theme {
         theme.link = variant.color("link");
         theme.quote_border = variant.color("blockquoteBorder");
         theme.quote_fg = variant.color("blockquoteForeground");
+        theme.quote_bg = variant.color("blockquoteBackground");
         theme.code_bg = variant.color("codeBackground");
         theme.code_border = variant.color("codeBorder");
         theme.table_border = variant.color("tableBorder");
@@ -290,15 +322,20 @@ impl Theme {
         theme.dropdown_border = variant.color("dropdownBorder");
         theme.callout_note = variant.color("calloutNoteBorder");
         theme.callout_note_fg = variant.color("calloutNoteForeground");
+        theme.callout_note_bg = variant.color("calloutNoteBackground");
         theme.callout_tip = variant.color("calloutTipBorder");
         theme.callout_tip_fg = variant.color("calloutTipForeground");
+        theme.callout_tip_bg = variant.color("calloutTipBackground");
         theme.callout_important = variant.color("calloutImportantBorder");
         theme.callout_important_fg = variant.color("calloutImportantForeground");
+        theme.callout_important_bg = variant.color("calloutImportantBackground");
         theme.callout_warning = variant.color("calloutWarningBorder");
         theme.callout_warning_fg = variant.color("calloutWarningForeground");
+        theme.callout_warning_bg = variant.color("calloutWarningBackground");
         theme.callout_caution = variant.color("calloutCautionBorder");
         theme.callout_caution_fg = variant.color("calloutCautionForeground");
-        theme.workspace_edge = theme.border.opacity(if dark { 0.9 } else { 0.76 });
+        theme.callout_caution_bg = variant.color("calloutCautionBackground");
+        theme.workspace_edge = theme.border.opacity(if dark { 0.92 } else { 0.84 });
         theme.inline_code_bg = motion::color(theme.document_bg, theme.accent, if dark { 0.12 } else { 0.08 });
         theme.inline_code_fg = theme.accent_strong;
         theme.marker = theme.muted.opacity(0.6);
@@ -309,7 +346,8 @@ impl Theme {
         theme.control_height = variant.length("controlHeightMd");
         theme.raised_shadow = variant.shadow("shadowRaised");
         theme.floating_shadow = variant.shadow("shadowFloating");
-        // 语法角色沿用既有高亮器；按主题切换其调色板，不重复解析代码。
+        theme.dialog_shadow = variant.shadow("shadowDialog");
+        // 语法角色以 shikiTheme 预设作为基线，并用主题 JSON 中的代码令牌覆盖核心语法角色。
         let palette = match variant.shiki_theme.as_str() {
             "github-dark" => [0xe1e4e8, 0xf97583, 0x9ecbff, 0x79b8ff, 0x6a737d, 0xe1e4e8, 0xb392f0, 0x85e89d, 0xffab70, 0x85e89d, 0xfdaeb7],
             "gruvbox-light-medium" => [0x3c3836, 0x9d0006, 0x79740e, 0x8f3f71, 0x928374, 0x665c54, 0x427b58, 0x076678, 0x076678, 0x79740e, 0x9d0006],
@@ -318,6 +356,11 @@ impl Theme {
         }.map(c);
         [theme.code_fg, theme.code_keyword, theme.code_string, theme.code_number, theme.code_comment, theme.code_punct,
             theme.code_function, theme.code_tag, theme.code_parameter, theme.code_inserted, theme.code_deleted] = palette;
+        theme.code_fg = variant.color("codeForeground");
+        theme.code_keyword = variant.color("codeKeyword");
+        theme.code_string = variant.color("codeString");
+        theme.code_number = variant.color("codeNumber");
+        theme.code_punct = variant.color("codePunctuation");
         theme
     }
 
@@ -391,6 +434,7 @@ impl Theme {
             };
         }
         interpolate!(background; titlebar_bg, titlebar_border, document_bg, accent_fill, dropdown_bg, dropdown_border, app_bg, rail_bg, surface, border, workspace_edge, hover, sidebar_active, selection,
+            quote_bg, callout_note_bg, callout_tip_bg, callout_important_bg, callout_warning_bg, callout_caution_bg,
             code_bg, code_border, inline_code_bg, table_border, table_header_bg, search_match,
             search_current, mark_bg, scrollbar, workspace_shadow_near, workspace_shadow_soft);
         interpolate!(foreground; titlebar_fg, fg, heading, muted, accent, accent_strong, on_accent, warning, success, danger, caret, link,

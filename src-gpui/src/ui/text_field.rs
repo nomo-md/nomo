@@ -351,7 +351,7 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let animate_theme = Theme::ui_transition_active(cx);
         let theme = Theme::ui(cx);
-        let border=if self.invalid {gpui::rgb(0xef4444).into()}else if self.emoji_search_style {theme.rail_bg}else if self.popover_style && self.focus.is_focused(window) {theme.accent}else{theme.border};
+        let border=if self.invalid {theme.danger}else if self.emoji_search_style {theme.rail_bg}else if self.popover_style && self.focus.is_focused(window) {theme.accent}else{theme.border};
         div()
             .relative().children(animate_theme.then(crate::ui::motion::theme_frame))
             .flex_1().min_w_0()

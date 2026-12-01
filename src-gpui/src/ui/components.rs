@@ -349,7 +349,7 @@ pub(super) fn button_shell(id: impl Into<ElementId>, kind: ButtonKind, theme: &T
         ButtonKind::Ghost => (gpui::transparent_black(), None),
     };
     let hover = match kind {
-        ButtonKind::Primary => super::motion::color(theme.accent_fill, theme.fg, 0.12),
+        ButtonKind::Primary => super::motion::color(theme.accent_fill, theme.on_accent, 0.12),
         _ => theme.hover,
     };
     div()
@@ -371,7 +371,7 @@ pub(super) fn button_shell(id: impl Into<ElementId>, kind: ButtonKind, theme: &T
 
 /// 浮层卡片（大纲、搜索面板等）：表面色、细边框、圆角与阴影。
 pub fn floating_card(id: impl Into<ElementId>, theme: &Theme) -> Stateful<Div> {
-    div().id(id).absolute().rounded(px(10.0)).bg(theme.surface).border_1().border_color(theme.border).shadow(vec![theme.floating_shadow.clone()])
+    div().id(id).absolute().rounded(px(theme.radius_md)).bg(theme.dropdown_bg).border_1().border_color(theme.dropdown_border).shadow(vec![theme.floating_shadow.clone()])
 }
 
 /// 悬停提示：调用方用 `.tooltip(tooltip("文字"))` 挂到任意可交互元素上。
@@ -421,9 +421,11 @@ pub fn switch(id: impl Into<ElementId>, progress: f32, theme: &Theme) -> Statefu
         .flex_none()
         .rounded_full()
         .cursor_pointer()
-        .bg(super::motion::color(super::motion::color(theme.app_bg, theme.muted, 0.16), theme.accent, progress))
+        .bg(super::motion::color(super::motion::color(theme.app_bg, theme.muted, 0.24), theme.accent_fill, progress))
         .child(div().absolute().top(px(3.0)).left(px(3.0 + progress * 18.0))
-            .size(px(18.0)).rounded_full().bg(theme.app_bg).shadow(settings_raised_shadow(theme)))
+            .size(px(18.0)).rounded_full()
+            .bg(super::motion::color(if theme.dark { theme.fg } else { theme.surface }, theme.on_accent, progress))
+            .shadow(settings_raised_shadow(theme)))
 }
 
 /// 纯文字的分段选项（设置中的二三选一）。
