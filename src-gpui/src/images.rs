@@ -319,10 +319,16 @@ pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBu
 }
 
 async fn download(source: &str) -> Result<Vec<u8>, Failure> {
-    let client = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::limited(3))
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("Nomo/", env!("CARGO_PKG_VERSION")))
+        .referer(false)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(3))
         .build().map_err(|_| Failure::Read)?;
-    let mut response = client.get(source).send().await.map_err(|_| Failure::Read)?
+    let mut response = client.get(source)
+        .header(reqwest::header::ACCEPT, "image/*")
+        .send().await.map_err(|_| Failure::Read)?
         .error_for_status().map_err(|_| Failure::Read)?;
     if response.content_length().is_some_and(|length| length > MAX_INPUT_BYTES) { return Err(Failure::Budget); }
     let mut bytes = Vec::new();
