@@ -19,6 +19,8 @@ mod automation;
 mod open_instance;
 #[cfg(windows)]
 mod windows_integration;
+#[cfg(windows)]
+mod windows_print_security;
 mod embeds;
 mod images;
 mod image_import;
@@ -171,19 +173,6 @@ fn save_closing_workspace_placement(workspace: &Workspace, window: &gpui::Window
     }
 }
 
-/// 进程提权（如关闭 UAC 后所有程序都以管理员完整令牌运行）时，系统打印对话框所在的低完整性
-/// AppContainer 进程回调本进程取 PrintTask 会被 COM 默认访问检查拒绝，对话框随即报“未能完成打印任务”。
-/// 在任何 COM 活动之前按系统默认值显式初始化一次进程 COM 安全即可放行；非提权进程不受影响。
-#[cfg(windows)]
-fn init_com_security() {
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoInitializeSecurity, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IDENTIFY};
-    unsafe {
-        // 平台层随后在同一线程再次初始化 COM 只会得到 S_FALSE；安全已被别处初始化时这里得到 RPC_E_TOO_LATE。
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = CoInitializeSecurity(None, -1, None, None, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IDENTIFY, None, EOLE_AUTHENTICATION_CAPABILITIES(0), None);
-    }
-}
-
 fn main() {
     if let Some(code) = app_data::run_command() { std::process::exit(code); }
     #[cfg(target_os = "macos")]
@@ -215,7 +204,10 @@ fn main() {
     #[cfg(not(windows))]
     let application = gpui_platform::application();
     #[cfg(windows)]
-    init_com_security();
+    let _print_com = windows_print_security::initialize().unwrap_or_else(|error| {
+        eprintln!("[print] 初始化系统打印回调权限失败：{error}");
+        None
+    });
     #[cfg(windows)]
     let application = gpui::Application::with_platform(std::rc::Rc::new(
         gpui_windows::WindowsPlatform::new(false).expect("初始化 Windows 平台"),
