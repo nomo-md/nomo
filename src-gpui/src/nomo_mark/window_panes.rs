@@ -80,7 +80,7 @@ struct WheelScroll {
     deadline: Instant,
 }
 
-const WHEEL_EASE_DURATION: Duration = Duration::from_millis(120);
+const WHEEL_EASE_DURATION: Duration = Duration::from_millis(80);
 
 #[derive(Clone, Copy)]
 pub(super) struct ReadingAnchor { byte: u64, fraction: f32, revision: Option<u64>, view_only: bool, edge: Option<ReadingEdge>, motion: Option<OutlineScrollMotion> }
@@ -127,11 +127,11 @@ impl Pane {
         if self.reading_restore.is_some_and(|anchor| anchor.view_only) { self.reading_restore = None; }
         let offset = self.scroll.offset();
         let target = (offset.y + motion.remaining).clamp(-self.scroll.max_offset().y, px(0.0));
-        // 二次减速曲线在相邻采样之间的剩余比例；同向新输入延后截止时间，不重置上一帧。
+        // 三次减速让位移集中在前几帧；按剩余时间比例推进，同向续滚时也能衔接上一帧。
         let left = motion.deadline.saturating_duration_since(now).as_secs_f32();
         let interval = (motion.deadline - motion.last_frame).as_secs_f32();
         let fraction = (left / interval).clamp(0.0, 1.0);
-        let next = target - (target - offset.y) * fraction.powi(2);
+        let next = target - (target - offset.y) * fraction.powi(3);
         self.scroll.set_offset(gpui::point(offset.x, next));
         if next == target {
             self.wheel_scroll = None;
@@ -1155,6 +1155,7 @@ impl DocumentHost {
                         // XInput 的连续轴也可能上报行增量；保留细粒度事件的原始节奏。
                         #[cfg(target_os = "linux")]
                         if lines.y.fract() != 0.0 { return; }
+                        if !cx.global::<Settings>().smooth_wheel_scrolling { return; }
                         let handled = host.update(cx, |host, cx| {
                             !host.hidden && !host.closed && host.panes.get(pane).is_some_and(|state| state.id == id)
                                 && host.smooth_wheel(pane, line_height * lines.y, cx)
@@ -1269,7 +1270,7 @@ impl DocumentHost {
         // prepaint 前推进，子控件几何、双栏阅读锚点和预取看到的都是本帧实际位置。
         for pane in 0..self.panes.len() {
             if self.panes[pane].wheel_scroll.is_none() { continue; }
-            if self.panes[pane].reveal_selection || self.split_dragging {
+            if self.panes[pane].reveal_selection || self.split_dragging || !cx.global::<Settings>().smooth_wheel_scrolling {
                 self.panes[pane].wheel_scroll = None;
                 continue;
             }

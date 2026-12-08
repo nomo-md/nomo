@@ -87,6 +87,7 @@ pub fn default_value(key: &str) -> Value {
         "defaultDiagramType" => json!("flowchart"),
         "zoomPercent" => json!(100),
         "ctrlWheelZoomEnabled" => json!(true),
+        "smoothWheelScrolling" => json!(true),
         "outlineDefaultExpandLevel" => json!(2),
         "codeBlockLineNumbersVisible" => json!(true),
         "codeBlockIndent" => json!("spaces-2"),
@@ -130,6 +131,7 @@ pub struct Settings {
     pub autosave: Option<Duration>,
     pub snapshot_before_save: bool,
     pub ctrl_wheel_zoom: bool,
+    pub smooth_wheel_scrolling: bool,
     pub zoom_control_visible: bool,
     pub stats_visible: bool,
     pub markdown_lint_enabled: bool,
@@ -169,6 +171,7 @@ impl Default for Settings {
             autosave: None,
             snapshot_before_save: true,
             ctrl_wheel_zoom: true,
+            smooth_wheel_scrolling: true,
             zoom_control_visible: true,
             stats_visible: true,
             markdown_lint_enabled: false,
@@ -355,6 +358,7 @@ impl Settings {
         self.autosave = self.bool("autoSaveEnabled").then(|| Duration::from_millis(self.number("autoSaveDelayMs").clamp(300.0, 60_000.0) as u64));
         self.snapshot_before_save = self.bool("createSnapshotBeforeSave");
         self.ctrl_wheel_zoom = self.bool("ctrlWheelZoomEnabled");
+        self.smooth_wheel_scrolling = self.bool("smoothWheelScrolling");
         self.zoom_control_visible = self.bool("zoomControlVisible");
         self.stats_visible = self.bool("writingStatsVisible");
         self.markdown_lint_enabled = self.bool("markdownLintEnabled");
