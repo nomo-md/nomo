@@ -12,6 +12,8 @@ use gpui::{
 mod session_actions;
 #[path = "keyboard_session.rs"]
 mod keyboard_session;
+#[path = "code_viewport_ui.rs"]
+mod code_viewport_ui;
 #[path = "viewport_ui.rs"]
 mod viewport_ui;
 #[path = "window_panes.rs"]
@@ -160,7 +162,8 @@ impl DocumentHost {
     }
     fn event(&mut self, source: Entity<NomoMark>, event: &ControlEvent, cx: &mut Context<Self>) {
         if matches!(event, ControlEvent::CodeViewStateChanged) {
-            for pane in &self.panes {
+            for pane in &mut self.panes {
+                pane.viewport.code.dirty = true;
                 for mount in &pane.viewport.mounts {
                     if mount.view != source { mount.view.update(cx, |view, cx| view.code_view_state_changed(cx)); }
                 }

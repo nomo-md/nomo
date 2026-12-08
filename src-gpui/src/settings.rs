@@ -90,6 +90,7 @@ pub fn default_value(key: &str) -> Value {
         "smoothWheelScrolling" => json!(true),
         "outlineDefaultExpandLevel" => json!(2),
         "codeBlockLineNumbersVisible" => json!(true),
+        "codeBlockPreviewLines" => json!(24),
         "codeBlockIndent" => json!("spaces-2"),
         "inlineCodeRenderingEnabled" => json!(true),
         "defaultCopyFormat" => json!("readable"),
@@ -141,6 +142,7 @@ pub struct Settings {
     pub reading_time: bool,
     pub outline_level: u8,
     pub code_line_numbers: bool,
+    pub code_preview_lines: u32,
     /// 代码块中 Tab 插入的缩进文本。
     pub code_indent: &'static str,
     pub inline_code_rendering: bool,
@@ -181,6 +183,7 @@ impl Default for Settings {
             reading_time: false,
             outline_level: 2,
             code_line_numbers: true,
+            code_preview_lines: 24,
             code_indent: "  ",
             inline_code_rendering: true,
             copy_markdown: false,
@@ -308,7 +311,7 @@ impl Settings {
         if key == "shortcutPreferences" { crate::ui::reload_key_bindings(cx); crate::set_menus(cx); }
         if key == "interfaceLanguage" { crate::set_menus(cx); cx.defer(crate::ui::workspace::refresh_interface_locales); }
         // 影响排版结果的设置需要让文本与块布局缓存失效。
-        if matches!(key, "documentFontFamily" | "monoFontFamily" | "codeBlockLineNumbersVisible" | "inlineCodeRenderingEnabled") {
+        if matches!(key, "documentFontFamily" | "monoFontFamily" | "codeBlockLineNumbersVisible" | "codeBlockPreviewLines" | "inlineCodeRenderingEnabled") {
             layout::bump_generation();
         }
         if matches!(key, "themeMode" | "colorThemeId") {
@@ -372,6 +375,8 @@ impl Settings {
         };
         self.reading_time = self.bool("readingTimeVisible");
         self.outline_level = (self.number("outlineDefaultExpandLevel") as u8).clamp(1, 6);
+        self.code_preview_lines = self.value("codeBlockPreviewLines").as_u64()
+            .and_then(|n| u32::try_from(n).ok()).filter(|&n| n == 0 || n >= 3).unwrap_or(24);
         self.code_line_numbers = self.bool("codeBlockLineNumbersVisible");
         self.code_indent = match self.string("codeBlockIndent").as_str() {
             "spaces-4" => "    ",

@@ -74,6 +74,10 @@ pub struct NomoMark {
     code_language: Option<code_ui::LanguagePicker>,
     code_copy: Option<code_ui::CopyFeedback>,
     code_scroll_drag: Option<(usize, bool, f32, f32)>,
+    pub(super) horizontal_code_fragment: bool,
+    pub(super) slice_can_expand: bool,
+    pub(super) slice_body_skip: f32,
+    pub(super) slice_x: f32,
     pub(crate) code_view_port: Option<super::native_port::NativeWindowPort>,
     code_view_identity: Option<WindowIdentity>,
     block_menu_open: bool,
@@ -156,6 +160,10 @@ impl NomoMark {
             code_copy: None,
             code_scroll_drag: None,
             code_view_port: None,
+            horizontal_code_fragment: false,
+            slice_can_expand: false,
+            slice_body_skip: 0.0,
+            slice_x: 0.0,
             code_view_identity: None,
             block_menu_open: false,
             front_matter_delete: None,
@@ -1726,6 +1734,7 @@ impl NomoMark {
                     } else {
                         body.reveal(at, *w, *h, self.upstream_caret == Some(self.host.selection.head_byte));
                     }
+                    if self.host.parsed.context.code_slice.is_some() { body.offset.set((self.slice_x, self.slice_body_skip)); }
                     self.host.interaction.code_offsets.insert(self.host.parsed.identity.from_byte+source.start as u64, body.offset.get());
                 }
             }
@@ -1872,6 +1881,29 @@ impl NomoMark {
         self.preferred_x = None;
     }
     /// 当前父容器已采用控件的实际布局高度时返回，用于宿主结束滚动定位。
+    pub(in crate::nomo_mark) fn code_dimensions(&self) -> Option<(f32,f32,bool)> {
+        self.layout.as_ref()?.items.iter().find_map(|item| match item {
+            DisplayItem::CodeBody { w, body, .. } => Some((body.content_width+body.gutter, *w, self.horizontal_code_fragment)),
+            _ => None,
+        })
+    }
+    /// Geometry in the unscrolled source slice, including a match that is currently clipped.
+    pub(in crate::nomo_mark) fn code_reveal_bounds(&self, search:bool) -> Option<(f32,f32,f32,f32)> {
+        let id=&self.host.parsed.identity;
+        if self.layout_key.as_ref()?.0.identity != *id { return None; }
+        let selection=self.host.selection;
+        let local=usize::try_from(selection.head_byte.checked_sub(id.from_byte)?).ok()?;
+        self.layout.as_ref()?.items.iter().find_map(|item| {
+            let DisplayItem::CodeBody { x,y,source,body,.. }=item else {return None;};
+            if !source.contains(&local) && !source.contains(&local.saturating_sub(1)) {return None;}
+            let left=x+body.gutter;
+            if search && let Some((x1,y1,x2,y2))=search_highlights::match_bounds(&body.code,selection,id.from_byte) {
+                return Some((left+x1,y+y1,left+x2,y+y2));
+            }
+            let (cx,cy,h)=body.code.caret_at_with_affinity(local,self.upstream_caret==Some(selection.head_byte))?;
+            Some((left+cx,y+cy,left+cx+1.0,y+cy+h))
+        })
+    }
     pub(crate) fn measured_height(&self) -> Option<f32> {
         if self.layout_key.as_ref()?.0.identity != self.host.parsed.identity { return None; }
         (self.bounds.is_some_and(|bounds| (f32::from(bounds.size.height) - self.height).abs() < 0.5))
@@ -1898,7 +1930,8 @@ impl NomoMark {
     pub(crate) fn source_at_screen_y(&self, y: f32) -> Option<(u64, f32)> {
         if self.layout_key.as_ref()?.0.identity != self.host.parsed.identity { return None; }
         let bounds=self.bounds?;
-        if y<f32::from(bounds.top()) || y>=f32::from(bounds.bottom()) {return None;}
+        let visible=if self.host.parsed.context.code_slice.is_some() { self.visible_bounds? } else { bounds };
+        if visible.is_empty() || y<f32::from(visible.top()) || y>=f32::from(visible.bottom()) {return None;}
         let layout=self.layout.as_ref()?;
         let local=layout.source_at(0.0,y-f32::from(bounds.top()))?;
         let (_,line_y,_)=layout.caret_at(local)?;
@@ -2122,6 +2155,7 @@ impl NomoMark {
         window.scale_factor().to_bits().hash(&mut configuration);
         settings.wrap().hash(&mut configuration);
         settings.inline_code_rendering.hash(&mut configuration);
+        (settings.code_preview_lines, self.slice_can_expand, self.horizontal_code_fragment).hash(&mut configuration);
         settings.code_line_numbers.hash(&mut configuration);
         f32::from(window.viewport_size().height).to_bits().hash(&mut configuration);
         cx.global::<Theme>().dark.hash(&mut configuration);
@@ -2218,6 +2252,9 @@ impl NomoMark {
                 table_measure_revision: measure_revision.finish(),
                 wide_width: width,
                 code_line_numbers: settings.code_line_numbers,
+                code_preview_lines: settings.code_preview_lines,
+                horizontal_code_fragment: self.horizontal_code_fragment,
+                slice_can_expand: self.slice_can_expand,
                 inline_code: settings.inline_code_rendering,
                 block_open: Some(&self.host.interaction.details_open),
                 code_wrapped: &self.host.interaction.code_wrapped,
@@ -2305,6 +2342,7 @@ impl NomoMark {
                 if let Some(offset) = self.host.interaction.code_offsets.get(&(base+source.start as u64)) {
                     body.offset.set(body.clamp_offset(*w, *h, *offset));
                 }
+                if self.host.parsed.context.code_slice.is_some() { body.offset.set((self.slice_x, self.slice_body_skip)); }
             }
             if let DisplayItem::Horizontal {
                 source,
@@ -2332,7 +2370,9 @@ impl NomoMark {
                 for item in &mut layout.items { if let DisplayItem::Text { x, .. } = item { *x -= offset; } }
             }
         }
-        layout.height = layout.height.max(self.auxiliary_comment.map_or(metrics.body_line_height(), |em| em * metrics.zoom * 1.15));
+        if self.host.parsed.context.code_slice.is_none() || self.effective_mode() == ViewMode::Source {
+            layout.height = layout.height.max(self.auxiliary_comment.map_or(metrics.body_line_height(), |em| em * metrics.zoom * 1.15));
+        }
         // GPUI 对测量尺寸向上取整；分组高度及就绪判断必须发布同一个设备像素高度。
         self.height = (layout.height * window.scale_factor()).ceil() / window.scale_factor();
         stamp.resource_generation = self.layout_resources.generation(cx.global::<ImageStore>(), cx.global::<EmbedStore>());
@@ -2358,7 +2398,7 @@ impl NomoMark {
                 .map_or(0, |layout| layout.estimated_bytes()),
             pending_bytes: self.host.pending_bytes(),
         });
-        if (old - self.height).abs() > 0.1 {
+        if (old - self.height).abs() > 0.1 || self.host.parsed.context.code_slice.is_some() {
             cx.emit(ControlEvent::HeightChanged {
                 stamp: stamp.clone(),
                 height: self.height,

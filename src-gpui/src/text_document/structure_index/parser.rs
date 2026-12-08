@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::nomo_mark::html_table::{HtmlFragment, InlineAtom};
 
-pub const SYNTAX_VERSION: &str = "nomo-markdown-v2";
+pub const SYNTAX_VERSION: &str = "nomo-markdown-v3";
 pub const MAX_SEMANTIC_BYTES: usize = 32 * 1024;
 pub const MAX_EXTENDED_BYTES: usize = 2 * MAX_SEMANTIC_BYTES;
 /// 最大单次原生窗口读取量。不可分割对象超过此值按页展示。

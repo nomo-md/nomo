@@ -29,7 +29,18 @@ pub struct Group {
     pub semantic: bool,
     blocks: usize,
     isolated: bool,
+    pub(super) code_part: Option<CodePart>,
     projection: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CodePart {
+    pub preceding_bytes: u64,
+    pub line_offset: u64,
+    pub rows: u64,
+    pub continues: bool,
+    pub starts_mid_line: bool,
+    pub body_bytes: usize,
 }
 
 fn projection(table: &Option<crate::text_document::TableSlice>, code: &Option<crate::text_document::CodeSlice>, list: Option<u64>, heading: Option<u8>) -> u64 {
@@ -45,7 +56,7 @@ impl Group {
     }
     /// 未发布的尾部只占几何空间，不创建正文控件或发起片段读取。
     pub fn pending(from: u64, to: u64, estimate: f32) -> Self {
-        Self { id: String::new(), from, to, estimate: estimate.max(1.0), semantic: false, isolated: false, projection: 0, blocks: 0 }
+        Self { id: String::new(), from, to, estimate: estimate.max(1.0), semantic: false, isolated: false, code_part: None, projection: 0, blocks: 0 }
     }
     pub fn is_pending(&self) -> bool { self.blocks == 0 }
     pub fn contains(&self, byte: u64) -> bool { self.from <= byte && byte < self.to }
@@ -108,7 +119,12 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
                 continue;
             }
         }
-        result.push(Group { id: block.id, isolated, projection: projection(&block.table_slice, &block.code_slice, block.list_start, heading), from: block.from_byte, to: block.to_byte, estimate: height, semantic, blocks: 1 });
+        let code_part = block.code_slice.as_ref().map(|s| CodePart {
+            preceding_bytes: s.preceding_bytes, line_offset: s.line_offset, continues: s.continues,
+            starts_mid_line: s.starts_mid_line, body_bytes: s.body_end.saturating_sub(s.body_start),
+            rows: if s.body_end > s.body_start { block.layout_units.max(1) as u64 } else { 0 },
+        });
+        result.push(Group { id: block.id, isolated, code_part, projection: projection(&block.table_slice, &block.code_slice, block.list_start, heading), from: block.from_byte, to: block.to_byte, estimate: height, semantic, blocks: 1 });
         // 派生元数据也计字节；此预算限制适配器缓存，不限制文件打开尺寸。
         if result.len() * (std::mem::size_of::<Group>() + 64) > 32 * 1024 * 1024 {
             return Err(ControlError::NeedsContext("窗口元数据超过宿主缓存预算，需要原版索引提供更粗粒度的分页几何".into()));
@@ -133,7 +149,7 @@ impl Heights {
         if self.values.pop().is_some() { self.tree.pop(); }
     }
     pub fn new(values: impl IntoIterator<Item = f32>) -> Self {
-        let values: Vec<_> = values.into_iter().map(|v| v.max(1.0)).collect();
+        let values: Vec<_> = values.into_iter().map(|v| v.max(0.0)).collect();
         let mut tree = vec![0.0; values.len() + 1];
         for i in 1..tree.len() {
             tree[i] += values[i - 1] as f64;
@@ -149,28 +165,39 @@ impl Heights {
         value
     }
     pub fn top(&self, index: usize) -> f32 { self.prefix(index) as f32 }
+    pub fn height(&self, index: usize) -> f32 { self.values[index] }
     pub fn total(&self) -> f32 { self.top(self.values.len()) }
-    pub fn at(&self, top: f32) -> usize {
+    pub fn at(&self, top: f32) -> usize { self.at_prefix(f64::from(top)) }
+    fn at_prefix(&self, top: f64) -> usize {
         let mut index = 0;
         let mut height = 0.0;
         let mut bit = 1;
         while bit * 2 <= self.values.len() { bit *= 2; }
         while bit > 0 {
             let next = index + bit;
-            if next < self.tree.len() && height + self.tree[next] <= top.max(0.0) as f64 {
+            if next < self.tree.len() && height + self.tree[next] <= top.max(0.0) {
                 index = next; height += self.tree[next];
             }
             bit /= 2;
         }
         index.min(self.values.len().saturating_sub(1))
     }
+    /// Skip zero-height continuations without walking a collapsed fence.
+    pub fn visible(&self, first: usize, last: usize) -> impl Iterator<Item=usize> + '_ {
+        std::iter::successors((first < self.values.len()).then_some(first), move |&i| {
+            let next = i + 1;
+            if next >= self.values.len() || next > last { return None; }
+            let visible = if self.values[next] > 0.0 { next } else { self.at_prefix(self.prefix(next)).max(next) };
+            (visible <= last && self.values[visible] > 0.0).then_some(visible)
+        }).filter(|&i| self.values[i] > 0.0)
+    }
     pub fn update(&mut self, index: usize, height: f32) -> f32 {
-        if !height.is_finite() || height < 1.0 || index >= self.values.len() { return 0.0; }
-        let delta = height - self.values[index];
+        if !height.is_finite() || height < 0.0 || index >= self.values.len() { return 0.0; }
+        let delta = f64::from(height) - f64::from(self.values[index]);
         self.values[index] = height;
         let mut i = index + 1;
-        while i < self.tree.len() { self.tree[i] += delta as f64; i += i & i.wrapping_neg(); }
-        delta
+        while i < self.tree.len() { self.tree[i] += delta; i += i & i.wrapping_neg(); }
+        delta as f32
     }
 }
 
@@ -245,8 +272,8 @@ mod tests {
         neighbor.mark_layout_ready(LayoutStamp { identity: neighbor.parsed.identity.clone(), width: 600.0,
             font_generation: 0, resource_generation: 0, zoom: 1.0 }, 24.0).unwrap();
         let mut groups = [
-            Group { id: "active".into(), from: 0, to: 100, estimate: 80.0, semantic: true, isolated: false, projection: 0, blocks: 1 },
-            Group { id: "neighbor".into(), from: 100, to: 103, estimate: 24.0, semantic: true, isolated: false, projection: 0, blocks: 1 },
+            Group { id: "active".into(), from: 0, to: 100, estimate: 80.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 },
+            Group { id: "neighbor".into(), from: 100, to: 103, estimate: 24.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 },
         ];
         let heights = Heights::new([80.0, 24.0]);
         for (revision, edit) in [
@@ -274,7 +301,7 @@ mod tests {
             identity: host.parsed.identity.clone(), width: 600.0,
             font_generation: 0, resource_generation: 0, zoom: 1.0,
         }, 24.0).unwrap();
-        let mut group = Group { id: "g".into(), from: 100, to: 106, estimate: 24.0, semantic: true, isolated: false, projection: 0, blocks: 1 };
+        let mut group = Group { id: "g".into(), from: 100, to: 106, estimate: 24.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 };
         host.queue_edit(vec![SourceEdit { from_byte: 106, to_byte: 106, inserted_text: "n".into() }],
             DocumentSelection::caret(107), "typing").unwrap();
         let Some(ControlEvent::Submit(first)) = host.next_submission() else { panic!("first input") };

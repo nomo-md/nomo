@@ -55,7 +55,9 @@ impl NomoMark {
         if let Some((last, found, hint)) = &*marks.hint.borrow() {
             if last.ptr_eq(&key) && *found == local { return *hint; }
         }
-        let hint = if layout.source_rects_clipped(local.clone(), 0.0..layout.height).is_empty() {
+        let code_text = || layout.items.iter().any(|item| matches!(item, DisplayItem::CodeBody { body, .. }
+            if !body.code.source_rects_clipped(local.clone(), 0.0..body.code.height).is_empty()));
+        let hint = if layout.source_rects_clipped(local.clone(), 0.0..layout.height).is_empty() && !code_text() {
             let link = parsed.events.iter().any(|(event, r)| matches!(event, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. }))
                 && r.start <= local.start && local.end <= r.end);
             Some(if link { "search_hidden_link" } else { "search_hidden" })

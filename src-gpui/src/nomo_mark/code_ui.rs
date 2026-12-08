@@ -33,6 +33,19 @@ impl CopyFeedback {
 }
 
 impl NomoMark {
+    pub(in crate::nomo_mark) fn set_code_slice_clip(&mut self, clip: crate::nomo_mark::code_projection::SliceClip, cx: &mut Context<Self>) {
+        if self.slice_can_expand != clip.toggle || self.horizontal_code_fragment != clip.horizontal_fragment { self.invalidate(); }
+        self.horizontal_code_fragment = clip.horizontal_fragment;
+        self.slice_can_expand = clip.toggle;
+        self.slice_body_skip = clip.body_skip;
+        self.slice_x = clip.x;
+        if let Some(layout) = &self.layout {
+            for item in &layout.items {
+                if let DisplayItem::CodeBody { body, .. } = item { body.offset.set((clip.x, clip.body_skip)); }
+            }
+        }
+        cx.notify();
+    }
     pub(crate) fn code_view_state_changed(&mut self, cx: &mut Context<Self>) {
         self.code_view_identity = None;
         self.invalidate();
@@ -355,6 +368,7 @@ impl NomoMark {
         let (Some(bounds), Some(layout)) = (self.bounds, &self.layout) else { return false; };
         let x = f32::from(event.position.x-bounds.left()); let y = f32::from(event.position.y-bounds.top());
         let delta = event.delta.pixel_delta(px(20.0));
+        if self.host.parsed.context.code_slice.is_some() { return false; }
         for item in &layout.items {
             let DisplayItem::CodeBody { x: ix, y: iy, w, h, source, body } = item else { continue; };
             if x < *ix || x > ix+w || y < *iy || y > iy+h { continue; }
@@ -379,8 +393,8 @@ impl NomoMark {
             let DisplayItem::CodeBody { x: ix, y: iy, w, h, source, body } = item else { continue; };
             let (width, height) = body.viewport(*w, *h);
             if x < ix+body.gutter || x > ix+w || y < *iy || y > iy+h { continue; }
-            let vertical = x >= ix+body.gutter+width && body.code.height > height;
-            if !vertical && !(y >= iy+height && body.content_width > width) { continue; }
+            let vertical = body.vertical_track && x >= ix+body.gutter+width && body.code.height > height;
+            if !vertical && !(body.horizontal_track && y >= iy+height && body.content_width > width) { continue; }
             let (position, origin, visible, total) = if vertical { (y, *iy, height, body.code.height) } else { (x, ix+body.gutter, width, body.content_width) };
             let old = body.offset.get();
             let current = if vertical { old.1 } else { old.0 };

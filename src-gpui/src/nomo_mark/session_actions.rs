@@ -415,6 +415,7 @@ impl DocumentHost {
                     // 移交现有元数据所有权，保留未改动窗口的实测高度，不复制正文或新建缓存。
                     let previous_groups=std::mem::take(&mut host.panes[pane].viewport.groups);
                     let previous_heights=std::mem::take(&mut host.panes[pane].viewport.heights);
+                    let previous_code=std::mem::take(&mut host.panes[pane].viewport.code);
                     let mut previous_mounts=std::mem::take(&mut host.panes[pane].viewport.mounts);
                     // 连续撤销期间每个范围最多暂留一份已就绪的旧显示，未完成交互仍受原门禁保护。
                     let mut kept=std::collections::BTreeSet::new();
@@ -429,6 +430,7 @@ impl DocumentHost {
                     let installed=host.install(loaded,selection,cx);
                     host.panes[pane].viewport.groups=previous_groups;
                     host.panes[pane].viewport.heights=previous_heights;
+                    host.panes[pane].viewport.code=previous_code;
                     // 邻窗在当前修订排版就绪前继续只读显示；旧修订不能被提升为输入控件。
                     host.panes[pane].viewport.mounts=previous_mounts;
                     installed?;

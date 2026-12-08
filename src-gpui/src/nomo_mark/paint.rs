@@ -235,7 +235,7 @@ fn paint_layer(
         match paint {
             Paint::Border => theme.border,
             Paint::SubtleBorder => theme.border.opacity(0.55),
-            Paint::CodeBg => theme.code_bg,
+            Paint::CodeBg | Paint::CodeSlice { .. } => theme.code_bg,
             Paint::TocCard => theme.surface,
             Paint::CodeBorder => theme.code_border,
             Paint::QuoteBorder => theme.quote_border,
@@ -286,11 +286,11 @@ fn paint_layer(
                 });
                 if background {
                     let inset = body.scrollbar*0.25;
-                    if body.content_width > width {
+                    if body.horizontal_track && body.content_width > width {
                         let ratio = width/body.content_width;
                         paint_box(Bounds::new(content+point(px(dx*ratio+inset), px(height+inset)), size(px((width*ratio-2.0*inset).max(2.0)), px(body.scrollbar-2.0*inset))), theme.scrollbar, inset, None, window);
                     }
-                    if body.code.height > height {
+                    if body.vertical_track && body.code.height > height {
                         let ratio = height/body.code.height;
                         paint_box(Bounds::new(content+point(px(width+inset), px(dy*ratio+inset)), size(px(body.scrollbar-2.0*inset), px((height*ratio-2.0*inset).max(2.0)))), theme.scrollbar, inset, None, window);
                     }
@@ -377,6 +377,15 @@ fn paint_layer(
                     continue;
                 }
                 let bounds = Bounds::new(origin + point(px(*x), px(*y)), size(px(*w), px(*h)));
+                if let Paint::CodeSlice { first, last } = *paint {
+                    let top = px(if first { *radius } else { 0.0 });
+                    let bottom = px(if last { *radius } else { 0.0 });
+                    window.paint_quad(gpui::fill(bounds, theme.code_bg)
+                        .corner_radii(Corners { top_left: top, top_right: top, bottom_left: bottom, bottom_right: bottom })
+                        .border_color(theme.code_border)
+                        .border_widths(gpui::Edges { top: px(if first { 1.0 } else { 0.0 }), bottom: px(if last { 1.0 } else { 0.0 }), left: px(1.0), right: px(1.0) }));
+                    continue;
+                }
                 if *paint == Paint::TocCard {
                     window.paint_drop_shadows(bounds, Corners::all(px(*radius)), &[gpui::BoxShadow {
                         inset: false, color: theme.workspace_shadow_near, offset: point(px(0.0), px(2.0)),

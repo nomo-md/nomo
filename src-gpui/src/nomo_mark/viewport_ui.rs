@@ -15,6 +15,8 @@ pub(super) struct Viewport {
     pub mounts: Vec<Mounted>,
     pub groups: Vec<Group>,
     pub heights: Heights,
+    pub(super) code: crate::nomo_mark::code_projection::CodeProjection,
+    pub(super) code_drag: Option<(u64, bool, f32)>,
     pub(super) budget: ResidentLease,
     reserved: Cost,
     pub(super) saved_scroll: gpui::Point<gpui::Pixels>,
@@ -36,7 +38,7 @@ pub(super) struct Viewport {
 }
 impl Viewport {
     pub fn new(view: Entity<NomoMark>, subscription: Subscription) -> Self {
-        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), heights:Heights::default(), budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
+        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), heights:Heights::default(), code:Default::default(), code_drag:None, budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
     }
 }
 impl Drop for Viewport { fn drop(&mut self) { self.request.cancel(); } }
@@ -83,6 +85,7 @@ impl DocumentHost {
     /// 仅在滚动容器及其子控件 prepaint 完成后运行；此时 clamp 和光标几何属于同一帧。
     pub(super) fn reveal_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
         if !self.panes[pane].reveal_selection || self.hidden || self.navigating { return; }
+        if self.reveal_code_slice(pane,cx) { return; }
         let view = self.panes[pane].control.read(cx);
         let bounds = self.panes[pane].scroll.bounds();
         let height = f32::from(bounds.size.height);
@@ -149,7 +152,9 @@ impl DocumentHost {
         if state.viewport.groups.is_empty() {return true;}
         let top=(-f32::from(state.scroll.offset().y)-32.0).max(0.0);
         let height=f32::from(state.scroll.bounds().size.height);
-        (state.viewport.heights.at(top)..=state.viewport.heights.at(top+height)).all(|index| {
+        state.viewport.heights.visible(state.viewport.heights.at(top),state.viewport.heights.at(top+height))
+            .flat_map(|index| state.viewport.code.run(&state.viewport.groups[index]).map_or(index..index+1,|r|r.visible_indices(index)))
+            .all(|index| {
             let group=&state.viewport.groups[index];
             !group.is_pending() && (state.viewport.failed.contains_key(&group.from) || state.viewport.mounts.iter().any(|mount| {
                 let view=mount.view.read(cx);
@@ -184,11 +189,12 @@ impl DocumentHost {
                 id.from_byte==group.from && id.to_byte==group.to
             }) { return mount.height; }
             if let Ok(index)=viewport.groups.binary_search_by_key(&group.from,|old|old.from) {
-                if viewport.groups[index].to==group.to { return viewport.heights.top(index+1)-viewport.heights.top(index); }
+                if viewport.groups[index].to==group.to { return viewport.groups[index].estimate; }
             }
             group.estimate
         }));
         viewport.groups=groups;
+        viewport.code.dirty=true;
         viewport.dirty=false;
         viewport.groups_complete=true;
         viewport.groups_timer=None;
@@ -218,6 +224,7 @@ impl DocumentHost {
             viewport.groups.push(Group::pending(from,total,estimate));
             viewport.heights.push(estimate);
         }
+        viewport.code.dirty = true;
         viewport.groups_complete=complete && from==total;
         viewport.groups_due=Instant::now()+Duration::from_millis(crate::nomo_mark::session_window::policy().quiet_ms);
         viewport.groups_timer=None;
@@ -237,6 +244,8 @@ impl DocumentHost {
         self.panes[pane].viewport.failed.clear();
         self.panes[pane].viewport.groups.clear();
         self.panes[pane].viewport.heights = Heights::default();
+        self.panes[pane].viewport.code = Default::default();
+        self.panes[pane].viewport.code_drag = None;
         self.retain_pane_control(pane, cx);
         if !self.panes[pane].viewport.mounts.iter().any(|m|m.view == self.panes[pane].control) {
             let view=self.panes[pane].control.clone();
@@ -337,14 +346,19 @@ impl DocumentHost {
         if let Some(mount)=self.panes[pane].viewport.mounts.iter_mut().find(|m| &m.view==view) { mount.height=height; }
         if let Some(index)=self.panes[pane].viewport.groups.iter().position(|g| g.matches_mount(&stamp.identity, *view == self.panes[pane].control)) {
             let old_bottom=self.panes[pane].viewport.heights.top(index+1);
-            let delta=self.panes[pane].viewport.heights.update(index,height);
+            let dimensions = view.read(cx).code_dimensions();
+            let viewport = &mut self.panes[pane].viewport;
+            viewport.groups[index].estimate = height;
+            let group = &viewport.groups[index];
+            if !viewport.code.measure(group,index,height,dimensions,&mut viewport.heights) { viewport.heights.update(index,height); }
+            let delta = viewport.heights.top(index+1) - old_bottom;
             let top=-f32::from(self.panes[pane].scroll.offset().y);
             if delta.abs()>0.1 && old_bottom + 32.0 <= top {
                 // 屏外资源就绪/窗口精确测量改变前方高度时维持当前阅读位置。
                 self.panes[pane].scroll.set_offset(gpui::point(px(0.0),px(-(top+delta).max(0.0))));
                 self.panes[pane].viewport.last_top=(top+delta).max(0.0);
             }
-            if delta.abs()>0.1 { cx.notify(); }
+            if delta.abs()>0.1 || dimensions.is_some() { cx.notify(); }
         }
         // 当前修订排版就绪后才释放同范围的旧邻窗，避免先清空再挂载。
         let control=self.panes[pane].control.clone();
@@ -394,7 +408,12 @@ impl DocumentHost {
         let groups=&viewport.groups;
         viewport.mounts.retain(|mount| {
             let id=&mount.view.read(cx).host.parsed.identity;
-            let compatible=groups.binary_search_by_key(&id.from_byte,|group|group.from).is_ok_and(|index|groups[index].matches_mount(id,false));
+            let compatible=groups.binary_search_by_key(&id.from_byte,|group|group.from).is_ok_and(|index| {
+                if !groups[index].matches_mount(id,false) { return false; }
+                let Some(run) = viewport.code.run(&groups[index]) else { return true; };
+                let row = run.fragment(index).map_or(index, |(row,_,_)|row);
+                viewport.heights.height(row)>0.0 && run.visible_indices(row).contains(&index)
+            });
             if mount.view==control || (compatible && (id.to_byte>from && id.from_byte<to
                 || animated_target.is_some_and(|byte| id.from_byte<=byte && byte<id.to_byte))) { return true; }
             mount.view.update(cx, |v,cx|v.detach(false,cx)).is_err()
@@ -402,16 +421,19 @@ impl DocumentHost {
         self.update_pane_cost(pane, cx);
         let visible_first=self.panes[pane].viewport.heights.at(top);
         let visible_last=self.panes[pane].viewport.heights.at(top+height);
-        let mut candidates:Vec<_>=(first..=last).collect();
+        let vp = &self.panes[pane].viewport;
+        let mut candidates: Vec<_> = vp.heights.visible(first, last).flat_map(|index|vp.code.run(&vp.groups[index])
+            .map_or(index..index+1,|r|r.visible_indices(index))).collect();
         candidates.sort_by_key(|&i| if i>=visible_first && i<=visible_last { (0, i.abs_diff(visible_first)) } else { (1,i.abs_diff(visible_first)) });
         for index in candidates {
-            let group=self.panes[pane].viewport.groups[index].clone();
+            let Some(group)=self.panes[pane].viewport.groups.get(index).cloned() else { continue; };
             if group.is_pending() { continue; }
             if self.panes[pane].viewport.failed.contains_key(&group.from) || self.panes[pane].viewport.mounts.iter().any(|m| {
                 let id=&m.view.read(cx).host.parsed.identity;
                 id.revision==self.status().revision && group.matches_mount(id,m.view==control)
             }) { continue; }
-            let required=index>=visible_first && index<=visible_last;
+            let row=self.panes[pane].viewport.code.run(&group).and_then(|r|r.fragment(index)).map_or(index,|(row,_,_)|row);
+            let required=(visible_first..=visible_last).contains(&row);
             if !required {
                 if scrolling || self.panes[pane].control.read(cx).prepare_unmount().is_err() { self.schedule_pane(pane, 300,cx); return; }
             }
@@ -533,9 +555,7 @@ impl DocumentHost {
     }
     fn mount_group(&mut self, pane: usize, group:Group, cx:&mut Context<Self>) {
         self.panes[pane].viewport.loading=true;
-        let reserved_height=self.panes[pane].viewport.groups.binary_search_by_key(&group.from,|group|group.from)
-            .map(|index|self.panes[pane].viewport.heights.top(index+1)-self.panes[pane].viewport.heights.top(index))
-            .unwrap_or(group.estimate);
+        let reserved_height=group.estimate;
         let control=self.panes[pane].control.clone();
         let identity=control.read(cx).host.parsed.identity.clone();
         let revision=identity.revision;
@@ -620,7 +640,10 @@ impl DocumentHost {
                 if previous.1<priority {*previous=(index,priority,mount.view.clone());}
             } else {ready.push((index,priority,mount.view.clone()));}
         }
-        let mut mounts:Vec<_>=ready.into_iter().map(|(index,_,view)|(index,self.pane_mount(pane,view,cx))).collect();
+        let mut elements: Vec<_> = ready.into_iter().map(|(index,_,view)| {
+            let active = view == self.panes[pane].control;
+            (index, active, self.pane_mount(pane,view,cx))
+        }).collect();
         for (&from,message) in &self.panes[pane].viewport.failed {
             let Ok(index)=self.panes[pane].viewport.groups.binary_search_by_key(&from,|group|group.from) else {continue;};
             let id=self.panes[pane].id;
@@ -638,22 +661,23 @@ impl DocumentHost {
                             cx.notify();
                         }
                     })));
-            mounts.push((index,error.into_any_element()));
+            elements.push((index,false,error.into_any_element()));
         }
-        mounts.sort_by_key(|(index,_)|*index);
+        let mut mounts = self.code_mounts(pane,elements,cx);
+        mounts.sort_by_key(|(index,_,_)|*index);
         let mut bottom=0.0;
         // 滚动热路径只处理有界挂载集合与连续占位，不遍历全部正文/结构组。
-        for (index,mount) in mounts {
+        for (index,end,mount) in mounts {
             let top=self.panes[pane].viewport.heights.top(index);
             if top>bottom {children.push(div().h(px(top-bottom)).flex_shrink_0().into_any_element());}
             children.push(mount);
-            bottom=self.panes[pane].viewport.heights.top(index+1);
+            bottom=self.panes[pane].viewport.heights.top(end);
         }
         let total=self.panes[pane].viewport.heights.total();
         if total>bottom {children.push(div().h(px(total-bottom)).flex_shrink_0().into_any_element());}
         children
     }
-    fn pane_mount(&self, pane:usize, view:Entity<NomoMark>, cx:&Context<Self>) -> gpui::AnyElement {
+    pub(super) fn pane_mount(&self, pane:usize, view:Entity<NomoMark>, cx:&Context<Self>) -> gpui::AnyElement {
         // 高度由子控件本帧测量决定，不能让上一帧组高度阻止段落收缩。
         let gutter = (view.read(cx).effective_mode() == ViewMode::Semantic).then(|| self.paragraph_gutter(pane, &view, cx));
         div().relative().w_full().min_w_0().flex_shrink_0().child(view.clone()).children(gutter).capture_any_mouse_down(cx.listener(move |host,event:&gpui::MouseDownEvent,window,cx| {

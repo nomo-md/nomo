@@ -241,7 +241,8 @@ impl SettingsWindow {
             field.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
             return field.clone();
         }
-        let current = cx.global::<Settings>().string(item.key);
+        let settings = cx.global::<Settings>();
+        let current = if item.key == "codeBlockPreviewLines" { settings.code_preview_lines.to_string() } else { settings.string(item.key) };
         let field = cx.new(|cx| {
             let mut field = TextField::new(placeholder, cx);
             field.set_settings_style();
@@ -254,6 +255,18 @@ impl SettingsWindow {
             if matches!(event, FieldEvent::Changed) {
                 let value = field.read(cx).content.trim().to_string();
                 if field.read(cx).is_composing() {return;}
+                if key == "codeBlockPreviewLines" {
+                    let lines = value.parse::<u32>().ok().filter(|&n| n == 0 || n >= 3);
+                    field.update(cx, |field, cx| field.set_invalid(lines.is_none(), cx));
+                    if let Some(lines) = lines {
+                        this.field_errors.remove(key);
+                        Settings::set(cx, key, json!(lines));
+                    } else {
+                        this.field_errors.insert(key, "settings.codeBlockPreviewLines.invalid");
+                    }
+                    cx.notify();
+                    return;
+                }
                 if key=="quickInsertTrigger" || key=="imageHandlingSettings.defaultImageWidth" {
                     let invalid=if key=="quickInsertTrigger" {!crate::nomo_mark::quick_insert::valid_trigger(&value)}else{crate::image_import::normalize_width(&value).is_none()};
                     field.update(cx,|field,cx|field.set_invalid(invalid,cx));

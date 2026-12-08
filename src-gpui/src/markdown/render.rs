@@ -45,6 +45,7 @@ pub enum Paint {
     Border,
     SubtleBorder,
     CodeBg,
+    CodeSlice { first: bool, last: bool },
     TocCard,
     CodeBorder,
     QuoteBorder,
@@ -639,6 +640,9 @@ pub struct RenderEnv<'a> {
     pub wide_width: f32,
     /// 设置“代码块行号”。
     pub code_line_numbers: bool,
+    pub code_preview_lines: u32,
+    pub slice_can_expand: bool,
+    pub horizontal_code_fragment: bool,
     /// 设置“渲染行内代码”：关闭时行内代码按源码（含反引号）显示。
     pub inline_code: bool,
     pub block_open: Option<&'a std::collections::BTreeMap<u64, bool>>,
@@ -966,6 +970,8 @@ struct Builder<'a> {
     html_align: Option<String>,
     controlled: bool,
     code_slice: Option<(u64, u64, bool)>,
+    code_slice_mid_line: bool,
+    code_slice_empty: bool,
     html_page: Option<&'a crate::nomo_mark::protocol::ParseContext>,
     details:Vec<usize>,
     details_frames: Vec<(usize, f32)>,
@@ -993,6 +999,8 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
     let metrics = env.metrics;
     let mut builder = Builder {
         html_page: context.filter(|ctx| ctx.table_slice.as_ref().is_some_and(|s| s.html)),
+        code_slice_mid_line: context.and_then(|ctx| ctx.code_slice.as_ref()).is_some_and(|s| s.starts_mid_line),
+        code_slice_empty: context.and_then(|ctx| ctx.code_slice.as_ref()).is_some_and(|s| s.body_end == s.body_start),
         code_slice: context.and_then(|ctx| ctx.code_slice.as_ref()).map(|slice| (slice.line_offset, slice.preceding_bytes, slice.continues)),
         env,
         window,
