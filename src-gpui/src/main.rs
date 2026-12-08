@@ -19,6 +19,8 @@ mod automation;
 mod open_instance;
 #[cfg(windows)]
 mod windows_integration;
+#[cfg(windows)]
+mod windows_print_security;
 mod embeds;
 mod images;
 mod image_import;
@@ -201,6 +203,11 @@ fn main() {
     }else{None};
     #[cfg(not(windows))]
     let application = gpui_platform::application();
+    #[cfg(windows)]
+    let _print_com = windows_print_security::initialize().unwrap_or_else(|error| {
+        eprintln!("[print] 初始化系统打印回调权限失败：{error}");
+        None
+    });
     #[cfg(windows)]
     let application = gpui::Application::with_platform(std::rc::Rc::new(
         gpui_windows::WindowsPlatform::new(false).expect("初始化 Windows 平台"),
