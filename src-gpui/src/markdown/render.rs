@@ -9,7 +9,7 @@ use crate::embeds::{EmbedKind, EmbedState};
 use crate::layout::{ColorRole, InlineAsset, InlineObject, InlineStyle, OBJECT_CHAR, ParaSpec, TextLayout, Wrap, layout_text};
 use crate::theme::{Family, Metrics};
 use crate::nomo_mark::parse::ParsedWindow;
-use crate::nomo_mark::table::ImplicitCell;
+use crate::nomo_mark::table::{ImplicitCell, cell_content_start};
 use crate::nomo_mark::table_widths::{ColumnMeasures, LayoutKey as TableLayoutKey, TableWidths};
 use crate::nomo_mark::image_properties::{self, ImageWidth};
 use gpui::{Bounds, Pixels, Point, Window, point, px, size};
@@ -1461,7 +1461,8 @@ fn collect_table<'a>(events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)
                 if let Some((header, row_end, cells)) = table.rows.last_mut() {
                     let mut cell = ParaBuilder::new();
                     if *header || !ImplicitCell::matches(&range, *row_end) {
-                        cell.map.push(MapSeg { text: 0..0, source: range.start, source_end: range.start, exact: true });
+                        let start = cell_content_start(source, &range);
+                        cell.map.push(MapSeg { text: 0..0, source: start, source_end: start, exact: true });
                     }
                     cells.push(cell);
                 }

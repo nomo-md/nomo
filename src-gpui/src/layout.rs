@@ -1,4 +1,4 @@
-//! 多样式段落排版：整段一次塑形，按贪心或 Knuth–Plass 断行，绘制时逐字形定位。
+//! 多样式段落排版：显式换行之间分别塑形，按贪心或 Knuth–Plass 断行，绘制时逐字形定位。
 //!
 //! 段落内的颜色、背景和删除线等装饰由本模块按字节区间自行绘制，GPUI 只负责塑形与字形光栅化，
 //! 因而断行、两端对齐和光标几何都完全可控。布局结果不持有窗口或回调，可安全缓存。
@@ -583,6 +583,38 @@ fn mono_covers(ch: char) -> bool {
     (ch as u32) < 0x2E80
 }
 
+/// GPUI 的单行接口不能接收换行符。字体段和字形仍按原段落的 UTF-8 字节定位。
+fn for_each_shaping_line(text: &str, runs: &[TextRun], mut visit: impl FnMut(usize, &str, &[TextRun])) {
+    if !text.contains('\n') {
+        visit(0, text, runs);
+        return;
+    }
+    let mut remaining = runs;
+    let mut run_start = 0;
+    let mut line_start = 0;
+    let mut line_runs = Vec::new();
+    for logical in text.split('\n') {
+        let line = logical.strip_suffix('\r').unwrap_or(logical);
+        let line_end = line_start + line.len();
+        line_runs.clear();
+        while let Some((run, rest)) = remaining.split_first() {
+            if run_start >= line_end { break; }
+            let run_end = run_start + run.len;
+            let start = run_start.max(line_start);
+            let end = run_end.min(line_end);
+            if start < end {
+                line_runs.push(TextRun { len: end - start, ..run.clone() });
+            }
+            if run_end > line_end { break; }
+            remaining = rest;
+            run_start = run_end;
+        }
+        if !line.is_empty() { visit(line_start, line, &line_runs); }
+        // 空行不产生字形，但换行仍占原文位置，后续的断行和光标几何会保留它。
+        line_start += logical.len() + 1;
+    }
+}
+
 /// 排版一个段落。`width` 为可用行宽（px）。
 pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
     let styles = spec.coverage();
@@ -631,25 +663,28 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
             strikethrough: None,
         })
         .collect();
-    let shaped = window.text_system().layout_line(&spec.text, px(spec.font_size), &runs, None);
-    let glyphs: Vec<Glyph> = shaped
-        .runs
-        .iter()
-        .flat_map(|run| {
-            run.glyphs.iter().map(|glyph| Glyph {
-                index: glyph.index,
-                x: f32::from(glyph.position.x),
+    let mut glyphs = Vec::new();
+    let mut natural_width = 0.0;
+    let mut font_ascent = 0.0f32;
+    let mut font_descent = 0.0f32;
+    for_each_shaping_line(&spec.text, &runs, |start, text, runs| {
+        let shaped = window.text_system().layout_line(text, px(spec.font_size), runs, None);
+        for run in &shaped.runs {
+            glyphs.extend(run.glyphs.iter().map(|glyph| Glyph {
+                index: start + glyph.index,
+                x: natural_width + f32::from(glyph.position.x),
                 ink_offset: 0.0,
                 font_size: spec.font_size,
                 font_id: run.font_id,
                 id: glyph.id,
                 emoji: glyph.is_emoji,
                 object: false,
-            })
-        })
-        .collect();
-    let mut glyphs = glyphs;
-    let mut natural_width = f32::from(shaped.width);
+            }));
+        }
+        natural_width += f32::from(shaped.width);
+        font_ascent = font_ascent.max(f32::from(shaped.ascent));
+        font_descent = font_descent.max(f32::from(shaped.descent));
+    });
     // CJK 回退字面通常不是两个拉丁单元宽。等宽区按 Unicode 列宽留位，
     // 只移动字形，不拉伸笔画；位置修正同时供绘制、命中与选区使用。
     if !spec.text.is_ascii() && (matches!(spec.family, Family::Mono | Family::Code) || styles.iter().any(|(_, style)| style.mono)) {
@@ -721,8 +756,8 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
         natural_width += deltas.iter().map(|(_, delta)| delta).sum::<f32>();
     }
     let text_scale = styles.iter().map(|(_, style)| style.scale()).fold(1.0f32, f32::max);
-    let ascent = spec.objects.iter().map(|o| o.ascent).fold(f32::from(shaped.ascent) * text_scale, f32::max);
-    let descent = spec.objects.iter().map(|o| o.descent).fold(f32::from(shaped.descent) * text_scale, f32::max);
+    let ascent = spec.objects.iter().map(|o| o.ascent).fold(font_ascent * text_scale, f32::max);
+    let descent = spec.objects.iter().map(|o| o.descent).fold(font_descent * text_scale, f32::max);
     let line_height = spec.line_height.max(ascent + descent);
     let baseline = ((line_height - (ascent + descent)) / 2.0).max(0.0) + ascent;
     let mut layout = TextLayout {

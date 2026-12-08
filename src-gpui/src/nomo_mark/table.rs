@@ -6,6 +6,12 @@ use super::{
 };
 use std::ops::Range;
 
+/// 左边填充不属于可编辑内容；完全空白的显式单元格仍使用原始起点。
+pub(crate) fn cell_content_start(source: &str, range: &Range<usize>) -> usize {
+    let content = source[range.clone()].trim_start_matches([' ', '\t']);
+    if content.is_empty() { range.start } else { range.end - content.len() }
+}
+
 /// GFM 补出的单元格没有源码区间；同一行的多个补位以列号区分。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ImplicitCell {
@@ -246,9 +252,7 @@ impl Table {
                         implicit.is_none() && range.start <= position && position <= range.end
                     };
                     let target = if let Some(cell) = cell { CellTarget::Implicit(cell) } else {
-                        let text = &parsed.source[range.clone()];
-                        let trimmed = text.trim_start_matches([' ', '\t']);
-                        CellTarget::Source(if trimmed.is_empty() { range.start } else { range.end - trimmed.len() })
+                        CellTarget::Source(cell_content_start(&parsed.source, range))
                     };
                     if found { return Some(target); }
                     if current {
