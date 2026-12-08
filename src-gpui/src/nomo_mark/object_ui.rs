@@ -1094,7 +1094,7 @@ impl NomoMark {
                 contents = contents.child(button);
             }
         }
-        let mut controls = div().absolute().top(px(16.0)).right(px(16.0)).flex().gap(px(6.0)).items_center().p(px(5.0)).rounded(px(8.0)).bg(theme.surface)
+        let mut controls = div().relative().occlude().flex().gap(px(6.0)).items_center().p(px(5.0)).rounded(px(8.0)).bg(theme.surface)
             .child(format!("{}%", (scale * 100.0).round() as u32));
         for (id, label, glyph) in [(0, locale.app_text("shortcuts.zoomOut"), IconName::ZoomOut), (1, locale.app_text("preview.fit"), IconName::RotateCcw), (2, locale.app_text("shortcuts.zoomIn"), IconName::ZoomIn), (3, locale.app_text("window.close"), IconName::Close)] {
             controls = controls.child(div().id(("image-preview-control", id as usize)).size(px(30.0)).flex().items_center().justify_center().cursor_pointer()
@@ -1109,9 +1109,14 @@ impl NomoMark {
                     cx.notify();
                 })));
         }
-        let dragging = object.image_drag.is_some();
-        let background = if object.draft.kind == ObjectKind::Mermaid { theme.surface.opacity(0.9) } else { theme.surface };
-        let mut panel = div().id("image-preview").w(viewport.width).h(viewport.height).relative().bg(background).text_color(theme.fg).occlude()
+        let toolbar = div().absolute().top_0().left_0().right_0().pt(px(16.0)).pr(px(16.0)).flex().justify_end();
+        #[cfg(target_os = "windows")]
+        let toolbar = toolbar.when(!window.is_fullscreen(), |bar| {
+            bar.child(crate::ui::window_chrome::drag_surface("image-preview-titlebar"))
+        });
+        let toolbar = toolbar.child(controls.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
+
+        let contents = contents.id("image-preview-canvas")
             .cursor(gpui::CursorStyle::OpenHand)
             .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, _, cx| {
                 if let Some(object) = &mut view.object { object.image_drag = Some(event.position); cx.notify(); } cx.stop_propagation();
@@ -1129,7 +1134,15 @@ impl NomoMark {
                 cx.stop_propagation();
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| { if view.object.as_mut().and_then(|object| object.image_drag.take()).is_some() { cx.notify(); } cx.stop_propagation(); }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, cx| { if view.object.as_mut().and_then(|object| object.image_drag.take()).is_some() { cx.notify(); } cx.stop_propagation(); }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                if view.object.as_mut().and_then(|object| object.image_drag.take()).is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
+        let dragging = object.image_drag.is_some();
+        let background = if object.draft.kind == ObjectKind::Mermaid { theme.surface.opacity(0.9) } else { theme.surface };
+        let panel = div().id("image-preview").w(viewport.width).h(viewport.height).relative().bg(background).text_color(theme.fg).occlude()
             .on_scroll_wheel(cx.listener(|view, event: &gpui::ScrollEvent, window, cx| {
                 let delta = event.delta.pixel_delta(px(16.0));
                 if event.modifiers.control || event.modifiers.platform {
@@ -1137,7 +1150,12 @@ impl NomoMark {
                 } else if let Some(object) = &mut view.object { object.image_offset += delta; cx.notify(); }
                 cx.stop_propagation();
             }))
-            .child(contents).child(controls.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())).into_any_element();
+            .child(contents).child(toolbar);
+        #[cfg(target_os = "windows")]
+        let panel = panel.when(!window.is_maximized() && !window.is_fullscreen(), |panel| {
+            panel.child(crate::ui::window_chrome::top_resize_guard(window))
+        });
+        let mut panel = panel.into_any_element();
         Some(gpui::deferred(gpui::canvas(move |_, window, cx| {
             panel.layout_as_root(size(gpui::AvailableSpace::Definite(viewport.width), gpui::AvailableSpace::Definite(viewport.height)), window, cx);
             panel.prepaint_at(point(px(0.0), px(0.0)), window, cx);
