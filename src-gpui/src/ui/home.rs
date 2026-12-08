@@ -60,6 +60,9 @@ impl EntryKind {
             return match check() {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(self.access_error(path, std::io::ErrorKind::NotFound)),
+                Err(error) if self == Self::Folder && crate::webdav::is_root(path) => {
+                    Err(UiMessage::new("tree.rootAccess").arg("error", error))
+                }
                 Err(error) => Err(self.access_error(path, error.kind())),
             };
         }

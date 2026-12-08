@@ -513,6 +513,19 @@ impl Offline {
     }
     pub fn directory_entry(&self, path: &Path) -> io::Result<Entry> {
         let name = path.file_name().ok_or_else(|| invalid("无文件名"))?;
+        if path == self.root {
+            // The root has no parent listing inside the workspace.
+            let _loc = LOCATION.read().unwrap();
+            fs::read_dir(physical(&self.root, path)?)?;
+            return Ok(Entry {
+                name: name.to_string_lossy().into_owned(),
+                directory: true,
+                pending: false,
+                etag: None,
+                modified: None,
+                length: None,
+            });
+        }
         self.list(path.parent().ok_or_else(|| invalid("无父目录"))?, true)?
             .into_iter()
             .find(|e| name == e.name.as_str())
