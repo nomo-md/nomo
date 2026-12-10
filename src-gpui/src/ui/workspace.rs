@@ -1604,6 +1604,12 @@ impl Workspace {
                 .when(cfg!(windows),|row|row.on_mouse_down(MouseButton::Right,cx.listener(move|w,event:&gpui::MouseDownEvent,win,cx|{
                     w.tab_menu_open=false;w.open_tab_context(item,event.position,win,cx);
                 })))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |workspace, _, window, cx| {
+                    cx.stop_propagation();
+                    workspace.tab_menu_open = false;
+                    workspace.close_item(item, window, cx);
+                    cx.notify();
+                }))
                 .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     workspace.activate_item(item, window, cx);
@@ -1722,6 +1728,10 @@ impl Workspace {
                     }))
                     .when(show_tooltips && row.show_member_names, |el| el.tooltip(Self::tab_tooltip(key, weak_workspace.clone())))
                     .children(Self::drop_marker(highlight,item,index,tab_count,theme))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |workspace, _, window, cx| {
+                        cx.stop_propagation();
+                        workspace.close_item(item, window, cx);
+                    }))
                     .when(cfg!(windows), |el| el
                         .on_mouse_down(MouseButton::Right,cx.listener(move |w,e:&gpui::MouseDownEvent,win,cx| w.open_tab_context(item,e.position,win,cx)))
                         .on_mouse_down(MouseButton::Left,cx.listener(move |w,e:&gpui::MouseDownEvent,win,cx| w.arm_tab_drag(item,None,e.position,win,cx))))
