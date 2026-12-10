@@ -22,6 +22,15 @@ impl DocumentHost {
         }
     }
 
+    pub(crate) fn check_visible_images(&self, cx: &mut App) {
+        if self.hidden || self.closed { return; }
+        let mut visible = ResourceDependencies::default();
+        for pane in &self.panes {
+            for mount in &pane.viewport.mounts { mount.view.read(cx).collect_visible_resources(&mut visible, cx); }
+        }
+        crate::images::check_files(visible.into_images(), cx);
+    }
+
     pub(super) fn remember_resources(&mut self, cx: &App) {
         // 隐藏会清掉布局，但后台标签仍保有这些键；再次激活不必重新解码。
         for pane in &self.panes {

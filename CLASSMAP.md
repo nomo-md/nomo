@@ -49,7 +49,7 @@
 | 确认框与短提示 | `src-gpui/src/ui/dialogs.rs`、`dialogs/secondary.rs`、`toast.rs` | 保存、删除、外部变更、恢复、打开位置与关闭选择的旧版布局；焦点与短动效、单条有界 Toast，不接管系统文件选择器 |
 | 应用弹窗业务与更新 | `src-gpui/src/ui/workspace/application_dialogs.rs`、`open_requests.rs`、`recovery_ui.rs`、`ui/tray.rs`、`ui/tray/windows.rs`、`ui/updates.rs`、`ui/updates/{notice,installer,install_ui}.rs`、`ui/updates/installer/{windows,macos,linux}.rs` | 有界打开队列、跨窗口归属和恢复列表；Windows 应用级托盘、macOS／X11 关闭到托盘（原生 Wayland 暂不支持）、官方优先且 gh-proxy 回退的 Release 元数据、MSIX Store 入口；共享安装包延迟竞速、SHA-256、进度和取消，Windows NSIS 与 macOS 退出后同卷替换分别适配；Linux 核对官方摘要与 DEB/RPM 包归属，PackageKit 授权安装后可经正常关闭流程重启 |
 | 快捷插入 | `src-gpui/src/nomo_mark/quick_insert.rs`、`quick_insert_view.rs`、`quick_insert_host.rs`、`src-gpui/src/ui/quick_insert.rs` | 语义区真实输入触发；14 类／41 种样式，宿主浮层、原子局部事务和过期选择器保护；不持有全文 |
-| 图片导入与上传 | `src-gpui/src/image_import.rs`、`image_upload.rs`、`src-gpui/src/nomo_mark/image_properties.rs` | 文件选择、粘贴及拖放共用本地三种复制策略／PicGo Server／Core；有界串行预检、临时文件清理、取消、超时及过期落点保护；沿用共享解码与缓存预算 |
+| 图片导入与上传 | `src-gpui/src/image_import.rs`、`image_upload.rs`、`src-gpui/src/nomo_mark/image_properties.rs` | 文件选择、粘贴及拖放共用本地三种复制策略／PicGo Server／Core；有界串行预检、SHA-256 短名及完整内容核对、无覆盖发布、临时文件清理、取消、超时及过期落点保护；沿用共享解码与缓存预算 |
 | NomoMark 协议与局部状态 | `src-gpui/src/nomo_mark/protocol.rs`、`host.rs`、`interaction.rs` | 窗口事务、乐观确认、组字和回收门禁 |
 | NomoMark 解析与编辑命令 | `src-gpui/src/nomo_mark/parse.rs`、`dialect.rs`、`commands.rs`、`editing_rules.rs`、`inline_commands.rs`、`list_commands.rs` | 语义结构、原文坐标、尾部输入落点、Details／标题键盘规则和局部补丁 |
 | NomoMark 视图与对象 | `src-gpui/src/nomo_mark/view.rs`、`composition.rs`、`source_view.rs`、`paint.rs`、`object_ui.rs`、`table.rs`、`html_table.rs`、`table_inline.rs` | 键鼠、IME、跨窗口临时组字、两种表格共用对象边界、图像与对象交互 |

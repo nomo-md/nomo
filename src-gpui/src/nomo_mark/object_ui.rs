@@ -1066,7 +1066,21 @@ impl NomoMark {
             let message = embed_failure.as_deref().or_else(|| path.as_deref().and_then(|path| store.failure_key(path).map(|key| locale.app_text(key))))
                 .or_else(|| object.preview_key.map(|key| locale.app_text(cx.global::<EmbedStore>().notice_key(key))))
                 .unwrap_or_else(|| locale.app_text(if object.gallery.is_some() && path.is_none() { "preview.inaccessible" } else { "preview.loading" }));
-            contents = contents.child(message.to_string());
+            let source = object.gallery.as_ref().and_then(|gallery| gallery.list.images.get(gallery.selected));
+            if let (Some(entry), Some(path)) = (source, path.as_ref().filter(|p| store.failure_key(p).is_some())) {
+                let target = path.clone();
+                contents = contents.flex_col().gap(px(8.0))
+                    .child(if crate::images::is_http_image(path) { message.to_owned() } else {
+                        locale.app_format("editor.imageStatus", &[("status", message), ("detail", &entry.src)])
+                    })
+                    .child(crate::ui::components::button("retry-preview-image", locale.context_text("reloadImage"), None,
+                        crate::ui::components::ButtonKind::Ghost, &theme)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::images::invalidate(&target, cx);
+                            crate::images::request(vec![target.clone()], cx);
+                            cx.stop_propagation();
+                        })));
+            } else { contents = contents.child(message.to_string()); }
             // 队列满或位图已淘汰时，下一次解码完成会刷新窗口，再为仍在看的图片排队。
             if let Some(path) = path.filter(|path| !store.is_pending_or_known(path)) {
                 cx.emit(ControlEvent::ResourceDemand { identity: self.host.parsed.identity.clone(), requests: vec![ResourceRequest::Image(path)] });

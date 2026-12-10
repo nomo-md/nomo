@@ -44,7 +44,7 @@ impl ImportCancellation {
     fn record_resource(&self){self.0.created.fetch_add(1,Ordering::Release);}
     fn check(&self)->Result<(),String>{if self.cancelled(){Err("图片导入已取消".into())}else{Ok(())}}
 }
-pub(crate) struct ImportedImage {pub src:String,pub alt:String}
+pub(crate) struct ImportedImage {pub src:String,pub alt:String,pub created:bool}
 pub(crate) struct ImportBatch {pub images:Vec<ImportedImage>,pub failed:usize,pub errors:Vec<String>}
 
 /// 剪贴板字节只在一次导入期间共享，不放入文档状态或常驻缓存。
@@ -69,20 +69,23 @@ pub(crate) fn validate_inputs(inputs: &[ImageInput]) -> Result<(), String> {
 }
 
 /// 临时目录只保存本次收到的图片；逐项释放，不递归清理未知文件。
-pub(crate) struct InputFiles { pub paths: Vec<PathBuf>, directory: Option<PathBuf>, owned: Vec<PathBuf> }
+struct InputFiles { paths: Vec<(PathBuf, String)>, directory: Option<PathBuf>, owned: Vec<PathBuf> }
 impl Drop for InputFiles {
     fn drop(&mut self) {
         for path in &self.owned { let _ = fs::remove_file(path); }
         if let Some(directory) = &self.directory { let _ = fs::remove_dir(directory); }
     }
 }
-pub(crate) fn materialize(inputs: Vec<ImageInput>, cancel: &ImportCancellation) -> Result<InputFiles, String> {
+fn materialize(inputs: Vec<ImageInput>, cancel: &ImportCancellation) -> Result<InputFiles, String> {
     validate_inputs(&inputs)?;
     let mut files = InputFiles { paths: Vec::new(), directory: None, owned: Vec::new() };
     for (index, input) in inputs.into_iter().enumerate() {
         cancel.check()?;
         match input {
-            ImageInput::File(path) => files.paths.push(path),
+            ImageInput::File(path) => {
+                let alt = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                files.paths.push((path, alt));
+            }
             ImageInput::Bytes { name, bytes } => {
                 if files.directory.is_none() {
                     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -96,7 +99,7 @@ pub(crate) fn materialize(inputs: Vec<ImageInput>, cancel: &ImportCancellation) 
                 files.owned.push(path.clone());
                 for chunk in bytes.chunks(64 * 1024) { cancel.check()?; file.write_all(chunk).map_err(|e| e.to_string())?; }
                 file.sync_all().map_err(|e| e.to_string())?;
-                files.paths.push(path);
+                files.paths.push((path, name));
             }
         }
     }
@@ -107,19 +110,19 @@ pub(crate) fn import_inputs(inputs: Vec<ImageInput>, document: &Path, settings: 
     let files = materialize(inputs, cancel)?;
     if settings.strategy == "upload" {
         let mut batch = ImportBatch { images: Vec::new(), failed: 0, errors: Vec::new() };
-        for path in &files.paths {
+        for (path, alt) in &files.paths {
             cancel.check()?;
             match validate_image(path).and_then(|_| upload::upload(path, settings, cancel)) {
                 Ok(src) => {
                     cancel.record_resource();
-                    batch.images.push(ImportedImage { src, alt: path.file_name().unwrap_or_default().to_string_lossy().into() });
+                    batch.images.push(ImportedImage { src, created: true, alt: alt.clone() });
                 }
                 Err(error) => { cancel.check()?; batch.failed += 1; if batch.errors.len() < 4 { batch.errors.push(error); } }
             }
         }
         return Ok(batch);
     }
-    import(files.paths.clone(), document, settings, cancel)
+    import(&files.paths, document, settings, cancel)
 }
 
 pub(crate) fn supported(path:&Path)->bool {path.extension().and_then(|s|s.to_str()).is_some_and(|s|matches!(s.to_ascii_lowercase().as_str(),"png"|"jpg"|"jpeg"|"gif"|"webp"|"bmp"|"svg"))}
@@ -129,27 +132,38 @@ fn markdown_src(prefix:&str,name:&str)->String {
     format!("{prefix}{}",encode(name))
 }
 
-fn fingerprint(path:&Path,cancel:&ImportCancellation)->Result<[u8;32],String> {
-    let mut file=File::open(path).map_err(|e|e.to_string())?;
-    let mut hash=Sha256::new();let mut buffer=[0u8;64*1024];let mut bytes=0u64;
-    loop {cancel.check()?;let count=file.read(&mut buffer).map_err(|e|e.to_string())?;if count==0{break;}
-        bytes+=count as u64;if bytes>crate::images::MAX_INPUT_BYTES{return Err("图片超过 32 MiB 输入预算".into());}hash.update(&buffer[..count]);}
-    Ok(hash.finalize().into())
+fn copy_digest(mut input: File, mut output: impl Write, cancel: &ImportCancellation) -> Result<[u8; 32], String> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        cancel.check()?;
+        let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        bytes += n as u64;
+        if bytes > crate::images::MAX_INPUT_BYTES { return Err("图片超过 32 MiB 输入预算".into()); }
+        digest.update(&buffer[..n]);
+        output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+    }
+    Ok(digest.finalize().into())
 }
+
+fn fingerprint(path: &Path, cancel: &ImportCancellation) -> Result<[u8; 32], String> {
+    copy_digest(File::open(path).map_err(|e| e.to_string())?, std::io::sink(), cancel)
+}
+
 fn safe_segment(value:&str)->String {
     let value:String=value.trim().chars().map(|ch|if ch.is_control() || ch.is_whitespace() || "\\/:*?\"<>|".contains(ch){'-'}else{ch}).collect();
     let value=value.trim_matches(['.',' ','-']);if value.is_empty(){"image".into()}else{value.into()}
 }
 
-/// Drop 只删除本次 create_new 成功创建的未完成文件，绝不删除用户或复用资源。
-struct IncompleteCopy {path:PathBuf,complete:bool}
-impl Drop for IncompleteCopy {fn drop(&mut self){if !self.complete{let _=fs::remove_file(&self.path);}}}
+fn validate_image(path: &Path) -> Result<(), String> { validate_image_as(path, path) }
 
-fn validate_image(path: &Path) -> Result<(), String> {
-    if !supported(path){return Err("仅支持 PNG、JPEG、GIF、WebP、BMP 和 SVG 图片".into());}
+fn validate_image_as(path: &Path, source_name: &Path) -> Result<(), String> {
+    if !supported(source_name){return Err("仅支持 PNG、JPEG、GIF、WebP、BMP 和 SVG 图片".into());}
     let metadata=fs::metadata(path).map_err(|e|format!("无法读取图片：{e}"))?;
     if !metadata.is_file() || metadata.len()==0 || metadata.len()>crate::images::MAX_INPUT_BYTES{return Err("图片为空或超过 32 MiB 输入预算".into());}
-    if path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+    if source_name.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
         use std::io::Read;
         let mut encoded = Vec::new();
         fs::File::open(path).map_err(|e| e.to_string())?.take(crate::images::MAX_SVG_BYTES as u64 + 1)
@@ -166,88 +180,109 @@ fn validate_image(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn import_one(path:&Path,directory:&Path,prefix:&str,cancel:&ImportCancellation)->Result<ImportedImage,String> {
+/// 只比较普通文件。候选名即使符合哈希格式，也必须核实完整内容。
+fn same_image(path: &Path, length: u64, hash: [u8; 32], cancel: &ImportCancellation) -> Result<Option<bool>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta.len() == length && fingerprint(path, cancel)? == hash)),
+        Ok(_) => Err(format!("图片资源位置不是普通文件：{}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 保留旧版允许多篇笔记共用任意文件名的本地行为。
+fn matching_legacy_image(directory: &Path, length: u64, hash: [u8; 32], hex: &str,
+                         cancel: &ImportCancellation) -> Result<Option<String>, String> {
+    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
+        cancel.check()?;
+        let entry = entry.map_err(|e| e.to_string())?;
+        let filename = entry.file_name();
+        let Some(filename) = filename.to_str() else { continue };
+        if !supported(&entry.path()) || !entry.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+        if let Some(stem) = filename.strip_prefix("nomo-img-").and_then(|s| s.rsplit_once('.').map(|(s, _)| s))
+            && (stem.len() == 24 || stem.len() == 64) && !hex.starts_with(stem) { continue; }
+        if entry.metadata().is_ok_and(|m| m.len() == length)
+            && fingerprint(&entry.path(), cancel).is_ok_and(|other| other == hash) {
+            return Ok(Some(filename.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn snapshot_for_import(path: &Path, directory: Option<&Path>, hash: [u8; 32],
+                       cancel: &ImportCancellation) -> Result<tempfile::NamedTempFile, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".nomo-import-");
+    #[cfg(unix)]
+    if directory.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut snapshot = match directory { Some(dir) => builder.tempfile_in(dir), None => builder.tempfile() }
+        .map_err(|e| e.to_string())?;
+    if copy_digest(File::open(path).map_err(|e| e.to_string())?, &mut snapshot, cancel)? != hash {
+        return Err("图片在导入期间发生变化，请重试".into());
+    }
+    validate_image_as(snapshot.path(), path)?;
+    snapshot.as_file().sync_all().map_err(|e| e.to_string())?;
+    cancel.check()?;
+    Ok(snapshot)
+}
+
+fn import_one(path: &Path, alt: &str, directory: &Path, prefix: &str, dav: Option<&crate::webdav::offline::Offline>,
+              cancel: &ImportCancellation) -> Result<ImportedImage, String> {
     cancel.check()?;
     validate_image(path)?;
-    let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
-    let hash=fingerprint(path,cancel)?;
-    let alt=path.file_name().and_then(|n|n.to_str()).unwrap_or("image").to_string();
-    for entry in fs::read_dir(directory).map_err(|e|e.to_string())? {
-        cancel.check()?;let entry=entry.map_err(|e|e.to_string())?;let candidate=entry.path();
-        if !supported(&candidate) || !entry.file_type().is_ok_and(|kind|kind.is_file()) {continue;}
-        if entry.metadata().is_ok_and(|m|m.len()==metadata.len()) && fingerprint(&candidate,cancel).is_ok_and(|other|other==hash) {
-            return Ok(ImportedImage{src:markdown_src(prefix,&entry.file_name().to_string_lossy()),alt});
-        }
-    }
-    let stem=safe_segment(path.file_stem().and_then(|n|n.to_str()).unwrap_or("image"));
-    let extension=path.extension().and_then(|n|n.to_str()).unwrap_or("png").to_ascii_lowercase();
-    let mut suffix=0usize;
-    loop {
+    let length = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let hash = fingerprint(path, cancel)?;
+    let hex = format!("{:x}", sha2::digest::Output::<Sha256>::from(hash));
+    let extension = path.extension().and_then(|s| s.to_str()).ok_or("图片扩展名无效")?.to_ascii_lowercase();
+    let short_name = format!("nomo-img-{}.{extension}", &hex[..24]);
+    let full_name = format!("nomo-img-{hex}.{extension}");
+    let imported = |name: &str, created: bool| ImportedImage {
+        created,
+        src: markdown_src(prefix, name),
+        alt: alt.to_owned(),
+    };
+    for name in [&short_name, &full_name] {
         cancel.check()?;
-        let name=if suffix==0{format!("{stem}.{extension}")}else{format!("{stem}-{suffix}.{extension}")};
-        let destination=directory.join(&name);
-        let mut output=match OpenOptions::new().write(true).create_new(true).open(&destination) {
-            Ok(file)=>file,Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists=>{suffix+=1;continue;},Err(error)=>return Err(format!("无法创建图片资源：{error}")),
+        let target = directory.join(name);
+        let physical = if dav.is_some() {
+            crate::webdav::offline::local_path(&target).map_err(|e| e.to_string())?
+        } else { target.clone() };
+        match same_image(&physical, length, hash, cancel)? {
+            Some(true) => return Ok(imported(name, false)),
+            Some(false) => continue,
+            None => {}
+        }
+        if dav.is_none() && name == &short_name
+            && let Some(legacy) = matching_legacy_image(directory, length, hash, &hex, cancel)? {
+            return Ok(imported(&legacy, false));
+        }
+        let snapshot = snapshot_for_import(path, dav.is_none().then_some(directory), hash, cancel)?;
+        let published = if let Some(dav) = dav {
+            dav.put(&target, snapshot.reopen().map_err(|e| e.to_string())?, true)
+        } else {
+            snapshot.persist_noclobber(&target).map(|_| ()).map_err(|e| e.error)
         };
-        let mut guard=IncompleteCopy{path:destination,complete:false};
-        let copied=(||{
-            let mut input=File::open(path).map_err(|e|e.to_string())?;let mut buffer=[0u8;64*1024];let mut actual=Sha256::new();let mut bytes=0;
-            loop {cancel.check()?;let n=input.read(&mut buffer).map_err(|e|e.to_string())?;if n==0{break;}bytes+=n as u64;
-                if bytes>crate::images::MAX_INPUT_BYTES{return Err("导入期间图片超过输入预算".into());}
-                output.write_all(&buffer[..n]).map_err(|e|e.to_string())?;actual.update(&buffer[..n]);}
-            if <[u8;32]>::from(actual.finalize())!=hash{return Err("图片在导入期间发生变化，请重试".into());}
-            output.sync_all().map_err(|e|e.to_string())?;cancel.check()
-        })();
-        drop(output);copied?;guard.complete=true;
-        cancel.record_resource();
-        return Ok(ImportedImage{src:markdown_src(prefix,&name),alt});
-    }
-}
-
-fn import_webdav(paths: Vec<PathBuf>, root: &Path, directory: &Path, prefix: &str, cancel: &ImportCancellation) -> Result<ImportBatch, String> {
-    let dav = crate::webdav::offline::Offline::for_path(root).map_err(|e| e.to_string())?;
-    cancel.check()?;
-    if directory != root {
-        let folder = directory.file_name().and_then(|name| name.to_str()).ok_or("无效的图片目录")?;
-        if !dav.list(root, true).map_err(|e| e.to_string())?.iter().any(|e| e.directory && e.name == folder) {
-            dav.mkdir(directory).map_err(|e| e.to_string())?;
-        }
-    }
-    let mut batch = ImportBatch { images: Vec::new(), failed: 0, errors: Vec::new() };
-    let mut names: std::collections::HashSet<_> = dav.list(directory, true).map_err(|e| e.to_string())?.into_iter().map(|e| e.name).collect();
-    for path in paths {
-        cancel.check()?;
-        let upload = (|| -> Result<ImportedImage, String> {
-            // Validate the exact bytes to upload, including files supplied by the clipboard.
-            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let name = safe_segment(path.file_name().and_then(|s| s.to_str()).ok_or("文件名无效")?);
-            let snapshot = temp.path().join(&name);
-            let mut input = File::open(&path).map_err(|e| e.to_string())?.take(crate::images::MAX_INPUT_BYTES + 1);
-            let count = std::io::copy(&mut input, &mut File::create(&snapshot).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-            if count > crate::images::MAX_INPUT_BYTES { return Err("图片超过 32 MiB 输入预算".into()); }
-            validate_image(&snapshot)?;
-            let stem = snapshot.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-            let ext = snapshot.extension().and_then(|s| s.to_str()).ok_or("图片扩展名无效")?;
-            for index in 0..10_000 {
-                let candidate = if index == 0 { name.clone() } else { format!("{stem}-{index}.{ext}") };
-                if names.contains(&candidate) { continue; }
-                cancel.check()?;
-                dav.put(&directory.join(&candidate), File::open(&snapshot).map_err(|e| e.to_string())?, true).map_err(|e| e.to_string())?;
-                cancel.record_resource();
-                names.insert(candidate.clone());
-                return Ok(ImportedImage { src: markdown_src(prefix, &candidate), alt: name });
+        match published {
+            Ok(()) => { cancel.record_resource(); return Ok(imported(name, true)); }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // 并发写入或 WebDAV 尚未下载的占位同样占用文件名。
+                let matches = if let Some(dav) = dav {
+                    let existing = dav.read_file(&target).map_err(|e| format!("无法核对 {name}，请同步后重试：{e}"))?;
+                    existing.metadata().map_err(|e| e.to_string())?.len() == length
+                        && copy_digest(existing, std::io::sink(), cancel)? == hash
+                } else { same_image(&target, length, hash, cancel)? == Some(true) };
+                if matches { return Ok(imported(name, false)); }
             }
-            Err("无法生成唯一图片名称".into())
-        })();
-        match upload {
-            Ok(image) => batch.images.push(image),
-            Err(error) => { cancel.check()?; batch.failed += 1; if batch.errors.len() < 4 { batch.errors.push(error); } }
+            Err(e) => return Err(format!("无法创建 {name}：{e}")),
         }
     }
-    Ok(batch)
+    Err(format!("图片资源内容冲突：{full_name}"))
 }
 
-pub(crate) fn import(paths:Vec<PathBuf>,document:&Path,settings:&ImageSettings,cancel:&ImportCancellation)->Result<ImportBatch,String> {
+fn import(paths:&[(PathBuf, String)],document:&Path,settings:&ImageSettings,cancel:&ImportCancellation)->Result<ImportBatch,String> {
     let parent=document.parent().ok_or("请先保存文档")?;
     let remote = crate::webdav::is_remote(document);
     let root=if remote { parent.to_owned() } else { parent.canonicalize().map_err(|e|e.to_string())? };
@@ -259,14 +294,33 @@ pub(crate) fn import(paths:Vec<PathBuf>,document:&Path,settings:&ImageSettings,c
         "upload"=>return Err("当前配置为图片上传，请在设置中切换为本地复制策略".into()),
         _=>return Err("图片复制策略无效，请在设置中重新选择".into()),
     };
-    if remote { return import_webdav(paths, &root, &directory, &prefix, cancel); }
-    cancel.check()?;fs::create_dir_all(&directory).map_err(|e|format!("创建图片资源目录失败：{e}"))?;
-    let directory=directory.canonicalize().map_err(|e|e.to_string())?;
-    if !directory.starts_with(&root){return Err("图片资源目录指向文档目录之外，已取消导入".into());}
+    cancel.check()?;
+    let dav = if remote { Some(crate::webdav::offline::Offline::for_path(&root).map_err(|e| e.to_string())?) } else { None };
+    let directory = if let Some(dav) = &dav {
+        if directory != root {
+            match dav.directory_entry(&directory) {
+                Ok(entry) if entry.directory && !entry.pending => {}
+                Ok(entry) if entry.directory => return Err("图片目录尚未下载，请同步后重试".into()),
+                Ok(_) => return Err("图片资源目录已被文件占用".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match dav.mkdir(&directory) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dav.directory_entry(&directory).is_ok_and(|e| e.directory && !e.pending) => {}
+                    Err(e) => return Err(e.to_string()),
+                },
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        directory
+    } else {
+        fs::create_dir_all(&directory).map_err(|e|format!("创建图片资源目录失败：{e}"))?;
+        let directory = directory.canonicalize().map_err(|e|e.to_string())?;
+        if !directory.starts_with(&root){return Err("图片资源目录指向文档目录之外，已取消导入".into());}
+        directory
+    };
     let mut result=ImportBatch{images:Vec::new(),failed:0,errors:Vec::new()};
-    for path in paths {
+    for (path, alt) in paths {
         cancel.check()?;
-        match import_one(&path,&directory,&prefix,cancel) {
+        match import_one(path,alt,&directory,&prefix,dav.as_ref(),cancel) {
             Ok(image)=>result.images.push(image),
             Err(error)=>{cancel.check()?;result.failed+=1;if result.errors.len()<4{result.errors.push(format!("{}：{error}",path.file_name().unwrap_or_default().to_string_lossy()));}}
         }

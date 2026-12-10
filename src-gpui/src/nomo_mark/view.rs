@@ -101,6 +101,7 @@ pub struct NomoMark {
     layout: Option<Rc<BlockLayout>>,
     layout_key: Option<(LayoutStamp, ViewMode, Vec<Range<usize>>, u64)>,
     layout_resources: super::resources::ResourceDependencies,
+    recheck_restored_images: bool,
     bounds: Option<Bounds<Pixels>>,
     last_allocated_width: Option<f32>,
     visible_bounds: Option<Bounds<Pixels>>,
@@ -181,6 +182,7 @@ impl NomoMark {
             layout: None,
             layout_key: None,
             layout_resources: Default::default(),
+            recheck_restored_images: false,
             bounds: None,
             last_allocated_width: None,
             visible_bounds: None,
@@ -373,8 +375,15 @@ impl NomoMark {
         cx.notify();
         Ok(())
     }
+    pub(crate) fn collect_visible_resources(&self, into: &mut super::resources::ResourceDependencies, cx: &App) {
+        if self.visible_bounds.is_some_and(|bounds| !bounds.is_empty()) { self.retain_resources(into, cx); }
+    }
+
+    pub(crate) fn recheck_images_after_layout(&mut self) { self.recheck_restored_images = true; }
+
     pub fn restore(&mut self, cx: &mut Context<Self>) -> Result<(), ControlError> {
         self.host.resume()?;
+        self.recheck_restored_images = true;
         cx.notify();
         Ok(())
     }
@@ -3269,6 +3278,10 @@ impl Element for ControlElement {
                 size((right - left).max(px(0.0)), (bottom - top).max(px(0.0))),
             ));
             v.prepare_layout(f32::from(bounds.size.width), window, cx);
+            if v.recheck_restored_images && right > left && bottom > top {
+                v.recheck_restored_images = false;
+                crate::images::check_files(v.layout_resources.image_paths(), cx);
+            }
             if let Some((stamp, _, _, _)) = &v.layout_key {
                 if v.layout_height_ready(bounds.size.height, window)
                     && v.host.presentation == Presentation::Preparing

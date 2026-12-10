@@ -407,6 +407,13 @@ impl Workspace {
                 cx.notify();
                 if let Some(tree)=&workspace.tree {crate::webdav::offline::request(&tree.root);}
                 workspace.refresh_system_motion(cx);
+                if !workspace.home_visible {
+                    for tab in &workspace.tabs {
+                        if tab.document.read(cx).is_visible() {
+                            tab.document.update(cx, |host, cx| host.check_visible_images(cx));
+                        }
+                    }
+                }
                 if let Some(document)=workspace.document(){let _=document.update(cx,|host,cx|host.set_active(true,cx));}
                 if workspace.home_visible { workspace.home.update(cx, |home, cx| home.refresh(cx)); }
             } else {

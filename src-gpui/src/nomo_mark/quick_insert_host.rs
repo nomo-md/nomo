@@ -283,6 +283,19 @@ impl DocumentHost {
         cx.spawn_in(window,async move|this,cx|{
             let result=task.await;
             let _=this.update_in(cx,|host,window,cx|{
+                if request.settings.strategy != "upload" && let Ok(batch) = &result {
+                    let base = request.path.as_deref().and_then(std::path::Path::parent);
+                    let mut reused = Vec::new();
+                    for image in &batch.images {
+                        let Some(path) = crate::images::resolve_source(&image.src, base) else { continue };
+                        if !image.created && cx.global::<crate::images::ImageStore>().size(&path).is_some() {
+                            reused.push(path);
+                        } else {
+                            crate::images::invalidate(&path, cx);
+                        }
+                    }
+                    crate::images::check_files(reused, cx);
+                }
                 let owns_request = host.quick.import.as_ref().is_some_and(|r|r.id==id);
                 if !owns_request || !host.import_current(&request,cx) {
                     if owns_request { host.quick.cancel(); }

@@ -64,6 +64,7 @@ impl DocumentHost {
         let control = cx.new(|cx| {
             let mut view = NomoMark::new(adapter, cx); view.code_view_port = Some(port.clone());
             view.base_dir = base_dir;
+            view.recheck_images_after_layout();
             view.mode = mode;
             view.workspace_hosted = true;
             view.windowed_navigation = true;

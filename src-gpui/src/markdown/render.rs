@@ -1418,7 +1418,10 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
             let path = crate::images::resolve_source(src, env.base_dir);
             path.and_then(|path| {
                 let size = (env.image_size)(&path);
-                if let Some(reason) = (env.image_failure)(&path) { fallback = format!("{reason}：{fallback}"); }
+                if let Some(reason) = (env.image_failure)(&path) {
+                    let detail = if crate::images::is_http_image(&path) { &fallback } else { src };
+                    fallback = env.locale.app_format("editor.imageStatus", &[("status", reason), ("detail", detail)]);
+                }
                 size.map(|(w, h)| (path, w, h))
             }).filter(|(_, w, h)| *w > 0 && *h > 0).map(|(path, w, h)| {
                 // 百分比在最终单元格宽度确定后解析；先保留非零的固有比例。
@@ -2166,9 +2169,13 @@ impl Builder<'_> {
             }
             (path, _) => {
                 let note = match path {
-                    Some(path) => self.env.locale.app_format("editor.imageStatus", &[
-                        ("status", (self.env.image_failure)(&path).unwrap_or_else(|| self.env.locale.app_text("editor.imagePending"))), ("alt", alt),
-                    ]),
+                    Some(path) => {
+                        let failure = (self.env.image_failure)(&path);
+                        self.env.locale.app_format("editor.imageStatus", &[
+                            ("status", failure.unwrap_or_else(|| self.env.locale.app_text("editor.imagePending"))),
+                            ("detail", if failure.is_some() && !crate::images::is_http_image(&path) { url } else { alt }),
+                        ])
+                    }
                     None => self.env.locale.app_format("editor.remoteImage", &[("url", url)]),
                 };
                 let h = 64.0 * metrics.zoom;

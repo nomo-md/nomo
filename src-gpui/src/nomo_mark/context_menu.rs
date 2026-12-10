@@ -42,7 +42,7 @@ pub(super) enum MenuAction {
     LinkEdit, LinkOpen, LinkCopy, LinkRemove, InlineComment, InlineMath, ChooseImage,
     ObjectEdit, ObjectCopy, CodeLanguage, CodeParagraph, Delete,
     Table(TableIntent), FitTableWidths, DetailsDefault, DetailsUnwrap,
-    ImageAlign(&'static str), ImageOriginal, ImageSize, ImageAlt, ImageLocation, ImageCopy, ImagePath,
+    ImageAlign(&'static str), ImageOriginal, ImageSize, ImageAlt, ImageLocation, ImageReload, ImageCopy, ImagePath,
 }
 
 pub(super) struct Item {
@@ -275,6 +275,7 @@ impl NomoMark {
                     item("originalSize", "image", MenuAction::ImageOriginal).enabled(editable && ready).checked(properties.as_ref().is_some_and(|p| p.width.is_empty())),
                     item("setSize", "pencil", MenuAction::ImageSize).enabled(editable && ready),
                     item("editImageAlt", "pencil", MenuAction::ImageAlt).enabled(editable && ready), sep(),
+                    item("reloadImage", "image", MenuAction::ImageReload).enabled(ready),
                     item("openImageLocation", "eye", MenuAction::ImageLocation).enabled(ready),
                     item("copyImage", "copy", MenuAction::ImageCopy).enabled(ready),
                     item("copyImagePath", "copy", MenuAction::ImagePath).enabled(ready), sep(),
@@ -422,7 +423,7 @@ impl NomoMark {
                     });
                 }).detach();
             }
-            A::ImageAlign(_) | A::ImageOriginal | A::ImageSize | A::ImageAlt | A::ImageLocation | A::ImageCopy | A::ImagePath => {
+            A::ImageAlign(_) | A::ImageOriginal | A::ImageSize | A::ImageAlt | A::ImageLocation | A::ImageReload | A::ImageCopy | A::ImagePath => {
                 if let Target::Image(range) = menu.target { self.context_image_action(action, range, menu.position, window, cx); }
             }
         }

@@ -119,6 +119,12 @@ impl NomoMark {
                 self.context_form = Some(ImageForm { identity: self.host.parsed.identity.clone(), range, position, field, size, percent, natural_width, field_bytes, _subscription: subscription });
                 cx.notify();
             }
+            MenuAction::ImageReload => {
+                if let Some(path) = resolved {
+                    crate::images::invalidate(&path, cx);
+                    crate::images::request(vec![path], cx);
+                }
+            }
             MenuAction::ImageLocation => {
                 if properties.src.starts_with("http://") || properties.src.starts_with("https://") { cx.open_url(&properties.src); }
                 else if let Some(path) = resolved {

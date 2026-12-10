@@ -34,27 +34,41 @@ const MAX_METADATA_BYTES: usize = 512 * 1024;
 const MAX_FAILURES: usize = 2048;
 
 #[derive(Clone, Copy, Debug)]
-enum Failure { Budget, Read, Decode }
+enum Failure { Budget, Read, Missing, NotDownloaded, Decode }
 impl Failure {
     fn message_key(self) -> &'static str {
-        match self { Self::Budget => "editor.imageBudget", Self::Read => "editor.imageReadFailed", Self::Decode => "editor.imageDecodeFailed" }
+        match self { Self::Budget => "editor.imageBudget", Self::Read => "editor.imageReadFailed", Self::Missing => "editor.imageMissing", Self::NotDownloaded => "editor.imageNotDownloaded", Self::Decode => "editor.imageDecodeFailed" }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp(u64, Option<std::time::SystemTime>);
+impl From<std::fs::Metadata> for FileStamp {
+    fn from(meta: std::fs::Metadata) -> Self { Self(meta.len(), meta.modified().ok()) }
+}
+
+fn file_failure(error: std::io::Error) -> Failure {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => Failure::Missing,
+        std::io::ErrorKind::NotConnected => Failure::NotDownloaded,
+        _ => Failure::Read,
     }
 }
 type Decoded = (Arc<RenderImage>, u32, u32, usize);
 struct Loaded {
     bitmap: Decoded,
+    stamp: Option<FileStamp>,
     stream: Option<gif::GifStream>,
     notice: Option<Failure>,
 }
 impl From<Decoded> for Loaded {
-    fn from(bitmap: Decoded) -> Self { Self { bitmap, stream: None, notice: None } }
+    fn from(bitmap: Decoded) -> Self { Self { bitmap, stamp: None, stream: None, notice: None } }
 }
 
 enum Entry {
     Queued,
     Loading(u64),
     /// `used` 用 Cell 记录访问时钟，使绘制阶段只需共享借用即可更新 LRU 顺序。
-    Ready { image: Arc<RenderImage>, width: u32, height: u32, bytes: usize, used: Cell<u64>, version: u64, notice: Option<Failure> },
+    Ready { image: Arc<RenderImage>, width: u32, height: u32, bytes: usize, used: Cell<u64>, version: u64, stamp: Option<FileStamp>, notice: Option<Failure> },
     Failed { reason: Failure, used: Cell<u64>, version: u64 },
 }
 
@@ -75,6 +89,9 @@ pub struct ImageStore {
     failures: HashMap<u64, (Failure, u64)>,
     failure_order: VecDeque<(u64, u64)>,
     pub generation: u64,
+    file_checks: std::collections::BTreeSet<PathBuf>,
+    checking_files: bool,
+    file_check_bytes: usize,
 }
 
 impl Global for ImageStore {}
@@ -200,8 +217,9 @@ impl ImageStore {
         if !matches!(self.entries.get(&path), Some(Entry::Loading(current)) if *current == request) { return Vec::new(); }
         let loaded = match loaded { Ok(loaded) => loaded, Err(error) => return self.complete(path, request, Err(error)) };
         let mut retired = self.complete(path.clone(), request, Ok(loaded.bitmap));
-        if let Some(Entry::Ready { image, notice, .. }) = self.entries.get_mut(&path) {
+        if let Some(Entry::Ready { image, notice, stamp, .. }) = self.entries.get_mut(&path) {
             *notice = loaded.notice;
+            *stamp = loaded.stamp;
             if let Some(stream) = loaded.stream {
                 self.animations.insert(path, animation::Playback::new(stream, image.clone(), self.animation_bytes.clone()));
             }
@@ -254,7 +272,7 @@ impl ImageStore {
             Some((image, width, height, bytes)) => {
                 self.failures.remove(&Self::path_key(&path));
                 self.bytes += bytes;
-                self.entries.insert(path, Entry::Ready { image, width, height, bytes, used: Cell::new(self.clock.get()), version: self.generation, notice: None });
+                self.entries.insert(path, Entry::Ready { image, width, height, bytes, used: Cell::new(self.clock.get()), version: self.generation, stamp: None, notice: None });
                 while self.cache_bytes() > MAX_CACHE_BYTES {
                     if !self.evict_oldest(&mut retired) { break; }
                 }
@@ -270,6 +288,82 @@ impl ImageStore {
         retired.append(&mut self.retired_animations);
         retired
     }
+}
+
+/// 导入和手动重试同时作废位图、失败记录和在途解码请求。
+pub(crate) fn invalidate(path: &Path, cx: &mut App) {
+    let store = cx.global_mut::<ImageStore>();
+    let entry = store.remove(path);
+    let failed = store.failures.remove(&ImageStore::path_key(path)).is_some();
+    if entry.is_none() && !failed { return; }
+    store.queued.retain(|queued| queued != path);
+    store.generation = store.generation.wrapping_add(1);
+    let retired = std::mem::take(&mut store.retired_animations);
+    if let Some(Entry::Ready { image, .. }) = entry { cx.drop_image(image, None); }
+    for image in retired { cx.drop_image(image, None); }
+    cx.refresh_windows();
+}
+
+#[derive(Clone, Copy)]
+enum FileCheck { Ready(Option<FileStamp>), Failed(Failure) }
+
+impl ImageStore {
+    fn file_check(&self, path: &Path) -> Option<(u64, FileCheck)> {
+        match self.entries.get(path) {
+            Some(Entry::Ready { version, stamp, .. }) => Some((*version, FileCheck::Ready(*stamp))),
+            Some(Entry::Failed { version, reason, .. }) => Some((*version, FileCheck::Failed(*reason))),
+            Some(_) => None,
+            None => self.failures.get(&Self::path_key(path)).map(|(reason, v)| (*v, FileCheck::Failed(*reason))),
+        }
+    }
+}
+
+/// 激活时合并可见分片的检查，仅在后台读取文件元数据。
+pub(crate) fn check_files(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) {
+    let store = cx.global_mut::<ImageStore>();
+    for path in paths {
+        if store.file_checks.len() >= MAX_ENTRIES { break; }
+        let cost = ImageStore::metadata_cost(&path);
+        if cost + store.file_check_bytes <= MAX_METADATA_BYTES && !is_http_image(&path)
+            && store.file_check(&path).is_some() && store.file_checks.insert(path) {
+            store.file_check_bytes += cost;
+        }
+    }
+    if store.checking_files || store.file_checks.is_empty() { return; }
+    store.checking_files = true;
+    cx.defer(start_file_checks);
+}
+
+fn start_file_checks(cx: &mut App) {
+    let store = cx.global_mut::<ImageStore>();
+    store.file_check_bytes = 0;
+    let checks: Vec<_> = std::mem::take(&mut store.file_checks).into_iter()
+        .filter_map(|path| store.file_check(&path).map(|(version, state)| (path, version, state))).collect();
+    if checks.is_empty() { store.checking_files = false; return; }
+    let task = cx.background_executor().spawn(async move {
+        checks.into_iter().filter_map(|(path, version, state)| {
+            let metadata = if crate::webdav::is_remote(&path) {
+                crate::webdav::offline::local_path(&path).and_then(std::fs::metadata)
+            } else { std::fs::metadata(&path) };
+            let changed = match (state, metadata) {
+                (FileCheck::Ready(stamp), Ok(meta)) => stamp != Some(meta.into()),
+                (FileCheck::Ready(_), Err(_)) => true,
+                (FileCheck::Failed(Failure::Missing | Failure::NotDownloaded | Failure::Read), Ok(_)) => true,
+                (FileCheck::Failed(Failure::Read), Err(e)) => e.kind() == std::io::ErrorKind::NotFound && !crate::webdav::is_remote(&path),
+                _ => false,
+            };
+            changed.then_some((path, version))
+        }).collect::<Vec<_>>()
+    });
+    cx.spawn(async move |cx| {
+        let changed = task.await;
+        cx.update(|cx| {
+            for (path, version) in changed {
+                if cx.global::<ImageStore>().file_check(&path).is_some_and(|(current, _)| current == version) { invalidate(&path, cx); }
+            }
+            start_file_checks(cx);
+        });
+    }).detach();
 }
 
 /// 请求解码一批图片；已在缓存或正在解码的路径会被跳过。
@@ -313,6 +407,10 @@ fn start_pending(cx: &mut App) {
     }
 }
 
+pub(crate) fn is_http_image(path: &Path) -> bool {
+    path.to_str().is_some_and(|p| p.starts_with("http://") || p.starts_with("https://"))
+}
+
 pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBuf> {
     if let Ok(url) = url::Url::parse(source) {
         if matches!(url.scheme(), "http" | "https") { return Some(PathBuf::from(url.as_str())); }
@@ -348,20 +446,30 @@ async fn download(source: &str) -> Result<Vec<u8>, Failure> {
 
 fn decode(path: &Path) -> Result<Loaded, Failure> {
     let source = path.to_string_lossy();
+    let mut stamp = None;
     let encoded = if source.starts_with("http://") || source.starts_with("https://") {
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Failure::Read)?
             .block_on(download(&source))?
     } else if crate::webdav::is_remote(path) {
         let mut bytes = Vec::new();
-        crate::webdav::offline::Offline::for_path(path).and_then(|dav| dav.download(path, &mut bytes, MAX_INPUT_BYTES)).map_err(|_| Failure::Read)?;
+        crate::webdav::offline::Offline::for_path(path).and_then(|dav| dav.download(path, &mut bytes, MAX_INPUT_BYTES)).map_err(file_failure)?;
+        stamp = crate::webdav::offline::local_path(path).ok().and_then(|p| std::fs::metadata(p).ok()).map(FileStamp::from);
         bytes
     } else {
-        let file = std::fs::File::open(path).map_err(|_| Failure::Read)?;
-        if file.metadata().map_err(|_| Failure::Read)?.len() > MAX_INPUT_BYTES { return Err(Failure::Budget); }
+        let file = std::fs::File::open(path).map_err(file_failure)?;
+        let meta = file.metadata().map_err(file_failure)?;
+        if meta.len() > MAX_INPUT_BYTES { return Err(Failure::Budget); }
         let mut bytes = Vec::new();
+        stamp = Some(meta.into());
         file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Failure::Read)?;
         bytes
     };
+    let mut loaded = decode_bytes(encoded)?;
+    loaded.stamp = stamp;
+    Ok(loaded)
+}
+
+fn decode_bytes(encoded: Vec<u8>) -> Result<Loaded, Failure> {
     if encoded.len() as u64 > MAX_INPUT_BYTES { return Err(Failure::Budget); }
     if encoded.starts_with(b"GIF87a") || encoded.starts_with(b"GIF89a") {
         return decode_gif(encoded);
@@ -396,7 +504,7 @@ fn decode(path: &Path) -> Result<Loaded, Failure> {
 fn decode_gif(encoded: Vec<u8>) -> Result<Loaded, Failure> {
     let gif = gif::decode(encoded)?;
     let bytes = gif.first.buffer().len();
-    Ok(Loaded { bitmap: (Arc::new(RenderImage::new(vec![gif.first])), gif.width, gif.height, bytes), stream: gif.stream, notice: gif.notice })
+    Ok(Loaded { stamp: None, bitmap: (Arc::new(RenderImage::new(vec![gif.first])), gif.width, gif.height, bytes), stream: gif.stream, notice: gif.notice })
 }
 
 fn svg_tree(encoded: &[u8]) -> Result<resvg::usvg::Tree, Failure> {
