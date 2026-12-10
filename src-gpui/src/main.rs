@@ -317,9 +317,9 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     };
     if let Some(handle) = handle {
         if let Err(error) = handle.update(cx, |workspace, window, cx| {
-            workspace.reveal_window(window, cx);
-            if !paths.is_empty() {
-                // 文档可能属于其他窗口，最终焦点由打开请求决定。
+            if paths.is_empty() {
+                workspace.reveal_window(window, cx);
+            } else {
                 workspace.open_paths(paths, window, cx);
             }
         }) { eprintln!("打开文档窗口失败：{error}"); }

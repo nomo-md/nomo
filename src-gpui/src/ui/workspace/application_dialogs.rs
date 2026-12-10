@@ -72,7 +72,7 @@ fn tray_error(error: impl std::fmt::Display, cx: &App) -> SharedString {
 impl Workspace {
     pub(crate) fn reveal_window(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         #[cfg(windows)]
-        if let Err(error) = crate::ui::tray::windows::restore_window(window) {
+        if let Err(error) = crate::ui::tray::windows::show_hidden_window(window) {
             self.failure_notice = Some(tray_error(error, cx));
             cx.notify();
             return;
@@ -148,6 +148,10 @@ impl Workspace {
         let preference=cx.global::<Settings>().string("openDefaultBehavior");
         if !request.choose_window || (!request.home_folder && (reusable || belongs || already)) || preference=="current-window" {self.open_request_here(request,window,cx);return;}
         if preference=="new-window" {crate::open_workspace(vec![path],cx);return;}
+        if request.reveal_target {
+            self.reveal_window(window, cx);
+            request.reveal_target = false;
+        }
         let name=path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         let mut actions=directory_windows.iter().map(|_|A::new(UiMessage::toolbar("openInDirectoryWindow"),IconName::FolderOpen,Tone::Normal)).collect::<Vec<_>>();
         let current_index=actions.len();

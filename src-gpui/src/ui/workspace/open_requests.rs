@@ -10,6 +10,8 @@ pub(super) struct OpenRequest {
     pub preview: bool,
     pub anchor: Option<String>,
     pub choose_window: bool,
+    /// 系统打开请求在确定目标后才唤醒窗口；应用内操作沿用已有焦点。
+    pub reveal_target: bool,
     /// 主页目录入口必须先遵循窗口偏好，不能被空窗口或已有工作区复用短路。
     pub home_folder: bool,
     pub home_file_root: Option<PathBuf>,
@@ -56,9 +58,14 @@ impl Workspace {
     }
 
     pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_prompt() {
+            // 当前对话框阻塞打开队列，需要先让用户能处理它。
+            self.reveal_window(window, cx);
+        }
         let requests = paths.into_iter().map(|path| OpenRequest {
             path: Some(path),
             choose_window: true,
+            reveal_target: true,
             ..Default::default()
         });
         self.open_batch(requests, window, cx);
@@ -182,6 +189,9 @@ impl Workspace {
     }
 
     pub(super) fn open_request_here(&mut self, mut request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if request.reveal_target && request.generation == self.open_requests.generation {
+            self.reveal_window(window, cx);
+        }
         if let Some(root) = request.home_file_root.take()
             && self.tree.as_ref().is_none_or(|tree| tree.root != root)
         {
@@ -220,7 +230,7 @@ impl Workspace {
                     opening.preview &= request.preview;
                     if request.anchor.is_some() { opening.anchor = request.anchor; }
                 } else {
-                    target.enqueue_open_request(OpenRequest { choose_window: false, ..request }, cx);
+                    target.enqueue_open_request(OpenRequest { choose_window: false, reveal_target: false, ..request }, cx);
                 }
                 target.reveal_window(target_window, cx);
                 true

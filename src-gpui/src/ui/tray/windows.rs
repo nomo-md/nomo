@@ -344,18 +344,11 @@ pub(crate) fn hide_window(window: &Window, cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn restore_window(window: &Window) -> Result<(), String> {
+pub(crate) fn show_hidden_window(window: &Window) -> Result<(), String> {
     let hwnd = window_hwnd(window)?;
     unsafe {
-        let command = if IsIconic(hwnd) != 0 {
-            SW_RESTORE
-        } else if IsWindowVisible(hwnd) == 0 {
-            SW_SHOW
-        } else {
-            return Ok(());
-        };
-        // 同步显示会在 Workspace 仍被借用时触发 GPUI 绘制。
-        if ShowWindowAsync(hwnd, command) == 0 {
+        // GPUI 激活窗口时会还原最小化状态。这里只显示托盘隐藏的窗口，避免重复还原。
+        if IsWindowVisible(hwnd) == 0 && ShowWindowAsync(hwnd, SW_SHOW) == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
     }
