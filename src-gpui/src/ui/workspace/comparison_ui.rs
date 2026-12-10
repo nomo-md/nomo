@@ -30,6 +30,7 @@ enum Choice {
     Swap,
     Split,
     Move,
+    PopOut,
     Close,
     Others,
     Right,
@@ -538,6 +539,9 @@ impl Workspace {
                 }
                 if self.markdown_tab(key, cx) {
                     choices.push((locale.text("tab_move_window").into(), Move, true));
+                    if item.pair().is_none() {
+                        choices.push((locale.app_text("mini.popOut").into(), PopOut, true));
+                    }
                 }
                 choices.push((locale.text("tab_close").into(), Close, true));
                 choices.push((
@@ -650,7 +654,8 @@ impl Workspace {
             Choice::Swap | Choice::Split => {
                 self.split_or_swap(item.focused(), matches!(action, Choice::Swap), window, cx)
             }
-            Choice::Move => self.transfer_item(item, None, None, drag::Placement::End, window, cx),
+            Choice::Move => self.transfer_item(item, None, drag::Destination::NewWindow, drag::Placement::End, window, cx),
+            Choice::PopOut => self.transfer_item(item, None, drag::Destination::Mini, drag::Placement::End, window, cx),
             Choice::SetFavorite(key, favorite) => {
                 if let Some(path) = self.tab_favorite_path(key, cx) {
                     self.library.update(cx, |library, cx| {

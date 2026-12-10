@@ -177,13 +177,15 @@ impl Workspace {
             || source_path != self.host_for(target).and_then(|host| host.read(cx).path())
     }
     pub(super) fn tab_interaction_busy(&self, window: &Window) -> bool {
+        self.mini.active() || self.workspace_transition_busy(window)
+    }
+    fn workspace_transition_busy(&self, window: &Window) -> bool {
         window.has_active_prompt()
             || self.close_prompt
             || self.comparison.closing.is_some()
             || self.closing_window
             || self.folder_open_pending()
             || self.application_dialogs.busy
-            || self.mini.active()
     }
     fn prepare_members<F>(
         &mut self,

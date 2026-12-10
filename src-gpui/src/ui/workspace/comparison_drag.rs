@@ -2,6 +2,14 @@ use super::*;
 use gpui::{Pixels, Point, WindowHandle};
 
 #[derive(Clone, Copy, PartialEq)]
+pub(super) enum Destination {
+    NewWindow,
+    Window(WindowHandle<Workspace>),
+    Mini,
+    Origin,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::ui::workspace) enum Placement {
     Before(u64),
     After(u64),
@@ -385,8 +393,8 @@ impl Workspace {
                         {
                             match (surface, placement) {
                                 (DragWindow::Source, Some(place)) => workspace.local_drop(live, member, place, win, cx),
-                                (DragWindow::Destination(target), Some(place)) => workspace.transfer_item(live, member, Some(target), place, win, cx),
-                                (DragWindow::Outside, None) => workspace.transfer_item(live, member, None, Placement::End, win, cx),
+                                (DragWindow::Destination(target), Some(place)) => workspace.transfer_item(live, member, Destination::Window(target), place, win, cx),
+                                (DragWindow::Outside, None) => workspace.transfer_item(live, member, Destination::NewWindow, Placement::End, win, cx),
                                 _ => {}
                             }
                         }
@@ -493,17 +501,24 @@ impl Workspace {
         (DragWindow::Outside, None, None)
     }
 
+    pub(in crate::ui::workspace) fn dock_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab() {
+            self.transfer_item(TabItem::Single(tab.key), None, Destination::Origin, Placement::End, window, cx);
+        }
+    }
+
     pub(super) fn transfer_item(
         &mut self,
         item: TabItem,
         member: Option<u64>,
-        target: Option<WindowHandle<Workspace>>,
+        destination: Destination,
         placement: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !cfg!(windows)
-            || self.tab_interaction_busy(window)
+            || self.workspace_transition_busy(window)
+            || (self.mini.active() && destination != Destination::Origin)
             || self.comparison.item(item.first()) != Some(item)
             || !self.opening.is_empty()
             || self.comparison.layout.loading.is_some()
@@ -511,7 +526,7 @@ impl Workspace {
             return;
         }
         if self.load_before(item, window, cx, move |w, win, cx| {
-            w.transfer_item(item, member, target, placement, win, cx)
+            w.transfer_item(item, member, destination, placement, win, cx)
         }) {
             return;
         }
@@ -522,7 +537,7 @@ impl Workspace {
         };
         let keys = moving.keys();
         if !self.prepare_members(&keys, false, window, cx, move |w, win, cx| {
-            w.transfer_item(item, member, target, placement, win, cx)
+            w.transfer_item(item, member, destination, placement, win, cx)
         }) {
             return;
         }
@@ -554,17 +569,27 @@ impl Workspace {
                 }
             }
         }
-        if source_layout.active.is_some_and(|key| moving.contains(key)) {
+        let moved_active = source_layout.active.is_some_and(|key| moving.contains(key));
+        if moved_active {
             source_layout.active = source_layout
                 .items
                 .get(source_pos.min(source_layout.items.len().saturating_sub(1)))
                 .map(|i| i.focused());
         }
-        let fresh = target.is_none();
-        let target = match target
-            .map(Ok)
-            .unwrap_or_else(|| crate::try_open_workspace(Vec::new(), cx))
-        {
+        let fresh = matches!(destination, Destination::NewWindow | Destination::Mini);
+        let target = match destination {
+            Destination::NewWindow | Destination::Mini => crate::try_open_workspace(Vec::new(), cx),
+            Destination::Window(handle) => Ok(handle),
+            Destination::Origin => {
+                let Some(origin) = self.mini.origin() else { return; };
+                if !origin.available(cx) {
+                    self.return_from_mini(window, cx);
+                    return;
+                }
+                Ok(origin.window)
+            }
+        };
+        let target = match target {
             Ok(handle) => handle,
             Err(error) => {
                 self.failure_notice = Some(error.into());
@@ -573,7 +598,7 @@ impl Workspace {
             }
         };
         #[cfg(windows)]
-        if fresh && self.drag_suppresses_click() {
+        if destination == Destination::NewWindow && self.drag_suppresses_click() {
             let _ = target.update(cx, |_, win, _| native::position_new(win));
         }
         let manager = self.services.as_ref().unwrap().clone();
@@ -588,6 +613,12 @@ impl Workspace {
                 {
                     return Err(ToolbarLocale::current(cx).app_text("drag.busy").into());
                 }
+                let placement = if destination == Destination::Origin {
+                    let origin = self.mini.origin().expect("returning Mini");
+                    origin.next.filter(|key| dest.comparison.item(*key).is_some()).map(Placement::Before)
+                        .or_else(|| origin.previous.filter(|key| dest.comparison.item(*key).is_some()).map(Placement::After))
+                        .unwrap_or(Placement::End)
+                } else { placement };
                 let mut dest_layout = dest.layout_snapshot(cx);
                 if prepared.iter().any(|(_, _, _, _, saved)| {
                     saved.path.as_ref().is_some_and(|p| {
@@ -605,7 +636,7 @@ impl Workspace {
                     .filter(|tab| tab.document.read(cx).is_visible())
                     .map(|tab| tab.key)
                     .collect();
-                let inherited_folder = if fresh {
+                let inherited_folder = if destination == Destination::NewWindow {
                     self.tree
                         .as_ref()
                         .map(|tree| tree.root.clone())
@@ -634,7 +665,7 @@ impl Workspace {
                     if dest.load_before(TabItem::Single(key), win, cx, move |_, win, _| {
                         win.on_next_frame(move |_, cx| {
                             let _ = source_handle.update(cx, |w, win, cx| {
-                                w.transfer_item(item, member, Some(target), placement, win, cx)
+                                w.transfer_item(item, member, destination, placement, win, cx)
                             });
                         });
                     }) {
@@ -647,7 +678,7 @@ impl Workspace {
                 if !dest.prepare_members(&targets, false, win, cx, move |_, win, _| {
                     win.on_next_frame(move |_, cx| {
                         let _ = source_handle.update(cx, |w, win, cx| {
-                            w.transfer_item(item, member, Some(target), placement, win, cx)
+                            w.transfer_item(item, member, destination, placement, win, cx)
                         });
                     });
                 }) {
@@ -700,6 +731,18 @@ impl Workspace {
                 } else {
                     None
                 };
+                // 先准备原生小窗；窗口或布局提交失败时，源窗口仍然拥有文档。
+                let popout = if destination == Destination::Mini {
+                    let origin = mini::MiniOrigin {
+                        window: source_handle,
+                        layout_id: self.layout_id(),
+                        previous: source_pos.checked_sub(1).map(|i| self.comparison.items[i].first()),
+                        next: self.comparison.items.get(source_pos + 1).map(|i| i.first()),
+                    };
+                    let native = dest.prepare_mini_window(prepared[0].4.mode, false, win, cx)
+                        .map_err(|message| message.to_string())?;
+                    Some((native, origin))
+                } else { None };
                 let result = manager.transfer_documents_with(owners, || {
                     Workspace::publish_layouts(vec![source_layout, dest_layout], cx)
                 });
@@ -720,12 +763,14 @@ impl Workspace {
                     prepared.into_iter().zip(new_owners)
                 {
                     port.owner = new_owner;
-                    let mode = mode.unwrap_or(saved.mode);
+                    let mode = if popout.is_some() { EditorMode::Semantic } else { mode.unwrap_or(saved.mode) };
                     let id = status.document_id.clone();
                     if let Some(change) = self.application_dialogs.ignored.remove(&id) {
                         dest.application_dialogs.ignored.insert(id.clone(), change);
                     }
-                    self.application_dialogs.mini_deferred.remove(&id);
+                    if self.application_dialogs.mini_deferred.remove(&id) {
+                        dest.application_dialogs.mini_deferred.insert(id.clone());
+                    }
                     let document = cx.new(|cx| {
                         DocumentHost::workspace(
                             port,
@@ -783,6 +828,10 @@ impl Workspace {
                     dest.tabs[index].preview = false;
                 }
                 dest.activate_key(dest_item.focused(), win, cx);
+                if let Some((native, origin)) = popout {
+                    let document = dest.host_for(dest_item.focused()).expect("transferred document");
+                    dest.mount_mini(document, native, Some(origin), win, cx);
+                }
                 if !win.is_window_active() {
                     dest.reveal_window(win, cx);
                 }
@@ -807,20 +856,22 @@ impl Workspace {
                         }
                     }
                 }
-                self.popover = None;
-                self.dismiss_search(cx);
-                self.close_status(cx);
+                if moved_active {
+                    self.popover = None;
+                    self.dismiss_search(cx);
+                    self.close_status(cx);
+                }
                 self.active = source_active.and_then(|k| self.tab_index(k)).unwrap_or(0);
                 if self.tabs.is_empty() && self.comparison.items.is_empty() {
-                    let queued = std::mem::take(&mut self.open_requests.pending);
-                    let _ = target.update(cx, |w, win, cx| {
-                        for r in queued {
-                            w.enqueue_open_request(r, cx);
-                        }
-                        w.drain_open_requests(win, cx);
-                    });
-                    window.remove_window();
-                } else if let Some(next) = source_active.and_then(|k| self.comparison.item(k)) {
+                    if destination == Destination::Origin {
+                        window.remove_window();
+                        return;
+                    }
+                    self.after_tabs_removed(window, cx);
+                    self.drain_open_requests(window, cx);
+                } else if (moved_active || destination != Destination::Mini)
+                    && let Some(next) = source_active.and_then(|k| self.comparison.item(k))
+                {
                     self.activate_item(next, window, cx);
                 }
                 cx.notify();

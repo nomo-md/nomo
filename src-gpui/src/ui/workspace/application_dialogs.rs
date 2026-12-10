@@ -129,6 +129,12 @@ impl Workspace {
         let path = crate::webdav::document_path(&path);
         let path = self.services.as_ref().and_then(|manager| manager.resolve_document_path(&path).ok()).unwrap_or(path);
         request.path=Some(path.clone());
+        if let Some(origin) = self.mini.origin()
+            && self.document().and_then(|doc| doc.read(cx).path()).as_ref() != Some(&path)
+        {
+            self.forward_mini_open(origin, request, window, cx);
+            return;
+        }
         if path.is_dir() {
             // 新窗口的初始请求和弹窗选定的当前窗口已确定目标，不能再次改派。
             if !request.choose_window {self.open_request_here(request,window,cx);return;}

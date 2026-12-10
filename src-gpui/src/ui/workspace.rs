@@ -633,7 +633,7 @@ impl Workspace {
     }
 
     fn open_path_now(&mut self, mut request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.leave_mini(window,cx) {return;}
+        if self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
         let Some(path) = request.path.take() else { return; };
         let generation = request.generation;
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
@@ -1082,7 +1082,8 @@ impl Workspace {
                 }
             }) { return; }
         }
-        if !self.leave_mini(window,cx) {return;}
+        // 从主窗再次打开已弹出的文章，只定位并聚焦现有小窗。
+        if self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
         let key=self.tabs[index].key;
         let desired=self.comparison.item(key).map(|item|item.keys()).unwrap_or_else(||vec![key]);
         if !self.show_members(&desired, cx) { return; }
@@ -1140,6 +1141,7 @@ impl Workspace {
         cx.notify();
     }
     fn close_tab(&mut self,index:usize,window:&mut Window,cx:&mut Context<Self>) {
+        if self.mini.origin().is_some() { self.return_from_mini(window, cx); return; }
         if self.close_prompt || self.comparison.closing.is_some() || self.folder_open_pending() || window.has_active_prompt() {return;}
         let Some(tab)=self.tabs.get(index) else{return;};
         if let Some(pair)=self.comparison.item(tab.key).and_then(TabItem::pair) {
@@ -1279,6 +1281,7 @@ impl Workspace {
         true
     }
     fn close_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mini.origin().is_some() { self.return_from_mini(window, cx); return; }
         if window.has_active_prompt() || self.close_prompt || self.closing_window { return; }
         let mut others = cx.windows().into_iter().filter(|handle| *handle != window.window_handle())
             .filter_map(|handle| handle.downcast::<Self>()).peekable();
@@ -1305,7 +1308,7 @@ impl Workspace {
         self.request_close_window(window,cx)
     }
     fn prompt_open(&mut self,directories:bool,window:&mut Window,cx:&mut Context<Self>) {
-        if !self.leave_mini(window,cx) {return;}
+        if self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
         // 捕获发起选择器时的入口，异步返回后不再按页面状态重新决定窗口策略。
         let choose_window = !directories || !self.home_visible;
         let response=cx.prompt_for_paths(PathPromptOptions {files:!directories,directories,multiple:!directories,prompt:Some(ToolbarLocale::current(cx).app_text("menu.openFile").into())});
@@ -1896,6 +1899,7 @@ impl Workspace {
     }
 
     fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(origin) = self.mini.origin() { self.forward_mini_open(origin, OpenRequest::default(), window, cx); return; }
         if !self.leave_mini(window,cx) {return;}
         if self.waiting_library_close { self.waiting_library_close=false; self.cancel_close(cx); }
         self.pending_tree_click.take();

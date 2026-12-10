@@ -1,6 +1,6 @@
-//! 小窗仅改变当前文档的呈现；会话、保存、历史和后台标签保持原有归属。
+//! Mini 呈现当前文档。独立小窗还记录返回位置，正文和历史继续由文档会话持有。
 use super::*;
-use crate::ui::mini::{MiniBar, MiniEvent, MiniFrame, MiniGeometry, MiniPin, MiniTarget, MiniTitle, MiniWindow};
+use crate::ui::mini::{MiniBar, MiniEvent, MiniFrame, MiniGeometry, MiniPin, MiniReturn, MiniTarget, MiniTitle, MiniWindow};
 
 pub(super) struct MiniState {
     session: Option<MiniSession>,
@@ -18,7 +18,29 @@ pub(super) struct MiniState {
     native_task_epoch: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MiniOrigin {
+    pub window: gpui::WindowHandle<Workspace>,
+    pub layout_id: u64,
+    pub previous: Option<u64>,
+    pub next: Option<u64>,
+}
+
+impl MiniOrigin {
+    pub fn available(self, cx: &App) -> bool {
+        self.window.read(cx).is_ok_and(|w| w.layout_id() == self.layout_id)
+    }
+}
+
+pub(super) struct PreparedMini {
+    window: MiniWindow,
+    previous_mode: EditorMode,
+    main_paper: gpui::Bounds<gpui::Pixels>,
+    main_viewport: gpui::Size<gpui::Pixels>,
+}
+
 struct MiniSession {
+    origin: Option<MiniOrigin>,
     window: MiniWindow,
     previous_mode: EditorMode,
     paper_mini: bool,
@@ -84,6 +106,10 @@ impl Default for MiniState {
 }
 
 impl MiniState {
+    pub(super) fn origin(&self) -> Option<MiniOrigin> { self.session.as_ref()?.origin }
+    pub(super) fn detached_mode(&self) -> Option<EditorMode> {
+        self.session.as_ref().filter(|s| s.origin.is_some()).map(|s| s.previous_mode)
+    }
     pub(super) fn active(&self) -> bool { self.session.is_some() }
     pub(super) fn has_native_bounds(&self) -> bool { self.active() || self.restoring.is_some() }
     pub(super) fn shell_frame(&self) -> Option<ShellFrame> {
@@ -126,7 +152,7 @@ impl Workspace {
         let document = self.document()?;
         let host = document.read(cx);
         Some(MiniTitle { name: host.display_title(cx).into(), dirty: host.is_dirty(cx),
-            external: self.external_save_blocked(&document, cx),
+            external: self.external_save_blocked(&document, cx), return_action: MiniReturn::Restore,
             pin: self.mini.session.as_ref().map_or(MiniPin::Ready(self.mini.pinned), |session| session.window.pin_state()) })
     }
 
@@ -143,6 +169,10 @@ impl Workspace {
                 Err(error) => { self.failure_notice = Some(mini_failure(&error, cx)); cx.notify(); return; }
             }
         }
+        if self.mini.origin().is_some() {
+            self.return_from_mini(window, cx);
+            return;
+        }
         if let Some(session) = &self.mini.session {
             let target = if session.window.moving_to() == Some(MiniTarget::Main) { MiniTarget::Mini } else { MiniTarget::Main };
             self.switch_mini_target(target, window, cx);
@@ -158,22 +188,32 @@ impl Workspace {
         let Some(document) = self.document() else { return; };
         if let Err(error) = document.read(cx).ready(cx) { self.notice = Some(ToolbarLocale::current(cx).error(&error).into()); cx.notify(); return; }
         let previous_mode = self.tabs[self.active].mode;
+        let animate = !cx.global::<MotionPreference>().reduced;
+        let prepared = match self.prepare_mini_window(previous_mode, animate, window, cx) {
+            Ok(prepared) => prepared,
+            Err(error) => { self.failure_notice = Some(error); cx.notify(); return; }
+        };
+        self.mount_mini(document, prepared, None, window, cx);
+    }
+
+    pub(super) fn prepare_mini_window(&mut self, previous_mode: EditorMode, animate: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<PreparedMini, SharedString> {
         let main_viewport = window.viewport_size();
         let main_paper = self.outline_ui.bounds.get().filter(|bounds| !bounds.is_empty())
             .unwrap_or_else(|| gpui::Bounds::new(gpui::Point::default(), main_viewport));
-        let animate = !cx.global::<MotionPreference>().reduced;
         self.mini.main_window_placement = self.window_placement(window, cx);
-        let mut native = match MiniWindow::enter(window, self.mini.geometry, self.mini.pinned, animate) {
-            Ok(native) => native,
-            Err(error) => {
-                window.bounds_changed(cx);
-                self.failure_notice = Some(mini_failure(&error, cx));
-                cx.notify(); return;
-            }
-        };
+        let native = MiniWindow::enter(window, self.mini.geometry, self.mini.pinned, animate)
+            .map_err(|error| { window.bounds_changed(cx); mini_failure(&error, cx) })?;
+        Ok(PreparedMini { window: native, previous_mode, main_paper, main_viewport })
+    }
+
+    pub(super) fn mount_mini(&mut self, document: Entity<DocumentHost>, prepared: PreparedMini, origin: Option<MiniOrigin>, window: &mut Window, cx: &mut Context<Self>) {
+        let PreparedMini { window: mut native, previous_mode, main_paper, main_viewport } = prepared;
         let paper_mini = previous_mode == EditorMode::Semantic || native.progress().is_none();
-        if paper_mini && let Err(error) = set_document_layout(&document, previous_mode, true, cx) {
-            let rollback = native.restore(window);
+        if origin.is_some() {
+            // 弹出时新视图已经采用语义模式，收回后才恢复原来的编辑模式。
+            document.update(cx, |host, cx| host.set_mini_layout(true, cx));
+        } else if paper_mini && let Err(error) = set_document_layout(&document, previous_mode, true, cx) {
+            let rollback = native.rollback_entry(window);
             window.bounds_changed(cx);
             self.failure_notice = Some(match &rollback { Ok(_) => ToolbarLocale::current(cx).error(&error), Err(restore) => ToolbarLocale::current(cx).app_format("mini.mainRollbackFailed", &[("error", &ToolbarLocale::current(cx).error(&error)), ("restore", &restore.render(ToolbarLocale::current(cx)))]) }.into());
             #[cfg(windows)]
@@ -217,7 +257,7 @@ impl Workspace {
                 cx.notify();
             }
         });
-        self.mini.session = Some(MiniSession { window: native, previous_mode, paper_mini, main_paper, main_viewport, bar, _subscription: subscription });
+        self.mini.session = Some(MiniSession { origin, window: native, previous_mode, paper_mini, main_paper, main_viewport, bar, _subscription: subscription });
         self.update_paper_frame(window, cx);
         window.focus(&document.focus_handle(cx), cx);
         self.schedule_mini_frame(window, cx);
@@ -254,6 +294,12 @@ impl Workspace {
     }
 
     pub(super) fn return_from_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(origin) = self.mini.origin() {
+            if origin.available(cx) {
+                self.dock_mini(window, cx);
+                return;
+            }
+        }
         self.switch_mini_target(MiniTarget::Main, window, cx);
     }
 
@@ -502,7 +548,12 @@ impl Workspace {
 
     pub(super) fn render_mini_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let session = self.mini.session.as_ref()?;
-        if let Some(title) = self.mini_title(cx) { session.bar.update(cx, |bar, cx| bar.set_title(title, cx)); }
+        if let Some(mut title) = self.mini_title(cx) {
+            if let Some(origin) = session.origin {
+                title.return_action = if origin.available(cx) { MiniReturn::Dock } else { MiniReturn::Expand };
+            }
+            session.bar.update(cx, |bar, cx| bar.set_title(title, cx));
+        }
         let opacity = session.window.progress().unwrap_or(1.0);
         Some(gpui::deferred(div().absolute().inset_0().opacity(opacity).child(session.bar.clone()))
             .with_priority(2).into_any_element())

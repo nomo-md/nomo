@@ -13,18 +13,22 @@ pub(crate) use native::{MiniFrame, MiniGeometry, MiniPin, MiniTarget, MiniWindow
 #[derive(Clone, Copy)]
 pub(crate) enum MiniEvent { Pin, Return }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum MiniReturn { Restore, Dock, Expand }
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct MiniTitle {
     pub name: SharedString,
     pub dirty: bool,
     pub external: bool,
+    pub return_action: MiniReturn,
     pub pin: MiniPin,
 }
 
 pub(crate) struct MiniBar {
     title: MiniTitle,
     focus: FocusHandle,
-    buttons: [FocusHandle; 2],
+    buttons: [FocusHandle; 3],
     hovered: bool,
     reveal: ScalarMotion,
     _focus: [Subscription; 2],
@@ -68,6 +72,11 @@ impl Render for MiniBar {
             MiniPin::Pending(_) => locale.app_text("mini.pinPending"),
             MiniPin::Unavailable(reason) => locale.app_text(reason),
         };
+        let return_label = locale.app_text(match self.title.return_action {
+            MiniReturn::Restore => "mini.return",
+            MiniReturn::Dock => "mini.dock",
+            MiniReturn::Expand => "mini.expand",
+        });
         let button = |id, index: usize, glyph, label, action| {
             let enabled = index != 0 || matches!(self.title.pin, MiniPin::Ready(_));
             div().id(id).relative().flex_none().w(px(if index == 0 { 26.0 } else { 34.0 })).h(px(26.0))
@@ -97,7 +106,9 @@ impl Render for MiniBar {
         { row = row.on_mouse_down(MouseButton::Left, |_, window, cx| { cx.stop_propagation(); window.start_window_move(); }); }
         row = row.child(identity).child(div().relative().flex().items_center().gap(px(2.0))
             .child(button("mini-pin", 0, pin, pin_label, MiniEvent::Pin))
-            .child(button("mini-return", 1, IconName::ArrowDownLeft, locale.app_text("mini.return"), MiniEvent::Return)));
+            .child(button("mini-return", 1, IconName::ArrowDownLeft, return_label, MiniEvent::Return))
+            .when(self.title.return_action != MiniReturn::Restore, |controls| controls
+                .child(button("mini-close", 2, IconName::Close, return_label, MiniEvent::Return))));
         let hover_view = cx.entity().downgrade();
         // 原生拖动区与按钮会遮挡父 hitbox，不能依靠父层 on_hover。
         // 捕获鼠标经过的几何边界；只有进出时通知控制条，正文不会随鼠标移动重绘。

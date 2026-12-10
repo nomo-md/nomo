@@ -12,7 +12,7 @@ mod platform {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{Foundation::HWND as ComHwnd, System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED}, UI::Shell::{ITaskbarList, TaskbarList}};
     use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED},
-        Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL}},
+        Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL}},
         UI::{HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*}};
 
@@ -28,6 +28,8 @@ mod platform {
         topmost: bool,
         restored: bool,
         main_rect: RECT,
+        main_monitor: HMONITOR,
+        main_dpi: u32,
         mini: MiniGeometry,
         motion: Option<BoundsMotion>,
     }
@@ -43,6 +45,18 @@ mod platform {
     fn same_screen(a: RECT, b: RECT) -> bool {
         let monitor = unsafe { MonitorFromRect(&a, MONITOR_DEFAULTTONULL) };
         !monitor.is_null() && monitor == unsafe { MonitorFromRect(&b, MONITOR_DEFAULTTONULL) }
+    }
+
+    fn monitor_info(monitor: HMONITOR) -> Result<MONITORINFO, String> {
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return Err(failure("读取小窗屏幕范围失败")); }
+        Ok(info)
+    }
+
+    fn window_dpi(hwnd: HWND) -> Result<u32, String> {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 { return Err("无法读取窗口 DPI".into()); }
+        Ok(dpi)
     }
 
     fn place_bounds(hwnd: HWND, rect: RECT) -> Result<(), String> {
@@ -118,17 +132,18 @@ mod platform {
             let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             if unsafe { GetWindowPlacement(hwnd, &mut placement) } == 0 { return Err(failure("读取主窗口位置失败")); }
             let main_rect = window_rect(hwnd)?;
+            let main_monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let main_dpi = window_dpi(hwnd)?;
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
             let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize != 0;
             let _transition = (placement.showCmd == SW_SHOWMAXIMIZED as u32).then(|| WindowTransition::suspend(hwnd)).transpose()?;
             // 先确认 Shell 可用；失败时还没有改动原窗口的尺寸、样式和置顶。
             taskbar(hwnd, false)?;
-            let mut state = Self { hwnd, placement, style, topmost, restored: false, main_rect, motion: None,
+            let mut state = Self { hwnd, placement, style, topmost, restored: false, main_rect, main_monitor, main_dpi, motion: None,
                 mini: MiniGeometry { rect: main_rect, scale: window.scale_factor() } };
             let result = (|| {
-                let monitor = unsafe { previous.map_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), |geometry| MonitorFromRect(&geometry.rect, MONITOR_DEFAULTTONEAREST)) };
-                let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return Err(failure("读取小窗屏幕范围失败")); }
+                let monitor = previous.map_or(main_monitor, |geometry| unsafe { MonitorFromRect(&geometry.rect, MONITOR_DEFAULTTONEAREST) });
+                let info = monitor_info(monitor)?;
                 let (mut dpi_x, mut dpi_y) = (0, 0);
                 let scale = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } >= 0 && dpi_x > 0 {
                     dpi_x as f32 / 96.0
@@ -169,7 +184,7 @@ mod platform {
                 Ok(())
             })();
             if let Err(error) = result {
-                return Err(match state.restore() { Ok(()) => error, Err(restore) => format!("{error}；恢复窗口失败：{restore}") });
+                return Err(match state.restore(placement) { Ok(()) => error, Err(restore) => format!("{error}；恢复窗口失败：{restore}") });
             }
             Ok(state)
         }
@@ -185,7 +200,7 @@ mod platform {
 
         fn live_geometry(&self) -> Result<MiniGeometry, String> {
             let rect = window_rect(self.hwnd)?;
-            let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(0.1);
+            let scale = window_dpi(self.hwnd)? as f32 / 96.0;
             Ok(MiniGeometry { rect, scale })
         }
 
@@ -241,7 +256,46 @@ mod platform {
             place_bounds(self.hwnd, self.mini.rect)
         }
 
-        pub(crate) fn restore(&mut self) -> Result<(), String> {
+        fn expanded_placement(&self) -> Result<WINDOWPLACEMENT, String> {
+            let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+            let dpi = window_dpi(self.hwnd)?;
+            if monitor == self.main_monitor && dpi == self.main_dpi { return Ok(self.placement); }
+
+            let info = monitor_info(monitor)?;
+            let work = info.rcWork;
+            let mini = window_rect(self.hwnd)?;
+            let normal = self.placement.rcNormalPosition;
+            let work_width = work.right - work.left;
+            let work_height = work.bottom - work.top;
+            if normal.right <= normal.left || normal.bottom <= normal.top || work_width <= 0 || work_height <= 0 {
+                return Err("无法恢复主窗口：窗口或工作区尺寸无效".into());
+            }
+            let scale = f64::from(dpi) / f64::from(self.main_dpi);
+            let scaled = |length| (f64::from(length) * scale).round() as i32;
+            let width = scaled(normal.right - normal.left).clamp(1, work_width);
+            let height = scaled(normal.bottom - normal.top).clamp(1, work_height);
+            // 围绕浮窗中心展开。WINDOWPLACEMENT 以工作区为坐标系，左侧或顶部的任务栏只扣一次。
+            let x = mini.left - work.left + (mini.right - mini.left - width) / 2;
+            let y = mini.top - work.top + (mini.bottom - mini.top - height) / 2;
+            let left = info.rcMonitor.left + x.clamp(0, work_width - width);
+            let top = info.rcMonitor.top + y.clamp(0, work_height - height);
+            let system_position = POINT { x: -1, y: -1 };
+            Ok(WINDOWPLACEMENT {
+                rcNormalPosition: RECT { left, top, right: left + width, bottom: top + height },
+                ptMaxPosition: system_position,
+                ptMinPosition: system_position,
+                flags: self.placement.flags & !WPF_SETMINPOSITION,
+                ..self.placement
+            })
+        }
+
+        pub(super) fn expand(&mut self) -> Result<(), String> {
+            self.restore(self.expanded_placement()?)
+        }
+
+        pub(super) fn rollback(&mut self) -> Result<(), String> { self.restore(self.placement) }
+
+        fn restore(&mut self, placement: WINDOWPLACEMENT) -> Result<(), String> {
             if self.restored { return Ok(()); }
             let _transition = (self.placement.showCmd == SW_SHOWMAXIMIZED as u32).then(|| WindowTransition::suspend(self.hwnd)).transpose()?;
             taskbar(self.hwnd, true)?;
@@ -250,7 +304,7 @@ mod platform {
             let current = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) };
             set_style(self.hwnd, (current & !buttons) | (self.style & buttons))?;
             pin(self.hwnd, self.topmost)?;
-            if unsafe { SetWindowPlacement(self.hwnd, &self.placement) } == 0 { return Err(failure("恢复主窗口位置失败")); }
+            if unsafe { SetWindowPlacement(self.hwnd, &placement) } == 0 { return Err(failure("恢复主窗口位置失败")); }
             if unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) } == 0 { return Err(failure("恢复主窗口边框失败")); }
             unsafe { RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS); }
@@ -263,7 +317,7 @@ mod platform {
         fn drop(&mut self) {
             let mut data = 0;
             if !self.restored && unsafe { GetWindowSubclass(self.hwnd, Some(subclass), SUBCLASS, &mut data) } != 0 {
-                if let Err(error) = self.restore() { eprintln!("{error}"); }
+                if let Err(error) = self.rollback() { eprintln!("{error}"); }
                 unsafe { RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS); }
             }
         }
@@ -408,10 +462,15 @@ impl MiniWindow {
 
     /// false 表示请求尚待窗口管理器确认，调用方必须保留快照并继续有期限的确认。
     pub(crate) fn restore(&mut self, window: &mut gpui::Window) -> Result<bool, crate::ui::toolbar_i18n::UiMessage> {
-        #[cfg(windows)] { let _ = window; self.inner.restore().map(|()| true).map_err(crate::ui::toolbar_i18n::UiMessage::raw) }
+        #[cfg(windows)] { let _ = window; self.inner.expand().map(|()| true).map_err(crate::ui::toolbar_i18n::UiMessage::raw) }
         #[cfg(not(windows))] {
             if window.is_fullscreen() || window.is_simple_fullscreen() { return Err(crate::ui::toolbar_i18n::UiMessage::new("mini.restoreFullscreen")); }
             self.inner.restore(window).map_err(crate::ui::toolbar_i18n::UiMessage::raw)
         }
+    }
+
+    pub(crate) fn rollback_entry(&mut self, window: &mut gpui::Window) -> Result<bool, crate::ui::toolbar_i18n::UiMessage> {
+        #[cfg(windows)] { let _ = window; self.inner.rollback().map(|()| true).map_err(crate::ui::toolbar_i18n::UiMessage::raw) }
+        #[cfg(not(windows))] { self.restore(window) }
     }
 }

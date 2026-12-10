@@ -188,6 +188,26 @@ impl Workspace {
         }));
     }
 
+    /// 独立小窗只承载已移交的文档。新文件交给普通工作区，沿用打开队列和窗口偏好。
+    pub(super) fn forward_mini_open(&mut self, origin: mini::MiniOrigin, request: OpenRequest, window: &Window, cx: &mut Context<Self>) {
+        let current = window.window_handle();
+        let target = std::iter::once(gpui::AnyWindowHandle::from(origin.window)).chain(cx.windows())
+            .filter(|handle| *handle != current)
+            .filter_map(|handle| handle.downcast::<Workspace>())
+            .find(|handle| handle.read(cx).is_ok_and(|w| w.mini.origin().is_none() && !w.closing_window));
+        let target = match target.map(Ok).unwrap_or_else(|| crate::try_open_workspace(Vec::new(), cx)) {
+            Ok(target) => target,
+            Err(error) => { self.failure_notice = Some(error.into()); cx.notify(); return; }
+        };
+        if let Err(error) = target.update(cx, |w, win, cx| {
+            w.reveal_window(win, cx);
+            w.open_batch([request], win, cx);
+        }) {
+            self.failure_notice = Some(error.to_string().into());
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_request_here(&mut self, mut request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
         if request.reveal_target && request.generation == self.open_requests.generation {
             self.reveal_window(window, cx);

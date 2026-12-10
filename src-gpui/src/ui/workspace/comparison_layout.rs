@@ -258,7 +258,7 @@ impl Workspace {
             path: doc.path(),
             session: doc.status().document_id.clone(),
             kept_in: None,
-            mode: tab.mode,
+            mode: self.mini.detached_mode().unwrap_or(tab.mode),
             dirty: doc.is_dirty(cx),
             revision: doc.status().revision,
             byte,
@@ -270,6 +270,8 @@ impl Workspace {
     pub(in crate::ui::workspace) fn deferred_documents(&self) -> impl Iterator<Item = (&u64, &SavedDocument)> {
         self.comparison.layout.pending.iter()
     }
+
+    pub(in crate::ui::workspace) fn layout_id(&self) -> u64 { self.comparison.layout.id }
 
     pub(super) fn layout_snapshot(&self, cx: &App) -> SavedLayout {
         let mut documents = self.comparison.layout.pending.clone();
