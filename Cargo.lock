@@ -3760,8 +3760,6 @@ dependencies = [
 [[package]]
 name = "merman-export"
 version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c7ea50ba3935bdbdc95133e8e9f96610ab6ce04d88f08e27fadcb915cc70d5c"
 dependencies = [
  "merman-core",
  "merman-render",
