@@ -7,6 +7,9 @@ use std::{cell::RefCell, collections::VecDeque, path::Path, sync::{Arc, atomic::
 const PREFETCH: usize = 2;
 const MAX_WINDOWS: usize = 32;
 const RETRY: Duration = Duration::from_millis(20);
+#[cfg(windows)]
+#[path = "animation_visibility_windows.rs"]
+mod visibility;
 
 /// 关闭资源后，在途解码／待回收帧仍持有额度，直到最后一个持有者退出。
 struct Reservation {
@@ -34,6 +37,7 @@ struct State {
     next: VecDeque<Frame>,
     deadline: Option<Instant>,
     timer: Option<Task<()>>,
+    cover_probe: bool,
     windows: Vec<AnyWindowHandle>,
     all_windows: bool,
     queued: bool,
@@ -52,7 +56,7 @@ impl Playback {
         let bytes = stream.reserved_bytes().saturating_sub(first.as_bytes(0).map_or(0, <[u8]>::len));
         Self {
             state: RefCell::new(State { stream: Some(stream), current: first, next: VecDeque::new(), deadline: None,
-                timer: None, windows: Vec::new(), all_windows: false, queued: false, decoding: false, retiring: false, ended: false }),
+                timer: None, cover_probe: false, windows: Vec::new(), all_windows: false, queued: false, decoding: false, retiring: false, ended: false }),
             reservation: Reservation::new(total, bytes), cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -69,6 +73,11 @@ impl Playback {
             return poster.clone();
         }
         let handle = window.window_handle();
+        // 后台状态提示等也可能触发绘制。让遮挡探测负责恢复，避免这些绘制推进解码。
+        #[cfg(windows)]
+        if state.cover_probe && state.windows.contains(&handle) && !window.is_window_active() {
+            return state.current.clone();
+        }
         if !state.windows.contains(&handle) {
             if state.windows.len() < MAX_WINDOWS { state.windows.push(handle); } else { state.all_windows = true; }
         }
@@ -108,13 +117,10 @@ impl Playback {
         // 到期还没解出下一帧时等待任务完成唤醒，避免在慢解码期间轮询刷新。
         let deadline = state.deadline.unwrap();
         let waiting = state.next.is_empty() && (state.decoding || state.queued);
-        if state.timer.is_none() && (!state.ended || !state.next.is_empty()) && (deadline > now || !waiting) {
+        if (state.timer.is_none() || state.cover_probe) && (!state.ended || !state.next.is_empty()) && (deadline > now || !waiting) {
             let wait = if deadline > now { deadline - now } else { RETRY };
-            let path = path.to_owned();
-            state.timer = Some(cx.spawn(async move |cx| {
-                cx.background_executor().timer(wait).await;
-                cx.update(|cx| wake(&path, version, cx));
-            }));
+            state.cover_probe = false;
+            state.timer = Some(wake_after(path, version, wait, cx));
         }
         state.current.clone()
     }
@@ -123,6 +129,14 @@ impl Playback {
 fn delay(image: &RenderImage) -> Duration {
     let (n, d) = image.delay(0).numer_denom_ms();
     Duration::from_millis((u64::from(n) / u64::from(d.max(1))).max(20))
+}
+
+fn wake_after(path: &Path, version: u64, wait: Duration, cx: &App) -> Task<()> {
+    let path = path.to_owned();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(wait).await;
+        cx.update(|cx| wake(&path, version, cx));
+    })
 }
 
 fn schedule(store: &ImageStore, cx: &App) {
@@ -142,11 +156,33 @@ fn wake(path: &Path, version: u64, cx: &mut App) {
     let (windows, all_windows) = {
         let mut state = playback.state.borrow_mut();
         state.timer = None;
+        state.cover_probe = false;
         (std::mem::take(&mut state.windows), std::mem::take(&mut state.all_windows))
     };
-    if all_windows { cx.refresh_windows(); return; }
+    let windows = if all_windows { cx.windows() } else { windows };
+    #[cfg(windows)]
+    let mut covered = Vec::new();
     for handle in windows {
-        let _ = handle.update(cx, |_, window, _| { if window.is_visible() { window.refresh(); } });
+        let _ = handle.update(cx, |_, window, _| {
+            if !window.is_visible() { return; }
+            #[cfg(windows)]
+            if visibility::fully_covered(window) {
+                covered.push(handle);
+                return;
+            }
+            window.refresh();
+        });
+    }
+    // 别的窗口移开时，Nomo 可能仍未获得焦点。沿用本动图唯一的计时器来恢复，
+    // 等待期间不解码、不请求绘制，窗口关闭或图片淘汰后结束。
+    #[cfg(windows)]
+    if !covered.is_empty() && let Some(playback) = cx.global::<ImageStore>().animations.get(path) {
+        let mut state = playback.state.borrow_mut();
+        state.all_windows = covered.len() > MAX_WINDOWS;
+        covered.truncate(MAX_WINDOWS);
+        state.windows = covered;
+        state.cover_probe = true;
+        state.timer = Some(wake_after(path, version, Duration::from_millis(300), cx));
     }
 }
 

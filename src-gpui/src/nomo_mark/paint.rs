@@ -441,9 +441,12 @@ fn paint_layer(
                             Bounds::new(origin + point(px(x + ox), px(y + oy)), size(px(w), px(h)));
                         let mask = window.content_mask().bounds;
                         if bounds.right() <= mask.left() || bounds.left() >= mask.right() { continue; }
-                        let image = if let crate::layout::InlineAsset::Image(path) = key { store.frame_image(path, window, cx).unwrap_or(image) } else { image };
-                        let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
-                        if let crate::layout::InlineAsset::Image(path) = key { paint_image_notice(store, path, bounds, theme, window, cx); }
+                        if let crate::layout::InlineAsset::Image(path) = key {
+                            store.paint_frame(path, image, bounds, Corners::default(), window, cx);
+                            paint_image_notice(store, path, bounds, theme, window, cx);
+                        } else {
+                            let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+                        }
                     }
                 }
             }
@@ -481,8 +484,7 @@ fn paint_layer(
                     Some(image) => {
                         let mask = window.content_mask().bounds;
                         if bounds.right() <= mask.left() || bounds.left() >= mask.right() { continue; }
-                        let image = store.frame_image(path, window, cx).unwrap_or(image);
-                        let _ = window.paint_image(bounds, bounds, Corners::all(px(6.0)), image, 0, false);
+                        store.paint_frame(path, image, bounds, Corners::all(px(6.0)), window, cx);
                         paint_image_notice(store, path, bounds, theme, window, cx);
                     }
                     None => paint_box(bounds, theme.code_bg, 6.0, None, window),

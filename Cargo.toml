@@ -1,11 +1,13 @@
 [workspace]
 members = ["src-gpui"]
-exclude = ["vendor/latex-rust", "vendor/merman-export"]
+exclude = ["vendor/latex-rust", "vendor/gpui-pre-windows", "vendor/merman-export"]
 resolver = "3"
 
 [patch.crates-io]
 # 固定 3.0.1 的本地补丁：宿主缺字回退、运算符上下限和 TeX 数学样式。
 latex-rust = { path = "vendor/latex-rust" }
+# 0.3.10 的 Windows 补丁：隐藏窗口停帧，以及可复用的 GIF 独立纹理。
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # 0.9.2 的字体读取补丁，按已核验的文件长度分配字体快照。
 merman-export = { path = "vendor/merman-export" }
 

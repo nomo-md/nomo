@@ -1050,8 +1050,8 @@ impl NomoMark {
                 gpui::canvas(|_, _, _| (), move |bounds, _, window, cx| {
                     if bounds.intersect(&window.content_mask().bounds).is_empty() { return; }
                     let store = cx.global::<ImageStore>();
-                    if let Some(image) = store.frame_image(&path, window, cx) {
-                        let _ = window.paint_image(bounds, bounds, gpui::Corners::default(), image, 0, false);
+                    if let Some(image) = store.image(&path) {
+                        store.paint_frame(&path, image, bounds, gpui::Corners::default(), window, cx);
                         crate::nomo_mark::paint::paint_image_notice(store, &path, bounds, cx.global::<Theme>(), window, cx);
                     }
                 }).w(px(width * scale)).h(px(height * scale)).into_any_element()

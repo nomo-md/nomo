@@ -143,13 +143,20 @@ impl ImageStore {
     }
 
     /// 仅实际可见绘制调用；尺寸／复制等查询继续使用 image() 的静态首帧。
-    pub fn frame_image(&self, path: &Path, window: &gpui::Window, cx: &App) -> Option<Arc<RenderImage>> {
-        let poster = self.image(path)?;
-        let Some(Entry::Ready { version, .. }) = self.entries.get(path) else { return None; };
-        Some(match self.animations.get(path) {
-            Some(playback) => playback.image(self, path, *version, &poster, window, cx),
-            None => poster,
-        })
+    pub fn paint_frame(&self, path: &Path, poster: Arc<RenderImage>, bounds: gpui::Bounds<gpui::Pixels>,
+        corners: gpui::Corners<gpui::Pixels>, window: &mut gpui::Window, cx: &App) {
+        let image = if let Some(playback) = self.animations.get(path)
+            && let Some(Entry::Ready { version, .. }) = self.entries.get(path)
+        {
+            let frame = playback.image(self, path, *version, &poster, window, cx);
+            #[cfg(windows)]
+            if frame.id != poster.id {
+                let _ = gpui_windows::paint_animation_frame(poster.id, frame, bounds, corners, window);
+                return;
+            }
+            frame
+        } else { poster };
+        let _ = window.paint_image(bounds, bounds, corners, image, 0, false);
     }
 
     pub fn notice_key(&self, path: &Path) -> Option<&'static str> {
