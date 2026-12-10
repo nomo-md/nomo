@@ -518,7 +518,7 @@ pub struct Metrics {
 
 impl Metrics {
     /// 相对默认 16px 正文的比例，再乘以缩放。
-    fn scale(&self) -> f32 {
+    pub(crate) fn scale(&self) -> f32 {
         self.font_size / 16.0 * self.zoom
     }
 

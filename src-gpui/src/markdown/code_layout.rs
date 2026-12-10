@@ -48,21 +48,48 @@ impl CodeViewport {
     }
 }
 
-pub(crate) fn preview_height(lines: u32, zoom: f32, window_height: f32) -> f32 {
-    ((lines as f32 * 18.0 + 24.0) * zoom).min(window_height * 0.6).max(78.0 * zoom)
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct CodeCardMetrics {
+    pub zoom: f32,
+    pub text_scale: f32,
+}
+
+impl From<Metrics> for CodeCardMetrics {
+    fn from(metrics: Metrics) -> Self {
+        Self { zoom: metrics.zoom, text_scale: metrics.scale() }
+    }
+}
+
+impl CodeCardMetrics {
+    pub fn font_size(self) -> f32 {
+        13.0 * self.text_scale
+    }
+
+    pub fn line_height(self) -> f32 {
+        18.0 * self.text_scale
+    }
+
+    pub fn padded_height(self, lines: u64) -> f32 {
+        lines as f32 * self.line_height() + 24.0 * self.zoom
+    }
+
+    pub fn preview_height(self, lines: u32, window_height: f32) -> f32 {
+        self.padded_height(u64::from(lines)).min(window_height * 0.6).max(self.padded_height(3))
+    }
 }
 
 impl Builder<'_> {
     pub(super) fn code_card(&mut self, lang: &str, body: &str, text_start: usize, text_map: &[MapSeg], block_start: usize, failure: Option<&str>) {
         crate::theme::prepare_code_font(self.window);
-        let zoom = self.env.metrics.zoom;
+        let metrics = CodeCardMetrics::from(self.env.metrics);
+        let zoom = metrics.zoom;
         let (x, top, width) = (self.indent, self.y, (self.width-self.indent).max(1.0));
         let border = zoom;
         let (line_offset, previous_bytes, continues) = self.code_slice.unwrap_or((0, 0, false));
         let first = previous_bytes == 0;
         let header = if first { 38.0 * zoom } else { 0.0 };
-        let font_size = 13.0 * zoom;
-        let line_height = 18.0 * zoom;
+        let font_size = metrics.font_size();
+        let line_height = metrics.line_height();
         let pad = 12.0 * zoom;
         let count = body.split('\n').count();
         let expanded = self.env.block_open.and_then(|open| open.get(&(self.env.source_base + block_start as u64 - previous_bytes))).copied().unwrap_or(false);
@@ -112,7 +139,7 @@ impl Builder<'_> {
             offset += line.len()+1;
         }
         let content_height = y + if continues { 0.0 } else { pad };
-        let limit = preview_height(self.env.code_preview_lines, zoom, self.window.viewport_size().height.into());
+        let limit = metrics.preview_height(self.env.code_preview_lines, self.window.viewport_size().height.into());
         // 按实际限高提供入口；展开后保留收起按钮，避免窗口变大或删行后无法复位。
         let can_toggle = self.env.code_preview_lines != 0 && (expanded || if self.code_slice.is_some() { self.env.slice_can_expand } else { content_height > limit + 0.01 });
         let body_height = if uncapped { content_height } else { content_height.min(limit) };

@@ -7,14 +7,15 @@ use std::collections::BTreeMap;
 impl DocumentHost {
     pub(super) fn sync_code_projection(&mut self, window: &Window, cx: &mut Context<Self>) {
         let settings = cx.global::<crate::settings::Settings>();
-        let (lines, zoom, line_numbers) = (settings.code_preview_lines, settings.zoom, settings.code_line_numbers);
+        let metrics = settings.metrics().into();
+        let (lines, line_numbers) = (settings.code_preview_lines, settings.code_line_numbers);
         let window_height = f32::from(window.viewport_size().height);
         let revision = self.status().revision;
         for pane in &mut self.panes {
             let width = f32::from(pane.scroll.bounds().size.width).max(1.0);
             let config = Config {
                 lines,
-                zoom,
+                metrics,
                 window_height,
                 width,
                 revision,
@@ -132,7 +133,8 @@ impl DocumentHost {
             let top = vp.heights.top(first);
             let total = vp.heights.top(run.end) - top;
             let theme = cx.global::<Theme>();
-            let zoom = vp.code.config.unwrap().zoom;
+            let config = vp.code.config.unwrap();
+            let zoom = config.metrics.zoom;
             let mut card = div().relative().w_full().min_w_0().flex_shrink_0().h(px(total));
             let mut line_backgrounds = std::collections::BTreeSet::new();
             for (index, active, mount) in views {
@@ -155,7 +157,7 @@ impl DocumentHost {
                             .border_x_1()
                             .border_color(theme.code_border),
                     );
-                    if vp.code.config.unwrap().line_numbers {
+                    if config.line_numbers {
                         let number = vp.groups[row].code_part.unwrap().line_offset + 1;
                         card = card.child(
                             div()
@@ -164,8 +166,8 @@ impl DocumentHost {
                                 .top(px(vp.heights.top(row) - top - clip.top))
                                 .w(px((run.line_gutter(row) - 20.0 * zoom).max(1.0)))
                                 .text_right()
-                                .line_height(px(18.0 * zoom))
-                                .text_size(px(13.0 * zoom))
+                                .line_height(px(config.metrics.line_height()))
+                                .text_size(px(config.metrics.font_size()))
                                 .font_family(
                                     crate::theme::font_for(crate::theme::Family::Code, false, false).family,
                                 )

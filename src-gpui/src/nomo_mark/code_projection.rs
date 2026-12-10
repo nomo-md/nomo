@@ -1,12 +1,13 @@
 //! Geometry shared by the bounded source windows of one fenced code block.
 use super::viewport_model::{Group, Heights};
+use crate::markdown::render::code_layout::CodeCardMetrics;
 use crate::text_document::markdown_session::CodeViewState;
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Config {
     pub lines: u32,
-    pub zoom: f32,
+    pub metrics: CodeCardMetrics,
     pub window_height: f32,
     pub width: f32,
     pub semantic: bool,
@@ -225,7 +226,7 @@ impl CodeProjection {
         let mut old = std::mem::take(&mut self.runs);
         let geometry_matches = self.config.is_some_and(|c| {
             c.semantic == cfg.semantic
-                && c.zoom == cfg.zoom
+                && c.metrics == cfg.metrics
                 && c.width == cfg.width
                 && c.revision == cfg.revision
                 && c.line_numbers == cfg.line_numbers
@@ -240,7 +241,9 @@ impl CodeProjection {
             }
             return;
         }
-        let zoom = cfg.zoom;
+        let metrics = cfg.metrics;
+        let zoom = metrics.zoom;
+        let estimated_char_width = 7.8 * metrics.text_scale;
         let mut i = 0;
         while i < groups.len() {
             let Some(part) = groups[i].code_part else {
@@ -264,13 +267,13 @@ impl CodeProjection {
                 }
                 rows = rows.max(part.line_offset + part.rows);
                 let projected_rows = if state.wrapped {
-                    (part.body_bytes as f32 * 7.8 * zoom / cfg.width.max(1.0)).ceil().max(part.rows as f32)
+                    (part.body_bytes as f32 * estimated_char_width / cfg.width.max(1.0)).ceil().max(part.rows as f32)
                 } else {
                     part.rows as f32
                 };
                 let extra = if i == first { header + 12.0 * zoom } else { 0.0 }
                     + if part.continues { 0.0 } else { 31.0 * zoom };
-                let estimate = (projected_rows * 18.0 * zoom + extra).max(1.0);
+                let estimate = (projected_rows * metrics.line_height() + extra).max(1.0);
                 natural.push(reusable.filter(|r| i < r.end).map_or(estimate, |r| r.natural.height(i - first)));
                 let begin = i;
                 i += 1;
@@ -287,13 +290,13 @@ impl CodeProjection {
                         let prior = reusable.and_then(|r| r.split.get(&begin));
                         let widths = Heights::new((begin..i).map(|j| {
                             prior.filter(|line| j < line.end).map_or_else(
-                                || groups[j].code_part.unwrap().body_bytes as f32 * 7.8 * zoom,
+                                || groups[j].code_part.unwrap().body_bytes as f32 * estimated_char_width,
                                 |line| line.widths.height(j - begin),
                             )
                         }));
                         let digits = (part.line_offset + 1).ilog10() + 1;
-                        let gutter =
-                            (12.0 + if cfg.line_numbers { 15.0 + 8.0 * digits as f32 } else { 0.0 }) * zoom;
+                        let gutter = 12.0 * zoom
+                            + if cfg.line_numbers { 15.0 * zoom + 8.0 * metrics.text_scale * digits as f32 } else { 0.0 };
                         line_width = line_width.max(widths.total() + gutter);
                         split.insert(begin, SplitLine { end: i, widths, gutter });
                     }
@@ -302,10 +305,10 @@ impl CodeProjection {
                     break;
                 }
             }
-            let limit = crate::markdown::render::code_layout::preview_height(cfg.lines, zoom, cfg.window_height);
+            let limit = metrics.preview_height(cfg.lines, cfg.window_height);
             let pad = 12.0 * zoom;
             let cap = if cfg.lines == 0
-                || (!state.wrapped && !state.expanded && (rows as f32 * 18.0 + 24.0) * zoom <= limit + 0.01)
+                || (!state.wrapped && !state.expanded && metrics.padded_height(rows) <= limit + 0.01)
             {
                 f32::INFINITY
             } else {
