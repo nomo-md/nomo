@@ -33,6 +33,8 @@ pub(super) struct ExplorerState {
     failed: HashSet<PathBuf>,
     folder_reveal: Option<FolderReveal>,
     refresh_task: Option<Task<()>>,
+    window_hidden: bool,
+    visibility_subscription: Option<Subscription>,
     pub(super) hovered: Option<PathBuf>,
     pub(super) scroll_visible: bool,
     pub(super) scroll_animation: Option<(Instant, usize, f32, f32)>,
@@ -83,6 +85,19 @@ impl ExplorerState {
 }
 
 impl Workspace {
+    pub(super) fn observe_tree_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer.window_hidden = !window.is_visible();
+        self.explorer.visibility_subscription = Some(cx.observe_window_visibility(window, |workspace, visibility, _, cx| {
+            workspace.explorer.window_hidden = !visibility.is_visible();
+            if workspace.explorer.window_hidden {
+                // 已启动的单个扫描可以收尾，保留行内编辑和待扫描路径供还原时继续。
+                workspace.explorer.refresh_task.take();
+            } else if workspace.tree_panel_visible(cx.global::<Settings>()) {
+                workspace.resume_tree(cx);
+            }
+        }));
+    }
+
     pub(super) fn suspend_tree(&mut self, _: &mut Context<Self>) {
         self.explorer.drag = Default::default();
         self.explorer.drag_rows = None;
@@ -241,6 +256,7 @@ impl Workspace {
     }
 
     pub(super) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        if self.explorer.window_hidden { return; }
         self.explorer.failed.clear();
         let paths = self.tree.as_ref().map(FileTree::refresh_paths).unwrap_or_default();
         for path in paths {
@@ -276,7 +292,7 @@ impl Workspace {
     }
 
     fn ensure_tree_refresh_task(&mut self, cx: &mut Context<Self>) {
-        if !self.tree_panel_visible(cx.global::<Settings>()) { return; }
+        if self.explorer.window_hidden || !self.tree_panel_visible(cx.global::<Settings>()) { return; }
         if self.explorer.refresh_task.is_some() { return; }
         self.explorer.refresh_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -292,7 +308,7 @@ impl Workspace {
     }
 
     fn start_next_tree_scan(&mut self, cx: &mut Context<Self>) {
-        if !self.tree_panel_visible(cx.global::<Settings>()) { return; }
+        if self.explorer.window_hidden || !self.tree_panel_visible(cx.global::<Settings>()) { return; }
         if self.explorer.scan.is_some() { return; }
         let Some(tree) = &mut self.tree else {
             self.explorer.queue.clear();

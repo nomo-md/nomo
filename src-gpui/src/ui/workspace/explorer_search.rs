@@ -101,7 +101,7 @@ impl Workspace {
                 if let Some(path) = self.explorer.search_focused.clone() {
                     let state = self.tree.as_ref().and_then(|tree| {
                         tree.rows().iter().find(|row| row.entry.path == path && row.entry.is_dir)
-                            .map(|row| (row.entry.has_children || row.expanded, row.expanded))
+                            .map(|row| (row.can_expand, row.expanded))
                     });
                     if let Some((true, expanded)) = state {
                         if (event.keystroke.key == "right" && !expanded) || (event.keystroke.key == "left" && expanded) {

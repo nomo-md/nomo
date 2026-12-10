@@ -51,6 +51,7 @@ pub struct Row {
     pub depth: usize,
     pub entry: Arc<Entry>,
     pub expanded: bool,
+    pub can_expand: bool,
     pub loading: bool,
 }
 
@@ -331,10 +332,17 @@ impl FileTree {
         } else { children.entries.as_ref() };
         for entry in entries {
             let expanded = entry.is_dir && self.expanded.contains(&entry.path);
+            // 展开目录以自己的子项快照为准；首次读取完成前保留收起入口。
+            let can_expand = if expanded {
+                self.children.get(&entry.path).is_none_or(|children| !children.entries.is_empty())
+            } else {
+                entry.has_children
+            };
             rows.push(Row {
                 depth,
                 entry: entry.clone(),
                 expanded,
+                can_expand,
                 loading: self.loading(&entry.path),
             });
             if expanded {

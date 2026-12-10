@@ -495,6 +495,7 @@ impl Workspace {
         workspace.refresh_system_motion(cx);
         workspace.init_layout_store(cx);
         workspace.init_tree_search(window, cx);
+        workspace.observe_tree_visibility(window, cx);
         for path in paths {
             workspace.enqueue_open(Some(path), false, None, false, cx);
         }

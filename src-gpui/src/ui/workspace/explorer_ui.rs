@@ -18,7 +18,7 @@ impl Workspace {
         if let Some(tree) = &self.tree {
             self.explorer.drag_rows = Some(tree.rows());
             let revision = std::sync::Arc::as_ptr(&tree.rows()) as *const () as usize;
-            self.explorer.drag.begin(item, self.explorer_drag_rows(), revision, self.explorer.reduce_motion);
+            self.explorer.drag.begin_workspace(item, self.explorer_drag_rows(), revision, self.explorer.reduce_motion);
         }
     }
 
@@ -94,14 +94,14 @@ impl Workspace {
                     if index == 0 {
                         let path = root_path.clone();
                         let hover_path = path.clone();
-                        let controls = path.as_ref().filter(|path| hovered.as_ref() == Some(*path))
+                        let controls = path.as_ref().filter(|path| !workspace.explorer.drag.active() && hovered.as_ref() == Some(*path))
                             .map(|path| tree_controls(path, true, &theme, cx));
                         let target = path.as_deref().is_some_and(|path| workspace.explorer.drag.is_target(path));
                         let mut root = tree_root_row().id("tree-root").relative().mx(px(TREE_ROW_PADDING))
                             .text_color(theme.fg).cursor_pointer()
-                            .when(!target, |el| el.hover(|style| style.bg(row_hover)))
+                            .when(!workspace.explorer.drag.active(), |el| el.hover(|style| style.bg(row_hover)))
                             .when(highlighted_path.as_ref() == path.as_ref() && highlighted_path.is_some(), |el| el.bg(theme.sidebar_active))
-                            .when(target, |el| el.bg(theme.sidebar_active).rounded(px(9.0)))
+                            .when(target, |el| el.child(drop_outline(0.0, &theme)).child(tree_drag::receiving_icon(&theme)))
                             .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(TreeLabel::new(root_name.clone())))
                             .children(root_loading.then(|| tree_spinner("tree-root-spinner", theme.accent, reduce_motion)))
                             .children(controls)
@@ -146,8 +146,8 @@ impl Workspace {
                     let hover_path = path.clone();
                     let menu_path = path.clone();
                     let is_dir = row.entry.is_dir;
-                    let expanded = row.expanded;
-                    let can_expand = row.entry.has_children || expanded;
+                    let can_expand = row.can_expand && !workspace.explorer.drag.empties_folder(index);
+                    let expanded = row.expanded && can_expand;
                     let chevron = is_dir.then(|| {
                         let folder = path.clone();
                         // 保留固定的点击区域，覆盖收起后箭头消失的情况。
@@ -170,7 +170,7 @@ impl Workspace {
                     let file_icon = if target { tree_drag::receiving_icon(&theme) } else if row.entry.pending_download && !row.entry.is_dir { icon(IconName::Download, TREE_ROW_ICON_SIZE, theme.muted).into_any_element() } else if row.loading { tree_spinner(("tree-spinner", index), theme.muted, reduce_motion) }
                         else { icon(kind, TREE_ROW_ICON_SIZE, if active { theme.accent } else { theme.muted }).into_any_element() };
                     let marker = active.then(|| tree_selection_marker(display_index, row.depth, selection_animation.as_ref(), theme.accent));
-                    let controls = (is_dir && hovered.as_ref() == Some(&path))
+                    let controls = (is_dir && !workspace.explorer.drag.active() && hovered.as_ref() == Some(&path))
                         .then(|| tree_controls(&path, false, &theme, cx));
                     let editing = edit.as_ref().filter(|(kind, edit_path, _)| matches!(kind, super::explorer_actions::EditKind::Rename) && edit_path == &path)
                         .map(|(_, _, field)| field.clone());
@@ -190,8 +190,8 @@ impl Workspace {
                         .id(("tree", index)).when(row.entry.pending_download, |el|{let hint=ToolbarLocale::current(cx).app_text("dav.pending");el.aria_label(format!("{} · {hint}",row.entry.name)).tooltip(tooltip(hint))}).relative().cursor_pointer().text_color(if active { theme.accent } else { theme.fg })
                         .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                         .when((active || highlighted_path.as_ref() == Some(&path)) && !target, |el| el.bg(theme.sidebar_active))
-                        .when(target, |el| el.child(div().absolute().left(px(row.depth as f32 * 12.0 + 3.0)).right(px(3.0)).top_0().bottom_0().rounded(px(9.0)).bg(theme.sidebar_active)))
-                        .when(!target, |el| el.hover(|style| style.bg(row_hover)))
+                        .when(target, |el| el.child(drop_outline(row.depth as f32 * TREE_ROW_INDENT, &theme)))
+                        .when(!workspace.explorer.drag.active(), |el| el.hover(|style| style.bg(row_hover)))
                         .children(chevron).child(file_icon)
                         .child(label)
                         .children(controls)
@@ -208,7 +208,7 @@ impl Workspace {
                                     });
                                 }).detach();
                                 PathDragPreview { item: item.clone(), document: None, document_motion: Default::default(), folder: None, folder_fx: None, size: None, row: Some((width - 16.0, indent)), row_icon: kind,
-                                    lift: crate::ui::motion::Spring::new([0.0], 520.0, 24.0), last: Instant::now() }
+                                    folder_grab: is_dir.then_some(offset), lift: crate::ui::motion::Spring::new([0.0], 520.0, 24.0), last: Instant::now() }
                             })
                         }))
                         .on_hover(cx.listener(move |workspace, entered, _, cx| {
@@ -228,7 +228,7 @@ impl Workspace {
                             else if is_dir { }
                             else { workspace.open_tree_file(path.clone(), event.click_count(), window, cx); }
                         }));
-                    let row = div().relative().size_full().child(button)
+                    let row = div().relative().size_full().when(workspace.explorer.drag.dimmed_source(index), |el| el.opacity(0.42)).child(button)
                         .children(marker.map(|marker| div().absolute().left(px(-8.0)).top(px(-1.0)).size_full().child(marker))).into_any_element();
                     let row = workspace.explorer.drag.animate_row(&animated_path, display_index, row, reduce_motion, &theme);
                     div().w_full().h(px(TREE_ROW_HEIGHT)).px(px(TREE_ROW_PADDING)).flex().items_center()
@@ -410,6 +410,11 @@ impl Workspace {
             cx.notify();
         }
     }
+}
+
+fn drop_outline(indent: f32, theme: &Theme) -> gpui::Div {
+    div().absolute().left(px(indent)).right_0().top_0().bottom_0().rounded(px(6.0))
+        .border_1().border_color(theme.accent.opacity(0.8)).bg(theme.accent.opacity(0.12))
 }
 
 pub(super) fn tree_spinner(id: impl Into<gpui::ElementId>, color: gpui::Hsla, reduce_motion: bool) -> AnyElement {

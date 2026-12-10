@@ -55,7 +55,7 @@ impl Home {
                     });
                 }).detach();
                 PathDragPreview { item: item.clone(), document: document.clone(), document_motion, folder: folder.clone(), folder_fx: folder_fx.clone(), size, row,
-                    row_icon: entry_icon(&item.path, item.directory),
+                    row_icon: entry_icon(&item.path, item.directory), folder_grab: None,
                     lift: motion::Spring::new([0.0], 520.0, 24.0), last: Instant::now() }
             })
         }))

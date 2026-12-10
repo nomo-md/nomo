@@ -111,6 +111,7 @@ pub(crate) struct PathDragPreview {
     pub size: Option<(f32, f32)>,
     pub row: Option<(f32, f32)>,
     pub row_icon: IconName,
+    pub folder_grab: Option<gpui::Point<Pixels>>,
     pub lift: motion::Spring<1>,
     pub last: Instant,
 }
@@ -129,6 +130,15 @@ impl Render for PathDragPreview {
         let record = gpui::canvas(move |bounds, _, _| {
             *visual.lock().expect("drag geometry lock") = Some(DragPose { bounds, lift, row, settled: false });
         }, |_, _, _, _| {}).absolute().inset_0();
+        if let Some(grab) = self.folder_grab {
+            // GPUI 将浮层原点放在抓取点左上方，补回偏移让标签避开目标行。
+            return div().relative().left(grab.x + px(12.0)).top(grab.y + px(16.0))
+                .h(px(27.0)).max_w(px(200.0)).px(px(9.0)).flex().items_center().gap(px(6.0))
+                .rounded(px(7.0)).border_1().border_color(theme.border).bg(theme.surface)
+                .shadow(vec![drag_shadow(&theme, lift.min(1.0))]).text_size(px(12.0)).text_color(theme.fg)
+                .child(icon(IconName::Folder, 14.0, theme.accent))
+                .child(div().min_w(px(0.0)).truncate().child(self.item.title.clone())).child(record).into_any_element();
+        }
         if let Some((width, indent)) = self.row {
             return div().relative().left(px(-3.0 * lift)).top(px(-lift))
                 .w(px(width + 6.0 * lift)).h(px(28.0)).pl(px(indent)).pr(px(4.0))

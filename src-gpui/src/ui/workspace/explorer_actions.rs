@@ -44,6 +44,7 @@ impl Workspace {
             self.notice = Some(error.render(ToolbarLocale::current(cx)).into()); cx.notify(); return;
         };
         self.explorer.mutating.insert(source.clone());
+        let moved_folder = item.directory;
         let target = destination.clone();
         let task = cx.background_executor().spawn(async move { move_tree_path(&item, &root, &target, &manager) });
         cx.spawn(async move |this, cx| {
@@ -53,6 +54,12 @@ impl Workspace {
                 workspace.explorer.mutating.remove(&source);
                 if result.is_ok() {
                     if let (Some(placement), Some(name)) = (placement, source.file_name()) {
+                        // 由发起移动的目录树展示新位置，其他窗口保留各自的展开状态。
+                        if moved_folder && let Some(tree) = workspace.tree.as_mut().filter(|tree| tree.root == placement.root)
+                            && let Err(error) = tree.expand_message(&destination)
+                        {
+                            workspace.notice = Some(error.render(ToolbarLocale::current(cx)).into());
+                        }
                         let path = destination.join(name);
                         workspace.library.update(cx, |library, cx| library.change(LibraryChange::Place { placement, path }, cx));
                     }

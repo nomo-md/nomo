@@ -16,7 +16,12 @@ pub(crate) struct Row {
 }
 
 #[derive(Clone, PartialEq)]
-struct Target { parent: Option<usize>, boundary: usize }
+struct Target { parent: Option<usize>, boundary: usize, inside: bool }
+
+impl Target {
+    fn between(parent: Option<usize>, boundary: usize) -> Self { Self { parent, boundary, inside: false } }
+    fn inside(folder: usize) -> Self { Self { parent: Some(folder), boundary: folder + 1, inside: true } }
+}
 
 #[derive(Clone)]
 pub(crate) struct Placement {
@@ -76,6 +81,7 @@ pub(crate) struct TreeDrag {
     ends: Vec<usize>,
     parents: Vec<Option<usize>>,
     target: Option<Target>,
+    workspace_folder: bool,
     layout: Layout,
     folder_section: Option<usize>,
     favorite_section: usize,
@@ -116,7 +122,25 @@ impl TreeDrag {
     pub fn active(&self) -> bool { self.item.is_some() }
     pub fn item(&self) -> Option<&PathDrag> { self.item.as_ref() }
     pub fn needs_commit_check(&self, revision: usize) -> bool { self.committing && self.revision != revision }
-    pub fn layout(&self) -> Layout { self.layout.clone() }
+    pub fn layout(&self) -> Layout {
+        if self.workspace_folder && !self.committing { Layout::default() } else { self.layout.clone() }
+    }
+    pub fn dimmed_source(&self, row: usize) -> bool {
+        self.workspace_folder && !self.committing && self.layout.source.as_ref().is_some_and(|source| source.contains(&row))
+    }
+
+    /// 松手后的落位预览仍使用旧快照。源子树占满父行下面的范围时，这次移出会清空它。
+    pub fn empties_folder(&self, parent: usize) -> bool {
+        self.committing && self.layout.source.as_ref().is_some_and(|source| {
+            self.parents[source.start] == Some(parent) && source.start == parent + 1
+                && source.end == self.ends[parent]
+                && self.target.as_ref().is_some_and(|target| target.parent != Some(parent))
+        })
+    }
+    pub fn begin_workspace(&mut self, item: &PathDrag, rows: Vec<Row>, revision: usize, reduced: bool) {
+        self.workspace_folder = item.directory;
+        self.begin(item, rows, revision, reduced);
+    }
     pub fn landing_index(&self) -> Option<usize> { self.layout.source.as_ref().filter(|_| self.committing).map(|source| source.start) }
     pub fn begin(&mut self, item: &PathDrag, rows: Vec<Row>, revision: usize, reduced: bool) {
         if self.item.as_ref().is_some_and(|old| old.path == item.path) && self.revision == revision { return; }
@@ -138,7 +162,9 @@ impl TreeDrag {
         self.target = None;
         self.item = Some(item.clone());
         self.committing = false;
-        if let Some(index) = source { self.set_target(Some(Target { parent: self.parents[index], boundary: index }), reduced); }
+        if let Some(index) = source.filter(|_| !self.workspace_folder) {
+            self.set_target(Some(Target::between(self.parents[index], index)), reduced);
+        }
     }
 
     pub fn order_only(&self) -> bool {
@@ -159,10 +185,13 @@ impl TreeDrag {
             let depth = rows[index].depth;
             let next = rows[index + 1..].iter().take_while(|row| row.depth >= depth)
                 .find(|row| row.depth == depth && (self.folder_section.is_none() || row.folder == item.directory));
-            next.map(|row| row.path.as_ref()) == placement.before.as_deref()
+            // 折叠目录在拖动快照里没有子行，展开后无法用快照推断新项的右邻。
+            (moved && self.workspace_folder && placement.siblings.is_empty())
+                || next.map(|row| row.path.as_ref()) == placement.before.as_deref()
         } else {
-            moved && rows.iter().position(|row| row.path.as_ref() == placement.parent)
-                .is_some_and(|index| rows.get(index + 1).is_none_or(|next| next.depth <= rows[index].depth))
+            // 目标目录可有独立的忽略规则，旧路径消失后不能一直等待一个不可见的目录行。
+            moved && (self.workspace_folder || rows.iter().position(|row| row.path.as_ref() == placement.parent)
+                .is_some_and(|index| rows.get(index + 1).is_none_or(|next| next.depth <= rows[index].depth)))
         };
         if ready { self.end(reduced); }
     }
@@ -172,36 +201,49 @@ impl TreeDrag {
         let count = self.layout.len(self.rows.len());
         let physical = (y.max(0.0) / ROW_HEIGHT).floor() as usize;
         let part = y.max(0.0) % ROW_HEIGHT / ROW_HEIGHT;
+        if self.workspace_folder {
+            // 目录和整个源子树在手势期间保留原位，邻行不会随占位变化滑到指针下面。
+            let target = if physical >= self.rows.len() {
+                Some(Target::between(Some(0), self.rows.len()))
+            } else if self.dimmed_source(physical) {
+                None
+            } else if physical == 0 || (self.rows[physical].folder && (0.25..0.75).contains(&part)) {
+                Some(Target::inside(physical))
+            } else {
+                let boundary = if part < 0.5 { physical } else { self.ends[physical] };
+                Some(Target::between(self.parents[physical], boundary))
+            };
+            return self.set_target(target, reduced);
+        }
         let display = if let Some((folder_heading, recent_heading)) = self.home_section_headings() {
             if physical < folder_heading {
                 return self.set_target(None, reduced);
             }
             if physical == folder_heading || physical == recent_heading {
                 let boundary = if physical == folder_heading { 0 } else { self.folder_section.unwrap_or(0) };
-                return self.set_target(Some(Target { parent: None, boundary }), reduced);
+                return self.set_target(Some(Target::between(None, boundary)), reduced);
             }
             physical - folder_heading - 1 - usize::from(physical > recent_heading)
         } else { physical };
-        // 主页只调整入口顺序；工作区的文件夹只在原父目录下排序，不再作为目录移动手势。
-        if self.folder_section.is_some() || self.item.as_ref().is_some_and(|item| item.directory) {
+        if self.folder_section.is_some() {
             return self.reorder_at(display, part >= 0.5, reduced);
         }
         let candidate = if display >= count {
             // 文件夹最后一个子项以下的空白仍属于该文件夹。
             let last = count.checked_sub(1).and_then(|index| self.layout.original(index)
                 .or_else(|| index.checked_sub(1).and_then(|previous| self.layout.original(previous))));
-            last.map(|index| Target { parent: if self.rows[index].folder && x >= self.row_indent(self.rows[index].depth) { Some(index) } else { self.parents[index] }, boundary: self.ends[index] })
+            last.map(|index| Target::between(if self.rows[index].folder && x >= self.row_indent(self.rows[index].depth) { Some(index) } else { self.parents[index] }, self.ends[index]))
         } else if let Some(index) = self.layout.original(display) {
             let previous_folder = display.checked_sub(1).and_then(|previous| self.layout.original(previous))
                 .and_then(|previous| if self.rows[previous].folder { Some(previous) } else { self.parents[previous] })
                 .filter(|previous| part < 0.25 && self.ends[*previous] == index && self.folder_section != Some(index)
                     && x >= self.row_indent(self.rows[*previous].depth));
             if let Some(previous) = previous_folder {
-                Some(Target { parent: Some(previous), boundary: index })
+                Some(Target::between(Some(previous), index))
             } else if self.rows[index].folder && part >= 0.22 {
-                Some(Target { parent: Some(index), boundary: index + 1 })
+                Some(Target::inside(index))
             } else {
-                Some(Target { parent: self.parents[index], boundary: if part < 0.5 { index } else { self.ends[index] } })
+                Some(Target::between(self.parents[index], if part < 0.5 { index } else { self.ends[index] }))
             }
         } else { return false; };
         self.set_target(candidate, reduced)
@@ -214,14 +256,14 @@ impl TreeDrag {
         let parent = self.parents[source.start];
         let candidate = if display >= self.layout.len(self.rows.len()) {
             self.rows.iter().enumerate().rfind(|(index, _)| self.parents[*index] == parent && !source.contains(index))
-                .map(|(index, _)| Target { parent, boundary: self.ends[index] })
-                .or(Some(Target { parent, boundary: source.start }))
+                .map(|(index, _)| Target::between(parent, self.ends[index]))
+                .or(Some(Target::between(parent, source.start)))
         } else if let Some(original) = self.layout.original(display) {
             let mut sibling = Some(original);
             while sibling.is_some_and(|index| self.parents[index] != parent) {
                 sibling = sibling.and_then(|index| self.parents[index]);
             }
-            sibling.map(|index| Target { parent, boundary: if after || index != original { self.ends[index] } else { index } })
+            sibling.map(|index| Target::between(parent, if after || index != original { self.ends[index] } else { index }))
         } else { return false; };
         self.set_target(candidate, reduced)
     }
@@ -233,7 +275,13 @@ impl TreeDrag {
 
     fn allowed(&self, target: &Target) -> bool {
         let Some(item) = &self.item else { return false; };
-        if item.directory && self.layout.source.as_ref().is_none_or(|source| self.parents[source.start] != target.parent) { return false; }
+        if item.directory {
+            let Some(source) = &self.layout.source else { return false; };
+            let same_parent = self.parents[source.start] == target.parent;
+            if self.workspace_folder {
+                if same_parent && (target.inside || source.contains(&target.boundary) || target.boundary == source.end) { return false; }
+            } else if !same_parent { return false; }
+        }
         if self.folder_section.is_some() && target.parent.is_some() { return false; }
         if let Some(index) = target.parent {
             let parent = self.rows[index].path.as_ref();
@@ -266,8 +314,10 @@ impl TreeDrag {
     }
 
     pub fn is_target(&self, path: &Path) -> bool {
-        !self.committing && self.item.as_ref().is_some_and(|item| !item.directory)
-            && self.target.as_ref().and_then(|target| target.parent).is_some_and(|index| self.rows[index].path.as_ref() == path)
+        !self.committing && self.target.as_ref().is_some_and(|target| {
+            (if self.workspace_folder { target.inside } else { self.item.as_ref().is_some_and(|item| !item.directory) })
+                && target.parent.is_some_and(|index| self.rows[index].path.as_ref() == path)
+        })
     }
 
     pub fn placement(&self) -> Option<Placement> {
@@ -302,6 +352,7 @@ impl TreeDrag {
             }
         }
         self.item = None;
+        self.workspace_folder = false;
         self.target = None;
         self.layout = Layout::default();
         self.gap_position = None;
@@ -338,7 +389,7 @@ impl TreeDrag {
         self.frame_time = Some(now);
         if let Some(position) = &mut self.section_position { position.retarget(position.spring.target[0], now, reduced); }
         let headings = self.home_section_headings();
-        if let Some(index) = self.layout.gap() {
+        if let Some(index) = self.layout.gap().filter(|_| !self.workspace_folder) {
             let top = Self::visual_index(headings, index, false) as f32 * ROW_HEIGHT;
             let depth = self.target.as_ref().and_then(|target| target.parent).map_or(0, |index| self.rows[index].depth + 1);
             let left = self.row_indent(depth);
@@ -392,6 +443,14 @@ impl TreeDrag {
     pub fn feedback(&self, scroll: f32, inset: f32, theme: &Theme) -> AnyElement {
         let now = self.frame_time.unwrap_or_else(Instant::now);
         div().absolute().inset_0().overflow_hidden()
+            .when(self.workspace_folder && !self.committing, |el| el.children(self.target.as_ref().filter(|target| !target.inside).map(|target| {
+                let depth = target.parent.map_or(0, |parent| self.rows[parent].depth + 1);
+                let top = scroll + target.boundary as f32 * ROW_HEIGHT;
+                div().absolute().top(px(top - 1.0)).left(px(inset + self.row_indent(depth))).right(px(inset + 5.0))
+                    .h(px(2.0)).rounded_full().bg(theme.accent)
+                    .child(div().absolute().left(px(-3.0)).top(px(-2.0)).size(px(6.0)).rounded_full()
+                        .border(px(2.0)).border_color(theme.accent).bg(theme.rail_bg))
+            })))
             .when(!self.committing, |el| el.children(self.gap_position.as_ref().map(|(y, x)| {
                 div().absolute().top(px(scroll + y.value(now))).left(px(inset + x.value(now))).right(px(inset + 6.0))
                     .h(px(ROW_HEIGHT)).rounded(px(9.0)).bg(theme.sidebar_active)
