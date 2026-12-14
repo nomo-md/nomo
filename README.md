@@ -74,6 +74,10 @@
 | macOS Apple Silicon | `.dmg` / `.app.tar.gz` |
 | Linux x64 | `.deb` / `.rpm` |
 
+直接下载的 Windows 安装程序和便携版中的 `nomo.exe` 目前均未签名。若 Windows 阻止运行，建议使用 [Microsoft Store 版](https://apps.microsoft.com/detail/9p1g24gk650z)。文件核对方法和签名审批流程见[代码签名政策（Code signing policy）](https://nomo-md.pages.dev/code-signing/)。
+
+本地编辑无需注册账号。有关草稿和离线副本、更新检查、远程图片、WebDAV 同步及数据清理，请参阅[隐私政策](https://nomo-md.pages.dev/privacy/)。
+
 安装后打开本地 Markdown 文件或文件夹，也可以从文档主页新建。版本变化见[更新记录](https://github.com/nomo-md/nomo/releases)，各平台构建与集成说明见[构建指南](./docs/native-build.md)。
 
 ## 从源码运行
@@ -105,4 +109,6 @@ pwsh -File scripts/package-windows.ps1
 
 原生开发以 `master` 为主线，新功能从 `master` 创建分支并通过 PR 合回；提交推送与正式版本发布分开进行。
 
-Nomo 采用 [AGPL-3.0-or-later](./LICENSE)。Lucide 图标采用 [ISC 许可](./src-gpui/assets/icons/LICENSE)，其他组件保留各自许可证。感谢 GPUI、pulldown-cmark、latex-rust、merman、resvg 等开源项目。
+项目维护者负责代码维护和审查。启用 Windows 代码签名后，仅 [@LIXianSenQwQ](https://github.com/LIXianSenQwQ) 有权审批签名请求。
+
+Nomo 采用 [AGPL-3.0-or-later](./LICENSE) 许可，不提供单独的商业授权。Lucide 图标采用 [ISC 许可](./src-gpui/assets/icons/LICENSE)，其他组件保留各自许可证。感谢 GPUI、pulldown-cmark、latex-rust、merman、resvg 等开源项目。

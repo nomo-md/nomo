@@ -74,6 +74,10 @@ Get the version for your system from [GitHub Releases](https://github.com/nomo-m
 | macOS Apple Silicon | `.dmg` / `.app.tar.gz` |
 | Linux x64 | `.deb` / `.rpm` |
 
+The Windows installer and the portable `nomo.exe` available for direct download are currently unsigned. If Windows blocks them, try the [Microsoft Store edition](https://apps.microsoft.com/detail/9p1g24gk650z). See the [Code signing policy](https://nomo-md.pages.dev/en/code-signing/) for file verification and signing approvals.
+
+You can edit local files without an account. The [Privacy policy](https://nomo-md.pages.dev/en/privacy/) explains drafts and offline copies, update checks, remote images, WebDAV sync and how to clear your data.
+
 Open a local Markdown file or folder, or create a document from the home page. See [release notes](https://github.com/nomo-md/nomo/releases) for version changes and the [build guide](./docs/native-build.md) for platform builds and integrations.
 
 ## Run from source
@@ -105,4 +109,6 @@ Visit [linux.do](https://linux.do/) for community discussions.
 
 Native development uses `master` as its mainline. Create feature branches from `master` and merge them back through pull requests; pushing code and publishing an official release are separate steps.
 
-Nomo is licensed under [AGPL-3.0-or-later](./LICENSE). Lucide icons retain their [ISC license](./src-gpui/assets/icons/LICENSE); other components retain their own licenses. Thanks to GPUI, pulldown-cmark, latex-rust, merman, resvg, and the projects behind them.
+Project maintainers manage the codebase and review contributions. Once Windows code signing is enabled, only [@LIXianSenQwQ](https://github.com/LIXianSenQwQ) may approve or reject signing requests.
+
+Nomo is licensed under [AGPL-3.0-or-later](./LICENSE) and offers no separate commercial license. Lucide icons retain their [ISC license](./src-gpui/assets/icons/LICENSE); other components retain their own licenses. Thanks to GPUI, pulldown-cmark, latex-rust, merman, resvg, and the projects behind them.
