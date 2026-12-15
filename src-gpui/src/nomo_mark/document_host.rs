@@ -373,6 +373,9 @@ impl DocumentHost {
                 })
                 .detach();
             }
+            ControlEvent::DraftChanged { active: true, .. } if source.read(cx).editing_embed() => {
+                self.panes[self.active_pane].reveal_selection = true;
+            }
             ControlEvent::DraftChanged { active: false, .. } => {
                 self.message = crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text("host.objectFinished").into()
             }

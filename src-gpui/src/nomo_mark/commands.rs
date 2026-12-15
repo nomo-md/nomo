@@ -52,6 +52,13 @@ pub fn apply_semantic(
     let large_text = matches!(&intent, EditIntent::Replace(text) if text.len() > super::session_window::policy().group_bytes as usize);
     let base = parsed.identity.from_byte;
     let range = local_range(&parsed.source, base, selection.range())?;
+    let intent = if matches!(intent, EditIntent::SoftBreak)
+        && parsed.nodes.iter().any(|n| matches!(n.kind, "heading" | "footnote")
+            && n.source.start <= range.start && range.end <= n.source.end
+            && range.start <= n.source.start + parsed.source[n.source.clone()].trim_end_matches(['\r', '\n']).len())
+    {
+        EditIntent::ParagraphBreak
+    } else { intent };
     if matches!(&intent, EditIntent::Heading(_) | EditIntent::AdjustHeading { .. })
         && parsed.html_fragments.iter().any(|fragment| fragment.heading_level.is_some())
     {
@@ -96,7 +103,7 @@ pub fn apply_semantic(
         && super::table_inline::markdown_cell(parsed, &range)
     {
         // GFM 单元格内的真实换行会拆开表格行，统一复用段内换行标记。
-        return apply(parsed, selection, EditIntent::SoftBreak);
+        return apply(parsed, selection, EditIntent::Replace("<br>".into()));
     }
     if matches!(&intent, EditIntent::InsertCodeBlock(_) | EditIntent::InsertMathBlock | EditIntent::InsertDiagram(_)) {
         if let Some(result) = super::semantic_selection::wrap_formatted(parsed, selection, range.clone(), &intent)? {
@@ -107,6 +114,11 @@ pub fn apply_semantic(
         .html_cell_at(range.start)
         .filter(|cell| range.end <= cell.content.end)
     else {
+        if matches!(intent, EditIntent::ParagraphBreak) && range.is_empty()
+            && let Some(result) = super::table::complete_header(parsed, range.start)
+        {
+            return Ok(result);
+        }
         if let Some(result) = super::list_commands::apply(parsed, selection, &intent) {
             return result;
         }
@@ -604,9 +616,14 @@ pub fn apply(
         EditIntent::LinePrefix(prefix) => {
             let lines = selected_lines(source, range);
             if let Some(target) = list_marker(&prefix).map(|(_, kind)| kind) {
+                let multiline = lines.len() > 1;
                 let rows: Vec<_> = lines
                     .into_iter()
                     .filter(|line| {
+                        // 多行转换保留段落分隔，单独在空行上仍可起列表。
+                        if multiline && source[line.clone()].trim_matches([' ', '\t', '>']).is_empty() {
+                            return false;
+                        }
                         !parsed
                             .nodes
                             .iter()
@@ -699,14 +716,45 @@ pub fn apply(
                 .iter()
                 .any(|node| node.kind == "code" && node.source.contains(&range.start));
             if matches!(intent, EditIntent::SoftBreak) {
-                let text = if literal {
-                    ending.to_string()
+                if literal {
+                    return Ok(replace(range.clone(), ending.into(), range.start + ending.len()));
+                }
+                // 显式断行在精细排版下也不能被当成可合并的源码折行。
+                // 解析器把列表之间的空段归入前一项。已退出的空段只继承本行的引用前缀。
+                let prefix = if parsed.blank_paragraphs.binary_search(&range.start).is_ok() {
+                    before.to_owned()
                 } else {
-                    // 行尾空格在段尾会被 Markdown 忽略；HTML 换行能保留空行和连续换行。
-                    "<br>".into()
+                    super::table_insert::continuation_prefix(parsed, range.start)?
                 };
-                let caret = range.start + text.len();
-                return Ok(replace(range, text, caret));
+                let mut text = format!("  {ending}{prefix}");
+                let mut cut = range;
+                // 光标落在可见边界时，换行放在整组行内标记外，避免打断闭合标记。
+                if cut.is_empty() {
+                    while let Some(span) = parsed.inline.iter().rev().find(|span| !span.content.is_empty()
+                        && span.content.end == cut.start && span.close.end > cut.start)
+                    {
+                        cut = span.close.end..span.close.end;
+                    }
+                }
+                if let Some(span) = parsed.inline.iter().find(|span| span.format == InlineFormat::Code
+                    && span.content.start <= cut.start && cut.end <= span.content.end)
+                {
+                    // 代码跨度中的换行会变成空格。切开两侧代码，让断行位于反引号外。
+                    if cut.start == span.content.start && cut.end == span.content.end {
+                        cut = span.range();
+                    } else if cut.start == span.content.start {
+                        cut.start = span.open.start;
+                        text.push_str(&source[span.open.clone()]);
+                    } else if cut.end == span.content.end {
+                        cut.end = span.close.end;
+                        text.insert_str(0, &source[span.close.clone()]);
+                    } else {
+                        text.insert_str(0, &source[span.close.clone()]);
+                        text.push_str(&source[span.open.clone()]);
+                    }
+                }
+                let caret = cut.start + text.len();
+                return Ok(replace(cut, text, caret));
             }
             let prefix = if literal {
                 before[..before.len() - before.trim_start_matches([' ', '\t']).len()].into()
@@ -871,7 +919,9 @@ pub fn apply(
             let caret = if before {
                 at
             } else if at < source.len() {
-                at + closing_len + eol.len()
+                // 有些块范围已包含行末换行，闭围栏则可能恰好截止在标记后。
+                let consumed = usize::from(closing_len == 0 && source[..at].ends_with('\n'));
+                at + closing_len + (2 - consumed) * eol.len()
             } else {
                 at + text.len()
             };
@@ -1225,6 +1275,182 @@ mod tests {
     }
 
     #[test]
+    fn middle_list_exit_has_a_visible_editable_paragraph() {
+        use EditIntent::{ParagraphBreak as Enter, Replace};
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        for (first, last) in [("- A", "- B"), ("1. A", "2. B"), ("- [x] A", "- [ ] B")] {
+            for eol in ["\n", "\r\n"] {
+                let input = format!("{first}|{eol}{last}");
+                let exit = semantic_keys(&input, vec![Enter, Enter]);
+                assert_eq!(exit, format!("{first}{eol}{eol}|{eol}{eol}{last}"));
+                let at = exit.find('|').unwrap();
+                let parsed = fixture(&exit.replace('|', ""));
+                assert_eq!(parsed.blank_paragraphs, [at]);
+                let events = parsed.with_blank_paragraphs(parsed.display_events(&[]));
+                assert!(events.windows(4).any(|events| matches!(events[0].0, Event::End(TagEnd::Item))
+                    && matches!(events[1].0, Event::Start(Tag::Paragraph)) && events[1].1 == (at..at)
+                    && matches!(events[2].0, Event::End(TagEnd::Paragraph))
+                    && matches!(events[3].0, Event::Start(Tag::Item))), "{events:?}");
+                assert_eq!(semantic_keys(&exit, vec![Replace("中文".into())]),
+                    format!("{first}{eol}{eol}中文|{eol}{eol}{last}"));
+                assert_eq!(semantic_keys(&exit, vec![EditIntent::Backspace]), format!("{first}|{eol}{eol}{last}"));
+                assert!(fixture(&format!("{first}{eol}{eol}{last}")).blank_paragraphs.is_empty());
+            }
+        }
+        assert_eq!(semantic_keys("> - A|\n> - B", vec![Enter, Enter]), "> - A\n> \n> |\n> \n> - B");
+        assert_eq!(fixture("> - A\n> \n> \n> \n> - B").blank_paragraphs, [11]);
+    }
+
+    #[test]
+    fn explicit_break_keeps_the_caret_during_composition_and_deletes_atomically() {
+        use EditIntent::{SoftBreak, Replace, Backspace, Delete};
+        use pulldown_cmark::Event;
+        for eol in ["\n", "\r\n"] {
+            for (first, prefix, tail) in [
+                ("a", "", ""), ("- a", "  ", ""), ("- a", "  ", "\n- b"),
+                ("1. a", "   ", "\n2. b"), ("- [x] a", "  ", "\n- [ ] b"),
+                ("> a", "> ", ""), ("> [!NOTE]\n> a", "> ", ""), ("> - a", ">   ", ""),
+                ("- a\n  - b", "    ", ""),
+            ] {
+                let first = first.replace('\n', eol);
+                // 无换行的单行文档没有 CRLF 信息，补上前一段作为本地换行依据。
+                let first = if eol == "\r\n" && !first.contains('\n') && tail.is_empty() {
+                    format!("上文{eol}{eol}{first}")
+                } else { first };
+                let tail = tail.replace('\n', eol);
+                let input = format!("{first}|{tail}");
+                let pending = semantic_keys(&input, vec![SoftBreak]);
+                assert_eq!(pending, format!("{first}  {eol}{prefix}|{tail}"));
+                let at = pending.find('|').unwrap();
+                for word in ["", "z", "zhong", "中"] {
+                    let line = pending.replace('|', word);
+                    let parsed = fixture(&line);
+                    let events = parsed.with_blank_paragraphs(parsed.display_events(&[]));
+                    assert!(events.iter().any(|(e, r)| matches!(e, Event::HardBreak) && *r == (first.len()..at)),
+                        "{line:?} {events:?}");
+                    assert!(!events.iter().any(|(e, _)| matches!(e, Event::Text(t) if t.as_ref() == "x")));
+                    assert!(parsed.blank_paragraphs.is_empty(), "{line:?} {:?}", parsed.blank_paragraphs);
+                }
+                assert_eq!(semantic_keys(&pending, vec![Backspace]), input);
+                let with_text = semantic_keys(&pending, vec![Replace("汉".into())]);
+                assert_eq!(with_text, format!("{first}  {eol}{prefix}汉|{tail}"));
+                let before = format!("{first}|  {eol}{prefix}汉{tail}");
+                assert_eq!(semantic_keys(&before, vec![Delete]), format!("{first}|汉{tail}"));
+            }
+        }
+        for (input, expected) in [
+            ("a|", "a  \n  \n|"),
+            ("- a|", "- a  \n    \n  |"),
+            ("- 啊|\n- 你", "- 啊  \n    \n  |\n- 你"),
+            ("- 啊|\r\n- 你", "- 啊  \r\n    \r\n  |\r\n- 你"),
+            ("> a|\n> b", "> a  \n>   \n> |\n> b"),
+        ] {
+            let twice = semantic_keys(input, vec![SoftBreak, SoftBreak]);
+            assert_eq!(twice, expected);
+            let p = fixture(&twice.replace('|', ""));
+            assert_eq!(p.events.iter().filter(|(e, _)| matches!(e, Event::HardBreak)).count(), 2, "{:?}", p.events);
+        }
+    }
+
+    #[test]
+    fn blank_inputs_and_existing_separators_do_not_lose_their_boundaries() {
+        use EditIntent::{SoftBreak, Delete, ParagraphBreak as Enter};
+        use pulldown_cmark::Event;
+        for (start, expected) in [
+            ("- A\n\n|\n\n- B", "- A\n\n  \n|\n\n- B"),
+            ("1. A\n\n|", "1. A\n\n  \n|"),
+            ("> - A\n> \n> |\n> \n> - B", "> - A\n> \n>   \n> |\n> \n> - B"),
+        ] {
+            assert_eq!(semantic_keys(start, vec![SoftBreak]), expected);
+        }
+        for start in ["|", "|ab", "- |", "- |abc", "> |", "> |abc", "- A\n\n|\n\n- B",
+            "1. A\n\n|", "> - A\n> \n> |\n> \n> - B"] {
+            let next = semantic_keys(start, vec![SoftBreak]);
+            let at = next.find('|').unwrap();
+            let parsed = fixture(&next.replace('|', ""));
+            assert!(parsed.events.iter().any(|(e, r)| matches!(e, Event::HardBreak) && r.end == at), "{next:?}: {:?}", parsed.events);
+        }
+        for s in ["a  \n\nb", "- a  \n\n- b", "a  \n\n---", "a  \n\n", "> a\n>   \n> b"] {
+            let parsed = fixture(s);
+            assert!(!parsed.events.iter().any(|(event, _)| matches!(event, Event::HardBreak)), "{s:?}: {:?}", parsed.events);
+        }
+        for s in ["`a  \n  \nb`", "```\nfoo  \n\n```"] {
+            let parsed = fixture(s);
+            assert!(!parsed.events.iter().any(|(event, _)| matches!(event, Event::Code(t) | Event::Text(t) if t.contains('x'))));
+        }
+        assert!(fixture("- a\n  >\n  >\n  >\n- b").blank_paragraphs.is_empty());
+        assert_eq!(semantic_keys("> - A\n> \n> |\n> \n> - B", vec![Delete]), "> - A\n> \n> - |B");
+        assert_eq!(semantic_keys("1. A\n   1. |\n2. B", vec![Enter]), "1. A\n2. |\n3. B");
+    }
+
+    #[test]
+    fn node_specific_enter_and_task_backspace_preserve_content() {
+        use EditIntent::{SoftBreak, ParagraphBreak as Enter, Backspace};
+        assert_eq!(semantic_keys("# A|B", vec![SoftBreak]), "# A\n\n|B");
+        assert_eq!(semantic_keys("[^1]: A|B", vec![SoftBreak]), "[^1]: A\n\n|B");
+        assert_eq!(semantic_keys("[^1]: |AB", vec![SoftBreak]), "|\n\n[^1]: AB");
+        assert_eq!(semantic_keys("**A|**", vec![SoftBreak]), "**A**  \n|");
+        assert_eq!(semantic_keys("`a|b`", vec![SoftBreak]), "`a`  \n`|b`");
+        assert_eq!(semantic_keys("- [x] |A\n  - B", vec![Backspace]), "- |A\n  - B");
+        assert_eq!(semantic_keys("8. A|\n9. B\n   - C", vec![Enter]), "8. A\n9. |\n10. B\n    - C");
+        assert_eq!(semantic_keys("8. A|\n9. B\n   - C", vec![Enter, Enter]), "8. A\n\n|\n\n9. B\n   - C");
+        let p = fixture("| a | b |");
+        let change = apply_semantic(&p, DocumentSelection::caret(p.identity.to_byte), Enter).unwrap();
+        let output = edited(&p, &change.edits);
+        assert_eq!(output, "| a | b |\n| --- | --- |\n|  |  |");
+        let table = fixture(&output);
+        let at = change.selection;
+        assert_eq!(table.source.as_bytes()[(at.head_byte - table.identity.from_byte) as usize], b' ');
+        for intent in [Enter, SoftBreak] {
+            let r = apply_semantic(&table, at, intent).unwrap();
+            assert_eq!(r.edits[0].inserted_text, "<br>");
+        }
+    }
+
+    #[test]
+    fn footnote_definition_stays_editable_through_the_first_word() {
+        use EditIntent::{Replace, ParagraphBreak};
+        use pulldown_cmark::{Event, Tag};
+        for prefix in ["[^1]:", "a[^z]\n\n[^z]: "] {
+            let parsed = fixture(prefix);
+            assert!(super::super::editing_rules::trailing_prefix(&parsed).is_none());
+            let events = parsed.with_blank_paragraphs(parsed.display_events(&[]));
+            assert!(events.iter().any(|(e,r)| matches!(e, Event::Start(Tag::Paragraph)) && r.start == prefix.len()), "{events:?}");
+        }
+        let result = semantic_keys("[^1]:|", vec![Replace(" ".into()), Replace("你".into()), Replace("好".into()),
+            ParagraphBreak, Replace("x".into())]);
+        assert_eq!(result, "[^1]: 你好\n\nx|");
+    }
+
+    #[test]
+    fn highlight_uses_original_delimiters_and_skips_literals() {
+        let p = fixture("甲 ==你好== ==ok==");
+        assert_eq!(p.inline.iter().filter(|s| s.format == InlineFormat::Highlight).count(), 2);
+        for span in &p.inline {
+            assert_eq!(&p.source[span.open.clone()], "==");
+            assert_eq!(&p.source[span.close.clone()], "==");
+        }
+        for text in ["== x ==", "a===x===", "\x60==x==\x60", "\\==x==", "~~~\n==x==\n~~~"] {
+            assert!(!fixture(text).inline.iter().any(|s| s.format == InlineFormat::Highlight), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn typed_document_blocks_have_single_entry_and_preserve_surroundings() {
+        use EditIntent::ParagraphBreak as Enter;
+        assert_eq!(semantic_keys("---|", vec![Enter]), "---\n|---\n\n");
+        assert_eq!(semantic_keys("---|\r\n\r\nbody", vec![Enter]), "---\r\n|---\r\n\r\nbody");
+        assert_eq!(semantic_keys("p\n\n---|", vec![Enter]), "p\n\n---\n\n|");
+        assert_eq!(semantic_keys("***|", vec![Enter]), "***\n\n|");
+        assert_eq!(semantic_keys("[toc]|", vec![Enter]), "<!-- toc -->\n<!-- /toc -->\n\n|");
+        assert_eq!(semantic_keys("# H\r\n\r\n[TOC]|", vec![Enter]),
+            "# H\r\n\r\n<!-- toc -->\r\n<!-- /toc -->\r\n\r\n|");
+        for input in ["abc[toc]|", "p\n[toc]|", "> [toc]|", "- [toc]|", "~~~\n[toc]|\n~~~"] {
+            assert!(!semantic_keys(input, vec![Enter]).contains("<!-- toc -->"));
+        }
+    }
+
+    #[test]
     fn semantic_keys_delete_empty_heading_in_one_backspace() {
         for level in 1..=6 {
             assert_eq!(semantic_keys("上文\r\n\r\n|", vec![EditIntent::Heading(level), EditIntent::Backspace]), "上文|");
@@ -1362,7 +1588,31 @@ mod tests {
         );
     }
     #[test]
+    fn block_exit_targets_the_rendered_blank_before_typing() {
+        use EditIntent::{InsertParagraph, ParagraphBreak, Replace};
+        for eol in ["\n", "\r\n"] {
+            for block in ["```ts\nx|\n```", "<details>\n<summary>title</summary>\n\nin|\n</details>"] {
+                let block = block.replace('\n', eol);
+                for next in ["", "a"] {
+                    let input = format!("{block}{eol}{eol}{next}");
+                    let exit = semantic_keys(&input, vec![InsertParagraph { before: false }]);
+                    let at = exit.find('|').unwrap();
+                    let suffix = if next.is_empty() { String::new() } else { format!("{eol}{eol}{next}") };
+                    assert_eq!(exit, format!("{}{eol}{eol}|{suffix}", block.replace('|', "")));
+                    assert_eq!(fixture(&exit.replace('|', "")).blank_paragraphs, [at], "{exit:?}");
+                    let output = semantic_keys(&exit, vec![Replace("out".into()), ParagraphBreak, Replace("后".into())]);
+                    assert_eq!(output, format!("{}{eol}{eol}out{eol}{eol}后|{suffix}", block.replace('|', "")));
+                }
+            }
+        }
+    }
+    #[test]
     fn paragraph_insertion_keeps_existing_blocks_and_eol() {
+        for eol in ["\n", "\r\n"] {
+            let input = format!("```ts{eol}x|{eol}```{eol}{eol}a");
+            let after = semantic_keys(&input, vec![EditIntent::InsertParagraph { before: false }, EditIntent::Replace("y".into())]);
+            assert_eq!(after, format!("```ts{eol}x{eol}```{eol}{eol}y|{eol}{eol}a"));
+        }
         for before in [true, false] {
             let parsed = fixture("# 标题\r\n\r\n正文\r\n");
             let result = apply(
@@ -1384,6 +1634,50 @@ mod tests {
             assert!(output.ends_with("正文\r\n"));
         }
     }
+    #[test]
+    fn list_conversion_skips_paragraph_separators_before_numbering() {
+        let source = "甲\n\n乙\n\n丙";
+        let parsed = fixture(source);
+        let base = parsed.identity.from_byte;
+        for (prefix, expected) in [
+            ("- ", "- 甲\n\n- 乙\n\n- 丙"),
+            ("1. ", "1. 甲\n\n2. 乙\n\n3. 丙"),
+            ("- [ ] ", "- [ ] 甲\n\n- [ ] 乙\n\n- [ ] 丙"),
+        ] {
+            let selection = DocumentSelection { anchor_byte: parsed.identity.to_byte, head_byte: base };
+            let result = apply_semantic(&parsed, selection, EditIntent::LinePrefix(prefix.into())).unwrap();
+            assert_eq!(edited(&parsed, &result.edits), expected);
+            assert_eq!(result.selection.head_byte, base + prefix.len() as u64);
+            assert_eq!(result.selection.anchor_byte, base + expected.len() as u64);
+            let converted = fixture(expected);
+            assert_eq!(converted.nodes.iter().filter(|node| node.kind == "item").count(), 3);
+        }
+    }
+
+    #[test]
+    fn list_conversion_keeps_blank_lines_and_allows_starting_an_empty_item() {
+        for (source, expected) in [
+            ("A\r\n \t\r\nB\r\n\r\nC", "1. A\r\n \t\r\n2. B\r\n\r\n3. C"),
+            ("> A\n> \n> B\n>\n> C", "> 1. A\n> \n> 2. B\n>\n> 3. C"),
+            ("A\nB\nC", "1. A\n2. B\n3. C"),
+            ("1. A\n\n2. B", "A\n\nB"),
+        ] {
+            let parsed = fixture(source);
+            let selection = DocumentSelection {
+                anchor_byte: parsed.identity.from_byte,
+                head_byte: parsed.identity.to_byte,
+            };
+            let result = apply(&parsed, selection, EditIntent::LinePrefix("1. ".into())).unwrap();
+            assert_eq!(edited(&parsed, &result.edits), expected);
+        }
+        for prefix in ["- ", "1. ", "- [ ] "] {
+            assert_eq!(
+                semantic_keys("正文\n\n|", vec![EditIntent::LinePrefix(prefix.into())]),
+                format!("正文\n\n{prefix}|")
+            );
+        }
+    }
+
     #[test]
     fn list_type_switches_replace_markers_and_keep_quotes_and_line_endings() {
         let text = "> - [x] one\r\n> - [ ] two\n";

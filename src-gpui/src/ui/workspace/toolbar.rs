@@ -111,6 +111,7 @@ const FORMAT_TOOLS: &[FormatTool] = &[
     FormatTool { id: "callout", icon: IconName::Info, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.insert_block("> [!NOTE]\n> ", 12, cx)) },
     FormatTool { id: "details", icon: IconName::PanelTopClose, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::InsertDetails, cx)) },
     FormatTool { id: "ul", icon: IconName::List, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.toggle_line_prefix("- ", cx)) },
+    FormatTool { id: "ol", icon: IconName::ListOrdered, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.toggle_line_prefix("1. ", cx)) },
     FormatTool { id: "task", icon: IconName::SquareCheck, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.toggle_line_prefix("- [ ] ", cx)) },
     FormatTool { id: "table", icon: IconName::Table, mark: 0, anchor: Some(TABLE_ANCHOR), action: |w, at, win, cx| w.open_editor_popover_at(EditorPopoverKind::Table, Some(at), win, cx) },
     FormatTool { id: "codeblock", icon: IconName::CodeXml, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| insert_code_block(b, cx)) },

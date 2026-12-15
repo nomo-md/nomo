@@ -1571,8 +1571,6 @@ impl Workspace {
             ChromeEvent::ToggleSidebar => self.toggle_sidebar(window, cx),
             ChromeEvent::ToggleMini=>self.toggle_mini(window,cx),
             ChromeEvent::SoftwareUpdate=>crate::ui::updates::action(window,cx),
-            ChromeEvent::Unavailable(_)=>{self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.unavailable").into());cx.notify();},
-            _=>{self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.notConnected").into());cx.notify();},
         }
     }
     fn render_hidden_tabs(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2056,8 +2054,13 @@ impl Render for Workspace {
             can_undo:status.as_ref().is_some_and(|s|s.can_undo && !s.editing_locked),
             can_redo:status.as_ref().is_some_and(|s|s.can_redo && !s.editing_locked),
             recent, update:crate::ui::updates::chrome_state(cx),
-            capabilities:vec![ChromeCapability::Recent,ChromeCapability::NewWindow,ChromeCapability::HeadingLevels,ChromeCapability::HeadingAdjustment,ChromeCapability::ClearFormatting,ChromeCapability::LinkPicker,ChromeCapability::TablePicker,ChromeCapability::MathInline,ChromeCapability::Callout,ChromeCapability::Details,ChromeCapability::InlineComment,ChromeCapability::BlockComment,ChromeCapability::FrontMatter,ChromeCapability::Diagrams,ChromeCapability::Footnote,ChromeCapability::Toc,ChromeCapability::UnavailableNotice]
-                .into_iter().chain([ChromeCapability::SoftwareUpdate]).chain([ChromeCapability::ExportHtml, ChromeCapability::ExportPdf, ChromeCapability::ExportWord, ChromeCapability::Print].into_iter().filter(|_| self.export_job.is_none())).chain((self.active_pair().is_none() && status.is_some() && crate::ui::mini::unavailable_reason(window).is_none()).then_some(ChromeCapability::Mini)).collect(),
+            capabilities:vec![ChromeCapability::Recent,ChromeCapability::NewWindow,ChromeCapability::HeadingLevels,ChromeCapability::HeadingAdjustment,ChromeCapability::ClearFormatting,ChromeCapability::LinkPicker,ChromeCapability::TablePicker,ChromeCapability::MathInline,ChromeCapability::Callout,ChromeCapability::Details,ChromeCapability::InlineComment,ChromeCapability::BlockComment,ChromeCapability::FrontMatter,ChromeCapability::Diagrams,ChromeCapability::Footnote,ChromeCapability::Toc]
+                .into_iter().chain([ChromeCapability::SoftwareUpdate])
+                .chain([
+                    ChromeCapability::ExportHtml, ChromeCapability::ExportPdf, ChromeCapability::ExportWord,
+                    ChromeCapability::Print,
+                ].into_iter().filter(|_| self.export_job.is_none()))
+                .chain((self.active_pair().is_none() && status.is_some() && crate::ui::mini::unavailable_reason(window).is_none()).then_some(ChromeCapability::Mini)).collect(),
             ..Default::default()
         },cx));
         let chrome = shell_visible.then(|| mini::shell_row(self.chrome.clone().into_any_element(), px(crate::ui::chrome::TITLEBAR_HEIGHT), shell_visibility));

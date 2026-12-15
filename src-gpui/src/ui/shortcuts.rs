@@ -152,7 +152,7 @@ pub(crate) fn action_label(action: &dyn Action, cx: &App) -> Option<String> {
 /// 工具栏只展示对应命令的真实键位；下拉选择器不借用其中某项的快捷键。
 pub(crate) fn toolbar_label(id: &str, cx: &App) -> String {
     let command = match id {
-        "h1" => "heading-1", "link" => "menu-link", "ul" => "bullet-list", "task" => "task-list",
+        "h1" => "heading-1", "link" => "menu-link", "ul" => "bullet-list", "ol" => "ordered-list", "task" => "task-list",
         "codeblock" => "insert-code-block", "table" => "insert-table", "footnote" => "insert-footnote",
         "toc" => "insert-toc", "callout" => "insert-callout", "details" => "insert-details",
         "search" => "find", "outline" => "toggle-outline", "hide-toolbar" => "toggle-toolbar",

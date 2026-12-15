@@ -642,6 +642,30 @@ fn row_content_start(source: &str, line: Range<usize>, prefix: &str) -> usize {
     while at < line.end && matches!(source.as_bytes()[at], b' ' | b'\t') { at += 1; }
     at
 }
+/// 只对独立的完整表头启用 Enter 建表，转义管道不能被误认成分列。
+pub(super) fn complete_header(parsed: &ParsedWindow, at: usize) -> Option<EditResult> {
+    let source = &parsed.source;
+    let start = super::commands::line_start(source, at);
+    let header = source[start..at].trim_end();
+    if !header.starts_with('|') || !header.ends_with('|') || header.len() < 3
+        || header[..header.len() - 1].ends_with('\\')
+        || !parsed.nodes.iter().any(|node| node.parent.is_none() && node.kind == "paragraph"
+            && node.source.start == start && at <= node.source.end && source[at..node.source.end].trim().is_empty())
+    { return None; }
+    let columns = cells(source, start..start + header.len());
+    if columns.is_empty() || columns.len() > 256 || columns.iter().all(|cell| cell.is_empty()) { return None; }
+    let eol = super::commands::line_ending(source, at);
+    let mut text = format!("{eol}|{}{eol}|", " --- |".repeat(columns.len()));
+    let caret = at + text.len() + 1;
+    text.push_str(&"  |".repeat(columns.len()));
+    let base = parsed.identity.from_byte;
+    Some(EditResult {
+        edits: vec![SourceEdit { from_byte: base + at as u64, to_byte: base + at as u64, inserted_text: text }],
+        selection: DocumentSelection::caret(base + caret as u64),
+        template_update: None,
+    })
+}
+
 fn cells(source: &str, line: Range<usize>) -> Vec<Range<usize>> {
     let bytes = source.as_bytes();
     let mut separators = Vec::new();

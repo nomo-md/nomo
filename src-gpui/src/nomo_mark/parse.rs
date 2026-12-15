@@ -215,6 +215,17 @@ impl ParsedWindow {
             }
             events.push((event.into_static(), range));
         }
+        // HardBreak 原始范围止于换行符。将解析器跳过的续行缩进和引用前缀
+        // 并入同一个断行，命中、退格和 Delete 才能共用两个可见端点。
+        for i in 1..events.len() {
+            if matches!(events[i - 1].0, Event::HardBreak) {
+                let end = events[i].1.start;
+                let range = &mut events[i - 1].1;
+                if end > range.end && source[range.end..end].bytes().all(|b| matches!(b, b' ' | b'\t' | b'>')) {
+                    range.end = end;
+                }
+            }
+        }
         let mut inline = Vec::new();
         let mut nodes = Vec::new();
         let mut parents = Vec::new();
@@ -574,6 +585,13 @@ impl ParsedWindow {
             output.push((Event::End(TagEnd::Paragraph), at..at));
         };
         for (event, range) in input {
+            if matches!(event, Event::End(TagEnd::FootnoteDefinition))
+                && matches!(output.last(), Some((Event::Start(Tag::FootnoteDefinition(_)), _)))
+            {
+                // 空脚注没有 Paragraph 事件。将插入点放回脚注标号旁，避免首字组字时才移动。
+                let line = self.source[range.clone()].split(['\r', '\n']).next().unwrap_or_default();
+                append(range.start + line.len(), &mut output);
+            }
             if matches!(event, Event::End(TagEnd::BlockQuote(_))) {
                 if let Some(quote) = quotes.pop() {
                     quote.blank_anchors(&self.source, range.end, true, |at| append(at, &mut output));
@@ -586,7 +604,9 @@ impl ParsedWindow {
             if let Event::Start(Tag::BlockQuote(kind)) = &event {
                 quotes.push(QuoteProjection { depth: depth + 1, tail: range.start, has_child: false, callout: kind.is_some() });
             }
-            if depth == 0 {
+            // 同类列表即使隔着多个空行也只有一个 List。在下一个 Item 开始前，
+            // 上一项的缩进和标记已退出，正好可放置与列表同层的空段落。
+            if depth == 0 || matches!(event, Event::Start(Tag::Item)) {
                 while blanks.peek().is_some_and(|at| *at <= range.start) {
                     append(blanks.next().unwrap(), &mut output);
                 }
@@ -669,8 +689,36 @@ impl QuoteProjection {
 
 fn blank_paragraphs(source: &str, events: &[(Event<'static>, Range<usize>)], has_following_block: bool) -> Vec<usize> {
     let mut roots = Vec::new();
+    let mut result = Vec::new();
     let mut depth = 0usize;
+    let mut previous_item = None;
     for (event, range) in events {
+        if let Some(start) = previous_item.take()
+            && matches!(event, Event::Start(Tag::Item))
+        {
+            // 单个分隔空行只表示松列表。四个换行之间才有一个完整的空段。
+            let end = super::commands::line_start(source, range.start);
+            if let Some(item) = source.get(start..end) {
+                let prefix = &source[end..range.start];
+                let tail = item.trim_end_matches([' ', '\t', '\r', '\n', '>']).len();
+                let mut blanks = item[tail..].split_inclusive('\n');
+                let mut pos = start + tail + blanks.next().map_or(0, str::len);
+                let mut count = 0;
+                let mut anchor = 0;
+                for line in blanks {
+                    let raw = line.trim_end_matches(['\r', '\n']);
+                    if raw.trim_end() != prefix.trim_end() {
+                        count = 0;
+                    } else {
+                        count += 1;
+                        if count % 2 == 0 { anchor = pos + raw.len(); }
+                        else if count > 1 { result.push(anchor); }
+                    }
+                    pos += line.len();
+                }
+            }
+        }
+        if matches!(event, Event::End(TagEnd::Item)) { previous_item = Some(range.start); }
         if depth == 0 && matches!(event, Event::Start(_) | Event::Rule | Event::DisplayMath(_)) {
             let mut root = range.clone();
             if matches!(event, Event::Start(Tag::List(_))) {
@@ -680,10 +728,17 @@ fn blank_paragraphs(source: &str, events: &[(Event<'static>, Range<usize>)], has
                     root.end = tail + newline + 1;
                 }
             }
+            // 闭围栏和 </details> 的事件范围截止在标记末尾，而普通段落包含行末换行。
+            // 统一分隔符起点，避免空段落落到紧挨闭合标记的第一行。
+            if !source[..root.end].ends_with('\n') {
+                let tail = &source[root.end..];
+                if tail.starts_with("\r\n") { root.end += 2; }
+                else if tail.starts_with('\n') { root.end += 1; }
+            }
             roots.push(root);
         }
-        if matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)) {
-            // 未闭合代码/HTML 中的尾部空白属于正文，不能在容器外重复生成段落。
+        if matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) | Event::HardBreak) {
+            // 代码/HTML 和显式断行后的续行缩进属于正文，不能在容器外重复生成段落。
             if let Some(root) = roots.last_mut() { root.end = root.end.max(range.end); }
         }
         match event {
@@ -692,7 +747,6 @@ fn blank_paragraphs(source: &str, events: &[(Event<'static>, Range<usize>)], has
             _ => {}
         }
     }
-    let mut result = Vec::new();
     let mut end = 0;
     let append_spaced_lines = |range: Range<usize>, result: &mut Vec<usize>| {
         let mut at = range.start;
@@ -837,6 +891,29 @@ pub(crate) fn expand_script_text(
                 .count()
                 % 2
                 == 1;
+        // 双等号只在原样文本中配对，排除转义、连续等号和两端空白。
+        // 复用 mark 的显示与选区映射，不把 HTML 写进文件。
+        if marker == b'=' && !escaped && at + 4 < range.end
+            && (at == 0 || bytes[at - 1] != b'=') && bytes[at + 1] == b'='
+            && bytes[at + 2] != b'='
+            && let Some(len) = source[at + 2..range.end].find("==")
+        {
+            let end = at + 2 + len;
+            let body = &source[at + 2..end];
+            if !body.is_empty() && body.trim() == body && !body.ends_with('\\')
+                && bytes.get(end + 2) != Some(&b'=')
+            {
+                if at > plain {
+                    output.push((Event::Text(source[plain..at].to_owned().into()), plain..at));
+                }
+                output.push((Event::InlineHtml("<mark>".into()), at..at + 2));
+                output.push((Event::Text(body.to_owned().into()), at + 2..end));
+                output.push((Event::InlineHtml("</mark>".into()), end..end + 2));
+                at = end + 2;
+                plain = at;
+                continue;
+            }
+        }
         if (marker == b'^' || marker == b'~')
             && !escaped
             && !(at > range.start && bytes[at - 1] == marker)

@@ -75,6 +75,21 @@ impl NomoMark {
             .map(|object| (object.draft.range.clone(), object.draft.text.as_str()))
     }
     pub(super) fn object_range(&self) -> Option<Range<usize>> { self.object.as_ref().map(|object| object.draft.range.clone()) }
+    pub(in crate::nomo_mark) fn editing_embed(&self) -> bool {
+        self.object.as_ref().is_some_and(|object| matches!(object.draft.kind, ObjectKind::Mermaid | ObjectKind::BlockMath))
+    }
+    fn block_editor_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        if !self.block_editing() { return None; }
+        let object = self.object.as_ref()?;
+        self.layout.as_ref()?.items.iter().find_map(|item| match item {
+            DisplayItem::BlockControls { x, y, w, h, source, kind: "object-edit" } if *source == object.draft.range => Some((*x, *y, *w, *h)),
+            _ => None,
+        })
+    }
+    pub(in crate::nomo_mark) fn block_editor_vertical_bounds(&self) -> Option<(f32, f32)> {
+        let (_, y, _, height) = self.block_editor_rect()?;
+        Some((f32::from(self.bounds?.top()) + y, height))
+    }
     pub(super) fn object_edit_height(&self, window: &Window, cx: &App) -> Option<f32> {
         if !self.block_editing() { return None; }
         let object = self.object.as_ref()?;
@@ -724,7 +739,16 @@ impl NomoMark {
             result.selection = DocumentSelection::caret(start + if forward { length as u64 } else { 0 });
         }
         if confirm {
-            if let Some(before) = object.exit_paragraph {
+            // 新建公式、图表或属性时已有块后空段。复用其真实位置，避免退出时重复插段。
+            let parsed = &self.host.parsed;
+            let end = object.draft.range.end;
+            if object.exit_paragraph == Some(false)
+                && let Some(&after) = parsed.blank_paragraphs.iter().find(|&&pos| pos >= end)
+                && parsed.source[end..after].bytes().all(|b| matches!(b, b'\r' | b'\n'))
+            {
+                let new_end = result.edits.first().map_or(end, |edit| object.draft.range.start + edit.inserted_text.len());
+                result.selection = DocumentSelection::caret(parsed.identity.from_byte + (new_end + (after - end)) as u64);
+            } else if let Some(before) = object.exit_paragraph {
                 let at = self.host.parsed.identity.from_byte + object.draft.range.start as u64;
                 let paragraph = commands::apply(&self.host.parsed, DocumentSelection::caret(at), EditIntent::InsertParagraph { before })?;
                 let insertion = paragraph.edits.into_iter().next().expect("paragraph insertion");
@@ -804,6 +828,10 @@ impl NomoMark {
             let kind = match event {
                 pulldown_cmark::Event::Start(pulldown_cmark::Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info)))
                     if info.split_whitespace().next() == Some("mermaid") => ObjectKind::Mermaid,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::HtmlBlock)
+                    if range.start == 0 && self.host.parsed.identity.from_byte == 0
+                        && super::super::nomo_syntax::front_matter_end(&self.host.parsed.source) == Some(range.end)
+                    => ObjectKind::FrontMatter,
                 pulldown_cmark::Event::DisplayMath(_) => ObjectKind::BlockMath,
                 pulldown_cmark::Event::InlineMath(_) => ObjectKind::InlineMath,
                 _ => return None,
@@ -1251,10 +1279,7 @@ impl NomoMark {
         let object = self.object.as_ref()?;
         let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let theme = cx.global::<Theme>();
-        let local = self.block_editing().then(|| self.layout.as_ref()?.items.iter().find_map(|item| match item {
-            DisplayItem::BlockControls { x, y, w, h, source, kind: "object-edit" } if *source == object.draft.range => Some((*x, *y, *w, *h)),
-            _ => None,
-        })).flatten();
+        let local = self.block_editor_rect();
         // 块内编辑没有临时弹窗回退：首帧几何尚未就绪时等待布局，不显示错位的通用面板。
         if self.block_editing() && local.is_none() { return None; }
         if matches!(object.draft.kind, ObjectKind::BlockMath | ObjectKind::Mermaid) {

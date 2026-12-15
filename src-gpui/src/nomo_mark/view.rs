@@ -115,6 +115,7 @@ pub struct NomoMark {
     pending_page: Option<(f32, f32, Option<u64>)>,
     height: f32,
     history_serial: u64,
+    fresh_code_fence: bool,
     menu_open: bool,
     pub(crate) quick_insert: Option<super::quick_insert::QuickInsertSession>,
     slash_range: Option<Range<usize>>,
@@ -195,6 +196,7 @@ impl NomoMark {
             pending_page: None,
             height: 32.0,
             history_serial: 0,
+            fresh_code_fence: false,
             menu_open: false,
             quick_insert: None,
             slash_range: None,
@@ -279,6 +281,7 @@ impl NomoMark {
         self.pending_page = None;
         self.upstream_caret = None;
         self.pending_block_entry = None;
+        self.fresh_code_fence = false;
         self.pending_navigation_caret = false;
         self.pending_block_navigation = None;
         self.pending_comment_history = None;
@@ -471,6 +474,7 @@ impl NomoMark {
         &self.host.parsed.source
     }
     fn queue_result(&mut self, result: commands::EditResult, group: &str, cx: &mut Context<Self>) -> Result<(), ControlError> {
+        self.fresh_code_fence = false;
         self.upstream_caret = None;
         if self.auxiliary_input && self.host.projected_window_bytes(&result.edits)? > super::host::MAX_WINDOW_BYTES {
             return Err(ControlError::Unsupported("对象草稿超过当前窗口预算；请在源码窗口中继续编辑".into()));
@@ -537,7 +541,10 @@ impl NomoMark {
             };
             Some(cell.replace(&self.host.parsed, text))
         } else { None };
-        let enter_math = matches!(intent, EditIntent::InsertMathBlock) && self.effective_mode() == ViewMode::Semantic;
+        let enter_block = self.effective_mode() == ViewMode::Semantic
+            && (matches!(intent, EditIntent::InsertMathBlock)
+                || matches!(intent, EditIntent::ParagraphBreak) && self.host.selection.range().is_empty()
+                    && super::editing_rules::starts_front_matter(&self.host.parsed, self.local_cursor()));
         let range = self.host.selection.range();
         let identity = &self.host.parsed.identity;
         if self.windowed_navigation && matches!(intent, EditIntent::Backspace)
@@ -584,7 +591,7 @@ impl NomoMark {
                 );
                 match self.queue_result(result, &group, cx) {
                     Ok(()) => {
-                        if enter_math { self.pending_block_entry = Some(true); }
+                        if enter_block { self.pending_block_entry = Some(true); }
                         self.update_completion(cx);
                         self.preferred_x = None;
                     }
@@ -904,6 +911,7 @@ impl NomoMark {
     }
 
     fn select_with_reveal(&mut self, selection: DocumentSelection, reveal: bool, implicit: Option<ImplicitCell>, cx: &mut Context<Self>) {
+        self.fresh_code_fence = false;
         self.upstream_caret = None;
         self.context_menu = None;
         self.context_form = None;
@@ -1250,6 +1258,13 @@ impl NomoMark {
             return;
         }
         let at = self.local_cursor();
+        // 三个反引号已创建空围栏。紧接的第一次回车只确认入口，直接输入仍写在首行。
+        if std::mem::take(&mut self.fresh_code_fence) && self.effective_mode() == ViewMode::Semantic
+            && self.host.selection.range().is_empty()
+            && super::code_blocks::FencedCode::at(&self.host.parsed, at).is_some_and(|code| code.body == (at..at))
+        {
+            return;
+        }
         let start = commands::line_start(&self.host.parsed.source, at);
         if self.effective_mode() == ViewMode::Semantic && self.host.selection.range().is_empty()
             && self.host.parsed.source[start..at] == *"$$"
@@ -2656,6 +2671,7 @@ impl NomoMark {
         cx: &mut Context<Self>,
     ) {
         if self.host.editing_locked() { return; }
+        self.fresh_code_fence = false;
         if self.active_implicit_cell().is_some() {
             if mark || self.external_composition.is_some() {
                 self.replace_external_composition(range, text, selected, mark, cx);
@@ -2717,7 +2733,10 @@ impl NomoMark {
             self.dismiss_quick_insert(cx);
             self.history_serial += 1;
             let group = format!("{}:code-block:{}", self.host.parsed.identity.window_id, self.history_serial);
-            if let Err(error) = self.queue_result(result, &group, cx) { self.error(error, cx); }
+            match self.queue_result(result, &group, cx) {
+                Ok(()) => self.fresh_code_fence = true,
+                Err(error) => self.error(error, cx),
+            }
             return;
         }
         #[cfg(target_os = "macos")]

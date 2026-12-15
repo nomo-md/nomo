@@ -115,11 +115,27 @@ pub fn events(
     unresolved: &mut Vec<Range<usize>>,
     reference_keys: &mut BTreeSet<String>,
 ) -> Vec<(Event<'static>, Range<usize>)> {
-    let (projected, empty_items) = project_empty_list_items(source, options, document_start);
+    let (projected, empty_items) = project_empty_inputs(source, options, document_start);
     if !empty_items.is_empty() {
         let details_from = details.len();
         let unresolved_from = unresolved.len();
-        let mut result = events(&projected, offset, document_start, options, context, details, unresolved, reference_keys);
+        let mut projected_keys = BTreeSet::new();
+        // 补齐父级空项后才可能识别下一层空子项。
+        let mut result = events(&projected, offset, document_start, options, context, details, unresolved, &mut projected_keys);
+        // 不完整的反引号、公式等可能跨过空行吞掉补位字符。只接受独立的文本事件。
+        let mut targets = empty_items.iter().peekable();
+        for (event, range) in &result {
+            if let Some(target) = targets.peek()
+                && range.start == offset + target.projected && range.len() == 1
+                && matches!(event, Event::Text(t) if t.as_ref() == "x")
+            { targets.next(); }
+        }
+        if targets.next().is_some() {
+            details.truncate(details_from);
+            unresolved.truncate(unresolved_from);
+            return parse_events(source, offset, document_start, options, context, details, unresolved, reference_keys);
+        }
+        reference_keys.extend(projected_keys);
         let map = |at: usize| at - empty_items.partition_point(|item| offset + item.projected < at);
         for (event, range) in &mut result {
             if matches!(event, Event::Text(_)) {
@@ -146,6 +162,19 @@ pub fn events(
         for range in &mut unresolved[unresolved_from..] { *range = map(range.start)..map(range.end); }
         return result;
     }
+    parse_events(source, offset, document_start, options, context, details, unresolved, reference_keys)
+}
+
+fn parse_events(
+    source: &str,
+    offset: usize,
+    document_start: bool,
+    options: Options,
+    context: &ParseContext,
+    details: &mut Vec<DetailsBlock>,
+    unresolved: &mut Vec<Range<usize>>,
+    reference_keys: &mut BTreeSet<String>,
+) -> Vec<(Event<'static>, Range<usize>)> {
     let mut result = Vec::new();
     let front = if document_start {
         nomo_syntax::front_matter_end(source)
@@ -292,7 +321,9 @@ pub fn events(
     result
 }
 
-struct EmptyListItem {
+struct EmptyInput {
+    // 续行只补光标；空列表项还需检查父层并修正起号。
+    continuation: bool,
     line: usize,
     marker: usize,
     insert: usize,
@@ -303,10 +334,11 @@ struct EmptyListItem {
 
 /// CommonMark 的空子项不能打断段落。临时补一个解析字符并映射回原文，维持编辑结构。
 /// 仅有候选行时检查容器；投影及坐标表随本次窗口解析释放，不写回正文。
-fn project_empty_list_items(source: &str, options: Options, document_start: bool) -> (std::borrow::Cow<'_, str>, Vec<EmptyListItem>) {
+fn project_empty_inputs(source: &str, options: Options, document_start: bool) -> (std::borrow::Cow<'_, str>, Vec<EmptyInput>) {
     if !source.contains('\n') { return (source.into(), Vec::new()); }
     let front = if document_start { nomo_syntax::front_matter_end(source).unwrap_or(0) } else { 0 };
     let mut candidates = Vec::new();
+    let mut continuation_at: Option<usize> = None;
     let mut from = 0;
     for line in source.split_inclusive('\n') {
         let raw = line.trim_end_matches(['\r', '\n']);
@@ -316,38 +348,92 @@ fn project_empty_list_items(source: &str, options: Options, document_start: bool
         let marker = if body.starts_with(['-', '+', '*']) { 1 }
             else if (1..=9).contains(&digits) && matches!(body.as_bytes().get(digits), Some(b'.' | b')')) { digits + 1 }
             else { 0 };
-        if from >= front && prefix > 0 && marker > 0 && body.len() > marker
+        // 上一行已为本行补位时，光标可能在缩进末尾，也可能在下一次断行的两空格前。
+        // 两种情况都不能再把同一行识别成新的空段首行。
+        let pending = continuation_at.take();
+        let continued = pending.is_some_and(|at| from + prefix == at + 2);
+        let empty_start = pending.is_none() && line.ends_with('\n') && raw.ends_with("  ") && from >= front
+            && (marker > 0 && &body[marker..] == "   "
+                // 空行可能只是已有 Markdown 的段间分隔，只在段首补首行。
+                || body.is_empty() && (raw == "  " || raw.ends_with(">   ") || raw.ends_with(">  "))
+                    && (from == 0 || source[..from - 1].rsplit('\n').next().unwrap_or("")
+                        .trim_matches([' ', '\t', '\r', '>']).is_empty()));
+        if empty_start {
+            let anchor = from + raw.len() - 2;
+            candidates.push(EmptyInput { continuation: true, line: from, marker: anchor,
+                insert: anchor, anchor, number: None, projected: 0 });
+        } else if from >= front && prefix > 0 && marker > 0 && body.len() > marker
             && body[marker..].bytes().all(|byte| matches!(byte, b' ' | b'\t'))
         {
-            candidates.push(EmptyListItem { line: from, marker: from + prefix, insert: from + prefix + marker + 1,
+            candidates.push(EmptyInput { continuation: false, line: from, marker: from + prefix, insert: from + prefix + marker + 1,
                 anchor: from + raw.len(), number: if digits > 0 { body[..digits].parse().ok() } else { None }, projected: 0 });
         }
-        from += line.len();
+        // 空续行不会产生 HardBreak。只给编辑窗口的解析输入补一个字符，
+        // 使尚未输入、中文预编辑、提交和取消时的段落与光标几何保持一致。
+        let next = from + line.len();
+        if from >= front && line.ends_with('\n') && raw.ends_with("  ")
+            && (empty_start || continued || !body.is_empty() && (marker == 0 || !body[marker..].trim().is_empty()))
+        {
+            let following = source[next..].split(['\r', '\n']).next().unwrap_or("");
+            let after = &source[next + following.len()..];
+            // 只有一个分隔空行时保留普通段界，不能把 a␠␠\n\nb 合并成一段。
+            let separator = following.is_empty() && !after.is_empty()
+                && !after.starts_with("\n\n") && !after.starts_with("\r\n\r\n");
+            if !separator && following.trim_matches([' ', '\t', '>']).is_empty()
+                && raw[..prefix].matches('>').count() == following.matches('>').count()
+            {
+                let indent = if continued || empty_start && marker == 0 { prefix - 2 }
+                    else if marker > 0 && body[marker..].starts_with(' ') {
+                        let spaces = body[marker..].bytes().take_while(|b| *b == b' ').count();
+                        prefix + marker + if empty_start || spaces > 4 { 1 } else { spaces }
+                    } else { prefix };
+                let keep = if following.len() == indent + 2 && following.ends_with("  ")
+                    && !after.is_empty() { indent } else { following.len() };
+                let anchor = next + keep;
+                continuation_at = Some(anchor);
+                candidates.push(EmptyInput { continuation: true, line: from, marker: from + raw.len() - 2,
+                    insert: anchor, anchor, number: None, projected: 0 });
+            }
+        }
+        from = next;
     }
     if candidates.is_empty() { return (source.into(), Vec::new()); }
     let math = nomo_syntax::project_math(source, options);
+    enum Region { Item, Literal, Block }
     let mut containers = Parser::new_ext(math.as_ref(), options).into_offset_iter().filter_map(|(event, range)| match event {
-        Event::Start(Tag::Item) => Some((true, range)),
-        Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some((false, range)),
+        Event::Start(Tag::Item) => Some((Region::Item, range)),
+        Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some((Region::Literal, range)),
+        // 未完成的子项 "- " 可能暂时被解析为 Setext 标题，仍需允许列表投影。
+        Event::Start(Tag::Table(_) | Tag::Heading { .. }) | Event::DisplayMath(_) | Event::Code(_) => Some((Region::Block, range)),
         _ => None,
     }).peekable();
     let mut active = Vec::new();
     let mut items = Vec::new();
     for mut candidate in candidates {
-        while containers.peek().is_some_and(|(_, range)| range.start <= candidate.insert) { active.push(containers.next().unwrap()); }
+        while containers.peek().is_some_and(|(_, range)| range.start <= candidate.insert) {
+            let entry = containers.next().unwrap();
+            if entry.1.end >= candidate.marker { active.push(entry); }
+        }
         active.retain(|(_, range)| range.end >= candidate.marker);
-        let inside = active.iter().any(|(item, range)| *item && range.start < candidate.line && candidate.marker < range.end);
+        let inside = active.iter().any(|(item, range)| matches!(item, Region::Item) && range.start < candidate.line && candidate.marker < range.end);
         let covered = active.iter().any(|(item, range)| {
-            if *item { super::commands::line_start(source, range.start) == candidate.line && range.start <= candidate.marker && candidate.marker <= range.end }
-            else { range.start <= candidate.marker && candidate.marker < range.end }
+            match item {
+                Region::Item => !candidate.continuation && super::commands::line_start(source, range.start) == candidate.line
+                    && range.start <= candidate.marker && candidate.marker <= range.end,
+                Region::Literal => range.contains(&candidate.marker),
+                Region::Block => candidate.continuation && range.contains(&candidate.marker),
+            }
         });
-        if inside && !covered {
+        if (inside || candidate.continuation) && !covered {
             candidate.projected = candidate.insert + items.len();
             items.push(candidate);
         }
     }
     drop(containers);
-    if items.is_empty() { return (source.into(), items); }
+    // 只对不相交的源码范围做投影，冲突时仍可按原文解析。
+    if items.is_empty() || items.windows(2).any(|pair| pair[0].insert > pair[1].marker) {
+        return (source.into(), Vec::new());
+    }
     let mut projected = String::with_capacity(source.len() + items.len());
     let mut from = 0;
     for item in &items {

@@ -1591,6 +1591,9 @@ impl Builder<'_> {
         let in_item = matches!(self.containers.last(), Some(Container::Item { marker_pending: false, .. }));
         if in_item {
             self.gap(self.env.metrics.paragraph_gap() * 0.5);
+        } else if matches!(self.containers.last(), Some(Container::List { .. })) {
+            // 列表项之间的空段在首次组字前就占用与拆成两组后相同的段距。
+            self.gap(self.env.metrics.paragraph_gap());
         }
         self.base = if self.heading.is_some() { self.base.clone() } else { self.base_for_container() };
         self.image_only = true;
@@ -2423,7 +2426,8 @@ impl Builder<'_> {
             self.y += h + 4.0 * zoom;
         }
         if number == 0 {
-            let spec = ParaSpec::plain(self.env.locale.app_text("outline.empty").into(), InlineStyle { color: ColorRole::Muted, ..Default::default() },
+            // 新建目录时标题索引可能仍在后台更新，空容器无法判断全文是否有标题。
+            let spec = ParaSpec::plain(self.env.locale.app_text("toc.placeholder").into(), InlineStyle { color: ColorRole::Muted, ..Default::default() },
                 Family::Text, self.env.metrics.body_size() * 0.9, self.line_height, Wrap::Greedy);
             let label = self.env.layout(&spec, width - pad * 2.0, self.window);
             let y = self.y;

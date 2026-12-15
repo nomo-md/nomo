@@ -95,7 +95,12 @@ impl DocumentHost {
         let selection = view.host.selection;
         let search = self.queries.search.hit == Some((view.host.parsed.identity.revision, selection));
         let actual = view.caret_bounds(selection.head_byte);
-        let (delta, geometry_ready) = if search {
+        let (delta, geometry_ready) = if view.editing_embed() {
+            // 外层选区可能仍在图表下方。优先保留顶部的输入区，空间足够时一并显示预览。
+            let Some((y, panel_height)) = view.block_editor_vertical_bounds() else { return; };
+            let visible = panel_height.min((height - 32.0).max(1.0));
+            (caret_scroll_delta(y - f32::from(bounds.top()), visible, height, 16.0), true)
+        } else if search {
             let mut rects = view.search_hit_rects(selection);
             if selection.anchor_byte < view.host.parsed.identity.from_byte {
                 for mount in &self.panes[pane].viewport.mounts {

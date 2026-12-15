@@ -21,7 +21,9 @@ pub(super) fn trailing_prefix(parsed: &ParsedWindow) -> Option<String> {
     }
     let (event, range) = last?;
     if parsed.blank_paragraphs.iter().any(|at| *at >= range.end) || !source[range.end..].trim().is_empty() { return None; }
-    let special = matches!(event, Event::Rule | Event::DisplayMath(_) | Event::Start(Tag::Table(_) | Tag::HtmlBlock | Tag::FootnoteDefinition(_)))
+    // 未换行的脚注定义仍可继续输入，包括刚打完冒号、空格和正在组字的状态。
+    let special = matches!(event, Event::Rule | Event::DisplayMath(_) | Event::Start(Tag::Table(_) | Tag::HtmlBlock))
+        || matches!(event, Event::Start(Tag::FootnoteDefinition(_))) && source.ends_with('\n')
         || matches!(event, Event::Start(Tag::CodeBlock(_)))
         || (matches!(event, Event::Start(Tag::Paragraph)) && {
             let raw = source[range.clone()].trim();
@@ -273,6 +275,43 @@ fn quote_boundary_edit(parsed: &ParsedWindow, at: usize, quote: Range<usize>, bo
     }
 }
 
+/// 仅将文首独立的 --- 作为属性入口，已有属性、其它窗口和源码输入不参与。
+pub(super) fn starts_front_matter(parsed: &ParsedWindow, at: usize) -> bool {
+    at == 3 && !parsed.context.source_only && parsed.identity.from_byte == 0 && parsed.source.starts_with("---")
+        && (at == parsed.source.len() || parsed.source[at..].starts_with(['\r', '\n']))
+        && super::nomo_syntax::front_matter_end(&parsed.source).is_none()
+}
+
+fn typed_block(parsed: &ParsedWindow, at: usize, eol: &str) -> Option<EditResult> {
+    let source = &*parsed.source;
+    if !source[at..].is_empty() && !source[at..].starts_with(['\r', '\n']) { return None; }
+    let start = commands::line_start(source, at);
+    let line = &source[start..at];
+    if line.eq_ignore_ascii_case("[toc]") && parsed.nodes.iter().any(|n| {
+        n.kind == "paragraph" && n.parent.is_none() && n.source.start == start
+            && at <= n.source.end && source[at..n.source.end].trim().is_empty()
+    }) && !parsed.inline.iter().any(|span| span.range().contains(&start)) {
+        // 生成已有的自动目录容器，内容仍由后台大纲索引维护。
+        let text = format!("<!-- toc -->{eol}<!-- /toc -->{eol}{eol}");
+        let caret = start + text.len();
+        return Some(replace(parsed, start..at, text, caret));
+    }
+    if !matches!(line, "---" | "***" | "___") || !parsed.events.iter().any(|(event, span)|
+        matches!(event, pulldown_cmark::Event::Rule) && span.start == start && span.end >= at)
+    { return None; }
+    if starts_front_matter(parsed, at) {
+        let existing = source[at..].bytes().take_while(|b| matches!(b, b'\r' | b'\n'))
+            .filter(|&b| b == b'\n').take(2).count();
+        let text = format!("{eol}---{}", eol.repeat(2 - existing));
+        return Some(replace(parsed, at..at, text, at + eol.len()));
+    }
+    // 分隔线已有虚拟的块后落点，回车只需落实这一段。
+    if at == source.len() {
+        return Some(replace(parsed, at..at, eol.repeat(2), at + 2 * eol.len()));
+    }
+    None
+}
+
 pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, intent: &EditIntent) -> Option<EditResult> {
     let range = local_range(&parsed.source, parsed.identity.from_byte, selection.range()).ok()?;
     if !range.is_empty() { return None; }
@@ -282,6 +321,9 @@ pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, inte
         return Some(result);
     }
     let eol = commands::line_ending(source, at);
+    if matches!(intent, EditIntent::ParagraphBreak) && let Some(result) = typed_block(parsed, at, eol) {
+        return Some(result);
+    }
     if at == source.len() {
         if let Some(prefix) = trailing_prefix(parsed) {
             let text = match intent {
@@ -292,6 +334,15 @@ pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, inte
             };
             if let Some(text) = text { let caret = at + text.len(); return Some(replace(parsed, at..at, text, caret)); }
         }
+    }
+    // 模板已留有块后空段时，直接移入该段，保留后续段落间距。
+    if matches!(intent, EditIntent::InsertParagraph { before: false })
+        && let Some(block) = parsed.nodes.iter().find(|n| n.parent.is_none() && n.source.contains(&at)
+            && matches!(n.kind, "code" | "html"))
+        && let Some(&after) = parsed.blank_paragraphs.iter().find(|&&pos| pos >= block.source.end)
+        && source[block.source.end..after].bytes().all(|b| matches!(b, b'\r' | b'\n'))
+    {
+        return Some(move_to(parsed, after));
     }
     // 从内向外处理折叠块，退出只离开当前这一层。
     if let Some(block) = parsed.details.iter().filter(|b| b.source.start <= at && at < b.source.end).min_by_key(|b| b.source.len()) {
@@ -375,6 +426,13 @@ pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, inte
         }
     }
     if matches!(intent, EditIntent::ParagraphBreak | EditIntent::Newline) {
+        if let Some(definition) = parsed.nodes.iter().find(|n| n.kind == "paragraph" && n.source.start == at)
+            .and_then(|p| p.parent).map(|i| &parsed.nodes[i])
+            .filter(|n| n.kind == "footnote" && n.parent.is_none() && commands::line_start(source, at) == n.source.start)
+        {
+            let start = definition.source.start;
+            return Some(replace(parsed, start..start, eol.repeat(2), start));
+        }
         if let Some(node) = parsed.nodes.iter().find(|n| n.kind == "heading" && n.source.start <= at && at <= n.source.end) {
             let raw = &source[node.source.clone()];
             let marker = raw.bytes().take_while(|b| *b == b'#').count();

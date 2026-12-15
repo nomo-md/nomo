@@ -265,6 +265,7 @@ fn shifted_lines(
     parsed: &ParsedWindow,
     it: &Item,
     amount: isize,
+    marker_delta: isize,
     edits: &mut Vec<SourceEdit>,
 ) -> Result<(), ControlError> {
     let source = &parsed.source;
@@ -281,6 +282,8 @@ fn shifted_lines(
                 ));
             }
             let at = start + quote.len();
+            // 一次调整子树缩进和标记宽度，避免同一缩进区间出现两笔重叠删除。
+            let amount = if start == it.start { amount } else { amount + marker_delta };
             if amount >= 0 {
                 edits.push(edit(parsed, at..at, " ".repeat(amount as usize)));
             } else {
@@ -334,6 +337,42 @@ fn after_inline_openers(parsed: &ParsedWindow, mut at: usize) -> usize {
     at
 }
 
+fn list_start(parsed: &ParsedWindow, first: &Item) -> Option<u64> {
+    use pulldown_cmark::{Event, Tag};
+    // 续页的显示起号可能和原文数字不同。
+    let list = &parsed.nodes[first.list].source;
+    parsed.events.iter().find_map(|(event, range)| match event {
+        Event::Start(Tag::List(Some(start))) if range == list => Some(*start),
+        _ => None,
+    })
+}
+
+/// 只改当前列表后续同级项的数字，跨位数时让续行和子树跟随正文缩进。
+fn renumber(parsed: &ParsedWindow, peers: &[Item], from: usize, next: u64, edits: &mut Vec<SourceEdit>) {
+    let source = &parsed.source;
+    for (offset, entry) in peers[from..].iter().enumerate() {
+        let value = next + offset as u64;
+        if value > 999_999_999 { break; }
+        let digits = source[entry.marker..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 { break; }
+        let raw = entry.marker..entry.marker + digits;
+        if source[raw.clone()].parse::<u64>() == Ok(value) { continue; }
+        let text = value.to_string();
+        let delta = text.len() as isize - digits as isize;
+        edits.push(edit(parsed, raw, text));
+        if delta != 0 {
+            let line = source[entry.body..entry.end].find('\n').map_or(entry.end, |i| entry.body + i + 1);
+            reindent_tail(parsed, entry, line, delta, edits);
+        }
+    }
+}
+
+fn after_removal(parsed: &ParsedWindow, peers: &[Item], at: usize, edits: &mut Vec<SourceEdit>) {
+    if at + 1 < peers.len() && let Some(start) = list_start(parsed, &peers[0]) {
+        renumber(parsed, peers, at + 1, start + at as u64, edits);
+    }
+}
+
 /// 删除空首项时让下一项继承整组的起号；保留它自己的分隔符、复选框和正文。
 fn delete_empty_ordered_head(parsed: &ParsedWindow, first: &Item, next: &Item) -> Option<EditResult> {
     let source = &parsed.source;
@@ -356,6 +395,8 @@ fn delete_empty_ordered_head(parsed: &ParsedWindow, first: &Item, next: &Item) -
         let following_line = source[next.body..].find('\n').map_or(next.end, |at| next.body + at + 1);
         reindent_tail(parsed, next, following_line, start.len() as isize - old.len() as isize, &mut edits);
     }
+    let peers = siblings(parsed, first.list);
+    if let Some(n) = list_start(parsed, first) { renumber(parsed, &peers, 2, n + 1, &mut edits); }
     let caret = parsed.identity.from_byte + after_inline_openers(parsed, next.body) as u64;
     Some(result(DocumentSelection::caret(caret), edits))
 }
@@ -387,6 +428,13 @@ fn split_item(
         let mut lifted = lift(parsed, std::slice::from_ref(it), selection, true)?;
         let end = it.body + source[it.body..it.end].trim_end_matches(['\r', '\n']).len();
         if end > it.body { lifted.edits.push(edit(parsed, it.body..end, String::new())); }
+        if source.as_bytes()[it.marker].is_ascii_digit()
+            && parsed.nodes[it.list].parent.is_none_or(|p| parsed.nodes[p].kind != "item") {
+            let peers = siblings(parsed, it.list);
+            if let Some(index) = peers.iter().position(|entry| entry.node == it.node) {
+                after_removal(parsed, &peers, index, &mut lifted.edits);
+            }
+        }
         return Ok(result(selection, lifted.edits));
     }
     let mut prefix = source[it.start..it.body].to_string();
@@ -394,15 +442,15 @@ fn split_item(
         let at = it.marker_end - it.start + 1;
         prefix.replace_range(at..at + 1, " ");
     }
+    let mut edits = Vec::new();
     let offset = it.marker - it.start;
     let digits = prefix[offset..].bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0 {
         let peers = siblings(parsed, it.list);
         let index = peers.iter().position(|entry| entry.node == it.node).ok_or(ControlError::InvalidRange)?;
-        let first = &peers[0];
-        let first_digits = source[first.marker..].bytes().take_while(u8::is_ascii_digit).count();
-        let first_number = source[first.marker..first.marker + first_digits].parse::<u64>().map_err(|_| ControlError::InvalidRange)?;
-        let number = first_number.saturating_add(index as u64).saturating_add(1);
+        let number = list_start(parsed, &peers[0]).ok_or(ControlError::InvalidRange)? + index as u64 + 1;
+        if number > 999_999_999 { return Err(ControlError::Unsupported("列表编号最多九位".into())); }
+        renumber(parsed, &peers, index + 1, number + 1, &mut edits);
         prefix.replace_range(offset..offset + digits, &number.to_string());
     }
     // 可见文字边缘的光标不能把隐藏的起止标记留在另一项中。
@@ -446,7 +494,7 @@ fn split_item(
     let caret = parsed.identity.from_byte + (range.start + inserted.len() + right - range.end) as u64;
     let next = source[range.end..].find('\n').map_or(it.end, |offset| range.end + offset + 1);
     let delta = prefix.len() as isize - (it.body - it.start) as isize;
-    let mut edits = vec![edit(parsed, range, inserted)];
+    edits.push(edit(parsed, range, inserted));
     reindent_tail(parsed, it, next, delta, &mut edits);
     let mut result = result(selection, edits);
     result.selection = DocumentSelection::caret(caret);
@@ -474,9 +522,21 @@ fn lift(
                 "列表祖先缩进没有完整映射".into(),
             ));
         }
+        let mut parent_marker = parsed.source[parent.marker..parent.marker_end].to_owned();
+        let mut number = if parsed.source.as_bytes()[parent.marker].is_ascii_digit() && first.start != parent.start {
+            let peers = siblings(parsed, parent.list);
+            let index = peers.iter().position(|p| p.node == parent.node).ok_or(ControlError::InvalidRange)?;
+            let next = list_start(parsed, &peers[0]).ok_or(ControlError::InvalidRange)? + index as u64 + 1;
+            renumber(parsed, &peers, index + 1, next + selected.len() as u64, &mut edits);
+            Some(next)
+        } else { None };
         for it in selected {
-            // 提升后的项采用外层列表类型，保留已有任务状态。
-            let parent_marker = &parsed.source[parent.marker..parent.marker_end];
+            // 提升后的项采用外层列表类型和编号，保留已有任务状态。
+            if let Some(n) = &mut number {
+                let digits = parent_marker.bytes().take_while(u8::is_ascii_digit).count();
+                parent_marker.replace_range(..digits, &n.to_string());
+                *n += 1;
+            }
             let marker_end = it.marker_end;
             let next = parsed.source[it.start..].find('\n').map_or(it.end, |offset| it.start + offset + 1);
             if it.start == parent.start {
@@ -484,9 +544,9 @@ fn lift(
                 edits.push(edit(parsed, parent.marker_end..marker_end, String::new()));
                 reindent_tail(parsed, it, next, parent.marker_end as isize - marker_end as isize, &mut edits);
             } else {
-                shifted_lines(parsed, it, -(delta as isize), &mut edits)?;
-                edits.push(edit(parsed, it.marker..marker_end, parent_marker.into()));
-                reindent_tail(parsed, it, next, parent_marker.len() as isize - (marker_end - it.marker) as isize, &mut edits);
+                let marker_delta = parent_marker.len() as isize - (marker_end - it.marker) as isize;
+                shifted_lines(parsed, it, -(delta as isize), marker_delta, &mut edits)?;
+                edits.push(edit(parsed, it.marker..marker_end, parent_marker.clone()));
             }
             if clear_empty_task && it.task {
                 edits.push(edit(parsed, marker_end..it.body, String::new()));
@@ -533,7 +593,8 @@ fn lift(
         let last = selected.last().unwrap();
         if last.end < parsed.nodes[last.list].source.end {
             let eol = commands::line_ending(&parsed.source, last.end);
-            edits.push(edit(parsed, last.end..last.end, eol.into()));
+            let outer = &parsed.source[last.start..last.indent_at];
+            edits.push(edit(parsed, last.end..last.end, format!("{outer}{eol}")));
         }
     }
     Ok(result(selection, edits))
@@ -556,6 +617,36 @@ pub fn apply(
         return None;
     }
     let source = &parsed.source;
+    if range.is_empty() && matches!(intent, EditIntent::Backspace | EditIntent::Delete)
+        && parsed.blank_paragraphs.binary_search(&range.start).is_ok()
+        && let Some((i, node)) = parsed.nodes.iter().enumerate().rev()
+            .find(|(_, n)| n.kind == "item" && n.source.contains(&range.start))
+        && let Some(previous) = item(parsed, i)
+        && let Some(next) = parsed.nodes.iter().enumerate().skip(i + 1)
+            .find(|(_, n)| n.kind == "item" && n.parent == node.parent).and_then(|(j, _)| item(parsed, j))
+    {
+        let end = previous.start + source[previous.start..next.start].trim_end_matches([' ', '\t', '\r', '\n', '>']).len();
+        if range.start > end && range.start < next.start {
+            let backward = matches!(intent, EditIntent::Backspace);
+            let (from, to) = if backward { (end, range.start) } else { (range.start, next.start) };
+            let mut lines = source[from..to].match_indices('\n');
+            if let (Some((_, _)), Some((second, _))) = (lines.next(), lines.next()) {
+                let cut = if backward {
+                    let start = source[from..to].rmatch_indices('\n').nth(1)?.0 + from;
+                    let start = start - usize::from(source[..start].ends_with('\r'));
+                    start..to
+                } else {
+                    commands::line_start(source, from)..from + second + 1
+                };
+                let caret = if backward { cut.start } else {
+                    let i = parsed.blank_paragraphs.partition_point(|&at| at <= range.start);
+                    parsed.blank_paragraphs.get(i).copied().filter(|&at| at < next.start).unwrap_or(next.body)
+                };
+                return Some(Ok(result(DocumentSelection::caret(parsed.identity.from_byte + caret as u64),
+                    vec![edit(parsed, cut, String::new())])));
+            }
+        }
+    }
     let it = match containing(parsed, range.start) {
         Some(it) => it,
         None => {
@@ -705,18 +796,20 @@ pub fn apply(
                     }
                 }
             }
+            if ordered && let Some(start) = list_start(parsed, &peers[0]) {
+                renumber(parsed, &peers, from + selected.len(), start + from as u64, &mut edits);
+            }
             for entry in &selected {
-                if let Err(error) = shifted_lines(parsed, entry, width as isize, &mut edits) {
-                    return Some(Err(error));
-                }
+                let mut delta = 0;
                 if ordered {
                     let delimiter = if source[entry.marker..entry.marker_end].contains(')') { ')' } else { '.' };
                     let marker = format!("{number}{delimiter} ");
-                    let delta = marker.len() as isize - (entry.marker_end - entry.marker) as isize;
+                    delta = marker.len() as isize - (entry.marker_end - entry.marker) as isize;
                     edits.push(edit(parsed, entry.marker..entry.marker_end, marker));
-                    let next = source[entry.start..].find('\n').map_or(entry.end, |offset| entry.start + offset + 1);
-                    reindent_tail(parsed, entry, next, delta, &mut edits);
                     number = number.saturating_add(1);
+                }
+                if let Err(error) = shifted_lines(parsed, entry, width as isize, delta, &mut edits) {
+                    return Some(Err(error));
                 }
             }
             Some(Ok(result(selection, edits)))
@@ -735,45 +828,19 @@ pub fn apply(
                 return Some(Ok(change));
             }
             if it.task {
-                // 对齐原版 deleteTaskListItemBeforeCursor：在隐藏任务标记后删除当前项。
-                let mut r = result(
-                    selection,
-                    vec![edit(parsed, it.start..it.end, String::new())],
-                );
-                if peers.len() == 1 && it.indent_at > it.start {
-                    r = result(
-                        selection,
-                        vec![edit(
-                            parsed,
-                            it.indent_at..it.end,
-                            commands::line_ending(source, it.start).into(),
-                        )],
-                    );
-                }
-                r.selection = DocumentSelection::caret(
-                    parsed.identity.from_byte
-                        + if at > 0 {
-                            join_end(parsed, &peers[at - 1]).unwrap_or_else(|| line_end(source, peers[at - 1].body))
-                        } else {
-                            it.start
-                        } as u64,
-                );
-                Some(Ok(r))
-            } else {
-                if at == 0 {
-                    return Some(lift(parsed, &[it], selection, false));
-                }
+                // 第一次退格只取消任务框，正文及其所有子项原样保留。
+                return Some(Ok(result(selection, vec![edit(parsed, it.marker_end..it.body, String::new())])));
+            }
+            if at > 0 {
                 let previous = &peers[at - 1];
-                if let Some(previous_end) = join_end(parsed, previous).filter(|&end| source[end..it.start].trim().is_empty()) {
-                    Some(Ok(result(
-                        selection,
-                        vec![edit(parsed, previous_end..it.body, String::new())],
-                    )))
-                } else {
-                    // 前项含子结构时提升当前项，不跨过子项删除源码。
-                    Some(lift(parsed, &[it], selection, false))
+                if let Some(end) = join_end(parsed, previous).filter(|&end| source[end..it.start].trim().is_empty()) {
+                    let mut edits = vec![edit(parsed, end..it.body, String::new())];
+                    after_removal(parsed, &peers, at, &mut edits);
+                    return Some(Ok(result(selection, edits)));
                 }
             }
+            // 前项含子结构时提升当前项，不跨过子项删除源码。
+            Some(lift(parsed, &[it], selection, false))
         }
         EditIntent::Delete if range.is_empty() && range.start == line_end(source, it.body) => {
             let peers = siblings(parsed, it.list);
@@ -783,10 +850,9 @@ pub fn apply(
                 return Some(Ok(change));
             }
             if source[range.start..next.start].trim().is_empty() {
-                Some(Ok(result(
-                    selection,
-                    vec![edit(parsed, range.start..next.body, String::new())],
-                )))
+                let mut edits = vec![edit(parsed, range.start..next.body, String::new())];
+                after_removal(parsed, &peers, at + 1, &mut edits);
+                Some(Ok(result(selection, edits)))
             } else {
                 None
             }
@@ -874,7 +940,7 @@ mod tests {
                 "two",
                 EditIntent::Backspace
             ),
-            "- one\n- last\n"
+            "- one\n- two\n  - child\n- last\n"
         );
     }
     #[test]
@@ -905,7 +971,7 @@ mod tests {
         );
         assert_eq!(
             run("> - [x] first\n", "first", EditIntent::Backspace),
-            "> \n"
+            "> - first\n"
         );
     }
     #[test]
@@ -1036,7 +1102,7 @@ mod tests {
             }
         }
         let source = "1. Parent\n   1. A\n   2. B\n2. Tail";
-        assert_eq!(run(source, "B", EditIntent::LinePrefix("1. ".into())), "1. Parent\n1. A\n1. B\n2. Tail");
+        assert_eq!(run(source, "B", EditIntent::LinePrefix("1. ".into())), "1. Parent\n2. A\n3. B\n4. Tail");
         let source = "1. A\n2. B\n\n---\n\n1. Other";
         assert_eq!(run(source, "B", EditIntent::LinePrefix("1. ".into())), "A\n\nB\n\n---\n\n1. Other");
     }
@@ -1080,6 +1146,7 @@ mod tests {
     #[test]
     fn ordered_indent_starts_or_joins_a_child_list_and_keeps_descendant_depth() {
         for (source, needle, expected) in [
+            ("1. A\n2. B\n3. C", "B", "1. A\n   1. B\n2. C"),
             ("9. A\n10. B\n    - Child", "B", "9. A\n   1. B\n      - Child"),
             ("1. A\n   1. Child\n2. B", "B", "1. A\n   1. Child\n   2. B"),
             ("1. A\n\n   7. Child\n2. B", "B", "1. A\n\n   7. Child\n   8. B"),
@@ -1090,7 +1157,7 @@ mod tests {
             assert_eq!(edited(&parsed, &result), expected);
         }
         assert_eq!(run("1. Parent\n   - Child\n     - Grandchild", "Child", EditIntent::Indent { outdent: true }),
-            "1. Parent\n1. Child\n   - Grandchild");
+            "1. Parent\n2. Child\n   - Grandchild");
     }
 
     #[test]
@@ -1117,12 +1184,14 @@ mod tests {
         let root = base.join(format!("history-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         assert!(!root.exists());
         fs::create_dir(&root).unwrap();
-        for (index, source) in ["1. A\n2. B", "9. A\n10. B\n    - Child", "1. Parent\n2. -", "- **中文AB**", "1. A\n2. B\n3. C"].into_iter().enumerate() {
+        for (index, source) in ["1. A\n2. B", "9. A\n10. B\n    - Child", "1. Parent\n2. -", "- **中文AB**", "1. A\n2. B\n3. C",
+            "8. A\n9. \n10. B\n    - C"].into_iter().enumerate() {
             let port = NativeWindowPort::open(root.join(index.to_string()), "list-test".into(), None, Some(source.into())).unwrap();
             let status = port.status().unwrap();
             let parsed = ParsedWindow::parse(port.read_window(status.revision, 0..status.byte_length).unwrap(),
                 "list-test", 0, WindowContext::Complete).unwrap();
-            let at = if index == 3 { source.find("AB").unwrap() + 1 }
+            let at = if index == 5 { source.find("9. ").unwrap() + 3 }
+                else if index == 3 { source.find("AB").unwrap() + 1 }
                 else if matches!(index, 1 | 4) { source.find('B').unwrap() } else { source.len() };
             let before = DocumentSelection::caret(at as u64);
             let change = match index {

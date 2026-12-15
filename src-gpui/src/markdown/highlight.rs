@@ -13,6 +13,7 @@ pub enum LineContext {
     Code,
     Math,
     FrontMatter,
+    Table,
 }
 
 pub type Spans = Vec<(Range<usize>, InlineStyle)>;
@@ -40,7 +41,7 @@ pub fn markdown_line(line: &str, context: LineContext, lang: &str) -> Spans {
         }
         LineContext::Math => return vec![(0..line.len(), InlineStyle { mono: true, ..style(ColorRole::Accent) })],
         LineContext::FrontMatter => return vec![(0..line.len(), InlineStyle { mono: true, ..style(ColorRole::Muted) })],
-        LineContext::Normal => {}
+        LineContext::Normal | LineContext::Table => {}
     }
     let mut spans = Spans::new();
     let indent = line.len() - line.trim_start().len();

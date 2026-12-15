@@ -27,17 +27,13 @@ pub enum ChromeCapability {
     NewWindow, Recent, ExportHtml, ExportPdf, ExportWord, Print, TablePicker, LinkPicker,
     HeadingLevels, HeadingAdjustment, MathInline, Callout, Details, BlockComment,
     InlineComment, Diagrams, Footnote, Toc, FrontMatter, ClearFormatting,
-    Mini, SoftwareUpdate, UnavailableNotice,
+    Mini, SoftwareUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagramKind { Default, Blank, Flowchart, Sequence, Class, State, Pie, Gantt, EntityRelationship }
 
 pub(crate) use crate::document_export::Format as ExportFormat;
-
-/// 尚未接通的菜单占位项。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnavailableFeature { ParagraphBefore, ParagraphAfter, InlineMath }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChromeCommand {
@@ -59,7 +55,6 @@ pub enum ChromeEvent {
     ToggleSidebar,
     ToggleMini,
     SoftwareUpdate,
-    Unavailable(UnavailableFeature),
     /// 必须由 Workspace 执行未保存确认，不能在标题栏直接移除窗口。
     CloseWindow,
     Quit,
@@ -255,8 +250,7 @@ impl Chrome {
                 action(locale.app_text("menu.bold"), "Ctrl + B", || Box::new(action::Bold), doc),
                 action(locale.app_text("menu.italic"), "Ctrl + I", || Box::new(action::Italic), doc),
                 action(locale.app_text("chrome.underline"), "Ctrl + U", || Box::new(action::Underline), doc),
-                action(locale.app_text("chrome.inlineCode"), "Ctrl + `", || Box::new(action::InlineCode), doc),
-                event(locale.app_text("chrome.inlineMath"), "", E::Unavailable(UnavailableFeature::InlineMath), C::UnavailableNotice, true), separator(),
+                action(locale.app_text("chrome.inlineCode"), "Ctrl + `", || Box::new(action::InlineCode), doc), separator(),
                 action(locale.app_text("menu.strike"), "Alt + Shift + 5", || Box::new(action::Strike), doc),
                 action(locale.app_text("chrome.highlight"), "", || Box::new(action::Highlight), doc),
                 event(locale.app_text("chrome.inlineComment"), "", E::Command(Cmd::InlineComment), C::InlineComment, true), separator(),
