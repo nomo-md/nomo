@@ -185,19 +185,6 @@ impl Home {
                             home.show_menu(Menu::More, event.position(), window, cx)
                         })),
                 )
-                .when(self.recover_drafts, |row| {
-                    row.child(
-                        button(
-                            "home-recover-drafts",
-                            if compact { "" } else { locale.app_text("chrome.recover") },
-                            Some(IconName::History),
-                            ButtonKind::Ghost,
-                            theme,
-                        )
-                        .tooltip(tooltip(locale.app_text("chrome.recover")))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Recover))),
-                    )
-                })
                 .when(self.restore_layout, |row| {
                     row.child(
                         button(

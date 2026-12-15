@@ -353,7 +353,6 @@ impl Workspace {
                 ..Default::default()
             }], window, cx),
             HomeEvent::Restore => workspace.restore_last_layout(window,cx),
-            HomeEvent::Recover => workspace.show_recovery_list(window, cx),
             HomeEvent::NewFile => workspace.new_file(window, cx),
             HomeEvent::OpenFile => workspace.prompt_open(false, window, cx),
             HomeEvent::OpenFolder => workspace.prompt_open(true, window, cx),
@@ -2117,9 +2116,7 @@ impl Render for Workspace {
                 (document.title(), document.path())
             });
             let offer_restore = count==0 && self.has_saved_layout(cx);
-            let offer_recovery = self.has_recoverable_drafts(cx);
             self.home.update(cx, |home, _| {
-                home.recover_drafts = offer_recovery;
                 home.restore_layout = offer_restore;
                 home.resume = resume;
                 home.sidebar_frame = sidebar_frame;

@@ -80,10 +80,6 @@ impl Workspace {
         if let Some(candidate)=candidate {self.choose_recovery(candidate,window,cx);true} else {false}
     }
 
-    pub(super) fn has_recoverable_drafts(&self, cx: &App) -> bool {
-        cx.try_global::<RecoveryCatalog>().is_some_and(|catalog| !catalog.candidates.is_empty())
-    }
-
     pub(super) fn show_recovery_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_prompt() || self.application_dialogs.busy {return;}
         if !self.leave_mini(window,cx) {return;}
