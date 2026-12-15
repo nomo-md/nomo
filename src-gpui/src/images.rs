@@ -324,7 +324,7 @@ pub(crate) fn check_files(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App
     for path in paths {
         if store.file_checks.len() >= MAX_ENTRIES { break; }
         let cost = ImageStore::metadata_cost(&path);
-        if cost + store.file_check_bytes <= MAX_METADATA_BYTES && !is_http_image(&path)
+        if cost + store.file_check_bytes <= MAX_METADATA_BYTES && !is_http_image(&path) && !crate::embedded_images::is_key(&path)
             && store.file_check(&path).is_some() && store.file_checks.insert(path) {
             store.file_check_bytes += cost;
         }
@@ -390,7 +390,18 @@ fn start_pending(cx: &mut App) {
         store.entries.insert(path.clone(), Entry::Loading(request));
         store.running += 1;
         let decode_path = path.clone();
-        let task = cx.background_executor().spawn(async move { decode(&decode_path) });
+        let lease = if crate::embedded_images::is_key(&path) {
+            let Some(lease) = crate::embedded_images::lookup(&path) else {
+                store.running -= 1;
+                store.remove(&path);
+                continue;
+            };
+            Some(lease)
+        } else { None };
+        let task = cx.background_executor().spawn(async move {
+            let _lease = lease;
+            decode(&decode_path)
+        });
         cx.spawn(async move |cx| {
             let decoded = task.await;
             cx.update(|cx| {
@@ -412,6 +423,8 @@ pub(crate) fn is_http_image(path: &Path) -> bool {
 }
 
 pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBuf> {
+    if crate::embedded_images::is_data(source) { return Some(crate::embedded_images::key(source)); }
+    if source.contains('\0') { return None; }
     if let Ok(url) = url::Url::parse(source) {
         if matches!(url.scheme(), "http" | "https") { return Some(PathBuf::from(url.as_str())); }
         if url.scheme() == "file" { return if base.is_some_and(crate::webdav::is_remote) { None } else { url.to_file_path().ok() }; }
@@ -419,6 +432,7 @@ pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBu
     if source.contains("://") || source.starts_with("data:") { return None; }
     if let Some(base) = base.filter(|p| crate::webdav::is_remote(p)) { return crate::webdav::resolve(base, source); }
     let decoded = crate::markdown::render::percent_decode(source);
+    if decoded.contains('\0') { return None; }
     let path = Path::new(&decoded);
     if path.is_absolute() { Some(path.into()) } else { base.map(|base| base.join(path)) }
 }
@@ -445,6 +459,10 @@ async fn download(source: &str) -> Result<Vec<u8>, Failure> {
 }
 
 fn decode(path: &Path) -> Result<Loaded, Failure> {
+    if crate::embedded_images::is_key(path) {
+        let data = crate::embedded_images::lookup(path).ok_or(Failure::Missing)?;
+        return decode_bytes(data.bytes().map_err(|_| Failure::Decode)?);
+    }
     let source = path.to_string_lossy();
     let mut stamp = None;
     let encoded = if source.starts_with("http://") || source.starts_with("https://") {
@@ -612,4 +630,26 @@ mod tests {
         assert_eq!(store.bytes, 0);
         assert!(store.insert("a".into(), None).is_empty());
     }
+}
+
+#[test]
+fn base64_image_store_loads_and_releases_shared_source() {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[10,20,30,255],1,1,image::ExtendedColorType::Rgba8).unwrap();
+    let url = crate::embedded_images::encode(&png).unwrap();
+    let key = resolve_source(&url, None).unwrap();
+    assert!(key.as_os_str().len()<100);
+    {
+        let parsed = crate::nomo_mark::parse::fixture(&format!("![]({url})"));
+        let second = crate::nomo_mark::parse::fixture(&format!("<img src=\"{url}\">"));
+        drop(parsed);
+        let loaded = decode(&key).unwrap();
+        assert_eq!((loaded.bitmap.1,loaded.bitmap.2), (1,1));
+        drop(second);
+    }
+    assert!(crate::embedded_images::lookup(&key).is_none());
+    assert!(crate::embedded_images::original(&url.replace("png","jpeg")).is_err());
+    assert!(crate::embedded_images::original("data:image/png;base64,!!xx").is_err());
+    assert!(crate::embedded_images::original("data:text/html;base64,QUJD").is_err());
 }

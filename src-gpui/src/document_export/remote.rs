@@ -8,7 +8,7 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FAILURES: usize = 2048;
 
 pub(super) fn url(source: &str) -> Option<url::Url> {
-    if source.chars().any(char::is_control) { return None; }
+    if crate::embedded_images::is_data(source) || source.chars().any(char::is_control) { return None; }
     let url = if source.starts_with("//") { url::Url::parse(&format!("https:{source}")) }
         else { url::Url::parse(source) }.ok()?;
     matches!(url.scheme(), "http" | "https").then_some(url)

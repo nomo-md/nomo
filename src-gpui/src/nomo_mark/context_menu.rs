@@ -42,7 +42,7 @@ pub(super) enum MenuAction {
     LinkEdit, LinkOpen, LinkCopy, LinkRemove, InlineComment, InlineMath, ChooseImage,
     ObjectEdit, ObjectCopy, CodeLanguage, CodeParagraph, Delete,
     Table(TableIntent), FitTableWidths, DetailsDefault, DetailsUnwrap,
-    ImageAlign(&'static str), ImageOriginal, ImageSize, ImageAlt, ImageLocation, ImageReload, ImageCopy, ImagePath,
+    ImageAlign(&'static str), ImageOriginal, ImageSize, ImageAlt, ImageLocation, ImageReload, ImageCopy, ImagePath, ImageSave, ImageEmbed, ImageExtract,
 }
 
 pub(super) struct Item {
@@ -269,17 +269,29 @@ impl NomoMark {
                 let properties = self.context_image_properties(range);
                 let ready = properties.is_some() && !self.host.parsed.context.reference_pending(range);
                 let align = properties.as_ref().map_or("", |p| p.align.as_str());
-                vec![item("alignLeft", "align-left", MenuAction::ImageAlign("left")).enabled(editable && ready).checked(align == "left"),
+                let mut items = vec![item("alignLeft", "align-left", MenuAction::ImageAlign("left")).enabled(editable && ready).checked(align == "left"),
                     item("alignCenter", "align-center", MenuAction::ImageAlign("center")).enabled(editable && ready).checked(align == "center"),
                     item("alignRight", "align-right", MenuAction::ImageAlign("right")).enabled(editable && ready).checked(align == "right"), sep(),
                     item("originalSize", "image", MenuAction::ImageOriginal).enabled(editable && ready).checked(properties.as_ref().is_some_and(|p| p.width.is_empty())),
                     item("setSize", "pencil", MenuAction::ImageSize).enabled(editable && ready),
                     item("editImageAlt", "pencil", MenuAction::ImageAlt).enabled(editable && ready), sep(),
                     item("reloadImage", "image", MenuAction::ImageReload).enabled(ready),
-                    item("openImageLocation", "eye", MenuAction::ImageLocation).enabled(ready),
-                    item("copyImage", "copy", MenuAction::ImageCopy).enabled(ready),
-                    item("copyImagePath", "copy", MenuAction::ImagePath).enabled(ready), sep(),
-                    item("deleteAction", "trash-2", MenuAction::Delete).enabled(editable).danger()]
+                    item("copyImage", "copy", MenuAction::ImageCopy).enabled(ready)];
+                if properties.as_ref().is_some_and(|p| crate::embedded_images::is_data(&p.src)) {
+                    items.extend([
+                        item("copyImageData", "copy", MenuAction::ImagePath).enabled(ready),
+                        item("saveImageAs", "image", MenuAction::ImageSave).enabled(ready),
+                        item("extractImage", "image", MenuAction::ImageExtract).enabled(editable && ready),
+                    ]);
+                } else {
+                    items.push(item("openImageLocation", "eye", MenuAction::ImageLocation).enabled(ready));
+                    items.push(item("copyImagePath", "copy", MenuAction::ImagePath).enabled(ready));
+                    if properties.as_ref().is_some_and(|p| !p.src.contains("://") || p.src.starts_with("file://")) {
+                        items.push(item("embedImage", "image", MenuAction::ImageEmbed).enabled(editable && ready));
+                    }
+                }
+                items.extend([sep(), item("deleteAction", "trash-2", MenuAction::Delete).enabled(editable).danger()]);
+                items
             }
         };
         fn update(items: &mut [Item], cx: &App) {
@@ -423,7 +435,7 @@ impl NomoMark {
                     });
                 }).detach();
             }
-            A::ImageAlign(_) | A::ImageOriginal | A::ImageSize | A::ImageAlt | A::ImageLocation | A::ImageReload | A::ImageCopy | A::ImagePath => {
+            A::ImageAlign(_) | A::ImageOriginal | A::ImageSize | A::ImageAlt | A::ImageLocation | A::ImageReload | A::ImageCopy | A::ImagePath | A::ImageSave | A::ImageEmbed | A::ImageExtract => {
                 if let Target::Image(range) = menu.target { self.context_image_action(action, range, menu.position, window, cx); }
             }
         }

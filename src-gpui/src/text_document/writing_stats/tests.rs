@@ -626,3 +626,14 @@ fn failed_scratch_writes_and_cancelled_requests_release_the_session() {
         drop(manager);
     });
 }
+
+#[test]
+fn base64_omitted_from_visible_characters() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("input");
+    let url = format!("data:image/png;base64,{}", "ZgAA".repeat(35000));
+    fs::write(&path, format!("hi ![alt]({url}) end\n\n[id]: {url}\n\n![x][id]\n\n<img src=\"{url}\">")).unwrap();
+    let (stats, _) = measure(&path, &fixture.0, None).unwrap();
+    assert!(stats.visible_chars < 20, "{stats:?}");
+    assert!(stats.chars > 400000);
+}

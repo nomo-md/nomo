@@ -202,3 +202,26 @@ fn network_media_is_explicit_and_canceled_preparation_stops() {
     assert!(matches!(&model.blocks[0], Block::Paragraph(p) if matches!(&p.runs[0].content, Content::Text(s) if s.contains("远程图片")) && p.runs[0].style.link.is_some()));
     request.cancel(); assert!(media::prepare(&mut model, None, &appearance(), &job, &mut report).is_err());
 }
+
+#[test]
+fn base64_html_pdf_and_word_preserve_real_images() {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[55,23,25,255],1,1,image::ExtendedColorType::Rgba8).unwrap();
+    let url = crate::embedded_images::encode(&png).unwrap();
+    let source = format!("![单图]({url}){{width=24px}}\r\n\r\n![引用][id]\r\n\r\n[id]: {url}\r\n\r\n<img src=\"{url}\" width=\"42\">");
+    let folder = Folder::new();
+    let port = NativeWindowPort::open(folder.0.join("session"),"images".into(),None,Some(source)).unwrap();
+    for format in [Format::Html,Format::Pdf,Format::Word] {
+        let path = folder.0.join(format!("export.{}", format.extension()));
+        let snapshot = Snapshot::capture(port.clone(),0,None).unwrap();
+        let report = export(format,snapshot,&path,"内嵌图片",appearance(),WindowRequest::default()).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        match format {
+            Format::Html => assert_eq!(String::from_utf8(data).unwrap().matches(&url).count(),3,"{:?}", report.warnings),
+            Format::Pdf => assert!(String::from_utf8_lossy(&data).contains("/Image"),"{:?}",report.warnings),
+            Format::Word => assert_eq!(contents(&data,"word/document.xml").matches("<w:drawing>").count(),3,"{:?}",report.warnings),
+        }
+    }
+    port.close(true).unwrap();
+}

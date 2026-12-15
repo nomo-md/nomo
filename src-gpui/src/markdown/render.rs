@@ -1195,11 +1195,17 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                     let (image, image_source) = table_inline::image(source, &mut events, &dest_url, &title, range.clone());
                     image_attributes = (range.end < image_source.end).then_some(range.end..image_source.end);
 
-                    let label = if image.alt.is_empty() { &image.src } else { &image.alt };
                     let style = InlineStyle { color: ColorRole::Link, ..Default::default() };
-                    builder.para.push(&env.locale.app_format("editor.imageLabel", &[("label", label)]), style, Some((image_source.start, false)));
-                    if let Some(map) = builder.para.map.last_mut() { map.source_end = image_source.end; }
-
+                    if !pending && embedded_display(&image.src) {
+                        let atom = crate::nomo_mark::html_table::InlineAtom::Image {
+                            src: image.src.clone(), alt: image.alt.clone(), width: ImageWidth::parse(&image.width), align: None,
+                        };
+                        push_table_atom(&mut builder.para, &atom, image_source.clone(), style, env, builder.window);
+                    } else {
+                        let label = if image.alt.is_empty() { &image.src } else { &image.alt };
+                        builder.para.push(&env.locale.app_format("editor.imageLabel", &[("label", label)]), style, Some((image_source.start, false)));
+                        if let Some(map) = builder.para.map.last_mut() { map.source_end = image_source.end; }
+                    }
                     if !pending {
                         builder.images.push(PendingImage {
                             url: image.src,
@@ -1397,6 +1403,18 @@ fn push_math_input(para: &mut ParaBuilder, range: &Range<usize>, em: f32, availa
     true
 }
 
+fn embedded_display(url: &str) -> bool {
+    crate::embedded_images::is_data(url) || crate::embedded_images::is_key(std::path::Path::new(url))
+}
+
+fn display_image_path(url: &str, base: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let key = std::path::Path::new(url);
+    if crate::embedded_images::is_key(key) {
+        return crate::embedded_images::lookup(key).map(|_| key.to_owned());
+    }
+    crate::images::resolve_source(url, base)
+}
+
 fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::InlineAtom, range: Range<usize>, mut style: InlineStyle, env: &RenderEnv, window: &Window) {
     use crate::nomo_mark::html_table::InlineAtom;
     if matches!(atom, InlineAtom::Math(_)) && push_math_input(para, &range, 14.0 * env.metrics.zoom, 320.0 * env.metrics.zoom, env) { return; }
@@ -1415,11 +1433,11 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
             } else { style.color = ColorRole::Accent; None }
         }
         InlineAtom::Image { src, width, .. } => {
-            let path = crate::images::resolve_source(src, env.base_dir);
+            let path = display_image_path(src, env.base_dir);
             path.and_then(|path| {
                 let size = (env.image_size)(&path);
                 if let Some(reason) = (env.image_failure)(&path) {
-                    let detail = if crate::images::is_http_image(&path) { &fallback } else { src };
+                    let detail = if crate::images::is_http_image(&path) || crate::embedded_images::is_key(&path) { &fallback } else { src };
                     fallback = env.locale.app_format("editor.imageStatus", &[("status", reason), ("detail", detail)]);
                 }
                 size.map(|(w, h)| (path, w, h))
@@ -1620,7 +1638,8 @@ impl Builder<'_> {
 
     fn end_paragraph(&mut self) {
         // 只含图片的段落按块级图片渲染。
-        if self.image_only && !self.images.is_empty() && self.env.base_dir.is_some() {
+        if self.image_only && !self.images.is_empty() && (self.env.base_dir.is_some()
+            || self.images.iter().all(|image| embedded_display(&image.url))) {
             let images = std::mem::take(&mut self.images);
             self.para = ParaBuilder::new();
             for image in images {
@@ -2153,7 +2172,7 @@ impl Builder<'_> {
         self.apply_gap();
         let metrics = self.env.metrics;
         let available = max_width.map_or(self.width - self.indent, |width| width.resolve(self.width-self.indent,metrics.zoom).min(self.width - self.indent));
-        let path = crate::images::resolve_source(url, self.env.base_dir);
+        let path = display_image_path(url, self.env.base_dir);
         let size = path.as_deref().and_then(|path| (self.env.image_size)(path));
         match (path, size) {
             (Some(path), Some((w, h))) if w > 0 && h > 0 => {
@@ -2176,7 +2195,7 @@ impl Builder<'_> {
                         let failure = (self.env.image_failure)(&path);
                         self.env.locale.app_format("editor.imageStatus", &[
                             ("status", failure.unwrap_or_else(|| self.env.locale.app_text("editor.imagePending"))),
-                            ("detail", if failure.is_some() && !crate::images::is_http_image(&path) { url } else { alt }),
+                            ("detail", if failure.is_some() && !crate::images::is_http_image(&path) && !crate::embedded_images::is_key(&path) { url } else { alt }),
                         ])
                     }
                     None => self.env.locale.app_format("editor.remoteImage", &[("url", url)]),

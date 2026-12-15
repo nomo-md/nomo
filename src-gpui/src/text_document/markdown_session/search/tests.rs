@@ -24,7 +24,7 @@ impl Fixture {
             request_id: id("request"),
             query: query.into(),
             case_sensitive: false,
-            whole_word: false,
+            whole_word: false, source_mode: false,
         }
     }
     fn prepare(&self, query: &str, replacement: &str) -> TaskIdentity {
@@ -560,4 +560,24 @@ fn replace_all_maps_template_origins_and_undo_restores_consumed_origins() {
         fixture.status = fixture.manager.history("main", &fixture.status.document_id, fixture.status.revision, true).unwrap();
         assert_eq!(read(&fixture).inline_templates.first().map(|t| t.from_byte),expected);
     }
+}
+
+#[test]
+fn base64_search_skips_image_payload_across_pages_except_source_and_code() {
+    let ticks = char::from(96);
+    let url = "data:image/png;base64,ABCDEFAA";
+    let text = format!("ABC ![ABC]({url}{})\n\n[ref]: {url}\n\n<img src=\"{url}\">\n\n{ticks}![x]({url}){ticks}\n\n~~~\n![x]({url})\n~~~\nABC", "x".repeat(131072) + "ABCDEFAA");
+    let mut f = Fixture::new(&text);
+    for (source_mode,count) in [(false,5),(true,9)] {
+        let mut query = f.query("ABC");
+        query.source_mode = source_mode;
+        let task = f.manager.start_search("main", query, None).unwrap();
+        f.ready(&task.task_id, "ready");
+        let page = f.manager.search_page("main", &task.task_id, 0, 128).unwrap();
+        assert_eq!(page.total_count,count);
+        f.manager.release_search("main", &task.task_id);
+    }
+    let task = f.prepare("ABC","改");
+    assert_eq!(f.commit(&task).changed_count,5);
+    assert!(f.text().contains(&format!("![改]({url}")));
 }

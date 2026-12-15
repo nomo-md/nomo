@@ -95,6 +95,7 @@ pub struct NomoMark {
     gutter_drag: Option<gutter_selection::GutterDrag>,
     implicit_cell: Option<(WindowIdentity, ImplicitCell)>,
     pub(super) search_hit: Option<DocumentSelection>,
+    expanded_image: super::source_view::Expanded,
     pub(super) find_marks: Option<Box<search_highlights::VisibleMatches>>,
     pub host: WindowHostAdapter,
     pub mode: ViewMode,
@@ -158,6 +159,7 @@ impl NomoMark {
     pub fn new(host: WindowHostAdapter, cx: &mut Context<Self>) -> Self {
         Self {
             search_hit: None,
+            expanded_image: None,
             find_marks: None,
             heading_indicator: Default::default(),
             table_scrolls: Default::default(),
@@ -975,6 +977,12 @@ impl NomoMark {
         let at = if ready && self.effective_mode() == ViewMode::Semantic {
             self.layout.as_ref().and_then(|layout| layout.nearest_caret(at)).unwrap_or(at)
         } else { at };
+        if self.effective_mode() == ViewMode::Source
+            && let Some(body) = self.host.parsed.image_bodies.iter().find(|b| b.range.start < at && at < b.range.end) {
+            let first = body.range.start;
+            let page = first + (at-first) / super::source_view::PAGE * super::source_view::PAGE;
+            self.expanded_image = Some((first,page));
+        }
         let at = self.host.parsed.identity.from_byte + at as u64;
         self.select(
             DocumentSelection {
@@ -1399,6 +1407,28 @@ impl NomoMark {
             Presentation::Editable | Presentation::ReadOnly
         ) {
             return;
+        }
+        if self.effective_mode() == ViewMode::Source && !self.host.parsed.image_bodies.is_empty()
+            && let (Some(layout), Some(bounds)) = (&self.layout, self.bounds) {
+            let x = f32::from(event.position.x - bounds.origin.x);
+            let y = f32::from(event.position.y - bounds.origin.y);
+            for item in &layout.items {
+                let DisplayItem::Text { map, .. } = item else { continue; };
+                for seg in map.iter().filter(|m| !m.exact) {
+                    if !layout.source_rects_clipped(seg.source..seg.source_end, y..y+1.0).iter()
+                        .any(|(l,t,w,h)| x >= *l && x <= l+w && y >= *t && y <= t+h) { continue; }
+                    let Some(body) = self.host.parsed.image_bodies.iter().find(|b| b.range.start <= seg.source+1 && b.range.end >= seg.source_end) else { continue; };
+                    let start = body.range.start;
+                    self.search_hit = None;
+                    self.expanded_image = if seg.source < start { None }
+                        else if seg.source_end < body.range.end { Some((start, seg.source_end-1)) }
+                        else { Some((start, seg.source)) };
+                    self.move_to(start, false, cx);
+                    self.invalidate();
+                    cx.notify();
+                    return;
+                }
+            }
         }
         if self.code_scroll_down(event, cx) { return; }
         if let (Some(layout), Some(bounds)) = (&self.layout, self.bounds) {
@@ -2203,6 +2233,19 @@ impl NomoMark {
         f32::from(window.viewport_size().height).to_bits().hash(&mut configuration);
         cx.global::<Theme>().dark.hash(&mut configuration);
         self.base_dir.hash(&mut configuration);
+        if self.effective_mode() == ViewMode::Source && !self.host.parsed.image_bodies.is_empty() {
+            let cursor = self.local_cursor();
+            if let Some(hit) = self.search_hit.filter(|hit| *hit == self.host.selection) {
+                let at = hit.range().start.saturating_sub(self.host.parsed.identity.from_byte) as usize;
+                if let Some(body) = self.host.parsed.image_bodies.iter().find(|b| b.range.contains(&at)) {
+                    self.expanded_image = Some((body.range.start, at));
+                }
+            } else if let Some(body) = self.host.parsed.image_bodies.iter().find(|b| b.range.start < cursor && cursor < b.range.end)
+                && self.expanded_image.is_none_or(|(start,_)| start != body.range.start) {
+                self.expanded_image = Some((body.range.start, cursor));
+            }
+            self.expanded_image.hash(&mut configuration);
+        }
         self.host.interaction.details_open.hash(&mut configuration);
         self.host.interaction.code_wrapped.hash(&mut configuration);
         self.active_code().hash(&mut configuration);
@@ -2236,28 +2279,40 @@ impl NomoMark {
             let source_lines = super::source_view::lines(&self.host.parsed);
             let source_spans = if self.auxiliary_comment.is_some() || self.auxiliary_embed { vec![Vec::new(); source_lines.len()] }
                 else { super::source_view::line_spans(&self.host.parsed, &source_lines, self.auxiliary_language.as_deref()) };
-            for (line, spans) in source_lines.into_iter().zip(source_spans) {
-                let text = &self.host.parsed.source[line.range.clone()];
-                let mut spec = if let Some(em) = self.auxiliary_comment {
+            for (line, mut spans) in source_lines.into_iter().zip(source_spans) {
+                let projected = super::source_view::project(&self.host.parsed, line.range.clone(), self.expanded_image,
+                    (locale.app_text("editor.expandImageData"), locale.app_text("editor.collapseImageData")));
+                let text = projected.as_ref().map_or(&self.host.parsed.source[line.range.clone()], |(s,_)| s.as_str());
+                if let Some((_, map)) = &projected {
+                    spans = map.iter().filter(|m| !m.exact).map(|m| (m.text.clone(), crate::layout::InlineStyle {
+                        color: crate::layout::ColorRole::AccentStrong, ..Default::default()
+                    })).collect();
+                }
+                let spec = if !self.auxiliary_input {
+                    line.document_spec(text, spans, projected.as_ref().map(|(_, map)| map.as_slice()), metrics)
+                } else if let Some(em) = self.auxiliary_comment {
                     crate::layout::ParaSpec::plain(text.into(), crate::layout::InlineStyle { color: if self.auxiliary_math { crate::layout::ColorRole::Fg } else { crate::layout::ColorRole::AccentStrong }, ..Default::default() },
                         Family::Mono, em * metrics.zoom, em * metrics.zoom * 1.15, crate::layout::Wrap::Greedy)
-                } else if self.auxiliary_embed { crate::layout::ParaSpec::plain(text.into(), Default::default(), Family::Mono,
-                    13.0 * metrics.zoom, 19.5 * metrics.zoom, crate::layout::Wrap::Greedy)
-                } else { crate::layout::ParaSpec::plain(text.into(), Default::default(), Family::Mono,
-                    metrics.source_size(), metrics.source_line_height(), crate::layout::Wrap::Greedy) };
-                if self.auxiliary_comment.is_none() { spec.spans = spans; }
+                } else {
+                    let (size, height) = if self.auxiliary_embed { (13.0 * metrics.zoom, 19.5 * metrics.zoom) }
+                        else { (metrics.source_size(), metrics.source_line_height()) };
+                    let mut spec = crate::layout::ParaSpec::plain(text.into(), Default::default(), Family::Mono,
+                        size, height, crate::layout::Wrap::Greedy);
+                    spec.spans = spans;
+                    spec
+                };
                 let layout = reuse.borrow_mut().layout(&spec, if self.auxiliary_comment.is_some() { 1_000_000.0 } else { width }, window);
                 let height = layout.height();
                 items.push(DisplayItem::Text {
                     x: 0.0,
                     y,
                     layout,
-                    map: vec![MapSeg {
-                        text: 0..text.len(),
+                    map: projected.map(|(_,map)| map).unwrap_or_else(|| vec![MapSeg {
+                        text: 0..line.range.len(),
                         source: line.range.start,
                         source_end: line.range.end,
                         exact: true,
-                    }],
+                    }]),
                 });
                 y += height;
             }

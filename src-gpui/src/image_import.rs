@@ -107,6 +107,21 @@ fn materialize(inputs: Vec<ImageInput>, cancel: &ImportCancellation) -> Result<I
 }
 
 pub(crate) fn import_inputs(inputs: Vec<ImageInput>, document: &Path, settings: &ImageSettings, cancel: &ImportCancellation) -> Result<ImportBatch, String> {
+    if settings.strategy == crate::embedded_images::STRATEGY {
+        validate_inputs(&inputs)?;
+        let mut images = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            cancel.check()?;
+            let (src, alt) = match input {
+                ImageInput::File(path) => (crate::embedded_images::from_path(&path)?,
+                    path.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                ImageInput::Bytes { name, bytes } => (crate::embedded_images::encode(&bytes)?, name),
+            };
+            images.push(ImportedImage { src, alt, created: false });
+        }
+        cancel.check()?;
+        return Ok(ImportBatch { images, failed: 0, errors: vec![] });
+    }
     let files = materialize(inputs, cancel)?;
     if settings.strategy == "upload" {
         let mut batch = ImportBatch { images: Vec::new(), failed: 0, errors: Vec::new() };
@@ -326,4 +341,32 @@ fn import(paths:&[(PathBuf, String)],document:&Path,settings:&ImageSettings,canc
         }
     }
     Ok(result)
+}
+
+#[test]
+fn base64_import_needs_no_document_and_extract_deduplicates_original() {
+    use image::ImageEncoder;
+    let root = tempfile::tempdir().unwrap();
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[20,16,120,255],1,1,image::ExtendedColorType::Rgba8).unwrap();
+    let file = root.path().join("相片.png");
+    fs::write(&file, &png).unwrap();
+    let clipboard = ImageInput::Bytes { name: "clipboard.png".into(), bytes: png.clone().into() };
+    let mut settings = ImageSettings::read(&defaults());
+    assert_eq!(settings.strategy, "copy-assets");
+    settings.strategy = crate::embedded_images::STRATEGY.into();
+    let cancel = ImportCancellation::default();
+    let batch = import_inputs(vec![ImageInput::File(file.clone()),clipboard.clone()], Path::new(""), &settings, &cancel).unwrap();
+    assert_eq!(batch.images.iter().map(|i|i.alt.as_str()).collect::<Vec<_>>(),["相片.png","clipboard.png"]);
+    assert_eq!(cancel.created_resources(),0);
+    assert_eq!(batch.images[0].src, batch.images[1].src);
+    assert_eq!(crate::embedded_images::original(&batch.images[0].src).unwrap(),png);
+    assert_eq!(fs::read(&file).unwrap(),png);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(),1);
+    assert!(import_inputs(vec![clipboard.clone(),ImageInput::Bytes{name:"bad.png".into(),bytes:Arc::from(&b"bad"[..])}],Path::new(""),&settings,&cancel).is_err());
+    let batch = import_inputs(vec![clipboard.clone(),clipboard],&root.path().join("doc.md"),&ImageSettings::read(&defaults()),&cancel).unwrap();
+    assert_eq!(batch.images.len(),2);
+    assert_eq!(batch.images[0].src,batch.images[1].src);
+    assert!(batch.images[0].created && !batch.images[1].created);
+    assert_eq!(fs::read(root.path().join(&batch.images[0].src)).unwrap(),png);
 }

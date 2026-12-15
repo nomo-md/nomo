@@ -464,7 +464,8 @@ fn structure(
                             let value = src.small(url, url_end.min(url + CHUNK as u64))?;
                             refs.insert(
                                 &label,
-                                valid_link(value.split_whitespace().next().unwrap_or("")),
+                                valid_link(value.split_whitespace().next().unwrap_or(""))
+                                    || crate::embedded_images::parts(value.trim_start_matches('<')).is_some(),
                             )?;
                             block.kind = SKIP;
                             if reference_end < src.len {
@@ -1488,7 +1489,8 @@ fn inline_scan(
                 if src.byte(end + 1)? == b'(' {
                     if let Some(close) = closing(src, end + 2, to, b'(', b')')? {
                         let value = src.small(end + 2, (end + 2 + 4096).min(close))?;
-                        if value.is_empty() || valid_link(value.trim().trim_matches(['<', '>'])) {
+                        let url = value.trim().trim_matches(['<', '>']);
+                        if value.is_empty() || valid_link(url) || (image && crate::embedded_images::parts(url).is_some()) {
                             finish = Some(close + 1);
                         }
                     }

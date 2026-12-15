@@ -372,6 +372,7 @@ impl DocumentHost {
             return;
         }
         let revision = self.status().revision;
+        let source_mode = self.panes[self.active_pane].mode == ViewMode::Source;
         let debounce = cx.background_executor().timer(Duration::from_millis(50));
         let task = cx.background_executor().spawn(async move {
             if let Some(id) = old {
@@ -389,7 +390,7 @@ impl DocumentHost {
                         request_id: serial.to_string(),
                         query,
                         case_sensitive,
-                        whole_word,
+                        whole_word, source_mode,
                     },
                     None,
                 )
@@ -730,6 +731,7 @@ impl DocumentHost {
             query: self.queries.search.query.clone(),
             case_sensitive: self.queries.search.case_sensitive,
             whole_word: self.queries.search.whole_word,
+            source_mode: self.panes[self.active_pane].mode == ViewMode::Source,
         };
         let selection = self.selection(cx);
         let task = cx.background_executor().spawn(async move {

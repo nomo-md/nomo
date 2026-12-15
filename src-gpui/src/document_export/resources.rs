@@ -41,18 +41,10 @@ impl Renderer<'_, '_> {
         let remote = super::remote::url(props.src.trim());
         let source = (|| -> Result<Source, String> {
             let src = props.src.trim();
-            if let Some(data) = src.strip_prefix("data:") {
-                let (header, body) = data.split_once(',').ok_or("无效图片 data URL")?;
-                if !matches!(header, "image/png;base64" | "image/jpeg;base64" | "image/gif;base64" | "image/webp;base64" | "image/bmp;base64" | "image/svg+xml;base64")
-                    || body.len() > MAX_RESOURCE_BYTES * 4 / 3 + 4 || !body.len().is_multiple_of(4)
-                    || !body.trim_end_matches('=').bytes().all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b))
-                    || body.len() - body.trim_end_matches('=').len() > 2 { return Err("图片 data URL 超出支持范围".into()); }
-                self.resource_bytes += body.len() * 3 / 4;
-                if self.resource_bytes > MAX_RESOURCE_TOTAL { return Err("图片总量超出预算".into()); }
-                return Ok(Source::Url(src.into()));
-            }
             if self.resource_bytes >= MAX_RESOURCE_TOTAL { return Err("图片总量超出 32 MiB".into()); }
-            let bytes = if let Some(url) = remote.as_ref() {
+            let bytes = if crate::embedded_images::is_data(src) {
+                crate::embedded_images::decode(src, MAX_RESOURCE_BYTES)?
+            } else if let Some(url) = remote.as_ref() {
                 self.remote.read(url.clone(), || self.output.check(), self.report)?
             } else {
                 let path = crate::images::resolve_source(src, self.path.and_then(Path::parent)).ok_or("无法定位本地图片")?;
@@ -78,8 +70,9 @@ impl Renderer<'_, '_> {
             }
             Err(_) => {
                 self.report.warn("部分本地图片缺失、格式不支持或超过媒体预算，已保留说明");
-                self.output.raw("<span class=\"resource-missing\" title=\"")?; self.output.attr(&props.src)?;
-                self.output.raw("\">[图片：")?; self.output.text(if props.alt.is_empty() { &props.src } else { &props.alt })?;
+                self.output.raw("<span class=\"resource-missing\" title=\"")?; let detail = if crate::embedded_images::is_data(&props.src) { "Base64" } else { &props.src };
+                self.output.attr(detail)?;
+                self.output.raw("\">[图片：")?; self.output.text(if props.alt.is_empty() { detail } else { &props.alt })?;
                 return self.output.raw("]</span>");
             }
         };

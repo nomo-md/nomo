@@ -234,6 +234,11 @@ fn inline_code(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
+fn safe_image(value: &str) -> bool {
+    if crate::embedded_images::is_data(value.trim()) { return crate::embedded_images::original(value.trim()).is_ok(); }
+    safe_url(value)
+}
+
 fn safe_url(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.chars().any(|c| c.is_control()) && !trimmed.split_once(':').is_some_and(|(scheme, _)| !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "mailto" | "file"))
@@ -251,7 +256,7 @@ pub(super) fn html(markdown: &str) -> String {
             Event::Start(Tag::Image { dest_url, title, .. }) => { image = Some((dest_url.to_string(), title.to_string(), String::new())); continue; }
             Event::Text(text) | Event::Code(text) if image.is_some() => { image.as_mut().unwrap().2.push_str(text); continue; }
             Event::End(TagEnd::Image) => {
-                if let Some((url, title, alt)) = image.take().filter(|(url, _, _)| safe_url(url)) {
+                if let Some((url, title, alt)) = image.take().filter(|(url, _, _)| safe_image(url)) {
                     output.push_str(&format!("<img src=\"{}\" alt=\"{}\" title=\"{}\">",
                         html_escape::encode_double_quoted_attribute(&url), html_escape::encode_double_quoted_attribute(&alt), html_escape::encode_double_quoted_attribute(&title)));
                 }
@@ -327,7 +332,7 @@ pub(super) fn sanitize_html(input: &str) -> String {
                 }
                 if (matches!(key.as_str(), "rowspan" | "colspan" | "start") && value.parse::<u16>().is_ok())
                     || (key == "href" && tag.name == "a" && safe_url(value))
-                    || (tag.name == "img" && ((key == "src" && safe_url(value)) || matches!(key.as_str(), "alt" | "title")))
+                    || (tag.name == "img" && ((key == "src" && safe_image(value)) || matches!(key.as_str(), "alt" | "title")))
                     || (key == "class" && matches!(value.as_str(), "math-inline" | "math-block"))
                     || (matches!(key.as_str(), "data-tex" | "data-nomo-math-source")
                         && matches!(tag.attrs.get("class").map(String::as_str), Some("math-inline" | "math-block")))

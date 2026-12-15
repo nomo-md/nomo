@@ -9,6 +9,17 @@ use std::mem::size_of;
 pub(super) struct GalleryImage {
     pub byte: u64,
     pub src: Box<str>,
+    pub embedded: Option<std::path::PathBuf>,
+}
+
+impl GalleryImage {
+    fn new(byte: u64, src: &str) -> Self {
+        let embedded = crate::embedded_images::is_data(src).then(|| crate::embedded_images::key(src));
+        Self { byte, src: if embedded.is_some() { "Base64".into() } else { src.into() }, embedded }
+    }
+    fn size(&self) -> usize {
+        self.src.len() + self.embedded.as_ref().map_or(0, |p| p.as_os_str().len())
+    }
 }
 
 #[derive(Default)]
@@ -19,7 +30,8 @@ pub(super) struct ImageList {
 
 impl ImageList {
     pub fn single(byte: u64, src: String) -> Self {
-        Self { address_bytes: src.len(), images: vec![GalleryImage { byte, src: src.into_boxed_str() }] }
+        let image = GalleryImage::new(byte, &src);
+        Self { address_bytes: image.size(), images: vec![image] }
     }
 
     pub fn estimated_bytes(&self) -> usize {
@@ -27,12 +39,13 @@ impl ImageList {
     }
 
     fn push(&mut self, byte: u64, src: &str) -> Result<(), ControlError> {
+        let image = GalleryImage::new(byte, src);
         // 包括 Vec 扩容余量及全部地址；关闭浮层释放整份列表。
-        if (self.images.len() + 1).max(4) * 2 * size_of::<GalleryImage>() + self.address_bytes + src.len() > 8 * 1024 * 1024 {
+        if (self.images.len() + 1).max(4) * 2 * size_of::<GalleryImage>() + self.address_bytes + image.size() > 8 * 1024 * 1024 {
             return Err(ControlError::NeedsContext("文档图片列表超过 8 MiB 预览预算".into()));
         }
-        self.address_bytes += src.len();
-        self.images.push(GalleryImage { byte, src: src.into() });
+        self.address_bytes += image.size();
+        self.images.push(image);
         Ok(())
     }
 
@@ -122,7 +135,7 @@ impl ImageList {
         list.images.sort_unstable_by_key(|image| image.byte);
         list.images.dedup_by(|later, earlier| {
             if later.byte != earlier.byte { return false; }
-            list.address_bytes -= later.src.len();
+            list.address_bytes -= later.size();
             true
         });
         Ok(list)

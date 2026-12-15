@@ -98,10 +98,10 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
         if block.to_byte <= block.from_byte { return Err(ControlError::InvalidRange); }
         let semantic = block.mode == "semantic" && block.semantic_complete && block.kind != "native_region";
         let heading = crate::text_document::continued_heading_level(&block.kind);
-        let isolated = heading.is_some() || matches!(block.kind.as_str(), "table_slice" | "code_slice" | "node_slice" | "ordered_list_slice");
+        let isolated = heading.is_some() || matches!(block.kind.as_str(), "table_slice" | "code_slice" | "node_slice" | "embedded_image" | "ordered_list_slice");
         let lines = (block.to_line.saturating_sub(block.from_line)).max(1);
         let wrapped = (block.to_byte - block.from_byte).div_ceil(160);
-        let height = if block.kind == "native_region" {
+        let height = if block.kind == "embedded_image" { 180.0 } else if block.kind == "native_region" {
             (block.layout_units.max(1) * 32) as f32
         } else {
             lines.max(wrapped) as f32 * 24.0 + block.layout_units.max(1) as f32 * 8.0

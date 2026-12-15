@@ -180,7 +180,7 @@ impl NativeWindowPort {
         for mut block in blocks {
             if block.mode == "object" {
                 block.mode = "semantic".into();
-                block.kind = "node_slice".into();
+                if block.kind != "embedded_image" { block.kind = "node_slice".into(); }
                 block.semantic_complete = true;
             }
             if block.mode == "semantic" && block.semantic_complete && block.kind != "native_region" {
@@ -402,13 +402,15 @@ impl NativeWindowPort {
         if first.mode == "object" {
             let range = first.from_byte..first.to_byte;
             let bytes = range.end - range.start;
-            if bytes > crate::text_document::object_budget(&first.kind) as u64 { return Err(ControlError::InvalidRange); }
+            if first.kind != "embedded_image" && bytes > crate::text_document::object_budget(&first.kind) as u64 { return Err(ControlError::InvalidRange); }
             let input = if bytes <= crate::text_document::MAX_OBJECT_BYTES as u64 { self.read_window(revision, range.clone())? }
                 else { DocumentWindow { document_id: self.document_id.clone(), revision, from_byte: range.start,
                     to_byte: range.end, text: self.copy_range(revision, range.clone())?, inline_templates: vec![] } };
             request.check()?;
             let context = ParseContext { structural_boundary: true, has_following_block: range.end < status.byte_length,
+                embedded_line: first.kind == "embedded_image", reference_keys: first.references.clone(),
                 paged_object: (first.kind == "details_open").then(|| first.kind.clone()), ..Default::default() };
+            let context = self.reference_context(revision, index.clone(), context, request)?;
             let mut prepared = super::parse::ParsedWindow::parse(input.clone(), "prepare-node", 0, WindowContext::Resolved(context))?;
             let unfinished = match first.kind.as_str() {
                 "front_matter" => super::nomo_syntax::front_matter_end(&input.text).is_none(),
@@ -522,10 +524,13 @@ impl NativeWindowPort {
                 context.references.insert(
                     key.to_string(),
                     ReferenceTarget {
-                        destination: target["href"]
-                            .as_str()
-                            .ok_or(ControlError::InvalidRange)?
-                            .into(),
+                        destination: if let Some(region) = target.get("embedded") {
+                            let base = item["fromByte"].as_u64().ok_or(ControlError::InvalidRange)?;
+                            let offset = |n: usize| region[n].as_u64().and_then(|v| base.checked_add(v)).ok_or(ControlError::InvalidRange);
+                            self.copy_range(revision, offset(0)?..offset(1)?)?.into()
+                        } else {
+                            target["href"].as_str().ok_or(ControlError::InvalidRange)?.into()
+                        },
                         title: target["title"].as_str().unwrap_or_default().into(),
                     },
                 );
@@ -928,6 +933,47 @@ mod tests {
         drop(port);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn base64_long_images_load_across_pages_and_roundtrip_history() {
+        use pulldown_cmark::{Event, Tag};
+        let root = std::env::temp_dir().join(format!("nomo-image-test-{}", std::process::id()));
+        let path = root.join("images.md");
+        let port = NativeWindowPort::open(root.join("first"), "images".into(), None, Some(String::new())).unwrap();
+        let data = format!("data:image/png;base64,{}", "aABC".repeat(280_000));
+        let text = format!("前文\r\n\r\n中文![示例]({data}){{width=30%}}尾\r\n\r\n[ref]: {data} \"标题\"\r\n\r\n{}\r\n![远处][ref]\r\n\r\n<img src=\"{data}\" width=\"12\">\r\n\r\n尾声", "段落\r\n\r\n".repeat(4000));
+        let rev = port.submit(DocumentTransaction {
+            base_revision: 0, operation_id: "embed".into(), history_group_id: "embed".into(),
+            edits: vec![SourceEdit { from_byte: 0, to_byte: 0, inserted_text: text.clone() }],
+            selection_before: DocumentSelection::caret(0), selection_after: DocumentSelection::caret(text.len() as u64), template_update: None,
+        }).unwrap();
+        let (undo, _) = port.history(rev, false).unwrap();
+        assert_eq!(port.status().unwrap().byte_length, 0);
+        let (redo, _) = port.history(undo, true).unwrap();
+        assert_eq!(port.copy_range(redo, 0..text.len() as u64).unwrap(), text);
+        port.save_to(path.clone()).unwrap();
+        port.close(true).unwrap();
+        drop(port);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let port = NativeWindowPort::open(root.join("second"), "reopen".into(), Some(path), None).unwrap();
+        let request = WindowRequest::default();
+        let _ = port.ready_index(0, &request).unwrap();
+        for marker in ["![示例]", "![远处]", "<img"] {
+            let at = text.find(marker).unwrap() as u64;
+            let group = port.load_group(0, at, None, &request).unwrap();
+            let parsed = super::super::parse::ParsedWindow::parse(group.input, "image", 0, group.context).unwrap();
+            if marker != "<img" {
+                let display = parsed.display_events(&[]);
+                assert!(display.iter().any(|(event,_)| matches!(event, Event::Start(Tag::Image { dest_url, .. })
+                    if dest_url.len() < 100 && crate::embedded_images::is_key(std::path::Path::new(dest_url.as_ref())))));
+                assert!(parsed.events.iter().any(|(event,_)| matches!(event, Event::Start(Tag::Image { dest_url, .. }) if dest_url.as_ref() == data)), "{marker}");
+            }
+            assert!(crate::embedded_images::lookup(&crate::embedded_images::key(&data)).is_some(), "{marker}");
+        }
+        port.close(true).unwrap();
+        drop(port);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn real_file_windows_resolve_remote_references_and_share_history() {
         let root =

@@ -205,7 +205,7 @@ impl DocumentHost {
     }
     fn choose_quick_images(&mut self,target:QuickTarget,window:&mut Window,cx:&mut Context<Self>) {
         let settings=ImageSettings::read(&cx.global::<crate::settings::Settings>().value("imageHandlingSettings"));
-        if !matches!(settings.strategy.as_str(),"copy-current-folder"|"copy-assets"|"copy-document-assets"|"upload") {self.quick_error(ControlError::Unsupported("图片处理方式无效".into()),cx);return;}
+        if !matches!(settings.strategy.as_str(),"copy-current-folder"|"copy-assets"|"copy-document-assets"|"upload"|crate::embedded_images::STRATEGY) {self.quick_error(ControlError::Unsupported("图片处理方式无效".into()),cx);return;}
         static NEXT:AtomicU64=AtomicU64::new(1);
         let id=NEXT.fetch_add(1,Ordering::Relaxed);
         self.quick.cancel();self.quick.import=Some(ImportRequest{id,target,cancel:Default::default(),settings,path:self.path()});self.dismiss_quick(cx);
@@ -222,7 +222,7 @@ impl DocumentHost {
     fn quick_image_paths(&mut self,id:u64,paths:Vec<ImageInput>,window:&mut Window,cx:&mut Context<Self>) {
         let Some(request)=self.quick.import.as_ref().filter(|r|r.id==id)else{return;};
         if !self.import_current(request,cx){self.quick.cancel();cx.notify();return;}
-        if self.path().is_some() || request.settings.strategy == "upload" {self.start_quick_image_import(id,paths,window,cx);return;}
+        if self.path().is_some() || matches!(request.settings.strategy.as_str(), "upload" | crate::embedded_images::STRATEGY) {self.start_quick_image_import(id,paths,window,cx);return;}
         let response=match self.prompt_save_path(window,cx) {
             Ok(response)=>response,
             Err(error)=>{self.quick.cancel();self.report(error,cx);return;}
@@ -275,15 +275,41 @@ impl DocumentHost {
         let Some(mut request)=self.quick.import.as_ref().filter(|r|r.id==id).cloned()else{return;};
         if !self.import_current(&request,cx){self.quick.cancel();cx.notify();return;}
         let path=self.path();
-        if path.is_none() && request.settings.strategy != "upload" {self.quick.cancel();return;}
+        if path.is_none() && !matches!(request.settings.strategy.as_str(), "upload" | crate::embedded_images::STRATEGY) {self.quick.cancel();return;}
         request.path=path.clone();self.quick.import=Some(request.clone());
         let path=path.unwrap_or_default();
         let worker=request.clone();
-        let task=cx.background_executor().spawn(async move{image_import::import_inputs(paths,&path,&worker.settings,&worker.cancel)});
+        let parsed = &self.control.read(cx).host.parsed;
+        let range = &request.target.range;
+        let eol=crate::nomo_mark::commands::line_ending(&parsed.source,range.start).to_owned();
+        let line_start=crate::nomo_mark::commands::line_start(&parsed.source,range.start);
+        let after=&parsed.source[range.end..];let line_after=after.split(['\r','\n']).next().unwrap_or("");
+        let inline=!parsed.source[line_start..range.start].trim().is_empty() || !line_after.trim().is_empty()
+            || parsed.nodes.iter().any(|node|matches!(node.kind,"heading"|"cell")&&node.source.contains(&range.start));
+        // 先在后台生成完整插入内容。内嵌地址直接移入属性，避免在输入线程复制编码。
+        let task = cx.background_executor().spawn(async move {
+            let mut batch = image_import::import_inputs(paths, &path, &worker.settings, &worker.cancel)?;
+            let settings = &worker.settings;
+            let embed = settings.strategy == crate::embedded_images::STRATEGY;
+            let markdown = embed || inline || (settings.width.is_empty() && settings.align == "none");
+            let mut text = String::new();
+            for image in &mut batch.images {
+                if worker.cancel.cancelled() { return Err("图片导入已取消".to_owned()); }
+                let properties = ImageProperties {
+                    src: if embed { std::mem::take(&mut image.src) } else { image.src.clone() },
+                    alt: std::mem::take(&mut image.alt), title: String::new(), width: settings.width.clone(),
+                    align: if settings.align == "none" { String::new() } else { settings.align.clone() },
+                };
+                let snippet = properties.write("", markdown, &eol).map_err(|e| e.to_string())?;
+                if text.is_empty() { text = snippet; }
+                else { text.push_str(if inline { " " } else { &eol }); text.push_str(&snippet); }
+            }
+            Ok((batch, text))
+        });
         cx.spawn_in(window,async move|this,cx|{
             let result=task.await;
             let _=this.update_in(cx,|host,window,cx|{
-                if request.settings.strategy != "upload" && let Ok(batch) = &result {
+                if !matches!(request.settings.strategy.as_str(), "upload" | crate::embedded_images::STRATEGY) && let Ok((batch, _)) = &result {
                     let base = request.path.as_deref().and_then(std::path::Path::parent);
                     let mut reused = Vec::new();
                     for image in &batch.images {
@@ -307,17 +333,9 @@ impl DocumentHost {
                     cx.notify();
                     return;
                 }
-                let result=result.map_err(ControlError::HostFailure).and_then(|batch|{
+                let result=result.map_err(ControlError::HostFailure).and_then(|(batch, text)|{
                     if batch.images.is_empty(){return Err(ControlError::HostFailure(format!("图片导入失败（{} 张）：{}",batch.failed,batch.errors.join("；"))));}
                     let view=host.control.read(cx);let parsed=&view.host.parsed;let range=request.target.range.clone();let base=parsed.identity.from_byte;
-                    let eol=crate::nomo_mark::commands::line_ending(&parsed.source,range.start);
-                    let line_start=crate::nomo_mark::commands::line_start(&parsed.source,range.start);
-                    let after=&parsed.source[range.end..];let line_after=after.split(['\r','\n']).next().unwrap_or("");
-                    let inline=!parsed.source[line_start..range.start].trim().is_empty() || !line_after.trim().is_empty()
-                        || parsed.nodes.iter().any(|node|matches!(node.kind,"heading"|"cell")&&node.source.contains(&range.start));
-                    let markdown=inline || (request.settings.width.is_empty() && request.settings.align=="none");
-                    let snippets=batch.images.iter().map(|image|ImageProperties{src:image.src.clone(),alt:image.alt.clone(),title:String::new(),width:request.settings.width.clone(),align:if request.settings.align=="none"{String::new()}else{request.settings.align.clone()}}.write("",markdown,eol)).collect::<Result<Vec<_>,_>>()?;
-                    let text=snippets.join(if inline{" "}else{eol});
                     let selection=DocumentSelection{anchor_byte:base+range.start as u64,head_byte:base+range.end as u64};
                     let mut result=if request.target.edit.is_semantic() { crate::nomo_mark::commands::apply_semantic(parsed,selection,EditIntent::Replace(text))? }
                         else { crate::nomo_mark::commands::apply(parsed,selection,EditIntent::Replace(text))? };

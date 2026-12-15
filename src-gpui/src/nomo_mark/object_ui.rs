@@ -6,6 +6,7 @@ use crate::nomo_mark::{image_gallery::ImageList, session_window::WindowRequest};
 use gpui::Subscription;
 
 struct ImageGallery {
+    lease: Option<std::sync::Arc<crate::embedded_images::Lease>>,
     list: ImageList,
     selected: usize,
     request: WindowRequest,
@@ -492,7 +493,7 @@ impl NomoMark {
         });
         let gallery = if kind == ObjectKind::Image {
             let parsed = &self.host.parsed;
-            let html = draft.text.trim_start().starts_with('<')
+            let html = parsed.source[draft.range.clone()].trim_start().starts_with('<')
                 .then(|| crate::nomo_mark::image_properties::html_image_tag(&parsed.source, draft.range.clone())).flatten();
             let target = if let Some((span, tag)) = html {
                 Some((span.start, html_escape::decode_html_entities(&tag.attrs["src"]).into_owned()))
@@ -500,6 +501,7 @@ impl NomoMark {
                 self.context_image_properties(&draft.range).map(|image| (draft.range.start, image.src))
             };
             target.map(|(at, src)| Box::new(ImageGallery {
+                lease: None,
                 list: ImageList::single(parsed.identity.from_byte + at as u64, src),
                 selected: 0,
                 request: WindowRequest::default(),
@@ -939,8 +941,11 @@ impl NomoMark {
     }
     fn preview_image_path(&self) -> Option<PathBuf> {
         let gallery = self.object.as_ref()?.gallery.as_ref()?;
-        let src = &gallery.list.images.get(gallery.selected)?.src;
-        crate::images::resolve_source(src, self.base_dir.as_deref())
+        let image = gallery.list.images.get(gallery.selected)?;
+        if let Some(key) = &image.embedded {
+            return crate::embedded_images::lookup(key).map(|_| key.clone());
+        }
+        crate::images::resolve_source(&image.src, self.base_dir.as_deref())
     }
 
     fn load_gallery(&self, cx: &mut Context<Self>) {
@@ -980,6 +985,35 @@ impl NomoMark {
         let next = if forward { gallery.selected + 1 } else { gallery.selected.saturating_sub(1) };
         if next == gallery.selected || next >= gallery.list.images.len() { return; }
         gallery.selected = next;
+        gallery.lease = None;
+        let image = &gallery.list.images[next];
+        if let Some(key) = image.embedded.clone() {
+            gallery.lease = crate::embedded_images::lookup(&key);
+            if gallery.lease.is_none() && let Some(port) = self.code_view_port.clone() {
+                let byte = image.byte;
+                let revision = self.host.parsed.identity.revision;
+                let request = gallery.request.clone();
+                let child = object.child.entity_id();
+                let task = cx.background_executor().spawn(async move {
+                    let group = port.load_group(revision, byte, None, &request)?;
+                    let _parsed = crate::nomo_mark::parse::ParsedWindow::parse(group.input, "preview-image", 0, group.context)?;
+                    request.check()?;
+                    crate::embedded_images::lookup(&key).ok_or(ControlError::InvalidRange)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        let Some(gallery) = view.object.as_mut().filter(|o| o.child.entity_id() == child)
+                            .and_then(|o| o.gallery.as_mut()).filter(|g| g.selected == next) else { return; };
+                        match result {
+                            Ok(data) => gallery.lease = Some(data),
+                            Err(error) => view.error(error, cx),
+                        }
+                        cx.notify();
+                    });
+                }).detach();
+            }
+        }
         object.reset_viewer();
         cx.notify();
     }
@@ -1095,7 +1129,7 @@ impl NomoMark {
             if let (Some(entry), Some(path)) = (source, path.as_ref().filter(|p| store.failure_key(p).is_some())) {
                 let target = path.clone();
                 contents = contents.flex_col().gap(px(8.0))
-                    .child(if crate::images::is_http_image(path) { message.to_owned() } else {
+                    .child(if crate::images::is_http_image(path) || crate::embedded_images::is_key(path) { message.to_owned() } else {
                         locale.app_format("editor.imageStatus", &[("status", message), ("detail", &entry.src)])
                     })
                     .child(crate::ui::components::button("retry-preview-image", locale.context_text("reloadImage"), None,

@@ -34,6 +34,8 @@ pub struct SemanticNode {
 
 #[derive(Clone)]
 pub struct ParsedWindow {
+    image_leases: Vec<Arc<crate::embedded_images::Lease>>,
+    pub image_bodies: Vec<crate::embedded_images::Body>,
     pub identity: WindowIdentity,
     pub source: Arc<str>,
     pub events: Vec<(Event<'static>, Range<usize>)>,
@@ -126,7 +128,7 @@ impl ParsedWindow {
         context.unresolved_references.clear();
         if context.source_only {
             return Self {
-                identity, source, context,
+                image_leases: Vec::new(), image_bodies: Vec::new(), identity, source, context,
                 events: Vec::new(), inline: Vec::new(), nodes: Vec::new(),
                 details: Vec::new(), html_tables: Vec::new(), html_fragments: Vec::new(), blank_paragraphs: Vec::new(),
             };
@@ -339,6 +341,8 @@ impl ParsedWindow {
         inline.sort_by_key(|span| (span.open.start, std::cmp::Reverse(span.close.end)));
         let blank_paragraphs = blank_paragraphs(&source, &events, context.has_following_block);
         Self {
+            image_leases: crate::embedded_images::leases(&source, &events),
+            image_bodies: crate::embedded_images::bodies(&source, &events),
             identity,
             source,
             events,
@@ -371,6 +375,9 @@ impl ParsedWindow {
             + self.context.unresolved_references.capacity() * std::mem::size_of::<Range<usize>>()
             + self.context.inline_templates.capacity()
                 * std::mem::size_of::<super::protocol::InlineTemplate>()
+            + self.image_bodies.capacity() * std::mem::size_of::<crate::embedded_images::Body>()
+            + self.image_leases.capacity() * std::mem::size_of::<Arc<crate::embedded_images::Lease>>()
+            + self.image_leases.iter().map(|i| i.cost(&self.source)).sum::<usize>()
             + self.blank_paragraphs.capacity() * std::mem::size_of::<usize>()
             + self.events.capacity() * std::mem::size_of::<(Event<'static>, Range<usize>)>()
             + self
@@ -500,8 +507,19 @@ impl ParsedWindow {
 
     /// 显示投影仍保留语义事件；只在真实语法位置插入当前需要显示的符号。
     pub fn display_events(&self, revealed: &[Range<usize>]) -> Vec<(Event<'static>, Range<usize>)> {
+        // 只在显示事件中用资源键代替地址，原事件仍供复制、属性编辑和导出读取。
+        let display = |event: &Event<'static>, at: usize| {
+            if let Event::Start(Tag::Image { link_type, dest_url, title, id }) = event
+                && crate::embedded_images::is_data(dest_url)
+                && let Ok(index) = self.image_leases.binary_search_by_key(&at, |lease| lease.event_at) {
+                return Event::Start(Tag::Image { link_type: *link_type, title: title.clone(), id: id.clone(),
+                    dest_url: self.image_leases[index].display_key().to_owned().into() });
+            }
+            event.clone()
+        };
         if revealed.is_empty() {
-            return self.events.clone();
+            if self.image_leases.is_empty() { return self.events.clone(); }
+            return self.events.iter().map(|(event,range)| (display(event,range.start), range.clone())).collect();
         }
         let mut output = Vec::with_capacity(self.events.len() + revealed.len());
         let mut emitted = std::collections::HashSet::new();
@@ -541,7 +559,7 @@ impl ParsedWindow {
                     output.extend(self.marker_events(marker));
                 }
             }
-            output.push((event.clone(), range.clone()));
+            output.push((display(event,range.start), range.clone()));
             if matches!(event, Event::Code(_)) {
                 for span in relevant
                     .iter()

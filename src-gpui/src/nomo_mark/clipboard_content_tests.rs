@@ -212,3 +212,16 @@ fn clipboard_semantic_selection_spans_loaded_groups() {
     drop(port);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn base64_only_allowed_in_valid_image_sources() {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[255,23,25,255],1,1,image::ExtendedColorType::Rgba8).unwrap();
+    let url = crate::embedded_images::encode(&png).unwrap();
+    let html = html(&format!("![红]({url})"));
+    assert!(html.contains(&url));
+    assert!(from_html(&html).contains(&url));
+    assert!(!sanitize_html(&format!("<a href=\"{url}\">a</a>")).contains("data:"));
+    assert!(!sanitize_html("<img src=\"data:image/png;base64,SGVsbG8=\">").contains("data:"));
+}

@@ -22,6 +22,8 @@ pub(crate) struct SearchQuery {
     pub case_sensitive: bool,
     #[serde(default)]
     pub whole_word: bool,
+    #[serde(default)]
+    pub source_mode: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

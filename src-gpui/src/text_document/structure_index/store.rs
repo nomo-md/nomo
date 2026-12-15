@@ -909,9 +909,9 @@ impl Store {
                 let mut bytes = 2048;
                 for key in keys {
                     let key = super::parser::normalize_label(&key);
-                    let value:Option<String>=db.query_row("SELECT payload FROM projected_definitions WHERE generation=?1 AND namespace='link' AND key=?2 ORDER BY byte LIMIT 1",params![generation,key],|r|r.get(0)).optional().map_err(sql)?;
-                    if let Some(value) = value {
-                        let item = json!({"key":key,"definition":serde_json::from_str::<Value>(&value).map_err(sql)?});
+                    let value:Option<(u64, String)>=db.query_row("SELECT byte,payload FROM projected_definitions WHERE generation=?1 AND namespace='link' AND key=?2 ORDER BY byte LIMIT 1",params![generation,key],|r|Ok((r.get(0)?, r.get(1)?))).optional().map_err(sql)?;
+                    if let Some((byte, value)) = value {
+                        let item = json!({"key":key,"fromByte":byte,"definition":serde_json::from_str::<Value>(&value).map_err(sql)?});
                         bytes += serde_json::to_vec(&item).map_err(sql)?.len();
                         if bytes > PAGE_BYTES - 2048 {
                             return Err(TextDocumentError::new(

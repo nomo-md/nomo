@@ -460,6 +460,9 @@ impl SettingsWindow {
         let error = self.field_errors.get(item.key).map(|key| locale.app_text(key));
         let (label, description) = if item.key == "ctrlWheelZoomEnabled" && cfg!(target_os = "macos") {
             (locale.app_text("settings.commandZoom"), locale.app_text("settings.commandZoomDescription"))
+        } else if item.key == "imageHandlingSettings.imageInsertStrategy"
+            && display_value(cx.global::<Settings>(), item.key) == serde_json::json!(crate::embedded_images::STRATEGY) {
+            (locale.app_text(item.label), locale.app_text("settings.imageHandlingSettings.imageInsertStrategy.embedded"))
         } else { (locale.app_text(item.label), locale.app_text(item.description)) };
         div().flex_none().min_h(px(64.0)).py(px(12.0)).border_t_1().border_color(theme.border.opacity(0.72))
             .flex().justify_between()

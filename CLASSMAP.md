@@ -36,7 +36,7 @@
 | HTML 容器与属性卡片 | `src-gpui/src/nomo_mark/html_table.rs`、`front_matter.rs`、`object_ui.rs` | 安全 HTML 文本及实体映射、Details 标题边界；Front Matter 字段摘要、块注释完整预览与原位草稿；仅解析当前窗口，不重写未知属性 |
 | 文字布局与 KP | `src-gpui/src/layout.rs`、`kp.rs`、`kp/hyphenation.rs`、`resources/hyph-en-us.tex` | GPUI 塑形、有界 KP 求解、按需英文 Liang 断词、悬挂标点与虚拟连字符几何；保留原文字节身份，字典不缓存用户词语 |
 | 图片查看器 | `src-gpui/src/nomo_mark/object_ui.rs`、`nomo_mark/image_gallery.rs` | 双击后按当前版本分窗口收集图片位置和地址，按正文顺序翻图、缩放和平移；关闭即取消收集和释放列表 |
-| 图片／公式／图表 | `src-gpui/src/images.rs`、`images/{gif,animation,animation_visibility_windows}.rs`、`embeds.rs`、`embeds_native.rs`、`nomo_mark/resource_lifecycle.rs` | 本地／HTTP(S) 图片解码预检、有限任务队列、失败与位图预算、CPU／atlas 淘汰；GIF 首帧优先、流式合成与两帧预读、可见绘制驱动循环、Windows 全遮挡时暂停动图、静态降级提示；关闭文档按其他窗口与后台标签的有界资源键回收，旧异步请求失效；无视图 SVG 管线供编辑器、导出和 Quick Look 共用 |
+| 图片／公式／图表 | `src-gpui/src/images.rs`、`embedded_images.rs`、`images/{gif,animation,animation_visibility_windows}.rs`、`embeds.rs`、`embeds_native.rs`、`nomo_mark/resource_lifecycle.rs` | 本地／HTTP(S)／内嵌 Base64 图片解码预检、有限任务队列、失败与位图预算、CPU／atlas 淘汰；GIF 首帧优先、流式合成与两帧预读、可见绘制驱动循环、Windows 全遮挡时暂停动图、静态降级提示；关闭文档按其他窗口与后台标签的有界资源键回收，旧异步请求失效；无视图 SVG 管线供编辑器、导出和 Quick Look 共用 |
 | macOS Quick Look | `src-gpui/macos-quick-look/`、`src-gpui/src/quick_look.rs`、`quick_look_model.rs`、`scripts/build-macos-quick-look.sh` | 按需沙箱预览扩展，AppKit 原生排版、内嵌图片和用户选定目录的相对图片；正文 1 MiB、可取消串行渲染、有限图片和增强结果，关闭释放；无编辑会话、网络或 WebView |
 | 公式字体回退 | `src-gpui/src/math_fallback.rs`、`vendor/latex-rust/NOMO-PATCH.md` | 固定版 TeX 引擎扩展缺字接口，系统字体度量及轮廓参与正常排版；缓存只活到单次公式完成，复用现有位图缓存 |
 | 主题、动效与平台字体 | `src-gpui/src/theme.rs`、`theme_catalog.rs`、`resources/color-themes.json`、`src-gpui/src/ui/motion.rs` | 四套原版主题、有限用户主题目录及 JSON 导入／导出；同明暗配色与字体变更也失效可见区布局，图表配色与正文字体进入共享缓存键；图表测量、位图、预览和导出共用字体选择 |
@@ -49,7 +49,7 @@
 | 确认框与短提示 | `src-gpui/src/ui/dialogs.rs`、`dialogs/secondary.rs`、`toast.rs` | 保存、删除、外部变更、恢复、打开位置与关闭选择的旧版布局；焦点与短动效、单条有界 Toast，不接管系统文件选择器 |
 | 应用弹窗业务与更新 | `src-gpui/src/ui/workspace/application_dialogs.rs`、`open_requests.rs`、`recovery_ui.rs`、`ui/tray.rs`、`ui/tray/windows.rs`、`ui/updates.rs`、`ui/updates/{notice,installer,install_ui}.rs`、`ui/updates/installer/{windows,macos,linux}.rs` | 有界打开队列、跨窗口归属和恢复列表；Windows 应用级托盘、macOS／X11 关闭到托盘（原生 Wayland 暂不支持）、官方优先且 gh-proxy 回退的 Release 元数据、MSIX Store 入口；共享安装包延迟竞速、SHA-256、进度和取消，Windows NSIS 与 macOS 退出后同卷替换分别适配；Linux 核对官方摘要与 DEB/RPM 包归属，PackageKit 授权安装后可经正常关闭流程重启 |
 | 快捷插入 | `src-gpui/src/nomo_mark/quick_insert.rs`、`quick_insert_view.rs`、`quick_insert_host.rs`、`src-gpui/src/ui/quick_insert.rs` | 语义区真实输入触发；14 类／41 种样式，宿主浮层、原子局部事务和过期选择器保护；不持有全文 |
-| 图片导入与上传 | `src-gpui/src/image_import.rs`、`image_upload.rs`、`src-gpui/src/nomo_mark/image_properties.rs` | 文件选择、粘贴及拖放共用本地三种复制策略／PicGo Server／Core；有界串行预检、SHA-256 短名及完整内容核对、无覆盖发布、临时文件清理、取消、超时及过期落点保护；沿用共享解码与缓存预算 |
+| 图片导入与上传 | `src-gpui/src/image_import.rs`、`image_upload.rs`、`src-gpui/src/nomo_mark/image_properties.rs` | 文件选择、粘贴及拖放共用本地三种复制策略／内嵌 Base64／PicGo Server／Core；有界串行预检、SHA-256 短名及完整内容核对、无覆盖发布、临时文件清理、取消、超时及过期落点保护；沿用共享解码与缓存预算 |
 | NomoMark 协议与局部状态 | `src-gpui/src/nomo_mark/protocol.rs`、`host.rs`、`interaction.rs` | 窗口事务、乐观确认、组字和回收门禁 |
 | NomoMark 解析与编辑命令 | `src-gpui/src/nomo_mark/parse.rs`、`dialect.rs`、`commands.rs`、`editing_rules.rs`、`inline_commands.rs`、`list_commands.rs` | 语义结构、原文坐标、尾部输入落点、Details／标题键盘规则和局部补丁 |
 | NomoMark 视图与对象 | `src-gpui/src/nomo_mark/view.rs`、`composition.rs`、`source_view.rs`、`paint.rs`、`object_ui.rs`、`table.rs`、`html_table.rs`、`table_inline.rs` | 键鼠、IME、跨窗口临时组字、两种表格共用对象边界、图像与对象交互 |

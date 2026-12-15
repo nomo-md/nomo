@@ -1,6 +1,5 @@
 //! 导出媒体逐张解码，每处排版与可复用的 PNG 分开保存。
 use super::{Appearance, ExportReport, Job, MAX_OUTPUT_BYTES, MAX_RESOURCE_BYTES, model::*};
-use base64::Engine;
 use image::{ImageDecoder, ImageEncoder, RgbaImage};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, io::{Cursor, Read, Seek, SeekFrom, Write}, ops::Range, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
@@ -200,11 +199,8 @@ impl Media<'_> {
     fn image(&mut self, source: &str) -> Result<Bitmap, String> {
         let bytes = if let Some(url) = super::remote::url(source) {
             self.remote.read(url, || self.job.check(), self.report)?
-        } else if let Some(data) = source.strip_prefix("data:") {
-            let (header, content) = data.split_once(',').ok_or("无效图片 data URL")?;
-            if !matches!(header, "image/png;base64" | "image/jpeg;base64" | "image/gif;base64" | "image/webp;base64" | "image/bmp;base64" | "image/svg+xml;base64")
-                || content.len() > MAX_RESOURCE_BYTES * 4 / 3 + 4 { return Err("图片 data URL 超过预算".into()); }
-            base64::engine::general_purpose::STANDARD.decode(content).map_err(|e| e.to_string())?
+        } else if crate::embedded_images::is_data(source) {
+            crate::embedded_images::decode(source, MAX_RESOURCE_BYTES)?
         } else {
             let path = crate::images::resolve_source(source, self.path.and_then(Path::parent)).ok_or("无法定位图片")?;
             super::resources::read_image(&path)?

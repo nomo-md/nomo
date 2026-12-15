@@ -739,6 +739,10 @@ impl DocumentHost {
             }
         }
         self.schedule_viewport(16,cx);
+        let search = &self.queries.search;
+        if !search.query.is_empty() && !search.replacing {
+            self.set_search(search.query.clone(), search.case_sensitive, search.whole_word, cx);
+        }
         cx.notify();Ok(())
     }
     fn restore_reading(&mut self, pane:usize, cx:&mut Context<Self>) {

@@ -132,7 +132,7 @@ impl DocumentHost {
     }
     pub(super) fn rewindow_if_needed(&mut self, cx: &mut Context<Self>) -> bool {
         let view = self.control.read(cx);
-        if view.host.parsed.source.len() <= crate::text_document::MAX_EXTENDED_BYTES
+        if view.host.parsed.context.embedded_line || view.host.parsed.source.len() <= crate::text_document::MAX_EXTENDED_BYTES
             || view.prepare_unmount().is_err() || self.navigating || self.saving || self.hidden
         { return false; }
         let selection = view.host.selection;

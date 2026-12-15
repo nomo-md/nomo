@@ -168,6 +168,8 @@ impl ObjectDraft {
             .source
             .get(range.clone())
             .ok_or(ControlError::InvalidRange)?;
+        // 图片查看器只使用原文范围，不提交子编辑器草稿，避免再复制两份编码。
+        let source = if kind == ObjectKind::Image && crate::embedded_images::ADDRESS.is_match(source) { "" } else { source };
         Ok(Self {
             identity: parsed.identity.clone(),
             kind,

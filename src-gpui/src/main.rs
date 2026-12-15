@@ -22,6 +22,7 @@ mod windows_integration;
 #[cfg(windows)]
 mod windows_print_security;
 mod embeds;
+mod embedded_images;
 mod images;
 mod image_import;
 mod kp;
@@ -351,6 +352,7 @@ fn open_workspace_window(
         |(bounds, display)| (bounds, Some(display)),
     );
     let options = WindowOptions {
+        focus,
         app_id: Some("com.nomo.desktop".into()),
         window_bounds: Some(window_bounds),
         display_id,

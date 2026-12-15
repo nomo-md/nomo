@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::nomo_mark::html_table::{HtmlFragment, InlineAtom};
 
-pub const SYNTAX_VERSION: &str = "nomo-markdown-v3";
+pub const SYNTAX_VERSION: &str = "nomo-markdown-v4";
 pub const MAX_SEMANTIC_BYTES: usize = 32 * 1024;
 pub const MAX_EXTENDED_BYTES: usize = 2 * MAX_SEMANTIC_BYTES;
 /// 最大单次原生窗口读取量。不可分割对象超过此值按页展示。
@@ -58,6 +58,9 @@ impl Enhancements {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Reference {
+    /// 相对定义块的字节范围及内容摘要，避免在索引与查询页中复制整段图片。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<(usize, usize, u32)>,
     pub href: String,
     pub title: String,
 }
@@ -594,10 +597,18 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
     let math = syntax::project_math(&projected, options());
     let parser = Parser::new_ext(math.as_ref(), options());
     for (label, definition) in parser.reference_definitions().iter() {
+        let embedded = if crate::embedded_images::is_data(&definition.dest) {
+            part.get(definition.span.clone()).and_then(|raw| raw.find(definition.dest.as_ref()))
+                .map(|at| {
+                    let start = at + definition.span.start;
+                    (start, start + definition.dest.len(), source_hash(&definition.dest))
+                })
+        } else { None };
         block.definitions.insert(
             normalize_label(label),
             Reference {
-                href: definition.dest.to_string(),
+                embedded,
+                href: if embedded.is_some() { String::new() } else { definition.dest.to_string() },
                 title: definition.title.as_deref().unwrap_or("").into(),
             },
         );

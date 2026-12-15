@@ -52,7 +52,7 @@ impl NomoMark {
         let markdown_cell = crate::nomo_mark::table_inline::markdown_cell(&self.host.parsed, &range);
         let html_cell = crate::nomo_mark::table_inline::html_cell(&self.host.parsed, &range).is_some();
         let result = if markdown_cell { Ok(crate::nomo_mark::table_inline::escape_html_in_markdown(&properties.html(true))) }
-            else { properties.write(raw, inline || html_cell, commands::line_ending(&self.host.parsed.source, range.start)) };
+            else { properties.write(raw, inline || html_cell || raw.trim_start().starts_with("!["), commands::line_ending(&self.host.parsed.source, range.start)) };
         match result { Ok(text) => self.context_replace(range, text, cx), Err(error) => self.error(error, cx) }
     }
     /// 只改 Markdown 图片的属性后缀，保留原链接写法、替代文字和引用定义。
@@ -124,6 +124,69 @@ impl NomoMark {
                     crate::images::invalidate(&path, cx);
                     crate::images::request(vec![path], cx);
                 }
+            }
+            MenuAction::ImagePath if crate::embedded_images::is_data(&properties.src) => self.context_copy_text(&properties.src, cx),
+            MenuAction::ImageSave => {
+                let Some((mime, _)) = crate::embedded_images::parts(&properties.src) else { return; };
+                let name = format!("image.{}", crate::embedded_images::extension(mime));
+                let directory = self.base_dir.as_deref().filter(|p| !crate::webdav::is_remote(p))
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let response = cx.prompt_for_new_path(directory, Some(&name));
+                cx.spawn(async move |this, cx| {
+                    let result = match response.await {
+                        Ok(Ok(Some(path))) => cx.background_executor().spawn(async move {
+                            let bytes = crate::embedded_images::original(&properties.src)?;
+                            crate::file_system::write_file_atomically(&path, &bytes)
+                        }).await,
+                        Ok(Ok(None)) => return,
+                        Ok(Err(e)) => Err(e.to_string()), Err(e) => Err(e.to_string()),
+                    };
+                    if let Err(e) = result {
+                        let _ = this.update(cx, |view, cx| view.error(ControlError::HostFailure(e), cx));
+                    }
+                }).detach();
+            }
+            MenuAction::ImageEmbed | MenuAction::ImageExtract => {
+                let embed = matches!(action, MenuAction::ImageEmbed);
+                let base = self.base_dir.clone();
+                let identity = self.host.parsed.identity.clone();
+                let task = cx.background_executor().spawn(async move {
+                    use crate::{embedded_images, image_import};
+                    properties.src = if embed {
+                        let path = resolved.ok_or("无法定位本地图片，请先保存文档")?;
+                        if crate::images::is_http_image(&path) || embedded_images::is_key(&path) {
+                            return Err("只能内嵌本地图片".to_owned());
+                        }
+                        if crate::webdav::is_remote(&path) {
+                            embedded_images::from_path(&crate::webdav::offline::local_path(&path).map_err(|e| e.to_string())?)?
+                        } else { embedded_images::from_path(&path)? }
+                    } else {
+                        let root = base.ok_or("请先保存文档，再转为本地图片")?;
+                        let (mime, _) = embedded_images::parts(&properties.src).ok_or("无效的内嵌图片")?;
+                        let bytes = embedded_images::original(&properties.src)?;
+                        let input = image_import::ImageInput::Bytes {
+                            name: format!("image.{}", embedded_images::extension(mime)), bytes: bytes.into(),
+                        };
+                        let settings = image_import::ImageSettings::read(&image_import::defaults());
+                        // copy-assets 只使用文档父目录，不依赖文件名。
+                        let mut batch = image_import::import_inputs(vec![input], &root.join("document.md"), &settings, &Default::default())?;
+                        batch.images.pop().ok_or_else(|| batch.errors.join("；"))?.src
+                    };
+                    Ok::<_, String>(properties)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.host.parsed.identity != identity || view.host.presentation != Presentation::Editable {
+                            view.error(ControlError::Stale, cx);
+                            return;
+                        }
+                        match result {
+                            Ok(image) => view.context_write_image(range, image, cx),
+                            Err(e) => view.error(ControlError::HostFailure(e), cx),
+                        }
+                    });
+                }).detach();
             }
             MenuAction::ImageLocation => {
                 if properties.src.starts_with("http://") || properties.src.starts_with("https://") { cx.open_url(&properties.src); }

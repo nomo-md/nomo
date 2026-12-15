@@ -143,7 +143,7 @@ impl ImageProperties {
                 return Err(ControlError::InvalidRange);
             }
         }
-        let text = if inline && !original.trim_start().starts_with('<') {
+        let mut text = if inline && !original.trim_start().starts_with('<') {
             let alt = self
                 .alt
                 .replace('\\', "\\\\")
@@ -151,11 +151,6 @@ impl ImageProperties {
                 .replace(']', "\\]")
                 .replace('\n', "&#10;")
                 .replace('\r', "&#13;");
-            let target = self
-                .src
-                .replace('&', "&amp;")
-                .replace('<', "%3C")
-                .replace('>', "%3E");
             let title = if self.title.is_empty() {
                 String::new()
             } else {
@@ -164,7 +159,13 @@ impl ImageProperties {
                     self.title.replace('\\', "\\\\").replace('"', "\\\"")
                 )
             };
-            let mut text = format!("![{alt}](<{target}>{title})");
+            let mut text = if crate::embedded_images::parts(&self.src).is_some()
+                && !self.src.contains(['(', ')', ' ', '&', '<', '>']) {
+                format!("![{alt}]({}{title})", self.src)
+            } else {
+                let target = self.src.replace('&', "&amp;").replace('<', "%3C").replace('>', "%3E");
+                format!("![{alt}](<{target}>{title})")
+            };
             let mut attrs = Vec::new();
             if !self.width.is_empty() {
                 attrs.push(format!("width={}", self.width));
@@ -186,7 +187,8 @@ impl ImageProperties {
         };
         // 对象范围可能含原块结束换行。不能让图片属性变化粘连下一段。
         let suffix = &original[original.trim_end_matches(['\r', '\n']).len()..];
-        Ok(format!("{text}{suffix}"))
+        text.push_str(suffix);
+        Ok(text)
     }
 
     pub(crate) fn html(&self, inline: bool) -> String {
@@ -203,6 +205,18 @@ impl ImageProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn base64_width_and_alignment_keep_single_line_markdown() {
+        let src = format!("data:image/png;base64,{}", "aBcD".repeat(2500));
+        let mut p = ImageProperties { src, alt: "示例 [图]".into(), title: "标题".into(),
+            width: "25%".into(), align: "center".into() };
+        let text = p.write("",true,"\r\n").unwrap();
+        assert!(text.contains("](data:image/png;base64,") && !text.contains(['\r','\n']));
+        assert_eq!(ImageProperties::read(&text).unwrap(),p);
+        p.width = "320px".into();
+        let updated = p.write(&text,true,"\r\n").unwrap();
+        assert_eq!(ImageProperties::read(&updated).unwrap(),p);
+    }
     #[test]
     fn untouched_images_keep_bytes_and_changed_properties_keep_nomo_forms() {
         let raw = "![说明](a.png \"原题\"){width=320 align=center}";

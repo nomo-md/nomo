@@ -104,7 +104,15 @@ pub(crate) use table_scan::{projection_header, table_projection};
 mod code_scan;
 use code_scan::LongCode;
 
+/// 仅保存超长图片所在行的语法外壳。每页消耗编码，原字节始终由文档会话拥有。
+#[derive(Default)]
+struct EmbeddedLine {
+    omitted: usize,
+    hash: u32,
+}
+
 pub struct Scanner {
+    image: Option<EmbeddedLine>,
     revision: u64,
     pending: String,
     from: u64,
@@ -160,6 +168,7 @@ impl Scanner {
         Self {
             revision,
             pending: String::new(),
+            image: None,
             from,
             line,
             object: None,
@@ -231,6 +240,52 @@ impl Scanner {
             }
             let extended = self.limit * 2;
             let oversized = self.pending.len() > extended;
+            if self.image.is_some() || (oversized && fence(&self.pending).is_none()
+                && !self.pending[..prefix(&self.pending, extended)].contains(['\r','\n'])) {
+                let mut end = line_end(&self.pending, eof).unwrap_or(self.pending.len());
+                let line = &self.pending[..end];
+                let ranges = crate::embedded_images::ADDRESS.find_iter(line).filter_map(|m| {
+                    let head = line[..m.start()].trim_end().trim_end_matches('<').trim_end();
+                    if !(head.ends_with('(') || head.ends_with(':') || head.ends_with(['"', '\'', '='])) { return None; }
+                    let keep = m.start() + m.as_str().find(',')? + 1 + 4;
+                    (keep < m.end()).then_some(keep..m.end())
+                }).collect::<Vec<_>>();
+                for range in ranges.into_iter().rev() {
+                    let state = self.image.get_or_insert_with(EmbeddedLine::default);
+                    state.omitted += range.len();
+                    state.hash = self.pending[range.clone()].bytes().fold(state.hash, |h, b|
+                        (h ^ u32::from(b)).wrapping_mul(16777619));
+                    end -= range.len();
+                    self.pending.drain(range);
+                }
+                if let Some(state) = &self.image {
+                    if !eof && line_end(&self.pending, eof).is_none() && end <= extended { break; }
+                    end = prefix(&self.pending, end.min(extended));
+                    let mut parsed = parser::parse_fragment(&self.pending[..end], self.revision, self.from == 0)?;
+                    let mut block = parsed.pop().ok_or("内嵌图片块缺失")?;
+                    block.from_byte = self.from;
+                    block.to_byte = self.from + (end + state.omitted) as u64;
+                    block.from_line = self.line;
+                    block.to_line = self.line + parser::line_count(&self.pending[..end]);
+                    block.kind = "embedded_image".into();
+                    block.mode = "object".into();
+                    block.semantic_complete = true;
+                    block.source_hash = Some(parser::source_hash(&self.pending[..end]) ^ state.hash);
+                    for h in &mut block.headings { h.byte += self.from; h.line += self.line - 1; }
+                    for (key, value) in &mut block.definitions {
+                        if let Some((_, to, hash)) = &mut value.embedded {
+                            *to += state.omitted;
+                            *hash ^= state.hash;
+                        }
+                        references.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                    self.from += state.omitted as u64;
+                    self.image = None;
+                    self.consume(end);
+                    blocks.push(block);
+                    continue;
+                }
+            }
             // A delimiter may follow a header longer than the usual lookahead.
             // Wait only for these two candidate lines and only within the object read budget.
             if oversized && self.pending.len() < parser::MAX_OBJECT_BYTES - 16 * 1024
@@ -526,6 +581,24 @@ mod tests {
             assert_eq!(pair[0].to_byte, pair[1].from_byte);
         }
         result
+    }
+    #[test]
+    fn base64_stream_keeps_small_index_and_following_heading() {
+        let url = format!("data:image/png;base64,{}", "Abcd".repeat(34000));
+        let source = format!("标题前\r\n\r\n![图]({url}){{width=50%}}\r\n\r\n[id]: <{url}> \"title\"\r\n\r\n# 跟随🙂\r\n");
+        for size in [4093, 16384] {
+            let blocks = scan(&source,size,MAX_SEMANTIC_BYTES);
+            assert_eq!(blocks.iter().filter(|block|block.kind == "embedded_image").count(),2);
+            let def = blocks.iter().find(|b| !b.definitions.is_empty()).unwrap();
+            let data = def.definitions.values().next().unwrap();
+            let (start,end,_) = data.embedded.unwrap();
+            assert_eq!(&source[def.from_byte as usize+start..def.from_byte as usize+end],url);
+            assert_eq!(data.title,"title");
+            assert!(serde_json::to_vec(&blocks).unwrap().len()<10000);
+            assert_eq!(blocks.iter().flat_map(|b| &b.headings).last().unwrap().byte,source.find('#').unwrap() as u64);
+        }
+        let code = format!("~~~\r\n![x]({url})\r\n~~~\r\n");
+        assert!(!scan(&code,16384,MAX_SEMANTIC_BYTES).iter().any(|b| b.kind == "embedded_image"));
     }
     #[test]
     fn giant_fence_is_bounded_and_resumes_after_real_closing_fence() {
