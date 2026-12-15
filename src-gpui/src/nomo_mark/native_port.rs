@@ -63,6 +63,11 @@ impl NativeWindowPort {
         revision: u64,
         range: Range<u64>,
     ) -> Result<DocumentWindow, ControlError> {
+        self.read_window_with_origin(revision, range).map(|(window, _)| window)
+    }
+    pub(super) fn read_window_with_origin(
+        &self, revision: u64, range: Range<u64>,
+    ) -> Result<(DocumentWindow, bool), ControlError> {
         let w = self
             .manager
             .read_window(
@@ -73,14 +78,14 @@ impl NativeWindowPort {
                 range.end,
             )
             .map_err(super::session_window::structure_error)?;
-        Ok(DocumentWindow {
+        Ok((DocumentWindow {
             inline_templates: w.inline_templates,
             document_id: w.document_id,
             revision: w.revision,
             from_byte: w.from_byte,
             to_byte: w.to_byte,
             text: w.text,
-        })
+        }, w.starts_mid_line))
     }
     pub fn submit(&self, transaction: DocumentTransaction) -> Result<u64, ControlError> {
         self.submit_with_kind(transaction, false)

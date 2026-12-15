@@ -71,6 +71,8 @@ struct ImeGeometry {
 
 pub struct NomoMark {
     heading_indicator: node_controls::HeadingIndicator,
+    line_numbers: Option<super::line_numbers::Numbers>,
+    pub(super) line_origin: super::line_numbers::Origin,
     pub(super) table_scrolls: std::rc::Rc<super::table_widths::TableScrolls>,
     table_size_picker: bool,
     table_size_hover: Option<(usize, usize)>,
@@ -162,6 +164,8 @@ impl NomoMark {
             expanded_image: None,
             find_marks: None,
             heading_indicator: Default::default(),
+            line_numbers: None,
+            line_origin: Default::default(),
             table_scrolls: Default::default(),
             table_size_picker: false,
             table_size_hover: None,
@@ -372,6 +376,7 @@ impl NomoMark {
         // 切换标签后恢复输入时不能继续合并隐藏前的编辑。
         self.history_serial += 1;
         self.layout = None;
+        self.line_numbers = None;
         self.layout_key = None;
         self.layout_resources = Default::default();
         self.table_settle = None;
@@ -417,6 +422,7 @@ impl NomoMark {
         self.last_allocated_width = None;
         self.implicit_cell = None;
         self.layout = None;
+        self.line_numbers = None;
         self.layout_key = None;
         self.layout_resources = Default::default();
         self.table_settle = None;
@@ -442,6 +448,7 @@ impl NomoMark {
         self.host.parsed.estimated_bytes()
             + self.quick_insert.as_ref().map_or(0,|session|std::mem::size_of_val(session)+session.trigger.capacity()+session.identity.document_id.capacity()+session.identity.window_id.capacity()+session.error.as_ref().map_or(0,String::capacity))
             + self.layout_resources.estimated_bytes()
+            + self.line_numbers.as_ref().map_or(0, |numbers| numbers.estimated_bytes())
             + self.host.interaction.table_widths.borrow().estimated_bytes()
             + self.host.pending_bytes()
             + self.composition_templates.estimated_bytes()
@@ -1886,12 +1893,21 @@ impl NomoMark {
     pub(crate) fn content_bounds(&self) -> Option<Bounds<Pixels>> {
         (self.layout_key.as_ref()?.0.identity == self.host.parsed.identity).then_some(self.bounds).flatten()
     }
+    pub(super) fn projected_line_breaks(&self) -> u64 {
+        if let Some(numbers) = &self.line_numbers
+            && self.layout_key.as_ref().is_some_and(|key| key.0.identity == self.host.parsed.identity) {
+            numbers.breaks
+        } else {
+            crate::text_document::line_count(&self.host.parsed.source)
+        }
+    }
     /// 严格命中当前窗口的正文几何，段间空白不吸附到最近段落。
     pub(crate) fn paragraph_at_y(&self, y: Pixels) -> Option<(Range<usize>, Range<Pixels>)> {
         let parsed = &self.host.parsed;
-        if self.effective_mode() != ViewMode::Semantic || self.layout_key.as_ref()?.1 != ViewMode::Semantic
+        let source = self.effective_mode() == ViewMode::Source;
+        if self.layout_key.as_ref()?.1 != self.mode
             || !matches!(self.host.presentation, Presentation::Editable | Presentation::ReadOnly)
-            || !parsed.context.ancestors.is_empty()
+            || !source && !parsed.context.ancestors.is_empty()
         {
             return None;
         }
@@ -1902,9 +1918,17 @@ impl NomoMark {
         self.layout.as_ref()?.items.iter().find_map(|item| {
             let DisplayItem::Text { x, y: top, layout, map } = item else { return None; };
             let bottom = *top + layout.height();
-            // 折叠块正文可能在片段解析中没有父节点，仍可通过实际缩进排除。
-            if *x != 0.0 || !(*top..bottom).contains(&local_y) || layout.max_line_width() <= 0.0 { return None; }
+            if !(*top..bottom).contains(&local_y) { return None; }
             let at = map.first()?.source;
+            // 源码按整条物理行选取。易读模式的列表只选当前项的文字，不把下级列表一起选中。
+            if (source || *x != 0.0) && self.line_origin.gutter > 0.0
+                && local_y < *top + layout.line_height
+                && self.line_numbers.as_ref()?.has_label(self.line_origin, *top + layout.line_height / 2.0)
+                && (source || parsed.nodes.iter().any(|node| node.kind == "item" && node.source.contains(&at))) {
+                return Some((at..map.last()?.source_end, (origin + px(*top))..(origin + px(*top + layout.line_height))));
+            }
+            // 折叠块正文可能在片段解析中没有父节点，仍可通过实际缩进排除。
+            if source || *x != 0.0 || layout.max_line_width() <= 0.0 { return None; }
             let node = parsed.nodes.iter().find(|node| node.parent.is_none()
                 && matches!(node.kind, "paragraph" | "heading") && node.source.contains(&at))?;
             Some((node.source.clone(), (origin + px(*top))..(origin + px(bottom))))
@@ -2230,6 +2254,7 @@ impl NomoMark {
         settings.inline_code_rendering.hash(&mut configuration);
         (settings.code_preview_lines, self.slice_can_expand, self.horizontal_code_fragment).hash(&mut configuration);
         settings.code_line_numbers.hash(&mut configuration);
+        let numbered = self.line_origin.gutter > 0.0 && !self.auxiliary_input;
         f32::from(window.viewport_size().height).to_bits().hash(&mut configuration);
         cx.global::<Theme>().dark.hash(&mut configuration);
         self.base_dir.hash(&mut configuration);
@@ -2266,6 +2291,10 @@ impl NomoMark {
             configuration.finish(),
         );
         if self.layout_key.as_ref() == Some(&key) {
+            // 现有留白足够时，切换行号直接复用排版，不打断输入或重排正文。
+            if numbered != self.line_numbers.is_some() {
+                self.refresh_line_numbers(numbered, metrics.body_line_height(), cx);
+            }
             if self.pending_navigation_caret { self.resolve_navigation_caret(cx); }
             return;
         }
@@ -2487,15 +2516,7 @@ impl NomoMark {
             || layout.items.iter().any(|item| matches!(item, DisplayItem::CodeHeader { .. }))) { cx.notify(); }
         self.resolve_page_cursor(cx);
         self.ensure_horizontal_caret();
-        cx.emit(ControlEvent::ResourceUsage {
-            identity: self.host.parsed.identity.clone(),
-            parsed_bytes: self.host.parsed.estimated_bytes(),
-            layout_bytes: self.host.interaction.table_widths.borrow().estimated_bytes() + self
-                .layout
-                .as_ref()
-                .map_or(0, |layout| layout.estimated_bytes()),
-            pending_bytes: self.host.pending_bytes(),
-        });
+        self.refresh_line_numbers(numbered, metrics.body_line_height(), cx);
         if (old - self.height).abs() > 0.1 || self.host.parsed.context.code_slice.is_some() {
             cx.emit(ControlEvent::HeightChanged {
                 stamp: stamp.clone(),
@@ -2512,6 +2533,17 @@ impl NomoMark {
                 cx.emit(event);
             }
         }
+    }
+    fn refresh_line_numbers(&mut self, numbered: bool, height: f32, cx: &mut Context<Self>) {
+        let Some(layout) = &self.layout else { return; };
+        self.line_numbers = numbered.then(|| super::line_numbers::Numbers::new(&self.host.parsed.source, layout, height));
+        cx.emit(ControlEvent::ResourceUsage {
+            identity: self.host.parsed.identity.clone(),
+            parsed_bytes: self.host.parsed.estimated_bytes(),
+            layout_bytes: self.host.interaction.table_widths.borrow().estimated_bytes() + layout.estimated_bytes()
+                + self.line_numbers.as_ref().map_or(0, |numbers| numbers.estimated_bytes()),
+            pending_bytes: self.host.pending_bytes(),
+        });
     }
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
         let animate_theme = Theme::ui_transition_active(cx);
@@ -2562,6 +2594,10 @@ impl NomoMark {
             self.paint_external_composition(&theme, window);
         });
         // 角标位于正文左侧留白，沿用外层编辑区裁切，不能套用正文矩形的裁切。
+        if let Some(numbers) = &self.line_numbers {
+            let caret = self.focus.is_focused(window).then(|| self.local_cursor());
+            numbers.paint(self.line_origin, bounds, caret, &theme, window, cx);
+        }
         self.paint_heading_indicator(bounds, &theme, window, cx);
         if animate_theme { window.request_animation_frame(); }
     }

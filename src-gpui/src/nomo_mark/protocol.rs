@@ -120,6 +120,8 @@ impl Default for WindowContext {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParseContext {
+    /// 跨窗口的长行只有首片显示行号。
+    pub starts_mid_line: bool,
     pub embedded_line: bool,
     /// 只有宿主明确保证片段位于可独立解析的边界时才允许语义编辑。
     pub structural_boundary: bool,

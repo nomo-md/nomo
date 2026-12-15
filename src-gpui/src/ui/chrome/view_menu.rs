@@ -11,6 +11,7 @@ pub(crate) struct ViewMenuState {
     pub split_guide: Option<bool>,
     pub sidebar_visible: bool,
     toolbar_visible: bool,
+    document_line_numbers: bool,
     code_line_numbers: bool,
     zoom_control_visible: bool,
     stats_visible: bool,
@@ -22,11 +23,29 @@ pub(crate) struct ViewMenuState {
 
 impl Global for ViewMenuState {}
 
+#[test]
+fn document_line_numbers_menu_tracks_settings_separately_from_code() {
+    let mut settings = Settings::default();
+    let locale = ToolbarLocale::fallback();
+    for (document, code) in [(false, true), (true, false)] {
+        settings.document_line_numbers = document;
+        settings.code_line_numbers = code;
+        let items = ViewMenuState::from_settings(&settings).items(Menu::ViewText, locale);
+        assert_eq!(items[0].label.as_ref(), locale.app_text("menu.splitGuide"));
+        assert_eq!(items[1].label.as_ref(), "正文行号");
+        assert!(items[1].enabled);
+        assert_eq!(items[1].checked, Some(document));
+        assert_eq!(items[2].label.as_ref(), locale.app_text("settings.codeBlockLineNumbersVisible.label"));
+        assert_eq!(items[2].checked, Some(code));
+    }
+}
+
 impl ViewMenuState {
     pub(crate) fn from_settings(settings: &Settings) -> Self {
         Self {
             sidebar_visible: settings.show_sidebar,
             toolbar_visible: settings.show_toolbar,
+            document_line_numbers: settings.document_line_numbers,
             code_line_numbers: settings.code_line_numbers,
             zoom_control_visible: settings.zoom_control_visible,
             stats_visible: settings.stats_visible,
@@ -65,6 +84,8 @@ impl ViewMenuState {
             Menu::ViewText => vec![
                 action("menu.splitGuide", "", || Box::new(action::ToggleSplitGuide), self.split_guide.is_some())
                     .checked(self.split_guide.unwrap_or(false)),
+                action("settings.documentLineNumbersVisible.label", "", || Box::new(action::ToggleDocumentLineNumbers), true)
+                    .checked(self.document_line_numbers),
                 action("settings.codeBlockLineNumbersVisible.label", "", || Box::new(action::ToggleCodeLineNumbers), true)
                     .checked(self.code_line_numbers),
             ],

@@ -36,7 +36,7 @@ impl NomoMark {
         if self.effective_mode() != ViewMode::Semantic || self.host.presentation != Presentation::Editable
             || self.auxiliary_input || self.object.is_some()
             || self.layout_key.as_ref().is_none_or(|key| key.0.identity != self.host.parsed.identity)
-            || bounds.left() - window.content_mask().bounds.left() < px(48.0 * zoom)
+            || bounds.left() - window.content_mask().bounds.left() < px(48.0 * zoom + self.line_origin.gutter)
         {
             self.heading_indicator = Default::default();
             return;
@@ -97,7 +97,7 @@ impl NomoMark {
             color, background_color: None, underline: None, strikethrough: None };
         let line = window.text_system().layout_line(label, font_size, &[run], None);
         let tracking = px(0.5 * zoom);
-        let origin = point(bounds.left() - px(14.0 * zoom) - line.width - tracking * 2.0 + px(shift),
+        let origin = point(bounds.left() - px(14.0 * zoom + self.line_origin.gutter) - line.width - tracking * 2.0 + px(shift),
             top + (height - line.ascent - line.descent) / 2.0 + line.ascent);
         // 两个 ASCII 字符按旧版 0.05em 字距绘制；不注册命中区域，也不参与正文选区。
         for run in &line.runs {

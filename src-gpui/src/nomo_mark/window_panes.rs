@@ -1,5 +1,6 @@
 //! 同一会话的窗口化视图。双栏各自调度片段；事务和历史仍只有 DocumentHost 一个入口。
 use super::*;
+use crate::nomo_mark::line_numbers;
 use crate::settings::{EditorMode, Settings};
 use gpui::{Edges, Pixels};
 use std::{sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}};
@@ -503,6 +504,74 @@ impl DocumentHost {
                 bottom: px(if self.mini_layout { 56.0 } else { 32.0 }) }
         })
     }
+    fn number_inset(&self, width: f32, padding: Edges<Pixels>, settings: &Settings) -> f32 {
+        if self.number_gutter == 0.0 { return 0.0; }
+        let (left, available) = if self.mini_layout || self.panes.len() == 2 {
+            (f32::from(padding.left), width - f32::from(padding.left + padding.right))
+        } else {
+            let margin = (1.0 - settings.content_width_percent) * 0.5;
+            ((margin - self.outline_column_shift(settings)).max(0.0) * width, width * settings.content_width_percent)
+        };
+        line_numbers::inset(self.number_gutter, left, available)
+    }
+
+    fn sync_line_numbers(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.global::<Settings>();
+        if !settings.document_line_numbers && self.number_gutter == 0.0 { return; }
+        let gutter = if settings.document_line_numbers {
+            let last = self.panes.iter().filter_map(|pane| pane.viewport.groups.iter().rev()
+                .find(|g| !g.is_pending()).map(|g| g.lines.end)).max().unwrap_or(1);
+            line_numbers::width(last, settings.zoom)
+        } else { 0.0 };
+        if gutter != self.number_gutter {
+            if self.panes.iter().any(|p| p.reading_restore.is_none() && p.scroll.offset().y < px(-0.5)) {
+                self.prepare_paper_reflow(cx);
+            }
+            self.number_gutter = gutter;
+        }
+        for index in 0..self.panes.len() {
+            let pane = &self.panes[index];
+            let groups = &pane.viewport.groups;
+            let mut missing = None::<usize>;
+            let active = pane.control.read(cx);
+            let start = active.host.parsed.identity.from_byte;
+            let shift = if gutter > 0.0 && (pane.viewport.dirty || active.host.pending_count() != 0) {
+                groups.binary_search_by_key(&start, |g| g.from).ok().and_then(|i| {
+                    let lines = &groups[i].lines;
+                    if i + 1 == groups.len() || lines.start == 0 || lines.end == 0 { return None; }
+                    let source = &active.host.parsed.source;
+                    Some((i, lines.end, lines.start + active.projected_line_breaks(), !source.ends_with(['\r', '\n'])))
+                })
+            } else { None };
+            for mount in &pane.viewport.mounts {
+                let view = mount.view.read(cx);
+                let parsed = &view.host.parsed;
+                let from = parsed.identity.from_byte;
+                let mut origin = line_numbers::Origin::default();
+                if gutter > 0.0 {
+                    origin.gutter = gutter;
+                    origin.continuation = parsed.context.starts_mid_line;
+                    origin.last_window = !parsed.context.has_following_block;
+                    origin.first = u64::from(from == 0);
+                    if let Ok(i) = groups.binary_search_by_key(&from, |g| g.from) {
+                        if groups[i].lines.start == 0 || groups[i].lines.end == 0 {
+                            missing = Some(missing.map_or(i, |previous| previous.max(i)));
+                        }
+                        origin.first = groups[i].lines.start;
+                        origin.last_window = i + 1 == groups.len() && groups[i].to == self.total_bytes;
+                        if let Some((index, old, new, continued)) = shift && i > index {
+                            origin.first = line_numbers::shifted(origin.first, old, new);
+                            if i == index + 1 { origin.continuation = continued; }
+                        }
+                    }
+                }
+                if origin != view.line_origin {
+                    mount.view.update(cx, |view, cx| { view.line_origin = origin; cx.notify(); });
+                }
+            }
+            self.resolve_page_lines(index, missing, cx);
+        }
+    }
     pub(super) fn invalidate_other_panes(&mut self, cx:&mut Context<Self>) {
         for pane in 0..self.panes.len() {
             if pane==self.active_pane {continue;}
@@ -973,6 +1042,7 @@ impl DocumentHost {
         let id = self.panes[pane].id;
         let scroll = self.panes[pane].scroll.clone();
         let zoom = cx.global::<Settings>().zoom;
+        let width = self.number_gutter.max(24.0 * zoom);
         let owner = cx.entity().downgrade();
         let view = view.downgrade();
         gpui::canvas(
@@ -1032,7 +1102,7 @@ impl DocumentHost {
                     });
                 });
             },
-        ).absolute().top_0().bottom_0().left(px(-24.0 * zoom)).w(px(20.0 * zoom))
+        ).absolute().top_0().bottom_0().left(px(-width)).w(px(width - 4.0 * zoom))
     }
 
     fn drag_pane_scrollbar(&mut self, pane:usize, y:gpui::Pixels, track:gpui::Bounds<gpui::Pixels>, thumb_height:f32, cx:&mut Context<Self>) {
@@ -1153,6 +1223,7 @@ impl DocumentHost {
         let width=self.panes[pane].layout_width.unwrap_or_else(||f32::from(self.panes[pane].scroll.bounds().size.width));
         let settings=cx.global::<Settings>();
         let padding = self.paper_padding(width);
+        let inset = self.number_inset(width, padding, settings);
         let bottom_padding = self.panes[pane].measured_bottom_padding(padding);
         let single_column = !self.mini_layout && self.panes.len() == 1;
         let scroll_host = host.clone();
@@ -1200,6 +1271,7 @@ impl DocumentHost {
         ).absolute().size_0();
         let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx))
             .w(gpui::relative(if single_column { settings.content_width_percent } else { 1.0 })).mx_auto();
+        if inset > 0.0 { document_body = document_body.pl(px(inset)); }
         let shift = self.outline_column_shift(settings);
         if single_column && shift > 0.0 {
             let left = (1.0 - settings.content_width_percent) / 2.0 - shift;
@@ -1208,6 +1280,13 @@ impl DocumentHost {
         let content=div().on_children_prepainted(move |_,window,cx| {let _=host.update(cx,|host,cx| {
             if host.panes.get(pane).is_some_and(|p|p.id==id) {
                 // 首次布局、换行或窗口缩放可能改变留白，按新的滚动范围恢复阅读位置。
+                let allocated = f32::from(host.panes[pane].scroll.bounds().size.width);
+                if (host.number_inset(allocated, host.paper_padding(allocated), cx.global::<Settings>()) - inset).abs() > 0.5 {
+                    // 模式切换预量可能沿用旧栏宽，下一帧必须以实际分配的宽度为准。
+                    host.panes[pane].layout_width = None;
+                    cx.notify();
+                    return;
+                }
                 if host.panes[pane].measured_bottom_padding(padding) != bottom_padding {
                     cx.notify();
                     return;
@@ -1254,6 +1333,7 @@ impl DocumentHost {
             let content_width=width.map(|width| {
                 let content=if self.mini_layout || self.panes.len()==2 {width-f32::from(padding.left+padding.right)}
                     else {width * settings.content_width_percent};
+                let content = content - self.number_inset(width, padding, settings);
                 (content*window.scale_factor()).round()/window.scale_factor()
             });
             let views:Vec<_>=self.panes[pane].viewport.mounts.iter().map(|mount|mount.view.clone()).collect();
@@ -1289,6 +1369,7 @@ impl DocumentHost {
         }
     }
     pub(super) fn render_panes(&mut self, window:&mut Window, cx:&mut Context<Self>) -> gpui::AnyElement {
+        self.sync_line_numbers(cx);
         self.sync_code_projection(window,cx);
         self.sync_search_marks(cx);
         self.prepare_reading_layouts(window,cx);

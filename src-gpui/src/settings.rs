@@ -65,6 +65,7 @@ pub fn default_value(key: &str) -> Value {
         "lineHeight" => json!(1.75),
         "typographyEnabled" => json!(false),
         "contentWidthPercent" => json!(60),
+        "documentLineNumbersVisible" => json!(false),
         "openDefaultBehavior" => json!("ask-every-time"),
         "restoreSessionOnStartup" => json!(true),
         "filePreviewEnabled" => json!(true),
@@ -141,6 +142,7 @@ pub struct Settings {
     pub stats_metric: StatsMetric,
     pub reading_time: bool,
     pub outline_level: u8,
+    pub document_line_numbers: bool,
     pub code_line_numbers: bool,
     pub code_preview_lines: u32,
     /// 代码块中 Tab 插入的缩进文本。
@@ -182,6 +184,7 @@ impl Default for Settings {
             stats_metric: StatsMetric::Words,
             reading_time: false,
             outline_level: 2,
+            document_line_numbers: false,
             code_line_numbers: true,
             code_preview_lines: 24,
             code_indent: "  ",
@@ -377,6 +380,7 @@ impl Settings {
         self.outline_level = (self.number("outlineDefaultExpandLevel") as u8).clamp(1, 6);
         self.code_preview_lines = self.value("codeBlockPreviewLines").as_u64()
             .and_then(|n| u32::try_from(n).ok()).filter(|&n| n == 0 || n >= 3).unwrap_or(24);
+        self.document_line_numbers = self.bool("documentLineNumbersVisible");
         self.code_line_numbers = self.bool("codeBlockLineNumbersVisible");
         self.code_indent = match self.string("codeBlockIndent").as_str() {
             "spaces-4" => "    ",
@@ -448,6 +452,21 @@ fn write_setting(key: &str, value: &Value, zoom_control_visible: bool) -> std::i
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn document_line_numbers_are_opt_in_and_independent_of_code() {
+        let mut settings = Settings::default();
+        assert!(!settings.document_line_numbers);
+        settings.derive();
+        assert!(!settings.document_line_numbers && settings.code_line_numbers);
+        settings.values.insert("documentLineNumbersVisible".into(), json!(true));
+        settings.values.insert("codeBlockLineNumbersVisible".into(), json!(false));
+        settings.derive();
+        assert!(settings.document_line_numbers && !settings.code_line_numbers);
+        settings.values.remove("documentLineNumbersVisible");
+        settings.derive();
+        assert!(!settings.document_line_numbers && !settings.code_line_numbers);
+    }
 
     #[test]
     fn startup_layout_defaults_on_and_respects_opt_out() {

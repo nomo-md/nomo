@@ -12,6 +12,9 @@ pub struct BlockSummary {
     pub to_byte: u64,
     pub from_line: u64,
     pub to_line: u64,
+    /// 大对象内按字节切出的页只能估算高度，实际行号在挂载时按需补齐。
+    #[serde(skip)]
+    pub estimated_lines: Option<u64>,
     pub mode: String,
     pub kind: String,
     pub semantic_complete: bool,
@@ -25,6 +28,8 @@ pub struct Group {
     pub id: String,
     pub from: u64,
     pub to: u64,
+    /// 结构索引的首行及结束字节所在行，从 1 开始。0 表示页边界尚未计数。
+    pub lines: std::ops::Range<u64>,
     pub estimate: f32,
     pub semantic: bool,
     blocks: usize,
@@ -56,7 +61,7 @@ impl Group {
     }
     /// 未发布的尾部只占几何空间，不创建正文控件或发起片段读取。
     pub fn pending(from: u64, to: u64, estimate: f32) -> Self {
-        Self { id: String::new(), from, to, estimate: estimate.max(1.0), semantic: false, isolated: false, code_part: None, projection: 0, blocks: 0 }
+        Self { id: String::new(), from, to, lines: 0..0, estimate: estimate.max(1.0), semantic: false, isolated: false, code_part: None, projection: 0, blocks: 0 }
     }
     pub fn is_pending(&self) -> bool { self.blocks == 0 }
     pub fn contains(&self, byte: u64) -> bool { self.from <= byte && byte < self.to }
@@ -99,7 +104,7 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
         let semantic = block.mode == "semantic" && block.semantic_complete && block.kind != "native_region";
         let heading = crate::text_document::continued_heading_level(&block.kind);
         let isolated = heading.is_some() || matches!(block.kind.as_str(), "table_slice" | "code_slice" | "node_slice" | "embedded_image" | "ordered_list_slice");
-        let lines = (block.to_line.saturating_sub(block.from_line)).max(1);
+        let lines = block.estimated_lines.unwrap_or_else(|| block.to_line.saturating_sub(block.from_line)).max(1);
         let wrapped = (block.to_byte - block.from_byte).div_ceil(160);
         let height = if block.kind == "embedded_image" { 180.0 } else if block.kind == "native_region" {
             (block.layout_units.max(1) * 32) as f32
@@ -113,6 +118,7 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
             let retained_boundary = retained.iter().any(|&(from, to)| from == block.from_byte || to == block.from_byte);
             if !isolated && !previous.isolated && (same_retained || (!retained_boundary && previous.semantic && semantic && previous.blocks < policy().group_blocks && policy().extends_group(previous.to - previous.from, block.to_byte - previous.from))) {
                 previous.to = block.to_byte;
+                previous.lines.end = block.to_line;
                 previous.estimate += height;
                 previous.semantic &= semantic;
                 previous.blocks += 1;
@@ -124,7 +130,8 @@ pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, 
             starts_mid_line: s.starts_mid_line, body_bytes: s.body_end.saturating_sub(s.body_start),
             rows: if s.body_end > s.body_start { block.layout_units.max(1) as u64 } else { 0 },
         });
-        result.push(Group { id: block.id, isolated, code_part, projection: projection(&block.table_slice, &block.code_slice, block.list_start, heading), from: block.from_byte, to: block.to_byte, estimate: height, semantic, blocks: 1 });
+        result.push(Group { id: block.id, isolated, code_part, projection: projection(&block.table_slice, &block.code_slice, block.list_start, heading),
+            from: block.from_byte, to: block.to_byte, lines: block.from_line..block.to_line, estimate: height, semantic, blocks: 1 });
         // 派生元数据也计字节；此预算限制适配器缓存，不限制文件打开尺寸。
         if result.len() * (std::mem::size_of::<Group>() + 64) > 32 * 1024 * 1024 {
             return Err(ControlError::NeedsContext("窗口元数据超过宿主缓存预算，需要原版索引提供更粗粒度的分页几何".into()));
@@ -272,8 +279,8 @@ mod tests {
         neighbor.mark_layout_ready(LayoutStamp { identity: neighbor.parsed.identity.clone(), width: 600.0,
             font_generation: 0, resource_generation: 0, zoom: 1.0 }, 24.0).unwrap();
         let mut groups = [
-            Group { id: "active".into(), from: 0, to: 100, estimate: 80.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 },
-            Group { id: "neighbor".into(), from: 100, to: 103, estimate: 24.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 },
+            Group { id: "active".into(), from: 0, to: 100, lines: 1..7, estimate: 80.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 },
+            Group { id: "neighbor".into(), from: 100, to: 103, lines: 7..7, estimate: 24.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 },
         ];
         let heights = Heights::new([80.0, 24.0]);
         for (revision, edit) in [
@@ -301,7 +308,7 @@ mod tests {
             identity: host.parsed.identity.clone(), width: 600.0,
             font_generation: 0, resource_generation: 0, zoom: 1.0,
         }, 24.0).unwrap();
-        let mut group = Group { id: "g".into(), from: 100, to: 106, estimate: 24.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 };
+        let mut group = Group { id: "g".into(), from: 100, to: 106, lines: 7..7, estimate: 24.0, semantic: true, isolated: false, code_part: None, projection: 0, blocks: 1 };
         host.queue_edit(vec![SourceEdit { from_byte: 106, to_byte: 106, inserted_text: "n".into() }],
             DocumentSelection::caret(107), "typing").unwrap();
         let Some(ControlEvent::Submit(first)) = host.next_submission() else { panic!("first input") };
@@ -331,11 +338,12 @@ mod tests {
     }
     #[test]
     fn original_grouping_retains_edit_window_without_overlaps() {
-        let blocks = || (0..200).map(|i| BlockSummary { id: i.to_string(), from_byte: i*8, to_byte: (i+1)*8, from_line:i*2,to_line:i*2+2, mode:"semantic".into(), kind:"paragraph".into(), semantic_complete:true,layout_units:1,table_slice:None,code_slice:None,list_start:None });
+        let blocks = || (0..200).map(|i| BlockSummary { id: i.to_string(), from_byte: i*8, to_byte: (i+1)*8, from_line:i*2+1,to_line:i*2+3, estimated_lines:None, mode:"semantic".into(), kind:"paragraph".into(), semantic_complete:true,layout_units:1,table_slice:None,code_slice:None,list_start:None });
         let original = groups(blocks(), &[]).unwrap();
         assert_eq!(original.iter().map(|g|g.blocks).collect::<Vec<_>>(), vec![64,64,64,8]);
         let retained = groups(blocks(), &[(40,520)]).unwrap();
         assert!(retained.iter().any(|g|g.from==40 && g.to==520));
+        assert_eq!(retained.iter().find(|g|g.from==40).unwrap().lines, 11..131);
         assert!(retained.windows(2).all(|w|w[0].to==w[1].from));
         assert_eq!(retained.iter().map(|g|g.blocks).sum::<usize>(),200);
     }

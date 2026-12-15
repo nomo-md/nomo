@@ -5,6 +5,16 @@ use gpui::{Bounds, Pixels};
 use crate::nomo_mark::{session_window::WindowRequest, viewport_model::{Group, Heights, ScrollDemand}};
 use std::{collections::BTreeMap, time::{Duration, Instant}};
 use crate::nomo_mark::resident_budget::{Cost, ResidentLease};
+use crate::nomo_mark::line_numbers::PageCount;
+
+struct LineLookup {
+    request: WindowRequest,
+    target: usize,
+    _task: gpui::Task<()>,
+}
+impl Drop for LineLookup {
+    fn drop(&mut self) { self.request.cancel(); }
+}
 
 pub(super) struct Mounted {
     pub view: Entity<NomoMark>,
@@ -23,6 +33,7 @@ pub(super) struct Viewport {
     pub(super) request: WindowRequest,
     pub(super) generation: u64,
     pub(super) loading: bool,
+    line_lookup: Option<LineLookup>,
     pub(super) references_loading: bool,
     pub(super) references_failed: bool,
     pub(super) references_due: Instant,
@@ -38,7 +49,7 @@ pub(super) struct Viewport {
 }
 impl Viewport {
     pub fn new(view: Entity<NomoMark>, subscription: Subscription) -> Self {
-        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), heights:Heights::default(), code:Default::default(), code_drag:None, budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
+        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), heights:Heights::default(), code:Default::default(), code_drag:None, budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, line_lookup:None, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
     }
 }
 impl Drop for Viewport { fn drop(&mut self) { self.request.cancel(); } }
@@ -170,6 +181,7 @@ impl DocumentHost {
         })
     }
     pub(super) fn pause_pane(&mut self, pane: usize, cx:&Context<Self>) {
+        self.panes[pane].viewport.line_lookup = None;
         self.cancel_pane_animation(pane);
         self.panes[pane].scrollbar_drag = None;
         self.panes[pane].viewport.request.cancel(); self.panes[pane].viewport.request=WindowRequest::default();
@@ -187,6 +199,7 @@ impl DocumentHost {
     }
     pub(super) fn replace_pane_groups(&mut self, pane:usize, groups:Vec<Group>, cx:&Context<Self>) {
         let viewport=&mut self.panes[pane].viewport;
+        viewport.line_lookup = None;
         // 同范围的实测高度可跨索引刷新复用，避免将已知几何退回估值。
         viewport.heights=Heights::new(groups.iter().map(|group| {
             if let Some(mount)=viewport.mounts.iter().find(|mount| {
@@ -235,6 +248,7 @@ impl DocumentHost {
         viewport.groups_timer=None;
     }
     pub(super) fn reset_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
+        self.panes[pane].viewport.line_lookup = None;
         self.panes[pane].viewport.request.cancel();
         self.panes[pane].viewport.generation += 1;
         self.panes[pane].viewport.request = WindowRequest::default();
@@ -294,6 +308,7 @@ impl DocumentHost {
     }
     pub(super) fn pane_edited(&mut self, pane: usize, edits: &[SourceEdit], cx: &mut Context<Self>) {
         if !self.production { return; }
+        self.panes[pane].viewport.line_lookup = None;
         self.panes[pane].viewport.request.cancel();
         self.panes[pane].viewport.request=WindowRequest::default();
         self.panes[pane].viewport.generation+=1;
@@ -626,6 +641,34 @@ impl DocumentHost {
             });
         }).detach();
     }
+    pub(super) fn resolve_page_lines(&mut self, pane: usize, target: Option<usize>, cx: &mut Context<Self>) {
+        let state = &mut self.panes[pane];
+        let viewport = &mut state.viewport;
+        let Some(target) = target else { viewport.line_lookup = None; return; };
+        if viewport.dirty || self.hidden || self.closed { return; }
+        if viewport.line_lookup.as_ref().is_some_and(|lookup| lookup.target == target) { return; }
+        viewport.line_lookup = None;
+        let Some(plan) = PageCount::plan(&viewport.groups, target) else { return; };
+        let revision = state.control.read(cx).host.parsed.identity.revision;
+        let (id, generation) = (state.id, viewport.generation);
+        let request = WindowRequest::default();
+        let work = request.clone();
+        let port = self.port.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { plan.count(&port, revision, &work) }).await;
+            let _ = this.update(cx, |host, cx| {
+                if !host.pane_request_current(pane, id, generation) || host.status().revision != revision { return; }
+                let viewport = &mut host.panes[pane].viewport;
+                // 读取失败保留空白，避免把估算行号显示给用户，也不反复发起失败的请求。
+                let Ok((start, lines)) = result else { return; };
+                for (group, lines) in viewport.groups[start..].iter_mut().zip(lines) { group.lines = lines; }
+                viewport.line_lookup = None;
+                cx.notify();
+            });
+        });
+        viewport.line_lookup = Some(LineLookup { request, target, _task: task });
+    }
+
     pub(super) fn pane_children(&self, pane: usize, cx:&Context<Self>) -> Vec<gpui::AnyElement> {
         if self.hidden { return Vec::new(); }
         if !self.production || self.panes[pane].viewport.groups.is_empty() { return vec![self.pane_mount(pane,self.panes[pane].control.clone(),cx)]; }
@@ -684,7 +727,8 @@ impl DocumentHost {
     }
     pub(super) fn pane_mount(&self, pane:usize, view:Entity<NomoMark>, cx:&Context<Self>) -> gpui::AnyElement {
         // 高度由子控件本帧测量决定，不能让上一帧组高度阻止段落收缩。
-        let gutter = (view.read(cx).effective_mode() == ViewMode::Semantic).then(|| self.paragraph_gutter(pane, &view, cx));
+        let gutter = (self.number_gutter > 0.0 || view.read(cx).effective_mode() == ViewMode::Semantic)
+            .then(|| self.paragraph_gutter(pane, &view, cx));
         div().relative().w_full().min_w_0().flex_shrink_0().child(view.clone()).children(gutter).capture_any_mouse_down(cx.listener(move |host,event:&gpui::MouseDownEvent,window,cx| {
             if matches!(event.button, gpui::MouseButton::Left | gpui::MouseButton::Right) && !host.promote(&view,cx) {
                 window.focus(&host.control.focus_handle(cx), cx);cx.stop_propagation();

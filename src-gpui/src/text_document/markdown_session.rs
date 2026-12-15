@@ -112,6 +112,8 @@ pub(crate) struct MarkdownWindow {
     pub(crate) from_byte: u64,
     pub(crate) to_byte: u64,
     pub(crate) text: String,
+    #[serde(skip)]
+    pub(crate) starts_mid_line: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) inline_templates: Vec<InlineTemplate>,
 }
@@ -2055,14 +2057,22 @@ mod tests {
 }
 
 fn boundary(snapshot: &DocumentSnapshot, offset: u64) -> TextDocumentResult<bool> {
+    Ok(window_boundary(snapshot, offset)?.is_some())
+}
+
+// 边界检查已经读取了前一字节，顺便区分行首与同一行的续片。
+fn window_boundary(snapshot: &DocumentSnapshot, offset: u64) -> TextDocumentResult<Option<bool>> {
     if offset > snapshot.len() {
-        return Ok(false);
+        return Ok(None);
     }
     let current = snapshot.byte_at(offset)?;
     if current.is_some_and(|byte| byte & 0xc0 == 0x80) {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(!(offset > 0 && snapshot.byte_at(offset - 1)? == Some(b'\r') && current == Some(b'\n')))
+    if offset == 0 { return Ok(Some(false)); }
+    let previous = snapshot.byte_at(offset - 1)?;
+    if previous == Some(b'\r') && current == Some(b'\n') { return Ok(None); }
+    Ok(Some(!matches!(previous, Some(b'\r' | b'\n'))))
 }
 fn validate_selection(
     snapshot: &DocumentSnapshot,
@@ -2087,15 +2097,18 @@ fn read_window(
     }
     let mut from = from;
     let mut to = to;
-    while from > 0 && !boundary(snapshot, from)? {
+    let starts_mid_line = loop {
+        if from == 0 { break false; }
+        if let Some(mid) = window_boundary(snapshot, from)? { break mid; }
         from -= 1;
-    }
+    };
     while to < snapshot.len() && !boundary(snapshot, to)? {
         to += 1;
     }
     let text = String::from_utf8(snapshot.read_range(from, (to - from) as usize)?)
         .map_err(|e| error("invalid-working-source", e.to_string()))?;
     Ok(MarkdownWindow {
+        starts_mid_line,
         inline_templates: Vec::new(),
         document_id: document_id.into(),
         revision: snapshot.revision,

@@ -116,19 +116,38 @@ impl NomoMark {
         if drag.gesture != Gesture::Pending || drag.projection_generation != parsed.identity.projection_generation {
             return;
         }
-        let range = crate::nomo_mark::editing_rules::text_block_selection(parsed, &drag.paragraph, true);
-        let end = range.start + parsed.source[range.clone()].trim_end_matches(['\r', '\n']).len();
-        if range.start == end { return; }
+        let Some(range) = click_range(parsed, drag.paragraph, self.effective_mode()) else { return; };
         let base = parsed.identity.from_byte;
         self.select_with_reveal(
-            DocumentSelection { anchor_byte: base + range.start as u64, head_byte: base + end as u64 }, false, None, cx,
+            DocumentSelection { anchor_byte: base + range.start as u64, head_byte: base + range.end as u64 }, false, None, cx,
         );
     }
+}
+
+fn click_range(parsed: &crate::nomo_mark::parse::ParsedWindow, target: Range<usize>, mode: ViewMode) -> Option<Range<usize>> {
+    // 源码行的映射已经剔除了行尾，保留 Markdown 标记。点击空行时只放置光标。
+    if mode == ViewMode::Source { return Some(target); }
+    let range = crate::nomo_mark::editing_rules::text_block_selection(parsed, &target, true);
+    let end = range.start + parsed.source[range.clone()].trim_end_matches(['\r', '\n']).len();
+    (end > range.start).then_some(range.start..end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_numbers_select_source_markers_but_keep_readable_selection() {
+        let parsed = crate::nomo_mark::parse::fixture("# 海边\r\n\r\n- 码头");
+        let line = 0.."# 海边".len();
+        assert_eq!(click_range(&parsed, line.clone(), ViewMode::Source), Some(line.clone()));
+        assert_eq!(click_range(&parsed, line.clone(), ViewMode::Semantic), Some(2..line.end));
+        let blank = line.end + 2;
+        assert_eq!(click_range(&parsed, blank..blank, ViewMode::Source), Some(blank..blank));
+        let start = parsed.source.find("码头").unwrap();
+        let end = parsed.source.len();
+        assert_eq!(click_range(&parsed, start..end, ViewMode::Semantic), Some(start..end));
+    }
 
     fn pressed() -> GutterDrag {
         GutterDrag {

@@ -25,6 +25,7 @@ pub(crate) mod html_style;
 mod image_gallery;
 pub(crate) mod image_properties;
 pub mod interaction;
+mod line_numbers;
 mod inline_commands;
 mod semantic_selection;
 mod semantic_global;

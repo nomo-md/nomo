@@ -220,11 +220,13 @@ impl NativeWindowPort {
                 }
                 let span = block.to_byte - block.from_byte;
                 let lines = block.to_line.saturating_sub(block.from_line);
+                let estimate = |byte| lines.saturating_mul(byte - block.from_byte) / span;
                 let object = block.mode == "object_pages";
                 bounded.push(super::viewport_model::BlockSummary {
                     id, from_byte: from, to_byte: to,
-                    from_line: block.from_line + lines.saturating_mul(from - block.from_byte) / span,
-                    to_line: block.from_line + lines.saturating_mul(to - block.from_byte) / span,
+                    from_line: if from == block.from_byte || lines == 0 { block.from_line } else { 0 },
+                    to_line: if to == block.to_byte || lines == 0 { block.to_line } else { 0 },
+                    estimated_lines: Some(estimate(to) - estimate(from)),
                     mode: if object { "semantic" } else { "raw" }.into(),
                     kind: if object { "node_slice" } else { "source_window" }.into(), semantic_complete: object,
                     layout_units: 1, table_slice: None, code_slice: None, list_start: None,
@@ -270,13 +272,14 @@ impl NativeWindowPort {
         request.check()?;
         if range.start >= range.end || range.end - range.start > policy().group_bytes { return Err(ControlError::InvalidRange); }
         let (from, to) = (range.start, range.end);
-        let input = self.read_window(revision, range)?;
+        let (input, starts_mid_line) = self.read_window_with_origin(revision, range)?;
         if input.from_byte != from || input.to_byte != to { return Err(ControlError::InvalidUtf8Boundary); }
         request.check()?;
         let status = self.status()?;
         if status.revision != revision { return Err(ControlError::Stale); }
         Ok(LoadedWindow {
-            input, context: WindowContext::Resolved(ParseContext { source_only: true, ..Default::default() }),
+            input, context: WindowContext::Resolved(ParseContext { source_only: true, starts_mid_line,
+                has_following_block: to < status.byte_length, ..Default::default() }),
             total_bytes: status.byte_length, index,
         })
     }
@@ -424,10 +427,11 @@ impl NativeWindowPort {
         }
         if first.mode == "object_pages" {
             let mut loaded = self.load_source_group(revision, byte, first.from_byte..first.to_byte, limit, request, index)?;
-            loaded.context = WindowContext::Resolved(ParseContext {
-                structural_boundary: true, has_following_block: loaded.input.to_byte < status.byte_length,
-                paged_object: Some(first.kind.clone()), ..Default::default()
-            });
+            if let WindowContext::Resolved(context) = &mut loaded.context {
+                context.structural_boundary = true;
+                context.source_only = false;
+                context.paged_object = Some(first.kind.clone());
+            }
             return Ok(loaded);
         }
         if first.mode != "semantic" || !first.semantic_complete || first.kind == "native_region" {
@@ -481,9 +485,10 @@ impl NativeWindowPort {
             ..Default::default()
         };
         // 只查当前窗口用到的定义；不复制全局引用表。
-        let context = self.reference_context(revision, index.clone(), context, request)?;
+        let mut context = self.reference_context(revision, index.clone(), context, request)?;
         request.check()?;
-        let input = self.read_window(revision, from..to)?;
+        let (input, starts_mid_line) = self.read_window_with_origin(revision, from..to)?;
+        context.starts_mid_line = starts_mid_line;
         let context = if input.text.len() > crate::text_document::MAX_EXTENDED_BYTES {
             let parsed = super::parse::ParsedWindow::parse(input.clone(), "prepare-table-header", 0, WindowContext::Resolved(context))?;
             request.check()?;

@@ -292,6 +292,7 @@ struct DiscretionaryHyphen {
     glyph: HyphenGlyph,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct TextLayout {
     cache_key: u64,
     pub text: String,

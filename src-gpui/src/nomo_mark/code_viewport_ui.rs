@@ -231,7 +231,7 @@ impl DocumentHost {
                         .w(px(11.0 * zoom)),
                 );
             }
-            let element = card
+            let mut element = card
                 .overflow_hidden()
                 .on_scroll(cx.listener(move |host, event: &ScrollEvent, _, cx| {
                     if event.modifiers.control || event.modifiers.platform {
@@ -245,6 +245,18 @@ impl DocumentHost {
                     }
                 }))
                 .into_any_element();
+            // 卡片及各个分片都会裁切自身。围栏行号必须在卡片外绘制一次。
+            if self.number_gutter > 0.0 {
+                let first_line = vp.mounts.iter().find_map(|m| {
+                    let view = m.view.read(cx);
+                    (view.host.parsed.identity.from_byte == start).then_some(view.line_origin.first)
+                }).unwrap_or(vp.groups[first].lines.start);
+                let label = canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                    crate::nomo_mark::line_numbers::paint_fence(first_line, bounds, window, cx);
+                }).absolute().top_0().left_0().w_full().h(px(run.header()));
+                element = div().relative().w_full().min_w_0().flex_shrink_0().h(px(total))
+                    .child(element).child(label).into_any_element();
+            }
             mounts.push((first, run.end, element));
         }
         mounts

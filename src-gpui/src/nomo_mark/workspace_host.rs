@@ -81,6 +81,7 @@ impl DocumentHost {
             embedded: true,
             mini_layout: false,
             mini_paper_padding: None,
+            number_gutter: 0.0,
             outline_layout: OutlineLayout::CENTERED,
             closed: false,
             retained_resources: Default::default(),
