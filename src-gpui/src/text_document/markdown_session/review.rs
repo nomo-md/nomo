@@ -53,23 +53,30 @@ impl Manifest {
     }
 }
 
-pub(super) fn load(content: &DocumentSnapshot, refs: &ReviewRefs, encoding: MarkdownEncoding) -> TextDocumentResult<Arc<Book>> {
+pub(super) fn load(content: &DocumentSnapshot, refs: &ReviewRefs) -> TextDocumentResult<Arc<Book>> {
     let mut book = Book { items: Vec::new(), body_len: content.len() };
     let mut bytes = 0usize;
+    let mut linked = 0;
     for (from, to, offset, len) in entries(content, refs)? {
         bytes = bytes.saturating_add(len);
         if bytes > MAX_TAIL_BYTES * 2 { return Err(error("review-corrupt", "批注记录过大")); }
         let mut review: Review = read_data(content, offset, len)?;
         review.from = from;
         review.to = to;
-        if !review.detached && (from >= to || to > content.len()) {
-            return Err(error("review-corrupt", "批注位置超出正文"));
+        if review.detached {
+            review.detach();
+        } else {
+            if from >= to || to > content.len() {
+                return Err(error("review-corrupt", "批注位置超出正文"));
+            }
+            linked += 1;
         }
         book.items.push(review);
     }
     if !book.items.is_empty() {
-        book.refresh(|at, n| content.read_range(at, n), encoding == MarkdownEncoding::Gbk)?;
-        if book.items.iter().any(|r| r.quote.is_empty()) {
+        book.refresh(|at, n| content.read_range(at, n))?;
+        // 待定位批注没有引文。其余批注必须能从同一修订的正文中完整还原。
+        if book.items.iter().filter(|r| !r.detached && !r.quote.is_empty()).count() != linked {
             return Err(error("review-corrupt", "无法恢复批注引用的正文"));
         }
     }
@@ -85,20 +92,13 @@ fn store(content: &DocumentSnapshot, book: &Book, old: &Book, refs: &ReviewRefs)
     for note in &book.items {
         if let Some(&(r, &(_, _, pos, size))) = previous.get(note.id.as_str()) {
             if r.body == note.body && r.detached == note.detached && r.resolved == note.resolved &&
-                r.paragraph == note.paragraph && r.created == note.created &&
-                (!r.detached || (r.quote == note.quote && r.prefix == note.prefix && r.suffix == note.suffix)) {
+                r.paragraph == note.paragraph && r.created == note.created {
                 result.push((note.from, note.to, pos, size));
                 continue;
             }
         }
-        // 已定位的摘录可以从该修订的正文按需取回。只在失联后保留最后一次有效摘录。
-        let mut payload = note.clone();
-        if !payload.detached {
-            payload.quote.clear();
-            payload.prefix.clear();
-            payload.suffix.clear();
-        }
-        let data = serde_json::to_vec(&payload).map_err(|e| error("review-write", e.to_string()))?;
+        // Review 序列化时略去引文和上下文，撤销时从目标修订的正文重新取得。
+        let data = serde_json::to_vec(note).map_err(|e| error("review-write", e.to_string()))?;
         result.push((note.from, note.to, content.added.append(&data)?, data.len()));
     }
     if locs == result { return Ok(*refs); }
@@ -122,7 +122,7 @@ impl Session {
         if self.reviews.items.is_empty() { return Ok(self.reviews.clone()); }
         let mut book = (*self.reviews).clone();
         let changes = edits.iter().rev().map(|e| (e.from, e.to, e.pieces.iter().map(Piece::len).sum())).collect::<Vec<_>>();
-        book.rebase(&changes, |start, length| candidate.read_range(start, length), self.manifest.source_map.encoding == MarkdownEncoding::Gbk)?;
+        book.rebase(&changes, |start, length| candidate.read_range(start, length))?;
         Ok(Arc::new(book))
     }
 }

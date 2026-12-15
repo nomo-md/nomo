@@ -226,7 +226,7 @@ impl MarkdownDocumentSessionManager {
                     note.from = inside(note.from); note.to = inside(note.to);
                 } else if note.from < source.to && note.to > source.from ||
                     (note.from < destination && note.to > destination) {
-                    note.detached = true;
+                    note.detach();
                 } else {
                     for edit in &forward {
                         let delta = edit.pieces.iter().map(Piece::len).sum::<u64>() as i64 - (edit.to - edit.from) as i64;
@@ -239,7 +239,7 @@ impl MarkdownDocumentSessionManager {
             }
             candidate.tree = tree.clone();
             book.body_len = candidate.len();
-            book.refresh(|from, len| candidate.read_range(from, len), session.manifest.source_map.encoding == MarkdownEncoding::Gbk)?;
+            book.refresh(|from, len| candidate.read_range(from, len))?;
         }
         let record = HistoryRecord { reviews: None, previous_event: session.manifest.event, group: group.clone(), parent_undo: session.manifest.undo,
             previous_redo: session.manifest.redo, edits: forward, inverse, group_entries: vec![], selection_before: request.selection,

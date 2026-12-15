@@ -267,7 +267,7 @@ impl MarkdownDocumentSessionManager {
         request: ReplaceQuery,
     ) -> TextDocumentResult<()> {
         let handle = self.session(&task.query.document_id)?;
-        let (mut batch, history_file, mut reviews, gbk) = {
+        let (mut batch, history_file, mut reviews) = {
             let session = lock(&handle)?;
             session.owner(&task.owner)?;
             session.ensure_editable()?;
@@ -293,7 +293,6 @@ impl MarkdownDocumentSessionManager {
                 },
                 session.history.durability_handle()?,
                 (*session.reviews).clone(),
-                session.manifest.source_map.encoding == MarkdownEncoding::Gbk,
             )
         };
         let mut points: Vec<MappedPoint> = vec![];
@@ -429,10 +428,10 @@ impl MarkdownDocumentSessionManager {
                 if let Some(range) = mapper.finish().0 {
                     note.from = range.start;
                     note.to = range.end;
-                } else { note.detached = true; }
+                } else { note.detach(); }
             }
             reviews.body_len = candidate.len();
-            reviews.refresh(|at, n| candidate.read_range(at, n), gbk)?;
+            reviews.refresh(|at, n| candidate.read_range(at, n))?;
             review_refs = lock(&handle)?.store_reviews(&reviews)?;
             batch.reviews = review_refs;
         }

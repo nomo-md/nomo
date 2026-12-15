@@ -199,13 +199,14 @@ impl Workspace {
         let owner = doc.entity_id();
         let active = self.review_ui.popup.as_ref().is_some_and(|p| p.kind.id() == Some(&item.id));
         let locale = ToolbarLocale::current(cx);
-        let state = if item.detached { Some(Filter::Detached) } else if item.resolved { Some(Filter::Resolved) } else { None };
+        let title = if item.detached { locale.app_text(Filter::Detached.key()).to_owned() }
+            else { item.quote.replace(['\r', '\n'], " ") };
         let id = item.id.clone();
         let quote = div().id("review-quote").flex_1().min_w_0().truncate().pl(px(7.)).border_l_2()
             .border_color(if active { theme.accent } else { theme.border })
             .text_size(px(12.)).line_height(px(16.)).text_color(if active { theme.accent_strong } else { theme.muted })
             .group_hover("review-row", |s| s.border_color(theme.accent).text_color(theme.accent_strong))
-            .child(item.quote.replace(['\r', '\n'], " "))
+            .child(title)
             .when(active && !item.detached, |el| el.cursor_pointer().tooltip(tooltip(locale.app_text("review.jump")))
                 .on_click(cx.listener(move |w, _, _, cx| {
                     if let Some(doc) = w.document().filter(|doc| doc.entity_id() == owner)
@@ -215,7 +216,7 @@ impl Workspace {
                     }
                 })));
         let source = div().flex().items_center().flex_none().gap(px(5.)).h(px(22.)).child(quote)
-            .when_some(state, |el, f| el.child(div().text_size(px(11.)).text_color(theme.muted).child(locale.app_text(f.key()))))
+            .when(item.resolved, |el| el.child(div().text_size(px(11.)).text_color(theme.muted).child(locale.app_text(Filter::Resolved.key()))))
             .when(active, |el| el.child(self.review_more(doc, item, menu, theme, cx)));
         let mut row = div().id(SharedString::from(format!("review-row-{}", item.id))).group("review-row").flex().flex_col()
             .h(ROW).px(px(10.)).py(px(8.)).gap(px(2.)).rounded(px(7.)).overflow_hidden().child(source);

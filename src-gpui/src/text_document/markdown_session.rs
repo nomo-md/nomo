@@ -626,8 +626,8 @@ impl MarkdownDocumentSessionManager {
             MarkdownEncoding::Utf8,
         )?;
         File::open(root.join("raw"))?;
-        let reviews = review::load(&current, &manifest.review_index.current, manifest.source_map.encoding)?;
-        let saved_reviews = review::load(&saved, &manifest.review_index.saved, manifest.source_map.encoding)?;
+        let reviews = review::load(&current, &manifest.review_index.current)?;
+        let saved_reviews = review::load(&saved, &manifest.review_index.saved)?;
         let body_dirty = manifest.legacy_unconfirmed || !snapshots_equal(&current, &saved)?;
         let dirty = body_dirty || reviews.items != saved_reviews.items;
         // 正文恢复不承诺重启后撤销；日志仍保留供正文 replay，新的历史从当前正文开始。
@@ -1004,7 +1004,7 @@ impl MarkdownDocumentSessionManager {
         };
         let mut restored = session.current.clone();
         restored.tree = tree.clone();
-        let reviews = review::load(&restored, &refs, session.manifest.source_map.encoding)?;
+        let reviews = review::load(&restored, &refs)?;
         let record = HistoryRecord {
             reviews: None,
             templates_before: Some(session.manifest.inline_templates.clone()),
@@ -1075,7 +1075,7 @@ impl MarkdownDocumentSessionManager {
         }
         let snapshot_id = id("snapshot");
         let review_refs = if original { &session.manifest.review_index.initial } else { &session.manifest.review_index.current };
-        let reviews = if original { review::load(&content, review_refs, session.manifest.source_map.encoding)? } else { session.reviews.clone() };
+        let reviews = if original { review::load(&content, review_refs)? } else { session.reviews.clone() };
         let handle = SnapshotHandle {
             reviews: reviews.clone(),
             snapshot_id: snapshot_id.clone(),
@@ -1908,6 +1908,9 @@ mod tests {
         assert_eq!(frozen.reviews.items, [note.clone()]);
         let file = fs::read_to_string(&path).unwrap();
         assert!(file.starts_with(body));
+        let tail = &file[body.len()..];
+        assert!(tail.contains("[nomo-") && !tail.contains("<!--"));
+        assert!(!tail.contains("下周五") && !tail.contains("讨论") && !tail.contains("交付"));
         assert_eq!(Book::parse(&file).items, [note.clone()]);
         manager.release("main", &frozen.snapshot_id).unwrap();
         let resolved = change(changed.revision, Change::Resolve(note.id.clone(), true)).unwrap();
@@ -1919,6 +1922,10 @@ mod tests {
         assert_eq!(book(inside.revision).items[0].from, start + 4);
         let undo = manager.history("main", &doc, inside.revision, false).unwrap();
         assert_eq!(content(&manager, &undo), body);
+        assert_eq!(book(undo.revision).items[0].quote, "下周五");
+        let shorter = edit(&manager, &undo, "shorten", "shorten", start+6, start+9, "");
+        assert_eq!(book(shorter.revision).items[0].quote, "下周");
+        let undo = manager.history("main", &doc, shorter.revision, false).unwrap();
         assert_eq!(book(undo.revision).items[0].quote, "下周五");
         let deleted = edit(&manager, &undo, "remove", "remove", start, start+9, "");
         assert!(book(deleted.revision).items[0].detached);
@@ -1948,6 +1955,62 @@ mod tests {
     }
 
     #[test]
+    fn review_deleted_source_keeps_only_the_note_across_recovery_and_reopen() {
+        use crate::reviews::{Change, Target};
+        let (root, manager) = fixture();
+        let path = root.join("detached.md");
+        let body = "内部前文：原定周一。内部后文";
+        fs::write(&path, body).unwrap();
+        let doc = manager.open("main", Some(path.clone()), None).unwrap().document_id;
+        let at = body.find("原定周一").unwrap() as u64;
+        let target = Target { document: doc.clone(), revision: 0, range: at..at + "原定周一".len() as u64, paragraph: false };
+        let added = manager.change_review("main", &doc, 0, Change::Add(target, "核对时间".into()), MarkdownSelection::default()).unwrap();
+        let read = |status: &MarkdownStatus| manager.review_book("main", &status.document_id, status.revision).unwrap();
+        let linked = read(&added);
+        let resolved = manager.change_review("main", &doc, added.revision,
+            Change::Resolve(linked.items[0].id.clone(), true), MarkdownSelection::default()).unwrap();
+        let deleted = edit(&manager, &resolved, "clear", "clear", 0, resolved.byte_length, "");
+        let detached = read(&deleted);
+        let note = &detached.items[0];
+        assert!(note.detached && note.resolved);
+        assert!(note.quote.is_empty() && note.prefix.is_empty() && note.suffix.is_empty());
+        assert_eq!(note.body, "核对时间");
+
+        let undo = manager.history("main", &doc, deleted.revision, false).unwrap();
+        assert_eq!(content(&manager, &undo), body);
+        assert_eq!(read(&undo).items[0].quote, "原定周一");
+        let redo = manager.history("main", &doc, undo.revision, true).unwrap();
+        assert_eq!(read(&redo), detached);
+        manager.detach("main", &doc).unwrap();
+        // 本例只删正文，追加区应只有批注意见和索引，撤销从原始文件取回正文。
+        let history = fs::read_to_string(manager.root.join(&doc).join("added")).unwrap();
+        assert!(history.contains("核对时间"));
+        for field in ["\"quote\"", "\"prefix\"", "\"suffix\""] { assert!(!history.contains(field)); }
+        let recovered = manager.recover("main", &doc).unwrap();
+        assert_eq!(read(&recovered), detached);
+        let snapshot = manager.capture_for_save("main", &doc).unwrap();
+        manager.save("main", &snapshot.snapshot_id, path.clone(), false).unwrap();
+        manager.release("main", &snapshot.snapshot_id).unwrap();
+        manager.close("main", &doc, false).unwrap();
+        let file = fs::read_to_string(&path).unwrap();
+        for removed in ["内部前文", "原定周一", "内部后文"] {
+            assert!(!history.contains(removed) && !file.contains(removed));
+        }
+        let reopened = manager.open("main", Some(path.clone()), None).unwrap();
+        assert_eq!(content(&manager, &reopened), "");
+        assert_eq!(read(&reopened), detached);
+        let current = edit(&manager, &reopened, "replace", "replace", 0, 0, "新日期");
+        let doc = current.document_id.clone();
+        let target = Target { document: doc.clone(), revision: current.revision, range: 0..current.byte_length, paragraph: false };
+        let restored = manager.change_review("main", &doc, current.revision, Change::Reattach(note.id.clone(), target), MarkdownSelection::default()).unwrap();
+        assert_eq!(read(&restored).items[0].quote, "新日期");
+        assert_eq!(read(&restored).items[0].body, note.body);
+        manager.close("main", &doc, true).unwrap();
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn review_gbk_keeps_body_bytes_and_handles_unicode_notes() {
         use crate::reviews::{Change, Target};
         let (root, manager) = fixture();
@@ -1972,6 +2035,32 @@ mod tests {
         assert_eq!(book.items[0].body, note);
         assert_eq!(book.items[0].quote, "中文");
         manager.close("main", &opened.document_id, false).unwrap();
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_gbk_note_survives_empty_body_and_ambiguous_encoding() {
+        use crate::reviews::{Change, Target};
+        let (root, manager) = fixture();
+        let path = root.join("gbk-only-note.md");
+        fs::write(&path, b"\xd6\xd0\xce\xc4").unwrap();
+        let opened = manager.open("main", Some(path.clone()), None).unwrap();
+        let doc = opened.document_id;
+        let target = Target { document: doc.clone(), revision: 0, range: 0..6, paragraph: false };
+        // “删”的 GBK 字节 C9 BE 也能被当成 UTF-8。没有其他正文时，解码器会优先尝试 UTF-8。
+        let added = manager.change_review("main", &doc, 0, Change::Add(target, "删".into()), MarkdownSelection::default()).unwrap();
+        edit(&manager, &added, "clear", "clear", 0, added.byte_length, "");
+        let snapshot = manager.capture_for_save("main", &doc).unwrap();
+        manager.save("main", &snapshot.snapshot_id, path.clone(), false).unwrap();
+        manager.release("main", &snapshot.snapshot_id).unwrap();
+        manager.close("main", &doc, false).unwrap();
+        let reopened = manager.open("main", Some(path), None).unwrap();
+        assert_eq!(content(&manager, &reopened), "");
+        let book = manager.review_book("main", &reopened.document_id, 0).unwrap();
+        assert_eq!(book.items[0].body, "删");
+        assert!(book.items[0].detached);
+        manager.close("main", &reopened.document_id, false).unwrap();
         drop(manager);
         fs::remove_dir_all(root).unwrap();
     }

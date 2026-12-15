@@ -181,7 +181,7 @@ fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::
         apply_tree_edits(PieceTree::from_original(0),&[TreeEdit {from:0,to:0,pieces}])?
     }else{PieceTree::from_original(manifest.body_length())};
     let saved=DocumentSnapshot {revision:0,tree:saved_tree,original:current.original.clone(),added:current.added.clone()};
-    Ok(review::load(&current, &manifest.review_index.current, manifest.source_map.encoding)?.items != review::load(&saved, &saved_reviews, manifest.source_map.encoding)?.items ||
+    Ok(review::load(&current, &manifest.review_index.current)?.items != review::load(&saved, &saved_reviews)?.items ||
         !snapshots_equal_cancelled(&current,&saved,cancel)?)
 }
 

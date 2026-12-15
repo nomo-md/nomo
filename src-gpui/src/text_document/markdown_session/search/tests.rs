@@ -94,10 +94,14 @@ fn review_replace_all_follows_partial_changes_and_detaches_lost_quotes() {
     assert_eq!(notes.items[0].quote, "XXbc");
     assert_eq!(notes.items[0].body, "a in note");
     assert!(notes.items[1].detached);
+    let lost = &notes.items[1];
+    assert!(lost.quote.is_empty() && lost.prefix.is_empty() && lost.suffix.is_empty());
+    assert_eq!(lost.body, "a in note");
     let undo = f.manager.history("main", &doc, f.status.revision, false).unwrap();
     let previous = read(undo.revision);
     assert_eq!(previous.items[0].quote, "abc");
     assert!(!previous.items[1].detached);
+    assert_eq!(previous.items[1].quote, "aa");
     let redo = f.manager.history("main", &doc, undo.revision, true).unwrap();
     assert_eq!(read(redo.revision), notes);
 }

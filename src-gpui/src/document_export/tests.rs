@@ -105,7 +105,8 @@ fn reviews_stay_private_except_in_explicit_annotated_pdf() {
         assert_eq!(report.pdf_reviews, if format == Format::AnnotatedPdf { 2 } else { 0 });
         let data = std::fs::read(&target).unwrap();
         let text = if format == Format::Word { contents(&data, "word/document.xml") } else { String::from_utf8_lossy(&data).into_owned() };
-        assert!(!text.contains("nomo-reviews:") && !text.contains("DETACHED-NOTE") && !text.contains("RESOLVED-NOTE"));
+        assert!(!text.contains("[nomo-") && !text.contains("nomo-reviews:"));
+        assert!(!text.contains("DETACHED-NOTE") && !text.contains("RESOLVED-NOTE"));
         if format == Format::AnnotatedPdf {
             assert!(text.contains("PARAGRAPH-NOTE") && text.contains("<FEFF4E2D6587>"));
             for kind in ["Text", "Highlight", "Link"] {

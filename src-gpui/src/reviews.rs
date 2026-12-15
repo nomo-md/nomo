@@ -1,5 +1,5 @@
-//! 传阅批注是文档的一部分，只在磁盘上编码成独立的文末注释。
-//! 坐标均为不含注释区的 UTF-8 正文字节，正文和批注由同一会话提交与撤销。
+//! 文档批注随正文保存为文末的 Markdown 引用定义，坐标均为不含批注的 UTF-8 正文字节。
+mod markdown;
 pub(crate) use crate::review_action::{Change, Target};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,9 +12,8 @@ pub(crate) const MAX_QUOTE_BYTES: usize = 8192;
 const CONTEXT: u64 = 64;
 const SEARCH_RADIUS: u64 = 32 * 1024;
 const SEARCH_BUDGET: u64 = 8 * 1024 * 1024;
-const OPEN: &str = "<!-- nomo-reviews:v1 ";
-const CHECKSUM: &str = " sha256:";
-const CLOSE: &str = " -->";
+// 摘录只在编辑期使用，限制所有可见引文和上下文的合计大小，独立于磁盘格式。
+const MAX_ANCHOR_BYTES: usize = 256 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,8 +21,11 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Review {
     pub id: String,
     pub body: String,
+    #[serde(default, skip_serializing)]
     pub quote: String,
+    #[serde(default, skip_serializing)]
     pub prefix: String,
+    #[serde(default, skip_serializing)]
     pub suffix: String,
     pub from: u64,
     pub to: u64,
@@ -44,22 +46,28 @@ impl Review {
         (!self.detached && self.from < self.to).then_some(self.from..self.to)
     }
 
-    fn context_bytes(&self, gbk: bool) -> usize {
-        escaped_bytes(&self.prefix, gbk) + escaped_bytes(&self.quote, gbk) + escaped_bytes(&self.suffix, gbk)
+    pub(crate) fn detach(&mut self) {
+        self.detached = true;
+        self.quote = String::new();
+        self.prefix = String::new();
+        self.suffix = String::new();
     }
 
-    // 预留三个最长 u64、布尔值和 JSON 字段名的空间。位置位数增加、解决和恢复
-    // 均不需要额外预算，批注正文也不会因输入或保存时空间不足被截断。
+    fn context_bytes(&self) -> usize {
+        self.prefix.len() + self.quote.len() + self.suffix.len()
+    }
+
+    // 为位置、指纹、状态及引用语法留足空间，避免正常编辑或重新关联后无法保存。
     fn reserved_bytes(&self, gbk: bool) -> usize {
-        208 + escaped_bytes(&self.id, gbk) + escaped_bytes(&self.body, gbk) + self.context_bytes(gbk)
+        112 + self.id.len() + escaped_bytes(&self.body, gbk)
     }
 
-    fn adopt(&mut self, anchor: Option<Anchor>, spare: &mut usize, gbk: bool) {
+    fn adopt(&mut self, anchor: Option<Anchor>, spare: &mut usize) {
+        *spare += self.context_bytes();
         if let Some(anchor) = anchor {
-            let available = *spare + self.context_bytes(gbk);
-            let bytes = escaped_bytes(&anchor.quote, gbk) + escaped_bytes(&anchor.prefix, gbk) + escaped_bytes(&anchor.suffix, gbk);
-            if bytes <= available {
-                *spare = available - bytes;
+            let bytes = anchor.quote.len() + anchor.prefix.len() + anchor.suffix.len();
+            if bytes <= *spare {
+                *spare -= bytes;
                 self.from = anchor.from;
                 self.to = anchor.from + anchor.quote.len() as u64;
                 self.quote = anchor.quote;
@@ -68,18 +76,17 @@ impl Review {
                 return;
             }
         }
-        // 被删除、扩大到超预算或不再能唯一确认时保留上一次摘录，供手动重新关联。
-        self.detached = true;
+        self.detach();
     }
 }
 
 fn escaped_bytes(text: &str, gbk: bool) -> usize {
     let size: usize = text.bytes().map(|byte| match byte {
         b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
-        0..=31 | b'<' | b'>' | b'-' => 6,
+        0..=31 | b'<' | b'>' => 6,
         _ => 1,
     }).sum();
-    if gbk && !text.is_ascii() { size + gbk_expand(text, None) } else { size }
+    if gbk && !text.is_ascii() { size + gbk_title(text).len() - text.len() } else { size }
 }
 
 impl Book {
@@ -92,19 +99,22 @@ impl Book {
         (MAX_TAIL_BYTES - 128).checked_sub(self.items.iter().map(|r| r.reserved_bytes(gbk)).sum())
     }
 
+    fn anchor_room(&self) -> usize {
+        MAX_ANCHOR_BYTES.saturating_sub(self.items.iter().map(Review::context_bytes).sum())
+    }
+
     fn validate(&self, gbk: bool) -> Result<(), String> {
         if self.items.len() > MAX_REVIEWS { return Err(format!("每篇文档最多添加 {MAX_REVIEWS} 条批注")); }
         let mut ids = HashSet::new();
         for r in &self.items {
             check_body(&r.body)?;
             if r.id.is_empty() || r.id.len() > 64 || !r.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_'|b'-'))
-                || !ids.insert(&r.id) || r.quote.trim().is_empty() || r.quote.len() > MAX_QUOTE_BYTES
-                || r.prefix.len() > CONTEXT as usize || r.suffix.len() > CONTEXT as usize
-                || (!r.detached && r.to.checked_sub(r.from) != Some(r.quote.len() as u64)) {
+                || !ids.insert(r.id.to_ascii_lowercase()) || r.from > r.to
+                || (!r.detached && (r.from == r.to || r.to - r.from > MAX_QUOTE_BYTES as u64)) {
                 return Err("批注记录无效".into());
             }
         }
-        if self.spare(gbk).is_none() { return Err("批注总大小超过 256 KiB，请缩短批注或选区".into()); }
+        if self.spare(gbk).is_none() { return Err("批注总大小超过 256 KiB，请缩短批注".into()); }
         Ok(())
     }
 
@@ -119,19 +129,7 @@ impl Book {
     fn encode_tail(&self, crlf: bool, gbk: bool) -> Result<String, String> {
         if self.items.is_empty() { return Ok(String::new()); }
         self.validate(gbk)?;
-        let eol = if crlf { "\r\n" } else { "\n" };
-        // 不能让用户输入结束 HTML 注释或注入另一个标签。JSON 解码会还原原字节。
-        let json = serde_json::to_string(&self.items).map_err(|e| e.to_string())?
-            .replace('<', "\\u003c").replace('>', "\\u003e").replace("--", "\\u002d\\u002d");
-        let json = if gbk {
-            let mut escaped = String::with_capacity(json.len());
-            gbk_expand(&json, Some(&mut escaped));
-            escaped
-        } else { json };
-        let digest = Sha256::digest(json.as_bytes());
-        let tail = format!("{eol}{eol}{OPEN}{json}{CHECKSUM}{digest:x}{CLOSE}{eol}");
-        if tail.len() > MAX_TAIL_BYTES { return Err("批注总大小超过 256 KiB".into()); }
-        Ok(tail)
+        markdown::encode(&self.items, crlf, gbk)
     }
 
     #[cfg(test)]
@@ -144,22 +142,25 @@ impl Book {
 
     pub(crate) fn read<E>(len: u64, mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, E>, gbk: bool) -> Result<Self, E> {
         let empty = Self { body_len: len, items: Vec::new() };
-        // 普通 Markdown 只探测固定长度的尾标。未通过格式和摘要校验的内容全部保留在正文。
-        if len < 96 { return Ok(empty); }
-        let probe = read(len - 96, 96)?;
-        if !probe.windows(CHECKSUM.len()).any(|s| s == CHECKSUM.as_bytes()) {
-            return Ok(empty);
-        }
+        // 只探测文件尾。未通过格式和摘要校验的内容全部保留在正文。
+        if len < markdown::FOOTER.len() as u64 { return Ok(empty); }
+        let n = len.min(96);
+        let probe = read(len - n, n as usize)?;
+        let markdown_tail = probe.windows(markdown::FOOTER.len()).any(|s| s == markdown::FOOTER.as_bytes());
+        let legacy_tail = probe.windows(markdown::LEGACY_DIGEST.len()).any(|s| s == markdown::LEGACY_DIGEST.as_bytes());
+        if !markdown_tail && !legacy_tail { return Ok(empty); }
         let base = len.saturating_sub(MAX_TAIL_BYTES as u64);
         let tail = read(base, (len-base) as usize)?;
-        let Some(mut book) = decode(&tail, base) else { return Ok(empty); };
-        // 旧文件通过了摘要和格式校验就保留。新增的转义预算只限制锚点扩张。
-        let mut spare = book.spare(gbk).unwrap_or_default();
+        let decoded = if markdown_tail { markdown::decode(&tail, base, gbk) }
+            else { markdown::decode_legacy(&tail, base) };
+        let Some((mut book, fingerprints)) = decoded else { return Ok(empty); };
+        let mut spare = MAX_ANCHOR_BYTES;
         let mut budget = SEARCH_BUDGET;
-        for r in &mut book.items {
-            if r.detached { continue; }
-            let anchor = locate(r, book.body_len, &mut budget, &mut read)?;
-            r.adopt(anchor, &mut spare, gbk);
+        for (r, fingerprint) in book.items.iter_mut().zip(fingerprints) {
+            if let Some(fingerprint) = fingerprint {
+                let anchor = fingerprint.locate(r, book.body_len, &mut budget, &mut read)?;
+                r.adopt(anchor, &mut spare);
+            }
         }
         book.sort();
         Ok(book)
@@ -179,23 +180,25 @@ impl Book {
             return Err(format!("选区过长，请选择 {MAX_QUOTE_BYTES} 字节以内的内容"));
         }
         let anchor = capture(range, self.body_len, &mut read)?.ok_or("请选择有文字的段落或选区")?;
-        let mut spare = self.spare(false).unwrap_or_default();
+        let mut spare = self.anchor_room();
         let mut item = match index {
             Some(i) => self.items[i].clone(),
             None => {
                 let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
                 let serial = NEXT.fetch_add(1, Ordering::Relaxed);
                 let seed = format!("{}:{}:{serial}", time.as_nanos(), std::process::id());
-                let id = format!("{:x}", Sha256::digest(seed.as_bytes()))[..32].to_owned();
+                let id = format!("{:x}", Sha256::digest(seed.as_bytes()))[..16].to_owned();
                 let item = Review { id, body: body.to_owned(), created: time.as_secs(), ..Review::default() };
-                spare = spare.checked_sub(item.reserved_bytes(false)).ok_or("批注总大小超过 256 KiB，请缩短批注或选区")?;
+                if item.reserved_bytes(false) > self.spare(false).unwrap_or_default() {
+                    return Err("批注总大小超过 256 KiB，请缩短批注".into());
+                }
                 item
             }
         };
         item.paragraph = paragraph;
         item.detached = false;
-        item.adopt(Some(anchor), &mut spare, false);
-        if item.detached { return Err("批注总大小超过 256 KiB，请缩短批注或选区".into()); }
+        item.adopt(Some(anchor), &mut spare);
+        if item.detached { return Err("批注引文总大小超过 256 KiB，请缩短选区".into()); }
         match index { Some(i) => self.items[i] = item, None => self.items.push(item) }
         self.sort();
         Ok(())
@@ -203,21 +206,20 @@ impl Book {
 
     /// 所有补丁的坐标均基于同一份旧正文，顺序不限。插入点恰在端点时不扩张选区。
     pub(crate) fn rebase<E>(&mut self, edits: &[(u64,u64,u64)],
-        mut read_new: impl FnMut(u64,usize) -> Result<Vec<u8>,E>, gbk: bool) -> Result<(),E> {
+        mut read_new: impl FnMut(u64,usize) -> Result<Vec<u8>,E>) -> Result<(),E> {
         let len = edits.iter().fold(i128::from(self.body_len), |len, &(a,b,n)| {
             len + i128::from(n) - i128::from(b.saturating_sub(a))
         });
         self.body_len = len.max(0) as u64;
         if self.items.is_empty() || edits.is_empty() { return Ok(()); }
-        let mut spare = None;
+        let mut spare = self.anchor_room();
         for i in 0..self.items.len() {
             let Some(range) = self.items[i].range() else { continue; };
             let (mapped, touched) = map_range(range, edits);
-            let Some(mapped) = mapped else { self.items[i].detached = true; continue; };
+            let Some(mapped) = mapped else { self.items[i].adopt(None, &mut spare); continue; };
             if touched {
-                let room = spare.get_or_insert_with(|| self.spare(gbk).unwrap_or_default());
                 let anchor = capture(mapped, self.body_len, &mut read_new)?;
-                self.items[i].adopt(anchor, room, gbk);
+                self.items[i].adopt(anchor, &mut spare);
             } else {
                 self.items[i].from = mapped.start;
                 self.items[i].to = mapped.end;
@@ -228,26 +230,30 @@ impl Book {
     }
 
     /// 整节移动、批量替换已经映射了坐标，只在新正文中更新引文和两侧短上下文。
-    pub(crate) fn refresh<E>(&mut self, mut read_new: impl FnMut(u64,usize) -> Result<Vec<u8>,E>, gbk: bool) -> Result<(),E> {
-        let mut spare = self.spare(gbk).unwrap_or_default();
+    pub(crate) fn refresh<E>(&mut self, mut read_new: impl FnMut(u64,usize) -> Result<Vec<u8>,E>) -> Result<(),E> {
+        let mut spare = self.anchor_room();
         for r in &mut self.items {
             if r.detached { continue; }
             let anchor = capture(r.from..r.to, self.body_len, &mut read_new)?;
-            r.adopt(anchor, &mut spare, gbk);
+            r.adopt(anchor, &mut spare);
         }
         self.sort();
         Ok(())
     }
 }
 
-// 保留 GBK 能表示的原文，只对无法编码的字符生成 JSON 转义。保存和编辑预算
-// 使用同一套字节计量。正文变化只需计算增量，不必重新构造整个注释区。
-fn gbk_expand(input: &str, mut json: Option<&mut String>) -> usize {
+// 保留能按 GBK 往返的文字，只对无法往返的字符使用 JSON 转义。
+fn gbk_title(input: &str) -> String {
     use encoding_rs::{EncoderResult, GBK};
     use std::fmt::Write;
+    fn escape(out: &mut String, ch: char) {
+        for unit in ch.encode_utf16(&mut [0; 2]).iter() {
+            write!(out, "\\u{unit:04x}").unwrap();
+        }
+    }
     let mut encoder = GBK.new_encoder();
     let mut buffer = [0u8; 8];
-    let mut growth = 0;
+    let mut out = String::with_capacity(input.len());
     let mut start = 0;
     for (pos, ch) in input.char_indices() {
         if ch.is_ascii() { continue; }
@@ -261,38 +267,18 @@ fn gbk_expand(input: &str, mut json: Option<&mut String>) -> usize {
                 || GBK.decode_without_bom_handling_and_without_replacement(&buffer[..written]).as_deref() == Some(text)) {
             continue;
         }
-        growth += 6 * ch.len_utf16() - ch.len_utf8();
-        if let Some(out) = json.as_deref_mut() {
-            out.push_str(&input[start..pos]);
-            for unit in ch.encode_utf16(&mut [0; 2]).iter() {
-                write!(out, "\\u{unit:04x}").unwrap();
-            }
-        }
+        out.push_str(&input[start..pos]);
+        escape(&mut out, ch);
         start = end;
     }
-    if let Some(out) = json { out.push_str(&input[start..]); }
-    growth
+    out.push_str(&input[start..]);
+    out
 }
 
 fn check_body(body: &str) -> Result<(),String> {
     if body.trim().is_empty() { return Err("批注内容不能为空".into()); }
     if body.len() > MAX_BODY_BYTES { return Err(format!("批注内容不能超过 {MAX_BODY_BYTES} 字节")); }
     Ok(())
-}
-
-fn decode(tail: &[u8], base: u64) -> Option<Book> {
-    let start = tail.windows(OPEN.len()).rposition(|w| w == OPEN.as_bytes())?;
-    let separator = if tail[..start].ends_with(b"\r\n\r\n") { 4 }
-        else if tail[..start].ends_with(b"\n\n") { 2 } else { return None; };
-    let source = std::str::from_utf8(&tail[start+OPEN.len()..]).ok()?;
-    let source = source.strip_suffix("\r\n").or_else(|| source.strip_suffix('\n')).unwrap_or(source);
-    let (json, hash) = source.strip_suffix(CLOSE)?.rsplit_once(CHECKSUM)?;
-    if hash.len() != 64 || json.contains("--") || json.contains(['<','>','\r','\n'])
-        || format!("{:x}", Sha256::digest(json.as_bytes())) != hash { return None; }
-    let book = Book { body_len: base + (start-separator) as u64, items: serde_json::from_str(json).ok()? };
-    if book.items.is_empty() { return None; }
-    book.validate(false).ok()?;
-    Some(book)
 }
 
 /// 普通事务和“全部替换”共用原文坐标映射。每个命中仅累加一次，无需存下所有命中。
@@ -368,13 +354,24 @@ fn anchor_at(text: &str, base: u64, range: Range<usize>) -> Option<Anchor> {
 
 fn capture<E>(range: Range<u64>, len: u64, read: &mut impl FnMut(u64,usize) -> Result<Vec<u8>,E>) -> Result<Option<Anchor>,E> {
     if range.is_empty() || range.end > len || range.end-range.start > MAX_QUOTE_BYTES as u64 { return Ok(None); }
-    let base = range.start.saturating_sub(CONTEXT);
-    let end = range.end.saturating_add(CONTEXT).min(len);
+    let size = (range.end - range.start) as usize;
+    capture_span(range.start, size, len, read, |_| Some(size))
+}
+
+// 选区在会话中按实际字节计数，文件里的长度统一按 LF 计数，重开时从小窗口恢复实际范围。
+fn capture_span<E>(from: u64, max_size: usize, len: u64, read: &mut impl FnMut(u64,usize) -> Result<Vec<u8>,E>,
+    measure: impl FnOnce(&str) -> Option<usize>) -> Result<Option<Anchor>,E> {
+    if from >= len { return Ok(None); }
+    let base = from.saturating_sub(CONTEXT);
+    let end = from.saturating_add(max_size.min(MAX_QUOTE_BYTES) as u64 + CONTEXT).min(len);
     let bytes = read(base, (end-base) as usize)?;
     let Some((skip, text)) = clip(&bytes) else { return Ok(None); };
     let base = base + skip as u64;
-    if range.start < base { return Ok(None); }
-    Ok(anchor_at(text, base, (range.start-base) as usize..(range.end-base) as usize))
+    if from < base { return Ok(None); }
+    let at = (from-base) as usize;
+    let Some(size) = text.get(at..).and_then(measure) else { return Ok(None); };
+    if size > MAX_QUOTE_BYTES { return Ok(None); }
+    Ok(anchor_at(text, base, at..at+size))
 }
 
 fn line_at(at: u64, len: u64, read: &mut impl FnMut(u64,usize) -> Result<Vec<u8>,String>) -> Result<Range<u64>,String> {
@@ -392,50 +389,6 @@ fn line_at(at: u64, len: u64, read: &mut impl FnMut(u64,usize) -> Result<Vec<u8>
     let mut stop = bytes[pos..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |p| p+pos);
     if stop > start && bytes[stop-1] == b'\r' { stop -= 1; }
     Ok(base + start as u64..base + stop as u64)
-}
-
-fn locate<E>(r: &Review, len: u64, budget: &mut u64,
-    read: &mut impl FnMut(u64,usize) -> Result<Vec<u8>,E>) -> Result<Option<Anchor>,E> {
-    if let Some(anchor) = capture(r.from..r.to, len, read)?
-        && anchor.quote == r.quote && anchor.prefix == r.prefix && anchor.suffix == r.suffix {
-        return Ok(Some(anchor));
-    }
-    // 外部编辑后不能把旧坐标或遇到的第一段相同文字当作身份。只在有限邻域中
-    // 比较完整引文，并以两侧连续相同的字符消歧。候选并列或扫描超预算均待定位。
-    let base = r.from.saturating_sub(SEARCH_RADIUS);
-    let end = r.to.saturating_add(SEARCH_RADIUS).min(len);
-    if base >= end || *budget < end-base { return Ok(None); }
-    *budget -= end-base;
-    let bytes = read(base, (end-base) as usize)?;
-    let Some((skip, text)) = clip(&bytes) else { return Ok(None); };
-    let base = base + skip as u64;
-    let mut best = None;
-    let mut tied = false;
-    let mut start = 0;
-    let mut hits = 0;
-    while let Some(pos) = text[start..].find(&r.quote) {
-        hits += 1;
-        if hits > 512 { return Ok(None); }
-        let at = start + pos;
-        let after = at + r.quote.len();
-        let left = text[..at].chars().rev().zip(r.prefix.chars().rev())
-            .take_while(|(a,b)| a == b).filter(|(ch,_)| !ch.is_whitespace()).count();
-        let right = text[after..].chars().zip(r.suffix.chars())
-            .take_while(|(a,b)| a == b).filter(|(ch,_)| !ch.is_whitespace()).count();
-        let score = left + right;
-        match best {
-            Some((high, _)) if high > score => {}
-            Some((high, _)) if high == score => tied = true,
-            _ => { best = Some((score,at)); tied = false; }
-        }
-        start = at + r.quote.chars().next().unwrap().len_utf8();
-    }
-    let Some((score,at)) = best else { return Ok(None); };
-    let from = base + at as u64;
-    let to = from + r.quote.len() as u64;
-    let edge = (r.prefix.is_empty() && from == 0) || (r.suffix.is_empty() && to == len);
-    if tied || (score == 0 && !edge && !(r.prefix.is_empty() && r.suffix.is_empty())) { return Ok(None); }
-    capture(from..to, len, read)
 }
 
 #[cfg(test)]
@@ -460,9 +413,13 @@ mod tests {
             book.items[0].body = "多行\r\n<!-- 决定 --> --- > \"\\u002d\"\t".into();
             book.items[0].resolved = true;
             let tail = book.encode(original.contains("\r\n")).unwrap();
-            assert_eq!(tail.matches("<!--").count(), 1);
-            assert_eq!(tail.matches("-->").count(), 1);
-            assert_eq!(tail.matches("--").count(), 2);
+            assert!(!tail.contains("<!--") && !tail.contains("-->"));
+            assert!(!tail.contains("中文"));
+            assert_eq!(tail.lines().filter(|line| !line.is_empty()).count(), 2);
+            assert!(tail.trim_start().starts_with("[nomo-"));
+            assert!(tail.lines().last().unwrap().starts_with(markdown::FOOTER));
+            assert_eq!(book.items[0].id.len(), 16);
+            assert_eq!(pulldown_cmark::Parser::new(&tail).count(), 0);
             let persisted = format!("{original}{tail}");
             let mut loaded = Book::parse(&persisted);
             assert_eq!(loaded, book);
@@ -489,6 +446,23 @@ mod tests {
     }
 
     #[test]
+    fn gbk_ambiguous_notes_keep_the_existing_storage_budget() {
+        use encoding_rs::GBK;
+        let source = "X";
+        let mut book = Book::parse(source);
+        let opinion = "删".repeat(2700);
+        for _ in 0..17 {
+            book.attach(None, 0..1, false, &opinion, reader(source)).unwrap();
+        }
+        let tail = book.encode_gbk(false).unwrap();
+        let saved = format!("{source}{tail}");
+        let (bytes, _, had_errors) = GBK.encode(&saved);
+        assert!(!had_errors && std::str::from_utf8(&bytes).is_err());
+        let decoded = GBK.decode_without_bom_handling_and_without_replacement(&bytes).unwrap();
+        assert_eq!(Book::read(decoded.len() as u64, reader(&decoded), true).unwrap(), book);
+    }
+
+    #[test]
     fn gbk_expansion_counts_towards_the_tail_limit() {
         let mut book = Book::parse("a");
         let body = "🙂".repeat(MAX_BODY_BYTES / 4);
@@ -500,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn gbk_growth_detaches_only_the_quotes_that_exhaust_the_remaining_budget() {
+    fn gbk_quote_growth_does_not_use_the_notes_storage_budget() {
         let mut book = Book::parse("ab");
         let body = "🙂".repeat(MAX_BODY_BYTES / 4);
         for _ in 0..10 {
@@ -510,10 +484,10 @@ mod tests {
         let mut book = Book::read(original.len() as u64, reader(&original), true).unwrap();
         assert_eq!(book.items.len(), 10);
         let expanded = format!("a{}b", "x".repeat(5000));
-        book.rebase(&[(1,1,5000)], reader(&expanded), true).unwrap();
+        book.rebase(&[(1,1,5000)], reader(&expanded)).unwrap();
         assert!(book.items.iter().all(|r| r.body == body));
-        assert!(book.items.iter().any(|r| !r.detached && r.quote == expanded));
-        assert!(book.items.iter().any(|r| r.detached && r.quote == "ab"));
+        assert!(book.items.iter().all(|r| !r.detached && r.quote == expanded));
+        assert!(!book.encode_gbk(false).unwrap().contains(&expanded));
         let saved = format!("{expanded}{}", book.encode_gbk(false).unwrap());
         assert_eq!(Book::read(saved.len() as u64, reader(&saved), true).unwrap(), book);
     }
@@ -533,8 +507,9 @@ mod tests {
     fn only_complete_verified_envelopes_are_removed_from_the_body() {
         let original = "正文\n\n<!-- 普通注释 -->\n<!-- toc -->";
         let tail = note(original, "正文").encode(false).unwrap();
-        for suffix in [tail.replace("请复核","被改动"), tail.replace("v1","v2"), format!("{tail}正文"),
-            format!("{tail}\n"), "\n\n<!-- nomo-reviews:v1 [] -->".to_string()] {
+        for suffix in [tail.replace("请复核","被改动"), tail.replace(markdown::FOOTER, "[other-"),
+            tail.replace("]: #1\n", "]: #2\n"), format!("{tail}正文"), format!("{tail}\n"),
+            "\n\n[nomo-abc]: # \"普通引用\"\n".to_string(), "\n\n<!-- nomo-reviews:v1 [] -->".to_string()] {
             let text = format!("{original}{suffix}");
             assert_eq!(Book::parse(&text), Book { items: Vec::new(), body_len: text.len() as u64 });
         }
@@ -547,6 +522,40 @@ mod tests {
         }, false);
         assert_eq!(book.unwrap().body_len, len);
         assert_eq!(bytes, 96);
+    }
+
+    #[test]
+    fn legacy_review_comment_round_trips_as_markdown_references() {
+        let quote = "原文第一行\r\n原文第二行";
+        let source = format!("前文\r\n{quote}\r\n后文");
+        let from = source.find(quote).unwrap();
+        let to = from + quote.len();
+        let json = serde_json::json!([{
+            "id": "old-1", "body": "旧意见", "quote": quote,
+            "prefix": &source[..from], "suffix": &source[to..],
+            "from": from, "to": to, "created": 42,
+            "resolved": true, "paragraph": false, "detached": false
+        }, {
+            "id": "old-2", "body": "待定位的意见", "quote": "已经删掉的文字",
+            "prefix": "", "suffix": "", "from": 0, "to": 0, "created": 43,
+            "resolved": false, "paragraph": false, "detached": true
+        }]).to_string();
+        let digest = Sha256::digest(json.as_bytes());
+        let original = format!("{source}\r\n\r\n<!-- nomo-reviews:v1 {json} sha256:{digest:x} -->\r\n");
+        let book = Book::parse(&original);
+        assert_eq!(book.body_len, source.len() as u64);
+        assert_eq!(book.items.len(), 2);
+        assert_eq!(book.items[0].range(), Some(from as u64..to as u64));
+        assert_eq!(book.items[0].quote, quote);
+        assert!(book.items[0].resolved);
+        assert!(book.items[1].detached && book.items[1].quote.is_empty());
+        assert_eq!(book.items[1].body, "待定位的意见");
+
+        let migrated = book.encode(true).unwrap();
+        assert!(!migrated.contains("原文第一行") && !migrated.contains("已经删掉的文字"));
+        assert_eq!(Book::parse(&format!("{source}{migrated}")), book);
+        let tampered = original.replace("旧意见", "改过的意见");
+        assert_eq!(Book::parse(&tampered), Book { items: Vec::new(), body_len: tampered.len() as u64 });
     }
 
     #[test]
@@ -571,12 +580,15 @@ mod tests {
     fn edits_keep_edges_outside_and_reattaching_preserves_identity() {
         let mut book = note("0abcd9", "abcd");
         let id = book.items[0].id.clone();
-        book.rebase(&[(5,5,1),(1,1,2),(3,3,3)], reader("0XXab中cdY9"), false).unwrap();
+        book.rebase(&[(5,5,1),(1,1,2),(3,3,3)], reader("0XXab中cdY9")).unwrap();
         assert_eq!(book.items[0].range(), Some(3..10));
         assert_eq!(book.items[0].quote, "ab中cd");
-        book.rebase(&[(3,10,3)], reader("0XX新Y9"), false).unwrap();
+        book.rebase(&[(3,10,3)], reader("0XX新Y9")).unwrap();
         assert_eq!(book.items[0].range(), None);
-        assert_eq!(book.items[0].quote, "ab中cd");
+        assert!(book.items[0].quote.is_empty() && book.items[0].prefix.is_empty() && book.items[0].suffix.is_empty());
+        let detached = book.encode(false).unwrap();
+        assert!(!detached.contains("ab中cd"));
+        assert_eq!(Book::parse(&format!("0XX新Y9{detached}")), book);
         book.attach(Some(&id), 3..6, false, "", reader("0XX新Y9")).unwrap();
         assert_eq!(book.items[0].id, id);
         assert_eq!(book.items[0].quote, "新");
@@ -589,14 +601,14 @@ mod tests {
         let original = format!("{}abc 123", "0".repeat(100));
         let mut book = note(&original, "123");
         book.attach(None, 100..103, false, "other", reader(&original)).unwrap();
-        book.rebase::<String>(&[(0,0,2)], |_,_| panic!("不应读取引文"), false).unwrap();
+        book.rebase::<String>(&[(0,0,2)], |_,_| panic!("不应读取引文")).unwrap();
         assert_eq!(book.items[0].range(), Some(102..105));
         book.body_len = 7;
         book.items[0].from = 4;
         book.items[0].to = 7;
         book.items[1].from = 0;
         book.items[1].to = 3;
-        book.refresh(reader("123 abc"), false).unwrap();
+        book.refresh(reader("123 abc")).unwrap();
         assert_eq!(book.items[0].quote, "123");
         assert_eq!(book.items[1].prefix, "123 ");
         assert_eq!(book.items[1].body, "other");
@@ -614,14 +626,51 @@ mod tests {
         let gone = Book::parse(&format!("只剩正文{tail}"));
         assert_eq!(gone.items[0].range(), None);
         assert_eq!(gone.items[0].body, "请复核");
+
+        let tail = note("X old", "X").encode(false).unwrap();
+        let shifted = Book::parse(&format!("X new\nX old\n{tail}"));
+        assert_eq!(shifted.items[0].range(), Some(6..7));
+        let changed = Book::parse(&format!("X new\nX other\n{tail}"));
+        assert_eq!(changed.items[0].range(), None);
+    }
+
+    #[test]
+    fn inserted_duplicate_at_the_old_offset_does_not_capture_the_note() {
+        let original = "原段 0123456789abcdef X 0123456789abcdef\n";
+        let tail = note(original, "X").encode(false).unwrap();
+        let changed = format!("另段 0123456789abcdef X 0123456789abcdef\n{original}");
+        let book = Book::parse(&format!("{changed}{tail}"));
+        let at = changed.rfind('X').unwrap() as u64;
+        assert_eq!(book.items[0].range(), Some(at..at + 1));
+    }
+
+    #[test]
+    fn entire_file_line_ending_changes_preserve_single_and_multiline_anchors() {
+        for (old, new) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            let original = format!("甲{old}X{old}乙{old}下一行");
+            let mut book = note(&original, "X");
+            let start = original.find('X').unwrap() as u64;
+            let end = original.find('乙').unwrap() as u64 + 3;
+            book.attach(None, start..end, false, "跨行", reader(&original)).unwrap();
+            let file = format!("{original}{}", book.encode(old == "\r\n").unwrap());
+            assert_eq!(Book::parse(&file), book);
+            let converted = file.replace(old, new);
+            let loaded = Book::parse(&converted);
+            assert_eq!(loaded.body_len, original.replace(old, new).len() as u64);
+            let at = converted.find('X').unwrap() as u64;
+            assert_eq!(loaded.items[0].range(), Some(at..at+1));
+            assert_eq!(loaded.items[1].quote, format!("X{new}乙"));
+            assert_eq!(loaded.items[1].range(), Some(at..at+4+new.len() as u64));
+        }
     }
 
     #[test]
     fn overflowing_quote_or_metadata_preserves_the_note_and_saveability() {
         let mut book = note("ab", "ab");
-        book.rebase::<String>(&[(1,1,MAX_QUOTE_BYTES as u64)], |_,_| panic!("不应读取超长选区"), false).unwrap();
+        book.rebase::<String>(&[(1,1,MAX_QUOTE_BYTES as u64)], |_,_| panic!("不应读取超长选区")).unwrap();
         assert!(book.items[0].detached);
-        assert_eq!(book.items[0].quote, "ab");
+        assert!(book.items[0].quote.is_empty());
+        assert_eq!(book.items[0].body, "请复核");
         assert!(book.encode(true).is_ok());
         let mut book = Book::parse("ab");
         let text = "<".repeat(MAX_BODY_BYTES);
@@ -632,8 +681,43 @@ mod tests {
         assert!(book.attach(None, 0..2, false, &text, reader("ab")).is_err());
         assert_eq!(book, before);
         let expanded = format!("a{}b", ">".repeat(4096));
-        book.rebase(&[(1,1,4096)], reader(&expanded), false).unwrap();
-        assert!(book.items.iter().all(|r| r.detached && r.body == text && r.quote == "ab"));
+        book.rebase(&[(1,1,4096)], reader(&expanded)).unwrap();
+        assert!(book.items.iter().all(|r| !r.detached && r.body == text && r.quote == expanded));
         assert!(book.encode(true).unwrap().len() <= MAX_TAIL_BYTES);
+    }
+
+    #[test]
+    fn bounded_live_quotes_never_turn_into_saved_copies() {
+        let mut book = Book::parse("ab");
+        for _ in 0..40 { book.attach(None, 0..2, false, "意见", reader("ab")).unwrap(); }
+        let expanded = format!("a{}b", "x".repeat(MAX_QUOTE_BYTES-2));
+        book.rebase(&[(1,1,(MAX_QUOTE_BYTES-2) as u64)], reader(&expanded)).unwrap();
+        assert!(book.items.iter().any(|r| r.detached && r.quote.is_empty()));
+        assert!(book.items.iter().any(|r| r.quote == expanded));
+        assert!(book.items.iter().map(Review::context_bytes).sum::<usize>() <= MAX_ANCHOR_BYTES);
+        let tail = book.encode(false).unwrap();
+        assert!(!tail.contains("xxxx"));
+        assert_eq!(Book::parse(&format!("{expanded}{tail}")), book);
+    }
+
+    #[test]
+    fn compact_references_are_invisible_and_do_not_consume_user_definitions() {
+        let source = "普通 [链接][ref]\n\n[ref]: https://example.com\n[nomo-original]: # \"用户的引用\"";
+        let mut book = note(source, "链接");
+        let body = "行一 \\\n行二 \"a\" [ref]: # \r\n</p>🙂\\";
+        book.items[0].body = body.into();
+        book.attach(None, 0..0, true, "段落批注", reader(source)).unwrap();
+        let tail = book.encode(false).unwrap();
+        let persisted = format!("{source}{tail}");
+        let events = |s: &str| format!("{:?}", pulldown_cmark::Parser::new(s).collect::<Vec<_>>());
+        assert_eq!(events(&persisted), events(source));
+        assert!(tail.len() < 400);
+        assert!(!tail.contains("用户的引用") && !tail.contains("example.com") && !tail.contains("链接"));
+        assert_eq!(Book::parse(&persisted), book);
+        assert_eq!(Book::parse(&format!("{source}{}", tail.replace('\n', "\r\n"))), book);
+        let first = book.items.remove(0);
+        let reduced = book.encode(false).unwrap();
+        assert!(!reduced.contains(&first.id) && !reduced.contains("段落批注"));
+        assert_eq!(Book::parse(&format!("{source}{reduced}")), book);
     }
 }
