@@ -8,7 +8,6 @@ pub enum Control {
     Range { min: f64, max: f64, step: f64, unit: &'static str },
     Text { placeholder: &'static str, compact: bool },
     FontFamily,
-    Number { unit: &'static str },
     ThemePicker,
     Action(&'static str),
 }
@@ -79,7 +78,6 @@ pub const CATEGORIES: &[Category] = &[
                 item("lineHeight", "settings.lineHeight.label", "settings.lineHeight.description", Control::Range { min: 1.4, max: 2.1, step: 0.05, unit: "" }, Support::Full),
                 item("contentWidthPercent", "settings.contentWidthPercent.label", "settings.contentWidthPercent.description", Control::Range { min: 45.0, max: 90.0, step: 1.0, unit: "%" }, Support::Full),
                 item("smoothWheelScrolling", "settings.smoothWheelScrolling.label", "settings.smoothWheelScrolling.description", Control::Toggle, Support::Full),
-                item("largeDocumentLimit", "settings.largeDocumentLimit.label", "settings.largeDocumentLimit.description", Control::Number { unit: "settings.unit.size" }, Support::None("settings.largeDocumentLimit.support")),
                 item("codeBlockIndent", "settings.codeBlockIndent.label", "settings.codeBlockIndent.description", Control::Choice(&[("spaces-2", "settings.codeBlockIndent.choice.spaces-2"), ("spaces-4", "settings.codeBlockIndent.choice.spaces-4"), ("tab", "settings.codeBlockIndent.choice.tab")]), Support::Full),
                 item("codeBlockPreviewLines", "settings.codeBlockPreviewLines.label", "settings.codeBlockPreviewLines.description", Control::Text { placeholder: "", compact: true }, Support::Full),
                 item("codeBlockLineNumbersVisible", "settings.codeBlockLineNumbersVisible.label", "settings.codeBlockLineNumbersVisible.description", Control::Toggle, Support::Full),
@@ -162,9 +160,6 @@ pub const CATEGORIES: &[Category] = &[
             group("settings.group.insertion", &[
                 item("defaultCodeBlockLanguage", "settings.defaultCodeBlockLanguage.label", "settings.defaultCodeBlockLanguage.description", Control::Text { placeholder: "ts", compact: true }, Support::Full),
                 item("defaultDiagramType", "settings.defaultDiagramType.label", "settings.defaultDiagramType.description", Control::Choice(&[("flowchart", "settings.defaultDiagramType.choice.flowchart"), ("sequenceDiagram", "settings.defaultDiagramType.choice.sequenceDiagram"), ("classDiagram", "settings.defaultDiagramType.choice.classDiagram"), ("stateDiagram", "settings.defaultDiagramType.choice.stateDiagram"), ("erDiagram", "settings.defaultDiagramType.choice.erDiagram"), ("gantt", "settings.defaultDiagramType.choice.gantt"), ("pie", "settings.defaultDiagramType.choice.pie")]), Support::Full),
-            ]),
-            group("settings.group.developer", &[
-                item("developerMode", "settings.developerMode.label", "settings.developerMode.description", Control::Toggle, Support::None("settings.developerMode.support")),
             ]),
             group("settings.group.data", &[
                 item("resetSettings", "settings.resetSettings.label", "settings.resetSettings.description", Control::Action("settings.resetSettings.action"), Support::Full),

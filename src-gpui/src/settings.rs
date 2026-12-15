@@ -100,7 +100,6 @@ pub fn default_value(key: &str) -> Value {
         "imageHandlingSettings" => crate::image_import::defaults(),
         "markdownLintEnabled" => json!(false),
         "markdownLintRuleSet" => json!("relaxed"),
-        "developerMode" => json!(false),
         "softwareUpdateAutoCheckEnabled" => json!(true),
         "nativeReleaseNotesVersion" => json!(""),
         "webdav" => json!({}),

@@ -3,14 +3,13 @@ use super::*;
 use crate::ui::settings_schema::{ABOUT_ITEMS};
 use gpui::{Div, SharedString};
 
-/// 未接通项缺少旧配置时只显示参考版默认值；这些值不进入 Settings 或配置文件。
+/// 图片设置缺少单个字段时，显示默认值，不改写配置。
 pub(super) fn display_value(settings: &Settings, key: &str) -> Value {
     let value = if let Some((root, field)) = key.split_once('.') {
         settings.value(root).get(field).cloned().unwrap_or(Value::Null)
     } else { settings.value(key) };
     if !value.is_null() { return value; }
     match key {
-        "largeDocumentLimit" => json!(500_000),
         "imageHandlingSettings.imageInsertStrategy" => json!("copy-assets"),
         "imageHandlingSettings.uploadProvider" => json!("picgo"),
         "imageHandlingSettings.picgoServerUrl" => json!("http://127.0.0.1:36677/upload"),

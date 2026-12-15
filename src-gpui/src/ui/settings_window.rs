@@ -388,10 +388,6 @@ impl SettingsWindow {
                 }
             }
             Control::FontFamily => self.render_font_control(item, theme, width, viewport, cx),
-            Control::Number { unit } => div().flex().items_center().gap(px(10.0))
-                .child(readonly_input(value.as_i64().unwrap_or_default().to_string(), width.min(180.0), theme))
-                .child(div().text_size(px(13.0)).font_family(crate::theme::font_for(crate::theme::Family::Mono, false, false).family)
-                    .text_color(theme.muted).child(locale.app_text(unit))).into_any_element(),
             Control::Action(label) if matches!(key, "clearAppData" | "resetSettings") => {
                 let scope = if key == "resetSettings" { crate::app_data::Scope::Settings } else { crate::app_data::Scope::Usage };
                 let icon = if key == "resetSettings" { IconName::RefreshCw } else { IconName::Trash2 };
