@@ -1,25 +1,17 @@
 //! 主页分组入口、文件夹卡片和拖放反馈；文件夹点击直接打开工作区。
 use super::*;
-use crate::ui::components::{SIDEBAR_ROW_CONTENT_HEIGHT, SIDEBAR_ROW_HEIGHT, SIDEBAR_ROW_ICON_SIZE, sidebar_section_style};
+use crate::ui::components::SIDEBAR_ROW_ICON_SIZE;
 use library::FavoriteEntry;
 
 const REFLOW_ARRIVAL_DURATION: Duration = Duration::from_millis(150);
 
-fn entry_icon(path: &Path, directory: bool) -> IconName {
+pub(super) fn entry_icon(path: &Path, directory: bool) -> IconName {
     if !directory {
         IconName::FileText
     } else if crate::webdav::is_remote(path) {
         IconName::Cloud
     } else {
         IconName::Folder
-    }
-}
-
-fn favorite_base_name(entry: &FavoriteEntry) -> &std::ffi::OsStr {
-    if entry.directory {
-        entry.path.file_name().unwrap_or_else(|| entry.path.as_os_str())
-    } else {
-        document_file_name(&entry.path)
     }
 }
 
@@ -30,14 +22,19 @@ impl Home {
         let folder = (size.is_some() && node.directory).then(|| self.folder_cover(node, cx));
         let folder_fx = self.card_motion.get(node.entry.path.as_path()).and_then(|state| state.folder.clone());
         let mut item = node.drag();
+        if let Some(title) = self.views.projection.titles.get(&node.entry.path) { item.title = title.clone(); }
         if size.is_some() { if let Some(CachedPreview { preview: Preview::Ready { title, .. }, .. }) = self.previews.get(&node.entry.path) { item.title = title.clone(); } }
-        element.when(!self.tree_drag.committing && !self.grid_drag.committing, |el| el.on_drag(item, move |item, offset, window, cx| {
-            let dimensions = size.map(|(w, h)| (w, h + CARD_LIFT)).unwrap_or((row_width, 28.0));
+        let path = node.entry.path.clone();
+        let directory = node.directory;
+        element.on_mouse_down(MouseButton::Right, cx.listener(move |home, event: &gpui::MouseDownEvent, window, cx| {
+            home.item_menu(path.clone(), directory, event.position, window, cx);
+        })).when(self.page().sortable() && !self.grid_drag.committing, |el| el.on_drag(item, move |item, offset, window, cx| {
+            let dimensions = size.map(|(w, h)| (w, h + CARD_LIFT)).unwrap_or((row_width, ROW_HEIGHT - 2.0));
             *item.visual.lock().expect("drag geometry lock") = Some(crate::ui::path_drag::DragPose {
                 bounds: gpui::Bounds::new(window.mouse_position() - offset, gpui::size(px(dimensions.0), px(dimensions.1))), lift: 0.0, row: row.is_some(), settled: false });
             let document_motion = weak.update(cx, |home, cx| {
                 home.dragging = Some(item.path.clone());
-                if row.is_some() { home.begin_tree_drag(item, cx); } else { home.begin_grid_drag(item, cx); }
+                home.begin_grid_drag(item, cx);
                 home.set_card_pressed(item.path.as_path().into(), false, cx);
                 home.set_card_hover(item.path.as_path().into(), false, cx);
                 cx.notify();
@@ -47,8 +44,8 @@ impl Home {
             cx.new(|cx| {
                 cx.on_release(move |preview: &mut PathDragPreview, cx| {
                     let _ = released.update(cx, |home, cx| {
-                        if !home.tree_drag.committing && !home.grid_drag.committing {
-                            home.land_grid(&preview.item, false);
+                        if !home.grid_drag.committing {
+                            home.land_grid(&preview.item, None);
                             home.release_drag(cx);
                         }
                         cx.notify();
@@ -62,54 +59,28 @@ impl Home {
     }
 
     pub(crate) fn move_finished(&mut self, source: &Path, destination: &Path, error: Option<UiMessage>, cx: &mut Context<Self>) {
-        if error.is_some() { self.tree_drag.end(reduced_motion(cx)); }
+        if error.is_some() { self.grid_drag.end(reduced_motion(cx)); }
         self.browser.error = error;
         if let Some(parent) = source.parent() { self.queue_directory(parent.to_path_buf(), true, cx); }
         self.queue_directory(destination.to_path_buf(), true, cx);
         cx.notify();
     }
 
-    fn tree_row(&self, node: &Node, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let path = node.entry.path.clone();
-        let open = path.clone();
-        let directory = node.directory;
-        let title = if directory { entry_name(&path) } else { document_name(&path) };
-        let target = self.tree_drag.is_target(&path);
-        let remove_path = path.clone();
-        let row = sidebar_row().id((gpui::ElementId::Path(path.as_path().into()), "home-tree-row")).group("home-tree-row")
-            .relative()
-            .px(px(12.0)).rounded(px(if target { 9.0 } else { 4.0 })).cursor_pointer()
-            .text_color(theme.fg).when(!target, |el| el.hover(|el| el.bg(theme.hover)))
-            .when(target, |el| el.child(div().absolute().left(px(3.0)).right(px(3.0)).top(px(1.0)).bottom(px(1.0)).rounded(px(9.0)).bg(theme.sidebar_active)))
-            .tooltip(tooltip(title.clone()))
-            .child(if target { crate::ui::tree_drag::receiving_icon(theme) } else { icon(entry_icon(&path, directory), SIDEBAR_ROW_ICON_SIZE, theme.muted).into_any_element() })
-            .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
-            .when(!crate::webdav::is_root(&remove_path), |row| row.child(small_icon_button((gpui::ElementId::Path(remove_path.as_path().into()), "home-remove"), IconName::Close, false, theme)
-                .absolute().right(px(4.0)).top(px(3.0)).bg(theme.hover)
-                .invisible().group_hover("home-tree-row", |el| el.visible())
-                .tooltip(tooltip(ToolbarLocale::current(cx).app_text(if directory { "home.removeFolder" } else { "home.removeRecent" })))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |home, _, _, cx| {
-                    cx.stop_propagation(); home.library.update(cx, |library, cx| library.change(Change::Remove { path: remove_path.clone(), folder: directory }, cx));
-                }))))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(HomeEvent::Open { path: open.clone(), directory })));
-        let row = self.draggable(row, node, None, None, width, cx);
-        row.into_any_element()
-    }
-
-    fn favorite_row(&self, entry: &FavoriteEntry, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn favorite_row(&self, entry: &FavoriteEntry, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let path = entry.path.clone();
         let remove_path = path.clone();
         let directory = entry.directory;
         let title = if directory { entry_name(&path) } else { document_name(&path) };
         let icon_name = entry_icon(&path, directory);
         let open = if directory { HomeEvent::OpenFavoriteFolder(path.clone()) } else { HomeEvent::Open { path: path.clone(), directory: false } };
-        let base_name = favorite_base_name(entry);
-        let duplicate = self.snapshot.favorites.iter().any(|other| other.path != path && favorite_base_name(other) == base_name);
-        let parent_hint = path.parent().filter(|_| duplicate).map(entry_name);
+        let parent_hint = self.views.shortcut_hints.get(&path).cloned();
+        let menu_path = path.clone();
         sidebar_row().id((gpui::ElementId::Path(path.as_path().into()), "home-favorite-row")).group("home-favorite-row")
             .relative().px(px(12.0)).cursor_pointer().hover(|element| element.bg(theme.hover))
-            .text_color(theme.fg).tooltip(tooltip(path.display().to_string()))
+            .text_color(theme.fg).tooltip(tooltip(views::display_path(&path)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |home, event: &gpui::MouseDownEvent, window, cx| {
+                home.item_menu(menu_path.clone(), directory, event.position, window, cx);
+            }))
             .child(icon(icon_name, SIDEBAR_ROW_ICON_SIZE, theme.accent))
             .child(div().flex_1().min_w(px(0.0)).flex().items_center().gap(px(6.0)).pr(px(16.0))
                 .child(div().min_w(px(0.0)).truncate().child(title))
@@ -145,7 +116,7 @@ impl Home {
             _ => document.map(|entry| document_name(&entry.path)).unwrap_or_default(),
         };
         folder_card::FolderCover {
-            title: entry_name(path), summary: summary.into(), document_title, is_remote,
+            title: entry_name(path), summary: self.detail(path, summary), document_title, is_remote,
             image: match preview { Some(Preview::Ready { image, .. }) => Some(image.clone()), _ => None },
             error: match preview { Some(Preview::Failed(error)) => Some(error.render(locale).into()), _ => None },
             papers: self.browser.cover_papers(path), font_family: self.preview_theme.font_family.clone().into(),
@@ -169,7 +140,7 @@ impl Home {
         let hovered = state.hovered;
         let height = card_height(width);
         let cover = self.folder_cover(node, cx);
-        let placeholder = self.dragging.as_ref() == Some(&path) && !self.grid_drag.committing && !self.tree_drag.committing;
+        let placeholder = self.dragging.as_ref() == Some(&path) && !self.grid_drag.committing;
         let favorite = self.card_favorite(&path, true);
         let reveal = if favorite.active { 1.0 } else if reduced { f32::from(hovered) } else { pose.open.clamp(0.0, 1.0) };
         let favorite_button = (!placeholder && (hovered || reveal > 0.0)).then(|| {
@@ -182,12 +153,12 @@ impl Home {
             .when(placeholder, |el| el.opacity(0.0));
         let card = div().id((gpui::ElementId::Path(path.as_path().into()), "home-folder-card"))
             .relative().w(px(width)).h(px(height + CARD_LIFT)).flex_none().cursor_pointer()
-            .tooltip(tooltip(cover.title)).when(placeholder, |el| el.bg(theme.hover).rounded(px(14.0))).child(paper)
+            .when(self.still(&path), |el| el.tooltip(tooltip(views::display_path(&path)))).when(placeholder, |el| el.bg(theme.hover).rounded(px(14.0))).child(paper)
             .on_hover(cx.listener(move |home, hovered, _, cx| home.set_card_hover(hover_path.clone(), *hovered, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(press_path.clone(), true, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(release_path.clone(), false, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(outside_path.clone(), false, cx)))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(HomeEvent::Open { path: open.clone(), directory: true })));
+            .on_click(cx.listener(move |home, _, _, cx| home.open_node(open.clone(), true, cx)));
         self.draggable(card, node, Some((width, height)), None, 0.0, cx).into_any_element()
     }
 
@@ -195,17 +166,8 @@ impl Home {
         rows.iter().map(|node| crate::ui::tree_drag::Row { path: node.entry.path.as_path().into(), root: node.root.clone(), depth: 0, folder: node.directory }).collect()
     }
 
-    fn begin_tree_drag(&mut self, item: &PathDrag, cx: &App) {
-        if !self.tree_drag.active() && self.browser.rows.iter().any(|node| node.entry.path == item.path) {
-            self.dragging = Some(item.path.clone());
-            self.tree_drag_rows = Some(self.browser.rows.clone());
-            self.tree_drag.set_sections(self.browser.rows.iter().take_while(|node| node.directory).count(), self.snapshot.favorites.len());
-            self.tree_drag.begin(item, Self::drag_rows(&self.browser.rows), self.browser.tree_revision as usize, reduced_motion(cx));
-        }
-    }
-
     pub(super) fn begin_grid_drag(&mut self, item: &PathDrag, cx: &App) {
-        if !self.grid_drag.active() && self.browser.grid.iter().any(|node| node.entry.path == item.path) {
+        if self.page().sortable() && !self.grid_drag.active() && self.browser.grid.iter().any(|node| node.entry.path == item.path) {
             self.dragging = Some(item.path.clone());
             self.grid_drag_rows = Some(self.browser.grid.clone());
             self.grid_drag.begin(item, Self::drag_rows(&self.browser.grid), self.browser.revision as usize, reduced_motion(cx));
@@ -243,94 +205,38 @@ impl Home {
         } else {
             child
         };
-        ItemMotion::draw(position.motion.clone(), target, child, false, self.grid_time, reduced, theme)
+        ItemMotion::draw(position.motion.clone(), target, child, !self.views.cards, self.grid_time, reduced, theme)
     }
 
-    pub(super) fn land_grid(&mut self, item: &PathDrag, landed: bool) {
+    pub(super) fn land_grid(&mut self, item: &PathDrag, drop_y: Option<gpui::Pixels>) {
         let mut visual = item.visual.lock().expect("drag geometry lock");
-        if let Some(pose) = visual.as_mut().filter(|pose| !pose.row && !pose.settled) {
+        // 两种视图都由 grid_positions 绘制。从最后一帧拖动浮层接续，避免列表从源行穿过其他文字。
+        if let Some(pose) = visual.as_mut().filter(|pose| pose.row != self.views.cards && !pose.settled) {
             pose.settled = true;
-            let pose = *pose;
+            let mut pose = *pose;
             drop(visual);
+            // 快速松手时最后一次位移可能还未绘制，不能从旧帧跨过中间的列表行。
+            if pose.row && let Some(y) = drop_y {
+                pose.bounds.origin.y = y - px(ROW_HEIGHT / 2.0);
+                pose.bounds.size.height = px(ROW_HEIGHT);
+                pose.lift = 1.0;
+            }
             let position = self.grid_positions.entry(item.path.clone()).or_default();
             position.frame = self.grid_frame;
             position.reflow_started = None;
-            position.motion.borrow_mut().seed(pose, landed);
+            position.motion.borrow_mut().seed(pose, drop_y.is_some());
         }
     }
 
     pub(super) fn release_drag(&mut self, cx: &App) {
-        if self.tree_drag.committing || self.grid_drag.committing { return; }
-        if let Some(item) = self.grid_drag.item().cloned() { self.land_grid(&item, false); }
-        self.tree_drag.release(reduced_motion(cx));
+        if self.grid_drag.committing { return; }
+        if let Some(item) = self.grid_drag.item().cloned() { self.land_grid(&item, None); }
         self.grid_drag.end(reduced_motion(cx));
         self.dragging = None;
     }
 
-    pub(super) fn sidebar(&mut self, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let rows = self.tree_drag_rows.as_ref().unwrap_or(&self.browser.rows).clone();
-        let snapshot = self.snapshot.clone();
-        self.tree_drag.set_sections(rows.iter().take_while(|node| node.directory).count(), snapshot.favorites.len());
-        self.tree_drag.begin_frame(reduced_motion(cx));
-        let layout = self.tree_drag.layout();
-        let landing = self.tree_drag.landing_index();
-        let (folder_heading, recent_heading) = self.tree_drag.home_section_headings().expect("home sections initialized");
-        let count = layout.len(rows.len()) + 2 + folder_heading;
-        let scroll = f32::from(self.sidebar_scroll.0.borrow().base_handle.offset().y);
-        let backdrop = self.tree_drag.backdrop(scroll, 0.0, theme);
-        let feedback = self.tree_drag.feedback(scroll, 0.0, theme);
-        let theme = theme.clone();
-        let list = uniform_list("home-sidebar-tree", count, cx.processor(move |home, range: std::ops::Range<usize>, window, cx| {
-            let items = range.map(|index| {
-                if index == folder_heading || index == recent_heading || index == 0 {
-                    let heading = if index == folder_heading { "home.folders" } else if index == recent_heading { "home.recentDocuments" } else { "home.favorites" };
-                    let offset = if index == recent_heading { home.tree_drag.section_offset(index, reduced_motion(cx)) } else { 0.0 };
-                    return div().w_full().h(px(SIDEBAR_ROW_HEIGHT)).child(sidebar_section_style(
-                        div().relative().top(px(offset)).size_full().px(px(12.0)).flex().items_center().justify_between(), &theme)
-                        .child(ToolbarLocale::current(cx).app_text(heading)))
-                        .into_any_element();
-                }
-                if index < folder_heading {
-                    let entry = &snapshot.favorites[index - 1];
-                    return div().w_full().h(px(SIDEBAR_ROW_HEIGHT)).flex().items_center()
-                        .child(div().w_full().h(px(SIDEBAR_ROW_CONTENT_HEIGHT)).child(home.favorite_row(entry, width, &theme, cx))).into_any_element();
-                }
-                let logical = index - folder_heading - 1 - usize::from(index > recent_heading);
-                let Some(original) = layout.original(logical).or(landing) else { return home.tree_drag.gap_row(&theme); };
-                let node = &rows[original];
-                let row = home.tree_row(node, width, &theme, cx);
-                let row = home.tree_drag.animate_row(&node.entry.path, index, row, reduced_motion(cx), &theme);
-                div().w_full().h(px(SIDEBAR_ROW_HEIGHT)).flex().items_center().child(div().w_full().h(px(SIDEBAR_ROW_CONTENT_HEIGHT)).child(row)).into_any_element()
-            }).collect::<Vec<_>>();
-            if home.tree_drag.running() { window.request_animation_frame(); }
-            items
-        })).w_full().h_full().track_scroll(&self.sidebar_scroll);
-        div().id("home-tree-drop-area").relative().w(px(width)).h_full().overflow_hidden().child(backdrop).child(list).child(feedback)
-            .on_drag_move(cx.listener(|home, event: &gpui::DragMoveEvent<PathDrag>, _, cx| {
-                if home.tree_drag.committing || home.grid_drag.committing { return; }
-                let item = event.drag(cx).clone();
-                if event.bounds.contains(&event.event.position) {
-                    let started = !home.tree_drag.active();
-                    home.begin_tree_drag(&item, cx);
-                    let scroll = home.sidebar_scroll.0.borrow().base_handle.offset().y;
-                    let y = f32::from(event.event.position.y - event.bounds.top() - scroll);
-                    let x = f32::from(event.event.position.x - event.bounds.left());
-                    let changed = home.tree_drag.hover(x, y, reduced_motion(cx));
-                    if changed || (started && home.tree_drag.active()) { cx.notify(); }
-                } else if home.tree_drag.leave(reduced_motion(cx)) { cx.notify(); }
-            }))
-            .on_drop(cx.listener(|home, item: &PathDrag, _, cx| {
-                if home.tree_drag.committing || home.grid_drag.committing { return; }
-                if let Some(placement) = home.tree_drag.placement() {
-                    home.grid_drag.end(reduced_motion(cx));
-                    home.tree_drag.commit(reduced_motion(cx));
-                    cx.emit(HomeEvent::Place { item: item.clone(), placement }); cx.notify();
-                }
-            })).into_any_element()
-    }
-
     pub(crate) fn order_finished(&mut self, cx: &mut Context<Self>) {
-        self.tree_drag.end(reduced_motion(cx)); self.grid_drag.end(reduced_motion(cx)); self.dragging = None; cx.notify();
+        self.grid_drag.end(reduced_motion(cx)); self.dragging = None; cx.notify();
     }
 
 }

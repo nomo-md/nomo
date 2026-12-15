@@ -33,6 +33,9 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/clock-3.svg" => Some(include_bytes!("../../assets/icons/clock-3.svg")),
         "icons/lock.svg" => Some(include_bytes!("../../assets/icons/lock.svg")),
         "icons/lock-open.svg" => Some(include_bytes!("../../assets/icons/lock-open.svg")),
+        "icons/archive.svg" => Some(include_bytes!("../../assets/icons/archive.svg")),
+        "icons/grid.svg" => Some(include_bytes!("../../assets/icons/grid.svg")),
+        "icons/more.svg" => Some(include_bytes!("../../assets/icons/more.svg")),
         "icons/house.svg" => Some(include_bytes!("../../assets/icons/house.svg")),
         "icons/alert-triangle.svg" => Some(include_bytes!("../../assets/icons/alert-triangle.svg")),
         "icons/save.svg" => Some(include_bytes!("../../assets/icons/save.svg")),
@@ -135,6 +138,9 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
 }
 
 pub const ICON_PATHS: &[&str] = &[
+    "icons/archive.svg",
+    "icons/grid.svg",
+    "icons/more.svg",
     "icons/heading.svg",
     "icons/image.svg",
     "icons/pencil.svg",

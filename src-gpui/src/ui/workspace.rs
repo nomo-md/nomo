@@ -338,9 +338,14 @@ impl Workspace {
         let library = home::library::shared(cx);
         // 编辑页独占连体标签轮廓；主页使用平面左右分栏。
         let surface = WorkspaceSurface::default();
-        let home = cx.new(|cx| Home::new(library.clone(), home_visible, cx));
+        let home = cx.new(|cx| Home::new(library.clone(), home_visible, window, cx));
         let home_subscription = cx.subscribe_in(&home, window, |workspace, _, event, window, cx| match event {
             HomeEvent::Open { path, directory } => workspace.open_record(path, *directory, window, cx),
+            HomeEvent::OpenWindow(path, folder) => workspace.open_batch([OpenRequest {
+                path: Some(path.clone()), new_window: true,
+                check_record: Some(if *folder { home::EntryKind::Folder } else { home::EntryKind::File }),
+                ..Default::default()
+            }], window, cx),
             HomeEvent::OpenFavoriteFolder(path) => workspace.open_batch([OpenRequest {
                 path: Some(path.clone()),
                 favorite_folder: true,
@@ -937,7 +942,8 @@ impl Workspace {
                         }
                         if matches!(&source, application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile) {
                             if let Some(path) = document.read(cx).path() {
-                                workspace.library.update(cx, |library, cx| library.change(LibraryChange::Opened(path), cx));
+                                let heading = home::library::heading(&path, document.read(cx).loaded_start(cx));
+                                workspace.library.update(cx, |library, cx| library.change(LibraryChange::Opened(path, heading), cx));
                             }
                         }
                         if workspace.tree.is_none()
@@ -1114,7 +1120,8 @@ impl Workspace {
         self.home_visible = false;
         self.home.update(cx, |home, cx| home.set_active(false, cx));
         if let Some(path) = document.read(cx).path().filter(|_| after.record_recent) {
-            self.library.update(cx, |library, cx| library.change(LibraryChange::Opened(path), cx));
+            let heading = home::library::heading(&path, document.read(cx).loaded_start(cx));
+            self.library.update(cx, |library, cx| library.change(LibraryChange::Opened(path, heading), cx));
         }
         self.popover=None;
         self.toolbar_popup=None;
@@ -1399,7 +1406,8 @@ impl Workspace {
                 if success {
                     self::application_dialogs::clear_external_after_save(workspace,&document,cx);
                     if let Some(path) = document.read(cx).path() {
-                        workspace.library.update(cx, |library, cx| library.change(LibraryChange::Saved(path), cx));
+                        let heading = home::library::heading(&path, document.read(cx).loaded_start(cx));
+                        workspace.library.update(cx, |library, cx| library.change(LibraryChange::Saved(path, heading), cx));
                     }
                     if !follow_current || !document.read(cx).path().as_deref().is_some_and(crate::webdav::is_remote) {
                         workspace.refresh_tree(cx);
@@ -2064,7 +2072,8 @@ impl Render for Workspace {
         // 编辑页始终保留标签栏，单个文档也通过标签显示名称与修改状态。
         let show_tabs = !self.home_visible && shell_visible;
         self.surface.set_rail_hidden(!show_tabs);
-        let recent = self.library.read(cx).snapshot.recent.iter().take(10).map(|entry| crate::ui::chrome::ChromeRecentEntry {
+        let snapshot = &self.library.read(cx).snapshot;
+        let recent = snapshot.recent.iter().filter(|entry| !snapshot.catalog.is_archived(&entry.path)).take(10).map(|entry| crate::ui::chrome::ChromeRecentEntry {
             path: entry.path.clone(), label: home::entry_name(&entry.path), folder: false, missing: false,
         }).collect();
         self.chrome.update(cx,|chrome,cx|chrome.set_state(ChromeState {
@@ -2103,12 +2112,16 @@ impl Render for Workspace {
         let mut floating_outline = None;
         let main: AnyElement = if self.home_visible {
             let count = self.tabs.len();
+            let resume = self.tabs.get(self.active).map(|tab| {
+                let document = tab.document.read(cx);
+                (document.title(), document.path())
+            });
             let offer_restore = count==0 && self.has_saved_layout(cx);
             let offer_recovery = self.has_recoverable_drafts(cx);
             self.home.update(cx, |home, _| {
                 home.recover_drafts = offer_recovery;
                 home.restore_layout = offer_restore;
-                home.open_tabs = count;
+                home.resume = resume;
                 home.sidebar_frame = sidebar_frame;
                 home.title_opacity = page_title_opacity;
             });

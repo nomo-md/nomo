@@ -18,6 +18,9 @@ use std::borrow::Cow;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IconName {
     Home,
+    Archive,
+    Grid,
+    More,
     AlertTriangle,
     Download,
     Upload,
@@ -119,6 +122,9 @@ impl IconName {
             IconName::Clock3 => "icons/clock-3.svg",
             IconName::Lock => "icons/lock.svg",
             IconName::LockOpen => "icons/lock-open.svg",
+            IconName::Archive => "icons/archive.svg",
+            IconName::Grid => "icons/grid.svg",
+            IconName::More => "icons/more.svg",
             IconName::Home => "icons/house.svg",
             IconName::AlertTriangle => "icons/alert-triangle.svg",
             IconName::Save => "icons/save.svg",
@@ -302,10 +308,6 @@ pub(super) const SIDEBAR_ROW_HOVER: u32 = 0x80808014;
 pub(super) fn sidebar_row() -> Div {
     div().w_full().h(px(SIDEBAR_ROW_CONTENT_HEIGHT)).flex().items_center()
         .gap(px(SIDEBAR_ROW_GAP)).rounded(px(4.0)).text_size(px(14.0))
-}
-
-pub(super) fn sidebar_section_style(row: Div, theme: &Theme) -> Div {
-    row.text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.muted)
 }
 
 /// 小号图标按钮（搜索面板、标签关闭等）。

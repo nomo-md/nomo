@@ -3,6 +3,10 @@ pub(crate) mod library;
 mod thumbnail;
 mod browser;
 mod navigation;
+mod views;
+mod layout;
+mod menus;
+use views::{Page, Views, ROW_HEIGHT};
 pub(crate) mod folder_card;
 pub(crate) mod document_card;
 
@@ -39,7 +43,7 @@ fn card_height(width: f32) -> f32 {
 
 #[derive(Clone)]
 pub(crate) enum HomeEvent {
-    Open { path: PathBuf, directory: bool }, OpenFavoriteFolder(PathBuf), NewFile, OpenFile, OpenFolder, Resume, Restore, Recover,
+    OpenWindow(PathBuf, bool), Open { path: PathBuf, directory: bool }, OpenFavoriteFolder(PathBuf), NewFile, OpenFile, OpenFolder, Resume, Restore, Recover,
     Place { item: PathDrag, placement: crate::ui::tree_drag::Placement },
 }
 
@@ -251,12 +255,12 @@ pub(crate) struct Home {
     snapshot: Arc<Snapshot>,
     _subscription: Subscription,
     active: bool,
-    pub open_tabs: usize,
+    pub resume: Option<(String, Option<PathBuf>)>,
+    views: Views,
     pub restore_layout: bool,
     pub recover_drafts: bool,
     pub(super) sidebar_frame: motion::SidebarFrame,
     pub title_opacity: f32,
-    sidebar_scroll: UniformListScrollHandle,
     grid_scroll: UniformListScrollHandle,
     preview_theme: thumbnail::Palette,
     previews: HashMap<PathBuf, CachedPreview>,
@@ -278,20 +282,20 @@ pub(crate) struct Home {
     grid_drag: crate::ui::tree_drag::TreeDrag,
     grid_drag_rows: Option<Arc<[Node]>>,
     visible_folders: Vec<PathBuf>,
-    tree_drag: crate::ui::tree_drag::TreeDrag,
-    tree_drag_rows: Option<Arc<[Node]>>,
 }
 
 impl EventEmitter<HomeEvent> for Home {}
 impl Focusable for Home { fn focus_handle(&self, _: &App) -> FocusHandle { self.focus.clone() } }
 
 impl Home {
-    pub(crate) fn new(library: Entity<Library>, active: bool, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(library: Entity<Library>, active: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snapshot = library.read(cx).snapshot.clone();
         let mut browser = Browser::default();
-        browser.rebuild(&snapshot);
+        let mut views = Views::new(window, cx);
+        views.update(&snapshot);
+        if active { browser.rebuild(&snapshot, &views.projection); }
         let subscription = cx.observe(&library, |home, library, cx| {
-            if (home.tree_drag.committing || home.grid_drag.committing) && !library.read(cx).is_busy() { home.order_finished(cx); }
+            if home.grid_drag.committing && !library.read(cx).is_busy() { home.order_finished(cx); }
             let next = library.read(cx).snapshot.clone();
             for state in home.card_motion.values_mut() { state.favorite = None; }
             if Arc::ptr_eq(&home.snapshot, &next) { cx.notify(); return; }
@@ -311,19 +315,23 @@ impl Home {
                     cancel.store(true, Ordering::Release);
                 }
             }
+            home.views.projection.titles.retain(|path, _| {
+                let stamp = |snapshot: &Snapshot| snapshot.recent.iter().find(|e| &e.path == path).map(|e| (e.opened, e.revision));
+                stamp(&home.snapshot) == stamp(&next)
+            });
             home.snapshot = next;
             home.sync_browser(cx);
             cx.notify();
         });
         cx.on_release(|home, cx| { home.clear_previews(cx); home.browser.suspend(); }).detach();
-        Self { focus: cx.focus_handle(), library, snapshot, _subscription: subscription, active, open_tabs: 0, restore_layout:false, recover_drafts: false, sidebar_frame: Default::default(), title_opacity: 1.0,
-            sidebar_scroll: UniformListScrollHandle::new(), grid_scroll: UniformListScrollHandle::new(),
+        Self { focus: cx.focus_handle(), library, snapshot, _subscription: subscription, active, views, resume: None, restore_layout:false, recover_drafts: false, sidebar_frame: Default::default(), title_opacity: 1.0,
+            grid_scroll: UniformListScrollHandle::new(),
             preview_theme: thumbnail::Palette::new(cx.global::<Theme>(), ToolbarLocale::current(cx)),
             previews: HashMap::new(), card_motion: HashMap::new(), bytes: 0, clock: 0, visible: Vec::new(), pending: VecDeque::new(), scheduled: false, worker: None, running: None,
             browser, dragging: None,
             grid_positions: HashMap::new(), grid_frame: 0, grid_time: Instant::now(), grid_layout: None,
             grid_drag: Default::default(), grid_drag_rows: None,
-            visible_folders: Vec::new(), tree_drag: Default::default(), tree_drag_rows: None }
+            visible_folders: Vec::new() }
     }
 
     pub(crate) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -334,7 +342,7 @@ impl Home {
             self.dragging = None;
             self.grid_layout = None;
             self.grid_positions.clear(); self.grid_drag = Default::default(); self.grid_drag_rows = None;
-            self.visible_folders.clear(); self.tree_drag = Default::default(); self.tree_drag_rows = None;
+            self.visible_folders.clear(); self.views.overlay = None;
         }
         cx.notify();
     }
@@ -349,18 +357,24 @@ impl Home {
         cx.notify();
     }
 
+    fn retire_image(image: Arc<RenderImage>, cx: &mut App) {
+        // 切换视图的回调里，当前窗口暂时不在 App 的窗口表中。等它归还后再释放纹理，
+        // 否则每次切回列表只丢掉了 CPU 位图，窗口图集仍保留旧预览。
+        cx.defer(move |cx| cx.drop_image(image, None));
+    }
+
     fn clear_previews(&mut self, cx: &mut App) {
         if let Some((_, cancel)) = &self.running { cancel.store(true, Ordering::Release); }
         self.pending.clear();
         self.visible.clear();
-        for (_, preview) in self.previews.drain() { if let Preview::Ready { image, .. } = preview.preview { cx.drop_image(image, None); } }
+        for (_, preview) in self.previews.drain() { if let Preview::Ready { image, .. } = preview.preview { Self::retire_image(image, cx); } }
         self.bytes = 0;
     }
 
     fn remove_preview(&mut self, path: &Path, cx: &mut App) {
         if let Some(CachedPreview { preview: Preview::Ready { image, title, fingerprint }, .. }) = self.previews.remove(path) {
             self.bytes = self.bytes.saturating_sub(BITMAP_BYTES + title.len() + fingerprint.len());
-            cx.drop_image(image, None);
+            Self::retire_image(image, cx);
         }
     }
 
@@ -406,7 +420,20 @@ impl Home {
         let known = self.previews.get(&path).and_then(|entry| match &entry.preview {
             Preview::Ready { fingerprint, .. } => Some(fingerprint.clone()), _ => None,
         });
-        let task = cx.background_executor().spawn(async move { thumbnail::load(&background_path, &render_palette, known.as_deref(), &background_cancel) });
+        let stored = self.snapshot.catalog.titles.get(&path).cloned();
+        let task = cx.background_executor().spawn(async move {
+            let loaded = thumbnail::load(&background_path, &render_palette, known.as_deref(), &background_cancel);
+            if let Ok(thumbnail::ThumbnailLoad::Ready(preview)) = &loaded
+                && !background_cancel.load(Ordering::Acquire)
+            {
+                let title = if preview.title == document_name(&background_path).as_ref() { "" } else { &preview.title };
+                if title != stored.as_deref().unwrap_or_default() {
+                    // 元数据是可再生缓存，写入失败不能让已渲染的卡片变成错误页。
+                    let _ = library::remember_preview_title(&background_path, &preview.fingerprint, title);
+                }
+            }
+            loaded
+        });
         self.worker = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |home, cx| {
@@ -433,6 +460,11 @@ impl Home {
                             && !home.previews.contains_key(&path)).then(Instant::now);
                         home.remove_preview(&path, cx);
                         home.clock = home.clock.wrapping_add(1);
+                        if let Preview::Ready { title, .. } = &preview
+                            && (home.snapshot.recent.iter().any(|entry| entry.path == path) || home.snapshot.is_favorite(&path))
+                        {
+                            home.views.projection.titles.insert(path.clone(), title.clone());
+                        }
                         home.previews.insert(path, CachedPreview { preview, used: home.clock, stale: false, fade_started });
                     } else if let Some(preview) = home.previews.get_mut(&path) {
                         preview.stale = false;
@@ -567,6 +599,11 @@ impl Home {
         true
     }
 
+    // 重排时旧条目会短暂经过指针，稳定后再为新落点提供路径提示。
+    fn still(&self, path: &Path) -> bool {
+        self.dragging.is_none() && !self.grid_positions.get(path).is_some_and(CardPosition::running)
+    }
+
     fn card(&self, node: &Node, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let entry = &node.entry;
         let reduced = reduced_motion(cx);
@@ -578,10 +615,10 @@ impl Home {
         let preview = cached.map(|entry| &entry.preview);
         let title = match preview {
             Some(Preview::Ready { title, .. }) => title.clone(),
-            _ => document_name(&entry.path),
+            _ => self.views.projection.titles.get(&entry.path).cloned().unwrap_or_else(|| document_name(&entry.path)),
         };
         let cover = document_card::DocumentCover {
-            title: title.clone(), font_family: self.preview_theme.font_family.clone().into(),
+            title: self.detail(&entry.path, title.to_string()), font_family: self.preview_theme.font_family.clone().into(),
             image: match preview { Some(Preview::Ready { image, .. }) => Some(image.clone()), _ => None },
             error: match preview { Some(Preview::Failed(error)) => Some(error.render(ToolbarLocale::current(cx)).into()), _ => None },
             open_label: ToolbarLocale::current(cx).app_text("home.openDocument").into(),
@@ -596,14 +633,14 @@ impl Home {
         let outside_path = path.clone();
         let paper = cover.render(width, height, elevation, hint, reduced, theme);
         // 感应区域覆盖浮起前后的卡片，避免边缘因视觉位移而反复触发 hover。
-        let placeholder = self.dragging.as_ref() == Some(&entry.path) && !self.grid_drag.committing && !self.tree_drag.committing;
+        let placeholder = self.dragging.as_ref() == Some(&entry.path) && !self.grid_drag.committing;
         let hovered = card_state.is_some_and(|state| state.hovered);
         let hover_progress = if reduced { f32::from(hovered) } else { hint };
         let reveal = if favorite.active { 1.0 } else { hover_progress };
         let card = div().id((gpui::ElementId::Path(path.clone()), "home-card")).relative()
             .w(px(width)).h(px(height + CARD_LIFT)).flex_none().cursor_pointer()
             .when(placeholder, |el| el.bg(theme.hover).rounded(px(14.0)))
-            .tooltip(tooltip(title)).child(div().opacity(if placeholder { 0.0 } else { 1.0 }).child(paper))
+            .when(self.still(&entry.path), |el| el.tooltip(tooltip(views::display_path(&entry.path)))).child(div().opacity(if placeholder { 0.0 } else { 1.0 }).child(paper))
             .when(!placeholder && (hovered || reveal > 0.0), |card| {
                 let lift = if reduced { 0.0 } else { CARD_LIFT * elevation };
                 card.child(Self::favorite_button(path.clone(), false, favorite, reveal, theme, cx)
@@ -614,7 +651,7 @@ impl Home {
             .on_mouse_down(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(press_path.clone(), true, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(release_path.clone(), false, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(outside_path.clone(), false, cx)))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(HomeEvent::Open { path: path.to_path_buf(), directory: false })));
+            .on_click(cx.listener(move |home, _, _, cx| home.open_node(path.to_path_buf(), false, cx)));
         self.draggable(card, node, Some((width, height)), Some(document_card::DocumentCover {
             favorite: document_card::FavoriteVisual { visible: favorite.active, ..favorite },
             thumbnail_opacity: 1.0, ..cover
@@ -625,20 +662,8 @@ impl Home {
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduced = reduced_motion(cx);
-        // 侧栏收起后，已提交的排序仍需等模型更新再结束手势。
-        self.tree_drag.check_commit(
-            self.browser.tree_revision as usize,
-            || Self::drag_rows(&self.browser.rows),
-            reduced,
-        );
-        if self.browser.error.is_some() && self.tree_drag.committing {
-            self.tree_drag.end(reduced);
-        }
-        if !cx.has_active_drag() && !self.tree_drag.committing && !self.grid_drag.committing {
+        if !cx.has_active_drag() && !self.grid_drag.committing {
             self.release_drag(cx);
-        }
-        if !self.tree_drag.active() {
-            self.tree_drag_rows = None;
         }
         let now = Instant::now();
         self.grid_time = now;
@@ -655,8 +680,7 @@ impl Render for Home {
         self.grid_positions.retain(|path, position| position.frame == previous_frame || self.dragging.as_ref() == Some(path));
         let sidebar_width = self.sidebar_frame.occupied_width();
         if self.active && (self.card_motion.values().any(CardMotion::running)
-            || self.grid_positions.values().any(CardPosition::running)
-            || (sidebar_width > 0.0 && self.tree_drag.running()))
+            || self.grid_positions.values().any(CardPosition::running))
         {
             window.request_animation_frame();
         }
@@ -666,9 +690,10 @@ impl Render for Home {
         let viewport_width = f32::from(window.viewport_size().width);
         let content_padding = if viewport_width < COMPACT_WINDOW_WIDTH { 18.0 } else { 24.0 };
         let available = viewport_width - (content_padding + GRID_SHADOW_INSET) * 2.0;
-        let grid_layout = GridLayout::for_width(available, self.sidebar_frame);
+        let cards = self.views.cards;
+        let grid_layout = if cards { GridLayout::for_width(available, self.sidebar_frame) }
+            else { GridLayout { columns: 1, card_width: (available - sidebar_width).max(1.0) } };
         let GridLayout { columns, card_width } = grid_layout;
-        let row_height = card_height(card_width) + CARD_LIFT + GRID_GAP;
         let grid = self.browser.grid.clone();
         self.grid_drag.check_commit(self.browser.revision as usize, || Self::drag_rows(&grid), reduced_motion(cx));
         if self.browser.error.is_some() && self.grid_drag.committing { self.grid_drag.end(reduced_motion(cx)); }
@@ -677,8 +702,15 @@ impl Render for Home {
         let layout = self.grid_drag.layout();
         let dragged_index = self.dragging.as_ref().and_then(|path| grid.iter().position(|node| &node.entry.path == path));
         let count = layout.len(grid.len());
-        let rows = count.div_ceil(columns);
+        let sections = self.sections(columns, count);
+        let rows = sections.rows();
+        let row_height = if cards { card_height(card_width) + CARD_LIFT + GRID_GAP + sections.extra_height() } else { ROW_HEIGHT };
         let reflow = self.update_grid_layout(grid_layout, rows, row_height);
+        if let Some(path) = self.views.pending_top.take()
+            && let Some(index) = grid.iter().position(|node| node.entry.path == path)
+        {
+            self.grid_scroll.scroll_to_item_strict(sections.row(index), gpui::ScrollStrategy::Top);
+        }
         let sidebar = (sidebar_width > 0.0).then(|| {
             let mut sidebar_theme = theme.clone();
             sidebar_theme.hover = gpui::rgba(SIDEBAR_ROW_HOVER).into();
@@ -695,34 +727,51 @@ impl Render for Home {
             self.card_motion.clear();
             self.visible_folders.clear(); self.grid_positions.clear();
             self.cancel_hidden_directory_scan();
-            div().size_full().flex().flex_col().items_center().justify_center().gap(px(14.0))
-                .child(div().size(px(58.0)).rounded(px(16.0)).bg(theme.sidebar_active).flex().items_center().justify_center()
-                    .child(icon(IconName::BookOpenText, 28.0, theme.accent)))
-                .child(div().text_size(px(20.0)).font_weight(FontWeight::BOLD).child(ToolbarLocale::current(cx).app_text(
-                    if loading { "home.loading" } else { "home.start" })))
-                .child(div().text_size(px(13.0)).text_color(theme.muted).child(ToolbarLocale::current(cx).app_text("home.empty")))
-                .child(button("home-first-open", ToolbarLocale::current(cx).app_text("home.openFile"), Some(IconName::FileText), ButtonKind::Secondary, &theme)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::OpenFile))))
-                .into_any_element()
+            self.empty(loading, &theme, cx)
         } else {
             let grid_theme = theme.clone();
             let list = uniform_list("home-document-grid", rows, cx.processor(move |home, range: std::ops::Range<usize>, window, cx| {
-                let start = (range.start * columns).min(count);
-                let end = (range.end * columns).min(count);
+                let start = sections.index(range.start);
+                let end = sections.index(range.end);
+                let archived = ToolbarLocale::current(cx).app_text("home.archived");
+                let heading = || div().w_full().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
+                    .text_color(grid_theme.muted).child(archived);
+                if !cards {
+                    let items = range.map(|display| {
+                        if sections.heading(display) {
+                            return div().w_full().h(px(ROW_HEIGHT)).px(px(12.0)).flex().items_center().child(heading());
+                        }
+                        let index = sections.index(display);
+                        let Some(node) = layout.original(index).or(dragged_index).and_then(|i| grid.get(i)) else {
+                            return div().w_full().h(px(ROW_HEIGHT));
+                        };
+                        let row = home.list_row(node, card_width, &grid_theme, cx);
+                        let row = home.animate_card(&node.entry.path, index, grid_layout, row_height, reflow, row, reduced_motion(cx), &grid_theme);
+                        div().w_full().h(px(ROW_HEIGHT)).child(row)
+                    }).collect::<Vec<_>>();
+                    if home.grid_positions.values().any(CardPosition::running) { window.request_animation_frame(); }
+                    return items;
+                }
                 let visible: Vec<_> = (start..end).filter_map(|index| layout.original(index).or(dragged_index).and_then(|index| grid.get(index))).collect();
                 let paths: Vec<_> = visible.iter().filter(|node| !node.directory && home.dragging.as_ref() != Some(&node.entry.path)).map(|node| node.entry.path.clone()).collect();
                 let folders: Vec<_> = visible.iter().filter(|node| node.directory).map(|node| node.entry.path.clone()).collect();
                 let first_visible = range.start;
                 let items = range.map(|row| {
-                    let first = row * columns;
-                    let last = (first + columns).min(count);
+                    let first = sections.index(row);
+                    let last = sections.index(row + 1);
                     let paths = paths.clone();
                     let folders = folders.clone();
                     let weak = cx.entity().downgrade();
-                    div().w_full().h(px(row_height)).px(px(GRID_SHADOW_INSET)).flex().gap(px(GRID_GAP))
+                    div().relative().w_full().h(px(row_height)).px(px(GRID_SHADOW_INSET)).flex().gap(px(GRID_GAP))
+                        .when(sections.heading(row), |el| el.pt(px(sections.extra_height()))
+                            .child(heading().absolute().left(px(GRID_SHADOW_INSET)).top_0()))
                         .children((first..last).filter_map(|index| {
                             let node = grid.get(layout.original(index).or(dragged_index)?)?;
                             let card = if node.directory { home.folder_card(node, card_width, &grid_theme, cx) } else { home.card(node, card_width, &grid_theme, cx) };
+                            let card = if home.views.selected.as_ref() == Some(&node.entry.path) {
+                                div().relative().size_full().child(card)
+                                    .child(div().absolute().inset_0().rounded(px(14.0)).border_1().border_color(grid_theme.accent)).into_any_element()
+                            } else { card };
                             let card = home.animate_card(&node.entry.path, index, grid_layout, row_height, reflow, card, reduced_motion(cx), &grid_theme);
                             Some(div().w(px(card_width)).h(px(card_height(card_width) + CARD_LIFT)).flex_none().child(card))
                         }).collect::<Vec<_>>())
@@ -755,71 +804,51 @@ impl Render for Home {
                 }).collect::<Vec<_>>();
                 if home.grid_positions.values().any(CardPosition::running) { window.request_animation_frame(); }
                 items
-            })).w_full().h_full().py(px(GRID_SHADOW_INSET)).track_scroll(&self.grid_scroll);
+            })).w_full().h_full().py(px(if cards { GRID_SHADOW_INSET } else { 0.0 })).track_scroll(&self.grid_scroll);
             div().id("home-grid-sort").size_full().child(list)
                 .on_drag_move(cx.listener(move |home, event: &gpui::DragMoveEvent<PathDrag>, _, cx| {
-                    if home.tree_drag.committing || home.grid_drag.committing { return; }
+                    if !home.page().sortable() || home.grid_drag.committing { return; }
                     if event.bounds.contains(&event.event.position) {
                         let started = !home.grid_drag.active();
                         home.begin_grid_drag(event.drag(cx), cx);
                         let scroll = home.grid_scroll.0.borrow().base_handle.offset().y;
                         let x = (f32::from(event.event.position.x - event.bounds.left()) - GRID_SHADOW_INSET).max(0.0);
-                        let y = (f32::from(event.event.position.y - event.bounds.top() - scroll) - GRID_SHADOW_INSET).max(0.0);
+                        let y = (f32::from(event.event.position.y - event.bounds.top() - scroll) - if cards { GRID_SHADOW_INSET } else { 0.0 }).max(0.0);
                         let column = ((x / (card_width + GRID_GAP)).floor() as usize).min(columns - 1);
                         let index = (y / row_height).floor() as usize * columns + column;
-                        let after = x - column as f32 * (card_width + GRID_GAP) >= card_width * 0.5;
+                        let after = if cards { x - column as f32 * (card_width + GRID_GAP) >= card_width * 0.5 }
+                            else { y % ROW_HEIGHT >= ROW_HEIGHT * 0.5 };
                         let changed = home.grid_drag.reorder_at(index, after, reduced_motion(cx));
                         if changed || (started && home.grid_drag.active()) { cx.notify(); }
                     } else if home.grid_drag.active() {
                         home.grid_drag.end(reduced_motion(cx)); cx.notify();
                     }
                 }))
-                .on_drop(cx.listener(|home, item: &PathDrag, _, cx| {
-                    if home.tree_drag.committing || home.grid_drag.committing { return; }
+                .on_drop(cx.listener(|home, item: &PathDrag, window, cx| {
+                    if !home.page().sortable() || home.grid_drag.committing { return; }
                     if let Some(placement) = home.grid_drag.placement() {
-                        home.land_grid(item, true);
-                        home.tree_drag.end(reduced_motion(cx));
+                        home.land_grid(item, Some(window.mouse_position().y));
                         home.grid_drag.commit(reduced_motion(cx));
-                        cx.emit(HomeEvent::Place { item: item.clone(), placement }); cx.notify();
+                        if home.page() == Page::Favorites {
+                            home.organize(library::Organize::Favorite { path: item.path.clone(), before: placement.before, after: placement.after }, cx);
+                        } else {
+                            cx.emit(HomeEvent::Place { item: item.clone(), placement });
+                        }
+                        cx.notify();
                     }
                 })).into_any_element()
         };
         div().id("document-home").track_focus(&self.focus).w_full().flex_1().min_h(px(0.0)).flex().bg(theme.rail_bg)
-            .on_key_down(cx.listener(|home, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && cx.has_active_drag() {
-                    home.release_drag(cx); cx.stop_active_drag(window); cx.notify();
-                }
-            }))
+            .relative().capture_key_down(cx.listener(Self::keyboard))
             .children(sidebar)
             .child(div().relative().flex_1().min_w(px(0.0)).min_h(px(0.0)).h_full().flex().flex_col()
                 .child(div().flex_1().min_w(px(0.0)).min_h(px(0.0)).bg(theme.surface).overflow_hidden()
                     .rounded_tl(px(12.0)).border_t_1().border_l_1().border_color(theme.workspace_edge)
                     .px(px(content_padding)).pt(px(14.0)).flex().flex_col().gap(px(12.0))
-                    .child(div().w_full().flex_none().flex().items_center().gap(px(12.0))
-                        .child(div().flex_none().flex().items_center().gap(px(6.0))
-                            .child(div().mr(px(4.0)).text_size(px(18.0)).font_weight(FontWeight::BOLD).opacity(self.title_opacity)
-                                .child(ToolbarLocale::current(cx).app_text("home.title")))
-                            .child(small_icon_button("home-refresh", IconName::RefreshCw, false, &theme).size(px(30.0))
-                                .tooltip(tooltip(ToolbarLocale::current(cx).app_text("home.refresh")))
-                                .on_click(cx.listener(|home, _, _, cx| home.refresh(cx))))
-                            .when(!self.snapshot.folders.is_empty() || !self.snapshot.recent.is_empty(), |row| row.child(small_icon_button("home-clear", IconName::Trash2, false, &theme).size(px(30.0))
-                                .tooltip(tooltip(ToolbarLocale::current(cx).app_text("home.clearEntries")))
-                                .on_click(cx.listener(|home, _, _, cx| home.library.update(cx, |library, cx| library.change(Change::ClearHome, cx)))))))
-                        .child(div().flex_1().min_w(px(0.0)).flex().flex_wrap().items_center().justify_end().gap(px(6.0))
-                            .when(self.recover_drafts, |row| row.child(button("home-recover-drafts", ToolbarLocale::current(cx).app_text("chrome.recover"), Some(IconName::History), ButtonKind::Ghost, &theme)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Recover)))))
-                            .when(self.restore_layout, |row| row.child(button("home-restore-layout", ToolbarLocale::current(cx).text("tab_restore_layout"), Some(IconName::Columns), ButtonKind::Ghost, &theme)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Restore)))))
-                            .when(self.open_tabs > 0, |row| row.child(button("home-resume", ToolbarLocale::current(cx).app_text("home.resume"), Some(IconName::SquarePen), ButtonKind::Ghost, &theme)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Resume)))))
-                            .child(button("home-open-folder", ToolbarLocale::current(cx).app_text("home.openFolder"), Some(IconName::FolderOpen), ButtonKind::Ghost, &theme)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::OpenFolder))))
-                            .child(button("home-open", ToolbarLocale::current(cx).app_text("home.openFile"), Some(IconName::FileText), ButtonKind::Ghost, &theme)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::OpenFile))))
-                            .child(button("home-new", ToolbarLocale::current(cx).app_text("home.new"), Some(IconName::Plus), ButtonKind::Primary, &theme)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::NewFile))))))
+                    .child(self.header(viewport_width - sidebar_width, window, &theme, cx))
                     .children(error.map(|error| div().text_size(px(12.0)).text_color(theme.danger).child(error)))
                     .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(content))))
+            .children(self.overlay(window, &theme, cx))
     }
 }
 

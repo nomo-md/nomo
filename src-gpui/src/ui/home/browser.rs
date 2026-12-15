@@ -38,10 +38,9 @@ struct Directory {
 
 #[derive(Default)]
 pub(super) struct Browser {
-    pub rows: Arc<[Node]>,
+    pub hints: HashMap<PathBuf, String>,
     pub grid: Arc<[Node]>,
     pub revision: u64,
-    pub tree_revision: u64,
     pub error: Option<UiMessage>,
     directories: HashMap<PathBuf, Directory>,
     bytes: usize,
@@ -88,26 +87,17 @@ impl Browser {
         self.failed.clear();
         self.scan_again.clear();
         self.directories.clear();
-        self.rows = Arc::from([]);
+        self.hints.clear();
         self.grid = Arc::from([]);
         self.bytes = 0;
     }
 
-    pub(super) fn rebuild(&mut self, snapshot: &Snapshot) {
-        let grid: Vec<_> = snapshot.home_entries().into_iter().map(|(entry, directory)| Node {
-            entry: entry.clone(),
-            root: if directory { entry.path.as_path() } else { entry.path.parent().unwrap_or(&entry.path) }.into(),
-            directory,
-        }).collect();
-        let rows: Vec<_> = grid.iter().filter(|node| node.directory)
-            .chain(grid.iter().filter(|node| !node.directory)).cloned().collect();
-        if self.rows.len() != rows.len() || self.rows.iter().zip(&rows).any(|(a, b)| a.entry.path != b.entry.path) {
-            self.tree_revision = self.tree_revision.wrapping_add(1);
-        }
+    pub(super) fn rebuild(&mut self, snapshot: &Snapshot, projection: &views::Projection) {
+        let grid = projection.project(snapshot);
+        self.hints = views::hints(grid.iter().map(|node| (node.entry.path.as_path(), node.directory)));
         if self.grid.len() != grid.len() || self.grid.iter().zip(&grid).any(|(a, b)| a.entry.path != b.entry.path) {
             self.revision = self.revision.wrapping_add(1);
         }
-        self.rows = rows.into();
         self.grid = grid.into();
     }
 }
@@ -120,7 +110,9 @@ impl Home {
 
     pub(super) fn sync_browser(&mut self, cx: &mut Context<Self>) {
         if !self.active { return; }
-        self.browser.rebuild(&self.snapshot);
+        self.views.update(&self.snapshot);
+        self.browser.rebuild(&self.snapshot, &self.views.projection);
+        self.views.selected = self.views.selected.take().filter(|path| self.browser.grid.iter().any(|n| n.entry.path == *path));
         let retired: Vec<_> = self.browser.directories.keys().filter(|path| self.browser.root_for(path, &self.snapshot).is_none()).cloned().collect();
         for path in retired {
             if let Some(directory) = self.browser.directories.remove(&path) { self.browser.bytes = self.browser.bytes.saturating_sub(directory.bytes); }
@@ -150,7 +142,7 @@ impl Home {
     }
 
     pub(super) fn queue_directory(&mut self, path: PathBuf, force: bool, cx: &mut Context<Self>) {
-        if crate::webdav::is_remote(&path) { return; }
+        if !self.active || !self.views.cards || !self.directory_wanted(&path) || crate::webdav::is_remote(&path) { return; }
         if force {
             self.browser.failed.remove(&path);
             if let Some(directory) = self.browser.directories.get_mut(&path) { directory.stale = true; }
@@ -218,7 +210,6 @@ impl Home {
                         Err(ScanError::Failed(error)) => { home.browser.failed.insert(path.clone()); home.browser.error = Some(error); },
                         Err(ScanError::Cancelled) => {},
                     }
-                    home.browser.rebuild(&home.snapshot);
                     cx.notify();
                 }
                 if home.browser.scan_again.remove(&path) { home.queue_directory(path, true, cx); }

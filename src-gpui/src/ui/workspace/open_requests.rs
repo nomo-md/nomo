@@ -10,6 +10,7 @@ pub(super) struct OpenRequest {
     pub preview: bool,
     pub anchor: Option<String>,
     pub choose_window: bool,
+    pub new_window: bool,
     /// 系统打开请求在确定目标后才唤醒窗口；应用内操作沿用已有焦点。
     pub reveal_target: bool,
     /// 主页目录入口必须先遵循窗口偏好，不能被空窗口或已有工作区复用短路。
@@ -189,7 +190,11 @@ impl Workspace {
                         }
                         Err(message) => {
                             workspace.open_requests.pending.pop_front();
-                            workspace.failure_notice = Some(message.render(ToolbarLocale::current(cx)).into());
+                            if workspace.home_visible && !crate::webdav::is_remote(&path) {
+                                workspace.home.update(cx, |home, cx| home.missing(message, kind == home::EntryKind::Folder, window, cx));
+                            } else {
+                                workspace.failure_notice = Some(message.render(ToolbarLocale::current(cx)).into());
+                            }
                             cx.notify();
                         }
                     }

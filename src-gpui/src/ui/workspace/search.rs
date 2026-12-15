@@ -21,6 +21,10 @@ pub(crate) struct SearchPanel {
 impl Workspace {
     pub(crate) fn open_search(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.popover=None;
+        if self.home_visible && !replace {
+            self.home.update(cx, |home, cx| home.focus_search(window, cx));
+            return;
+        }
         let Some(buffer) = self.document() else { return };
         if replace && buffer.read(cx).editing_locked() { return; }
         let selected = if self.search.is_none() { buffer.read(cx).selected_text(cx) } else { String::new() };

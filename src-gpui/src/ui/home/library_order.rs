@@ -26,11 +26,12 @@ pub(super) fn read(connection: &Connection) -> Result<TreeOrder, UiMessage> {
         bytes += parent.len() + json.len();
         if bytes > ORDER_BYTES || result.0.len() >= ORDER_FOLDERS { return Err(UiMessage::new("tree.orderBudget")); }
         let paths: Vec<PathBuf> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-        let parent = PathBuf::from(path_key_message(Path::new(&parent))?);
+        let parent = PathBuf::from(order_key(Path::new(&parent))?);
+        let home = parent.as_os_str().is_empty();
         let order = result.0.entry(parent).or_default();
         let mut seen: HashSet<PathBuf> = order.iter().cloned().collect();
         for path in paths {
-            let path = PathBuf::from(path_key_message(&path)?);
+            let path = PathBuf::from(if home { path_key_message(&path)? } else { order_key(&path)? });
             if seen.insert(path.clone()) { order.push(path); }
         }
     }
@@ -71,8 +72,8 @@ fn write(connection: &Connection, orders: &TreeOrder) -> Result<(), UiMessage> {
     let mut records = Vec::new();
     let mut bytes: usize = 0;
     for (parent, paths) in &orders.0 {
-        let parent = path_key_message(parent)?;
-        for path in paths { path_key_message(path)?; }
+        let parent = order_key(parent)?;
+        for path in paths { order_key(path)?; }
         let json = serde_json::to_string(paths).map_err(|e| e.to_string())?;
         bytes = bytes.saturating_add(parent.len() + json.len());
         if bytes > ORDER_BYTES { return Err(UiMessage::new("tree.orderBudget")); }

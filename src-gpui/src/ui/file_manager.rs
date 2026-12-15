@@ -1,6 +1,27 @@
 //! 从用户触发的菜单定位文件或文件夹。
 use gpui::Context;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn display_path(path: &Path) -> String {
+    if let Some(label) = crate::webdav::display_path(path) { return label; }
+    let value = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Component, Prefix};
+
+        let mut value = value.replace('/', "\\");
+        if let Some(Component::Prefix(prefix)) = Path::new(&value).components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) => value.replace_range(..r"\\?\".len(), ""),
+                Prefix::VerbatimUNC(..) => value.replace_range(..r"\\?\UNC\".len(), r"\\"),
+                _ => {}
+            }
+        }
+        value
+    }
+    #[cfg(not(target_os = "windows"))]
+    value.into_owned()
+}
 
 pub(crate) fn reveal<T: 'static>(
     path: PathBuf,
