@@ -5,8 +5,6 @@ use crate::settings::Settings;
 use crate::ui::text_field::{FieldEvent, TextField};
 use std::collections::HashSet;
 
-pub(super) const ROW_HEIGHT: f32 = 46.0;
-
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum Page {
     #[default]
@@ -189,6 +187,9 @@ impl Sections {
     pub fn heading(self, row: usize) -> bool {
         self.split < self.count && self.archive_row() == row
     }
+    pub fn row_height(self, width: f32) -> f32 {
+        if self.cards { card_height(width) + CARD_LIFT + GRID_GAP + self.extra_height() } else { list_row_height(width) }
+    }
     pub fn extra_height(self) -> f32 {
         if self.cards && self.split < self.count { 26. } else { 0. }
     }
@@ -326,11 +327,7 @@ impl Home {
     fn bookmark(&self) -> Bookmark {
         let top = self.grid_layout.and_then(|layout| {
             let sections = self.sections(layout.columns, self.browser.grid.len());
-            let height = if self.views.cards {
-                card_height(layout.card_width) + CARD_LIFT + GRID_GAP + sections.extra_height()
-            } else {
-                ROW_HEIGHT
-            };
+            let height = sections.row_height(layout.card_width);
             let offset = -f32::from(self.grid_scroll.0.borrow().base_handle.offset().y);
             let previous = self
                 .views
@@ -374,11 +371,7 @@ impl Home {
         {
             let scroll = self.grid_scroll.0.borrow();
             let sections = self.sections(layout.columns, self.browser.grid.len());
-            let height = if self.views.cards {
-                card_height(layout.card_width) + CARD_LIFT + GRID_GAP + sections.extra_height()
-            } else {
-                ROW_HEIGHT
-            };
+            let height = sections.row_height(layout.card_width);
             let y = sections.row(index) as f32 * height + f32::from(scroll.base_handle.offset().y);
             if y + height > 0. && y < f32::from(scroll.base_handle.bounds().size.height) {
                 anchor.top = Some(selected.clone())
@@ -489,17 +482,44 @@ mod tests {
     fn entry(path: &str) -> Entry {
         Entry { path: path.into(), opened: 100, revision: 0 }
     }
+
+    #[test]
+    fn list_drop_uses_the_release_position_even_without_a_final_move() {
+        let mut snapshot = Snapshot::default();
+        snapshot.recent = (0..10).map(|i| entry(&format!("doc-{i}.md"))).collect();
+        let grid = Projection::default().project(&snapshot);
+        for width in [516., 956.] {
+            let height = list_row_height(width);
+            let scroll = UniformListScrollHandle::new();
+            scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.), px(-3. * height - 18.)));
+            let mut drag = crate::ui::tree_drag::TreeDrag::default();
+            drag.begin(&grid[5].drag(), Home::drag_rows(&grid), 0, false);
+            assert!(drag.placement().is_none());
+            let release = px(4.75 * height - 18.);
+            let (row, after) = list_drop_target(&scroll, release, height);
+            assert_eq!((row, after), (7, true));
+            assert!(drag.reorder_at(row, after, false));
+            assert_eq!(drag.placement().unwrap().before.as_ref(), Some(&grid[8].entry.path));
+            // 若最后一次移动已在该位置插入空行，松手不能再前进一步。
+            assert!(!drag.reorder_at(row, after, false));
+            assert_eq!(drag.placement().unwrap().before.as_ref(), Some(&grid[8].entry.path));
+        }
+    }
+
     #[test]
     fn repeated_view_switches_keep_the_same_record_even_in_the_last_column() {
         let list = Sections { columns: 1, count: 200, split: 200, cards: false };
         let cards = Sections { columns: 3, cards: true, ..list };
-        assert_eq!(list.anchor_index(ROW_HEIGHT * 12. - 4., ROW_HEIGHT, None), 12);
         assert_eq!(cards.anchor_index(363. * 4., 363., None), 12);
-        let mut index = 14;
-        for _ in 0..10 {
-            index = cards.anchor_index(cards.row(index) as f32 * 363., 363., Some(index));
-            index = list.anchor_index(list.row(index) as f32 * ROW_HEIGHT, ROW_HEIGHT, Some(index));
-            assert_eq!(index, 14);
+        for (width, height) in [(583., 46.), (584., 42.)] {
+            assert_eq!(list.row_height(width), height);
+            assert_eq!(list.anchor_index(height * 12. - 4., height, None), 12);
+            let mut index = 14;
+            for _ in 0..10 {
+                index = cards.anchor_index(cards.row(index) as f32 * 363., 363., Some(index));
+                index = list.anchor_index(list.row(index) as f32 * height, height, Some(index));
+                assert_eq!(index, 14);
+            }
         }
         assert_eq!(cards.anchor_index(363. * 6., 363., Some(14)), 18);
     }

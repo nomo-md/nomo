@@ -6,7 +6,7 @@ mod navigation;
 mod views;
 mod layout;
 mod menus;
-use views::{Page, Views, ROW_HEIGHT};
+use views::{Page, Views};
 pub(crate) mod folder_card;
 pub(crate) mod document_card;
 
@@ -35,6 +35,20 @@ const MAX_CARD_WIDTH: f32 = 248.0;
 const GRID_GAP: f32 = 16.0;
 const GRID_SHADOW_INSET: f32 = 12.0;
 pub(super) const COMPACT_WINDOW_WIDTH: f32 = 850.0;
+const LIST_ROW_INSET: f32 = 8.0;
+const LIST_ROW_GAP: f32 = 2.0;
+const STACKED_LIST_WIDTH: f32 = 584.0;
+
+fn list_row_height(width: f32) -> f32 {
+    // 窄行把路径放在标题下方，保留两行文字的高度。
+    if width < STACKED_LIST_WIDTH { 46.0 } else { 42.0 }
+}
+
+fn list_drop_target(scroll: &UniformListScrollHandle, mouse_y: gpui::Pixels, row_height: f32) -> (usize, bool) {
+    let scroll = &scroll.0.borrow().base_handle;
+    let y = f32::from(mouse_y - scroll.bounds().top() - scroll.offset().y).max(0.0);
+    ((y / row_height).floor() as usize, y % row_height >= row_height * 0.5)
+}
 
 fn card_height(width: f32) -> f32 {
     CARD_PADDING * 2.0 + 2.0 + CARD_TITLE_HEIGHT + CARD_PREVIEW_GAP * 2.0 + CARD_FOOTER_HEIGHT
@@ -147,6 +161,17 @@ struct GridLayout {
 }
 
 impl GridLayout {
+    fn for_window(width: f32, sidebar: motion::SidebarFrame, cards: bool) -> (f32, Self) {
+        let padding = if width < COMPACT_WINDOW_WIDTH { 18.0 } else if cards { 24.0 } else { 36.0 };
+        let layout = if cards {
+            Self::for_width(width - (padding + GRID_SHADOW_INSET) * 2.0, sidebar)
+        } else {
+            // 列表使用高亮行的实际宽度，卡片的阴影留白不参与列表布局。
+            Self { columns: 1, card_width: (width - padding * 2.0 - sidebar.occupied_width()).max(1.0) }
+        };
+        (padding, layout)
+    }
+
     fn for_width(available: f32, sidebar: motion::SidebarFrame) -> Self {
         let columns_for_width = |width: f32| {
             // 先让现有列长到上限，再在新列能维持最小宽度时平分空间。
@@ -172,8 +197,24 @@ impl GridLayout {
 
 #[cfg(test)]
 mod grid_layout_tests {
-    use super::{CARD_LIFT, GRID_GAP, GRID_SHADOW_INSET, GridLayout, MAX_CARD_WIDTH, MIN_CARD_WIDTH, card_height};
+    use super::{CARD_LIFT, GRID_GAP, GRID_SHADOW_INSET, GridLayout, LIST_ROW_INSET, MAX_CARD_WIDTH, MIN_CARD_WIDTH, card_height, list_row_height};
     use crate::ui::motion::SidebarFrame;
+
+    #[test]
+    fn list_insets_and_row_height_follow_the_window_and_the_space_for_paths() {
+        assert_eq!(LIST_ROW_INSET, 8.0);
+        for (width, sidebar_width, padding, row_width, height) in [
+            (1280.0, 252.0, 36.0, 956.0, 42.0),
+            (850.0, 250.0, 36.0, 528.0, 46.0),
+            (760.0, 208.0, 18.0, 516.0, 46.0),
+            (760.0, 0.0, 18.0, 724.0, 42.0),
+        ] {
+            let sidebar = SidebarFrame { full_width: sidebar_width, progress: 1.0, target_visible: true };
+            let (inset, layout) = GridLayout::for_window(width, sidebar, false);
+            assert_eq!((inset, layout.columns, layout.card_width), (padding, 1, row_width));
+            assert_eq!(list_row_height(layout.card_width), height);
+        }
+    }
 
     #[test]
     fn closing_sidebar_expands_existing_columns_to_the_live_width() {
@@ -202,7 +243,8 @@ mod grid_layout_tests {
     #[test]
     fn compact_grid_fits_two_full_rows_in_the_standard_window() {
         let sidebar = SidebarFrame { full_width: 252.0, progress: 1.0, target_visible: true };
-        let layout = GridLayout::for_width(1280.0 - 2.0 * (24.0 + GRID_SHADOW_INSET), sidebar);
+        let (padding, layout) = GridLayout::for_window(1280.0, sidebar, true);
+        assert_eq!(padding, 24.0);
         assert_eq!((layout.columns, layout.card_width), (4, 227.0));
         let row_height = card_height(layout.card_width) + CARD_LIFT + GRID_GAP;
         assert!(2.0 * (row_height + GRID_SHADOW_INSET) <= 820.0 - 148.0);
@@ -213,7 +255,8 @@ mod grid_layout_tests {
         for (width, sidebar_width, padding, columns) in [(760.0, 208.0, 18.0, 2), (1920.0, 252.0, 24.0, 7)] {
             let sidebar = SidebarFrame { full_width: sidebar_width, progress: 1.0, target_visible: true };
             let available = width - 2.0 * (padding + GRID_SHADOW_INSET);
-            let layout = GridLayout::for_width(available, sidebar);
+            let (inset, layout) = GridLayout::for_window(width, sidebar, true);
+            assert_eq!(inset, padding);
             assert_eq!(layout.columns, columns);
             assert!((212.0..=248.0).contains(&layout.card_width));
             let occupied = layout.card_width * columns as f32 + GRID_GAP * (columns - 1) as f32;
@@ -603,6 +646,17 @@ impl Home {
 
     fn update_grid_layout(&mut self, layout: GridLayout, rows: usize, row_height: f32) -> bool {
         let Some(previous) = self.grid_layout.replace(layout) else { return false; };
+        if !self.views.cards {
+            let old_height = list_row_height(previous.card_width);
+            if old_height != row_height {
+                // 路径在单行和双行间切换时，保持首个可见条目和行内滚动比例。
+                let scroll = self.grid_scroll.0.borrow();
+                let offset = scroll.base_handle.offset();
+                scroll.base_handle.set_offset(gpui::point(offset.x, offset.y * (row_height / old_height)));
+                self.grid_positions.clear();
+            }
+            return false;
+        }
         if previous.columns == layout.columns { return false; }
         if previous.card_width != layout.card_width {
             self.grid_positions.clear();
@@ -719,11 +773,8 @@ impl Render for Home {
         if self.preview_theme != preview_theme { self.preview_theme = preview_theme; self.clear_previews(cx); }
         let theme = Theme::ui(cx);
         let viewport_width = f32::from(window.viewport_size().width);
-        let content_padding = if viewport_width < COMPACT_WINDOW_WIDTH { 18.0 } else { 24.0 };
-        let available = viewport_width - (content_padding + GRID_SHADOW_INSET) * 2.0;
         let cards = self.views.cards;
-        let grid_layout = if cards { GridLayout::for_width(available, self.sidebar_frame) }
-            else { GridLayout { columns: 1, card_width: (available - sidebar_width).max(1.0) } };
+        let (content_padding, grid_layout) = GridLayout::for_window(viewport_width, self.sidebar_frame, cards);
         let GridLayout { columns, card_width } = grid_layout;
         let grid = self.browser.grid.clone();
         self.grid_drag.check_commit(self.browser.revision as usize, || Self::drag_rows(&grid), reduced_motion(cx));
@@ -735,7 +786,7 @@ impl Render for Home {
         let count = layout.len(grid.len());
         let sections = self.sections(columns, count);
         let rows = sections.rows();
-        let row_height = if cards { card_height(card_width) + CARD_LIFT + GRID_GAP + sections.extra_height() } else { ROW_HEIGHT };
+        let row_height = sections.row_height(card_width);
         let reflow = self.update_grid_layout(grid_layout, rows, row_height);
         if let Some(path) = self.views.pending_top.take()
             && let Some(index) = grid.iter().position(|node| node.entry.path == path)
@@ -770,15 +821,15 @@ impl Render for Home {
                 if !cards {
                     let items = range.map(|display| {
                         if sections.heading(display) {
-                            return div().w_full().h(px(ROW_HEIGHT)).px(px(12.0)).flex().items_center().child(heading());
+                            return div().w_full().h(px(row_height)).px(px(LIST_ROW_INSET)).flex().items_center().child(heading());
                         }
                         let index = sections.index(display);
                         let Some(node) = layout.original(index).or(dragged_index).and_then(|i| grid.get(i)) else {
-                            return div().w_full().h(px(ROW_HEIGHT));
+                            return div().w_full().h(px(row_height));
                         };
                         let row = home.list_row(node, card_width, &grid_theme, cx);
                         let row = home.animate_card(&node.entry.path, index, grid_layout, row_height, reflow, row, reduced_motion(cx), &grid_theme);
-                        div().w_full().h(px(ROW_HEIGHT)).child(row)
+                        div().w_full().h(px(row_height)).child(row)
                     }).collect::<Vec<_>>();
                     if home.grid_positions.values().any(CardPosition::running) { window.request_animation_frame(); }
                     return items;
@@ -842,21 +893,29 @@ impl Render for Home {
                     if event.bounds.contains(&event.event.position) {
                         let started = !home.grid_drag.active();
                         home.begin_grid_drag(event.drag(cx), cx);
-                        let scroll = home.grid_scroll.0.borrow().base_handle.offset().y;
-                        let x = (f32::from(event.event.position.x - event.bounds.left()) - GRID_SHADOW_INSET).max(0.0);
-                        let y = (f32::from(event.event.position.y - event.bounds.top() - scroll) - if cards { GRID_SHADOW_INSET } else { 0.0 }).max(0.0);
-                        let column = ((x / (card_width + GRID_GAP)).floor() as usize).min(columns - 1);
-                        let index = (y / row_height).floor() as usize * columns + column;
-                        let after = if cards { x - column as f32 * (card_width + GRID_GAP) >= card_width * 0.5 }
-                            else { y % ROW_HEIGHT >= ROW_HEIGHT * 0.5 };
+                        let (index, after) = if cards {
+                            let scroll = home.grid_scroll.0.borrow().base_handle.offset().y;
+                            let x = (f32::from(event.event.position.x - event.bounds.left()) - GRID_SHADOW_INSET).max(0.0);
+                            let y = (f32::from(event.event.position.y - event.bounds.top() - scroll) - GRID_SHADOW_INSET).max(0.0);
+                            let column = ((x / (card_width + GRID_GAP)).floor() as usize).min(columns - 1);
+                            let index = (y / row_height).floor() as usize * columns + column;
+                            (index, x - column as f32 * (card_width + GRID_GAP) >= card_width * 0.5)
+                        } else {
+                            list_drop_target(&home.grid_scroll, event.event.position.y, row_height)
+                        };
                         let changed = home.grid_drag.reorder_at(index, after, reduced_motion(cx));
                         if changed || (started && home.grid_drag.active()) { cx.notify(); }
                     } else if home.grid_drag.active() {
                         home.grid_drag.end(reduced_motion(cx)); cx.notify();
                     }
                 }))
-                .on_drop(cx.listener(|home, item: &PathDrag, window, cx| {
+                .on_drop(cx.listener(move |home, item: &PathDrag, window, cx| {
                     if !home.page().sortable() || home.grid_drag.committing { return; }
+                    // 快速拖动时最后一次移动可能还在源行，松手时按实际行高重新命中。
+                    if !cards && home.grid_drag.active() {
+                        let (index, after) = list_drop_target(&home.grid_scroll, window.mouse_position().y, row_height);
+                        home.grid_drag.reorder_at(index, after, reduced_motion(cx));
+                    }
                     if let Some(placement) = home.grid_drag.placement() {
                         home.land_grid(item, Some(window.mouse_position().y));
                         home.grid_drag.commit(reduced_motion(cx));

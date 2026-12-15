@@ -268,7 +268,7 @@ impl Home {
         div().flex_none().w_full().flex().flex_col().gap(px(15.)).child(top).child(second)
     }
 
-    pub(super) fn list_row(&self, node: &Node, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn list_row(&self, node: &Node, row_width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let path = &node.entry.path;
         let open = path.clone();
         let star_path = path.clone();
@@ -284,7 +284,8 @@ impl Home {
         } else {
             self.views.projection.titles.get(path).cloned().unwrap_or_else(|| document_name(path))
         };
-        let stacked = width < 560.;
+        let stacked = row_width < STACKED_LIST_WIDTH;
+        let width = row_width - 2. * LIST_ROW_INSET;
         let hint = self.browser.hints.get(path).cloned().unwrap_or_else(|| parent_hint(path));
         let group = self.snapshot.catalog.group_name(path).unwrap_or(locale.app_text("home.ungrouped")).to_owned();
         let group_path = path.clone();
@@ -321,12 +322,30 @@ impl Home {
                 cx.stop_propagation();
                 home.set_favorite(star_path.clone(), folder, !favorite, cx)
             }));
+        let label = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(div().w_full().truncate().text_color(theme.fg).text_size(px(14.)).line_height(px(19.)).child(name))
+            .when(stacked && !hint.is_empty(), |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_color(theme.muted)
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .child(hint.clone()),
+                )
+            });
         let row = div()
             .id((gpui::ElementId::Path(path.as_path().into()), "home-record"))
             .group("home-list-row")
             .w_full()
-            .h(px(ROW_HEIGHT - 2.))
-            .px(px(12.))
+            .h(px(list_row_height(row_width) - LIST_ROW_GAP))
+            .px(px(LIST_ROW_INSET))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -336,38 +355,19 @@ impl Home {
             .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
             .when(self.dragging.as_ref() == Some(path) && !self.grid_drag.committing, |el| el.opacity(0.0))
             .when(self.still(path), |row| row.tooltip(tooltip(display_path(path))))
-            .child(icon(
-                if active { IconName::SquarePen } else { navigation::entry_icon(path, folder) },
-                17.,
-                if folder || active { theme.accent } else { theme.muted },
-            ))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_color(theme.fg)
-                            .text_size(px(14.))
-                            .line_height(px(19.))
-                            .child(name),
-                    )
-                    .when(stacked && !hint.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_color(theme.muted)
-                                .text_size(px(11.))
-                                .line_height(px(15.))
-                                .child(hint.clone()),
-                        )
-                    }),
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(
+                        if active { IconName::SquarePen } else { navigation::entry_icon(path, folder) },
+                        17.,
+                        if folder || active { theme.accent } else { theme.muted },
+                    ))
+                    .child(label),
             )
             .when(!stacked, |r| {
                 r.child(
@@ -462,7 +462,7 @@ impl Home {
             .on_click(cx.listener(move |home, _, _, cx| {
                 if active { cx.emit(HomeEvent::Resume) } else { home.open_node(open.clone(), folder, cx) }
             }));
-        self.draggable(row, node, None, None, width + 2.0 * GRID_SHADOW_INSET, cx).into_any_element()
+        self.draggable(row, node, None, None, row_width, cx).into_any_element()
     }
 
     pub(super) fn empty(&self, loading: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {

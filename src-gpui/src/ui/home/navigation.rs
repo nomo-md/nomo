@@ -18,7 +18,7 @@ pub(super) fn entry_icon(path: &Path, directory: bool) -> IconName {
 impl Home {
     pub(super) fn draggable(&self, element: gpui::Stateful<gpui::Div>, node: &Node, size: Option<(f32, f32)>, document: Option<document_card::DocumentCover>, row_width: f32, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let weak = cx.entity().downgrade();
-        let row = size.is_none().then_some((row_width, 12.0));
+        let row = size.is_none().then_some((row_width, LIST_ROW_INSET));
         let folder = (size.is_some() && node.directory).then(|| self.folder_cover(node, cx));
         let folder_fx = self.card_motion.get(node.entry.path.as_path()).and_then(|state| state.folder.clone());
         let mut item = node.drag();
@@ -29,7 +29,8 @@ impl Home {
         element.on_mouse_down(MouseButton::Right, cx.listener(move |home, event: &gpui::MouseDownEvent, window, cx| {
             home.item_menu(path.clone(), directory, event.position, window, cx);
         })).when(self.page().sortable() && !self.grid_drag.committing, |el| el.on_drag(item, move |item, offset, window, cx| {
-            let dimensions = size.map(|(w, h)| (w, h + CARD_LIFT)).unwrap_or((row_width, ROW_HEIGHT - 2.0));
+            let dimensions = size.map(|(w, h)| (w, h + CARD_LIFT))
+                .unwrap_or_else(|| (row_width, list_row_height(row_width) - LIST_ROW_GAP));
             *item.visual.lock().expect("drag geometry lock") = Some(crate::ui::path_drag::DragPose {
                 bounds: gpui::Bounds::new(window.mouse_position() - offset, gpui::size(px(dimensions.0), px(dimensions.1))), lift: 0.0, row: row.is_some(), settled: false });
             let document_motion = weak.update(cx, |home, cx| {
@@ -216,9 +217,10 @@ impl Home {
             let mut pose = *pose;
             drop(visual);
             // 快速松手时最后一次位移可能还未绘制，不能从旧帧跨过中间的列表行。
-            if pose.row && let Some(y) = drop_y {
-                pose.bounds.origin.y = y - px(ROW_HEIGHT / 2.0);
-                pose.bounds.size.height = px(ROW_HEIGHT);
+            if pose.row && let Some(y) = drop_y && let Some(layout) = self.grid_layout {
+                let height = list_row_height(layout.card_width);
+                pose.bounds.origin.y = y - px(height / 2.0);
+                pose.bounds.size.height = px(height);
                 pose.lift = 1.0;
             }
             let position = self.grid_positions.entry(item.path.clone()).or_default();
