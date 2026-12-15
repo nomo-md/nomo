@@ -1,9 +1,18 @@
 //! 同一会话的窗口化视图。双栏各自调度片段；事务和历史仍只有 DocumentHost 一个入口。
 use super::*;
 use crate::settings::{EditorMode, Settings};
+use gpui::{Edges, Pixels};
 use std::{sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}};
 
 fn mini_paper_gutter(width: f32) -> f32 { (width * 0.05).clamp(18.0, 30.0) }
+
+fn paper_bottom_padding(padding: Edges<Pixels>, body_height: Pixels, viewport_height: Pixels) -> Pixels {
+    if padding.top + body_height + padding.bottom >= viewport_height {
+        padding.bottom.max(viewport_height * 0.5)
+    } else {
+        padding.bottom
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum OutlineLayout {
@@ -168,6 +177,12 @@ impl Pane {
         self.scrollbar_drag = None;
         self.scrollbar_activity = ScrollbarActivity::default();
     }
+
+    fn measured_bottom_padding(&self, padding: Edges<Pixels>) -> Pixels {
+        // 滚动容器唯一的子元素是正文，自然高度不含纸面留白。
+        let body_height = self.scroll.bounds_for_item(0).map_or(px(0.0), |body| body.size.height);
+        paper_bottom_padding(padding, body_height, self.scroll.bounds().size.height)
+    }
 }
 
 impl DocumentHost {
@@ -318,7 +333,8 @@ impl DocumentHost {
         if self.panes[pane].scroll.offset().y>=px(-0.5) && self.visible_source_bounds(pane,0,cx).is_some() {
             return Some(ReadingAnchor {byte:0,fraction:0.0,revision:None,view_only:false,edge:Some(ReadingEdge::Top),motion:None});
         }
-        if self.visible_source_bounds(pane,self.total_bytes,cx).is_some() {
+        let scroll = &self.panes[pane].scroll;
+        if -scroll.offset().y >= scroll.max_offset().y - px(0.5) && self.visible_source_bounds(pane,self.total_bytes,cx).is_some() {
             return Some(ReadingAnchor {byte:self.total_bytes,fraction:1.0,revision:None,view_only:false,edge:Some(ReadingEdge::Bottom),motion:None});
         }
         let y=f32::from(bounds.origin.y)+height*0.3;
@@ -1133,6 +1149,7 @@ impl DocumentHost {
         let width=self.panes[pane].layout_width.unwrap_or_else(||f32::from(self.panes[pane].scroll.bounds().size.width));
         let settings=cx.global::<Settings>();
         let padding = self.paper_padding(width);
+        let bottom_padding = self.panes[pane].measured_bottom_padding(padding);
         let single_column = !self.mini_layout && self.panes.len() == 1;
         let scroll_host = host.clone();
         let scroll = self.panes[pane].scroll.clone();
@@ -1186,13 +1203,18 @@ impl DocumentHost {
         }
         let content=div().on_children_prepainted(move |_,window,cx| {let _=host.update(cx,|host,cx| {
             if host.panes.get(pane).is_some_and(|p|p.id==id) {
+                // 首次布局、换行或窗口缩放可能改变留白，按新的滚动范围恢复阅读位置。
+                if host.panes[pane].measured_bottom_padding(padding) != bottom_padding {
+                    cx.notify();
+                    return;
+                }
                 host.pane_prepainted(pane,cx);
                 if !host.hidden && !host.closed && host.animated_outline_byte(pane).is_some() { window.request_animation_frame(); }
             }
         });})
             .id(("document-pane",id)).size_full().min_w_0().min_h_0().overflow_y_scroll()
             .track_scroll(&self.panes[pane].scroll)
-            .pt(padding.top).pb(padding.bottom).pl(padding.left).pr(padding.right)
+            .pt(padding.top).pb(bottom_padding).pl(padding.left).pr(padding.right)
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |host, event, window, cx| {
                 host.paper_mouse_down(pane, event, window, cx);
             }))
@@ -1246,7 +1268,8 @@ impl DocumentHost {
             if anchor.motion.is_some() {continue;}
             let total=if self.panes[pane].viewport.groups.is_empty() {self.panes[pane].viewport.mounts.first().map_or(0.0,|mount|mount.height)}
                 else {self.panes[pane].viewport.heights.total()};
-            let (padding_top,padding_bottom)=(f32::from(padding.top),f32::from(padding.bottom));
+            let padding_top=f32::from(padding.top);
+            let padding_bottom=f32::from(paper_bottom_padding(padding, px(total), px(height)));
             let max=(total+padding_top+padding_bottom-height).max(0.0);
             let top=match anchor.edge {
                 Some(ReadingEdge::Top)=>0.0,
