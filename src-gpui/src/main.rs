@@ -28,6 +28,8 @@ mod kp;
 mod layout;
 mod markdown;
 mod markdown_templates;
+mod review_action;
+mod reviews;
 mod settings;
 mod app_data;
 mod legacy_records;

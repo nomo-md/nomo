@@ -7,6 +7,9 @@ use gpui::{App, EventEmitter, FocusHandle};
 use std::path::PathBuf;
 
 pub(super) struct Metadata {
+    pub reviews: std::sync::Arc<crate::reviews::Book>,
+    pub active_review: Option<String>,
+    pub review_outline: Option<gpui::Bounds<gpui::Pixels>>,
     pub status: MarkdownStatus,
     pub webdav_save_error: Option<String>,
     webdav_save_queued: bool,
@@ -15,12 +18,13 @@ pub(super) struct Metadata {
 }
 impl Metadata {
     pub fn new(status: MarkdownStatus) -> Self {
-        Self { status, webdav_save_error: None, webdav_save_queued: false, save_dialog: Default::default(), front_matter_entry: None }
+        Self { status, reviews: Default::default(), active_review: None, review_outline: None, webdav_save_error: None, webdav_save_queued: false, save_dialog: Default::default(), front_matter_entry: None }
     }
 }
 
 #[derive(Clone)]
 pub enum DocumentEvent {
+    Review(Option<String>),
     Saved,
     FileStateChanged,
     Notice(String),
@@ -101,6 +105,7 @@ impl DocumentHost {
             quick: Default::default(),
 
         };
+        host.refresh_reviews(cx);
         host.panes[0].reveal_selection = host.selection(cx).head_byte != 0;
         host.reset_viewport(cx);
         host.schedule_metadata(cx);
@@ -406,7 +411,9 @@ impl DocumentHost {
                 let file_state_changed = self.status().dirty != status.dirty
                     || self.status().path != status.path;
                 self.total_bytes = status.byte_length;
+                let new_revision = self.status().revision != status.revision;
                 self.metadata.status = status;
+                if new_revision { self.refresh_reviews(cx); }
                 cx.emit(if file_state_changed { DocumentEvent::FileStateChanged } else { DocumentEvent::Status });
             }
             Err(error) => self.report(error, cx),
@@ -450,7 +457,7 @@ impl DocumentHost {
         self.schedule_toc(300, false, cx);
         cx.emit(DocumentEvent::Changed);
     }
-    fn refresh_edit_queries(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_edit_queries(&mut self, cx: &mut Context<Self>) {
         self.schedule_metadata(cx);
         if !self.queries.search.query.is_empty() {
             self.set_search(

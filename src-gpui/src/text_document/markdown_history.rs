@@ -74,6 +74,9 @@ pub(super) fn apply_tree_edits(
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct HistoryRecord {
+    /// 每笔事务的批注位置与不可变载荷引用。旧版本和普通文档不写此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reviews: super::markdown_session::ReviewRefs,
     pub(super) previous_event: Option<u64>,
     pub(super) group: String,
     pub(super) parent_undo: Option<u64>,
@@ -265,6 +268,7 @@ mod tests {
         let mut history = DiskHistory::open(&path).unwrap();
         history.capacity = 0;
         let record = HistoryRecord {
+            reviews: None,
             templates_before: None,
             templates_after: None,
             previous_event: None,

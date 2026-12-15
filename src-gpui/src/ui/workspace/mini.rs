@@ -186,6 +186,7 @@ impl Workspace {
             self.notice = Some(ToolbarLocale::current(cx).app_text("mini.opening").into()); cx.notify(); return;
         }
         let Some(document) = self.document() else { return; };
+        if !self.finish_review_draft(&document, window, cx) { return; }
         if let Err(error) = document.read(cx).ready(cx) { self.notice = Some(ToolbarLocale::current(cx).error(&error).into()); cx.notify(); return; }
         let previous_mode = self.tabs[self.active].mode;
         let animate = !cx.global::<MotionPreference>().reduced;

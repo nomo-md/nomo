@@ -35,20 +35,22 @@ const DIAGRAMS: &[(&str, &str, &str)] = &[
 ];
 
 fn toolbar_button(id: &'static str, name: IconName, active: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    let size = if matches!(id, "search" | "outline" | "split-guide") { 18.0 }
+    let size = if matches!(id, "search" | "review-list" | "outline" | "split-guide") { 18.0 }
         else if id == "hide-toolbar" { 16.0 } else { 17.0 };
+    let reviews = id == "review-list";
+    let color = if active { theme.accent_strong } else if reviews { theme.accent } else { theme.muted };
     div().id(id).group(id).w(px(32.0)).h(px(28.0)).flex().flex_none().items_center().justify_center().tab_index(0)
         .rounded(px(4.0))
         .when(id == "hide-toolbar", |el| el.ml(px(2.0)).border_1().border_color(gpui::transparent_black()))
-        .when(active, |el| el.bg(theme.surface.blend(theme.accent.opacity(0.10))))
-        .text_color(if active { theme.accent_strong } else { theme.muted })
+        .when(active, |el| el.bg(if reviews { theme.sidebar_active } else { theme.surface.blend(theme.accent.opacity(0.10)) }))
+        .text_color(color)
         .hover(|style| {
-            let style = style.bg(theme.hover).text_color(theme.accent_strong);
+            let style = style.bg(if reviews && active { theme.sidebar_active } else { theme.hover }).text_color(theme.accent_strong);
             if id == "hide-toolbar" { style.border_color(theme.border) } else { style }
         })
         .focus(|style| style.border_1().border_color(theme.accent)).cursor_pointer()
         .child(gpui::svg().path(name.path()).size(px(size)).flex_none()
-            .text_color(if active { theme.accent_strong } else { theme.muted })
+            .text_color(color)
             .group_hover(id, |style| style.text_color(theme.accent_strong)))
 }
 
@@ -106,7 +108,6 @@ const FORMAT_TOOLS: &[FormatTool] = &[
     FormatTool { id: "superscript", icon: IconName::Superscript, mark: 32, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::ToggleInline(crate::nomo_mark::parse::InlineFormat::Superscript), cx)) },
     FormatTool { id: "subscript", icon: IconName::Subscript, mark: 64, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::ToggleInline(crate::nomo_mark::parse::InlineFormat::Subscript), cx)) },
     FormatTool { id: "link", icon: IconName::Link, mark: 0, anchor: Some(LINK_ANCHOR), action: |w, at, win, cx| w.open_editor_popover_at(EditorPopoverKind::Link, Some(at), win, cx) },
-    FormatTool { id: "inline-comment", icon: IconName::MessageSquare, mark: 0, anchor: None, action: |w, _, win, cx| w.open_inline_comment(win, cx) },
     FormatTool { id: "quote", icon: IconName::Quote, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.toggle_line_prefix("> ", cx)) },
     FormatTool { id: "callout", icon: IconName::Info, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.insert_block("> [!NOTE]\n> ", 12, cx)) },
     FormatTool { id: "details", icon: IconName::PanelTopClose, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::InsertDetails, cx)) },
@@ -180,6 +181,7 @@ impl Workspace {
         let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let document = self.document();
         let locked = document.as_ref().is_some_and(|document| document.read(cx).editing_locked());
+        let show_reviews = !self.mini.active() && document.as_ref().is_some_and(|doc| !doc.read(cx).reviews().is_empty());
         let marks = document.map_or(0, |document| document.read(cx).toolbar_marks());
         type Action = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
         let tool = |id: &'static str, name: IconName, _tip: &'static str, active: bool, action: Action, cx: &mut Context<Self>| {
@@ -197,7 +199,8 @@ impl Workspace {
         // 固定右侧控件优先；剩余按钮按真实按钮宽度折入菜单，保持工具栏高度稳定。
         let right_width = 78.0 + if show_outline_button { 36.0 } else { 0.0 } + if narrow { 72.0 } else { 152.0 }
             + 6.0 + if self.active_pair().is_some() { 68.0 } else { 102.0 }
-            + if mode == EditorMode::Split { 36.0 } else { 0.0 };
+            + if mode == EditorMode::Split { 36.0 } else { 0.0 }
+            + if show_reviews { 36.0 } else { 0.0 };
         let room = (available - 32.0 - gap - right_width).max(0.0);
         self.toolbar_visible_tools = if room >= FORMAT_TOOLS.len() as f32 * 36.0 - 4.0 { FORMAT_TOOLS.len() }
             else { ((room - 36.0).max(0.0) / 36.0).floor() as usize };
@@ -308,6 +311,12 @@ impl Workspace {
         ];
         if mode == EditorMode::Split {
             right.push(tool("split-guide", IconName::ScanLine, "显示 / 隐藏分栏对齐线", self.split_guide_visible, |w, _, cx| w.toggle_split_guide(cx), cx));
+        }
+        if show_reviews {
+            right.push(toolbar_button("review-list", IconName::MessageSquare, self.review_list_open(cx), theme)
+                .tooltip(tooltip(locale.app_text("review.title")))
+                .on_click(cx.listener(|w, _, win, cx| w.toggle_review_list(win, cx)))
+                .into_any_element());
         }
         if show_outline_button {
             right.push(tool("outline", IconName::ListTree, "文档大纲 ⌘⌥O", self.outline_visible(cx), |w, _, cx| w.toggle_outline(cx), cx));

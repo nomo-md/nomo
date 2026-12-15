@@ -36,6 +36,13 @@ pub struct SearchState {
     pub(super) serial: u64,
 }
 impl SearchState {
+    fn restart_navigation(&mut self) {
+        self.navigation.cancel();
+        self.navigation_serial += 1;
+        self.target = None;
+        self.navigation = WindowRequest::default();
+    }
+
     fn destination(&self, forward: bool, wrap: bool, count: u32) -> Option<(u64, bool)> {
         if self.pending || self.total == 0 || self.replacing { return None; }
         let current = self.target.or(self.current);
@@ -86,6 +93,11 @@ impl Drop for Queries {
         self.search.request.cancel();
     }
 }
+// 命中范围的尾边界可以落在下一片段开头；批注定位用插入点，归入原文开头所在片段。
+fn navigation_byte(selection: DocumentSelection) -> u64 {
+    selection.head_byte.saturating_sub(1).max(selection.anchor_byte)
+}
+
 fn error(e: impl std::fmt::Display) -> ControlError {
     ControlError::HostFailure(e.to_string())
 }
@@ -511,20 +523,20 @@ impl DocumentHost {
         self.navigate_match(index, forward, crossed, cx);
     }
 
-    fn select_mounted_hit(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) -> bool {
+    fn select_mounted_target(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) -> bool {
         let pane = &self.panes[self.active_pane];
         let revision = self.status().revision;
+        let byte = navigation_byte(selection);
         let contains = |view: &Entity<NomoMark>| {
             let id = &view.read(cx).host.parsed.identity;
-            // 活动端归入命中最后一个字节所在片段，另一端可以跨片段。
-            id.revision == revision && id.from_byte < selection.head_byte && selection.head_byte <= id.to_byte
+            id.revision == revision && id.from_byte <= byte && byte < id.to_byte
         };
         let target = if contains(&self.control) { Some(self.control.clone()) } else {
             pane.viewport.mounts.iter().find(|mount| contains(&mount.view)).map(|mount| mount.view.clone())
         };
         let Some(target) = target else { return false };
         if !self.promote(&target, cx) { return false; }
-        target.update(cx, |view, cx| view.select_search_hit(selection, cx));
+        target.update(cx, |view, cx| view.select_navigation_target(selection, cx));
         self.selection_changed(true, cx);
         true
     }
@@ -540,12 +552,24 @@ impl DocumentHost {
         &mut self, selection: DocumentSelection, center: bool, current: impl Fn(&App) -> bool + 'static, cx: &mut Context<Self>,
     ) {
         if !self.ready_for_session_action(cx) { return; }
-        let state = &mut self.queries.search;
-        state.navigation.cancel();
-        state.navigation_serial += 1;
-        state.target = None;
-        state.navigation = WindowRequest::default();
+        self.queries.search.restart_navigation();
         self.reveal_search_selection(selection, center, true, current, |_, _| {}, cx);
+    }
+
+    pub(super) fn navigate_review_anchor(&mut self, id: &str, byte: u64, cx: &mut Context<Self>) {
+        if !self.ready_for_session_action(cx) { return; }
+        self.focus_pending = false;
+        self.queries.search.restart_navigation();
+        let id = id.to_owned();
+        // 只移正文光标，高亮由活动批注管理。切换或收起列表后，过期的跨片段定位不再生效。
+        self.reveal_selection_window(DocumentSelection::caret(byte),
+            move |host, _| host.metadata.active_review.as_ref() == Some(&id),
+            |host, loaded, cx| {
+                // install_window 默认把焦点还给正文，这里保留批注输入框的焦点。
+                if loaded { host.focus_pending = false; }
+                host.control.update(cx, |view, cx| view.defer_navigation_caret(cx));
+                cx.notify();
+            }, cx);
     }
 
     fn reveal_search_selection(
@@ -554,9 +578,20 @@ impl DocumentHost {
         finished: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.select_mounted_hit(selection, cx) {
-            self.mark_search_hit(selection, center, focus, cx);
-            finished(self, cx);
+        self.reveal_selection_window(selection, move |_, cx| current(cx), move |host, loaded, cx| {
+            host.mark_search_hit(selection, center || loaded, focus, cx);
+            finished(host, cx);
+        }, cx);
+    }
+
+    fn reveal_selection_window(
+        &mut self, selection: DocumentSelection,
+        current: impl Fn(&Self, &App) -> bool + 'static,
+        finished: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.select_mounted_target(selection, cx) {
+            finished(self, false, cx);
             return;
         }
         let revision = self.status().revision;
@@ -564,8 +599,7 @@ impl DocumentHost {
         let port = self.port.clone();
         let request = self.queries.search.navigation.clone();
         let load_request = request.clone();
-        // 命中的尾边界可能正好落在下一片段的开头。
-        let byte = selection.head_byte.saturating_sub(1).max(selection.anchor_byte);
+        let byte = navigation_byte(selection);
         let viewport = &self.panes[self.active_pane].viewport;
         let group = viewport.groups.get(viewport.groups.partition_point(|g| g.to <= byte))
             .filter(|g| !viewport.dirty && !g.is_pending() && g.contains(byte)).cloned();
@@ -587,7 +621,7 @@ impl DocumentHost {
         cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |host, cx| {
-                if request.is_cancelled() || !current(cx) { return; }
+                if request.is_cancelled() || !current(host, cx) { return; }
                 host.queries.search.target = None;
                 if host.status().revision == revision && host.panes[host.active_pane].id == pane && host.ready_for_session_action(cx) {
                     let installed = result.and_then(|(loaded, groups)| {
@@ -601,10 +635,7 @@ impl DocumentHost {
                         Ok(())
                     });
                     match installed {
-                        Ok(()) => {
-                            host.mark_search_hit(selection, true, focus, cx);
-                            finished(host, cx);
-                        }
+                        Ok(()) => finished(host, true, cx),
                         Err(error) => host.report(error, cx),
                     }
                 }
@@ -618,9 +649,7 @@ impl DocumentHost {
         if !self.restore_find_pane(cx) || !self.ready_for_session_action(cx) { return; }
         let state = &mut self.queries.search;
         let Some(id) = state.task_id.clone() else { return; };
-        state.navigation.cancel();
-        state.navigation = WindowRequest::default();
-        state.navigation_serial += 1;
+        state.restart_navigation();
         state.target = Some(index);
         let sequence = state.navigation_serial;
         let serial = state.serial;
@@ -828,5 +857,30 @@ impl DocumentHost {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_navigation_at_fragment_start_differs_from_search_at_previous_end() {
+        assert_eq!(navigation_byte(DocumentSelection::caret(0)), 0);
+        assert_eq!(navigation_byte(DocumentSelection::caret(120)), 120);
+        assert_eq!(navigation_byte(DocumentSelection { anchor_byte: 117, head_byte: 120 }), 119);
+    }
+
+    #[test]
+    fn review_navigation_cancels_late_jumps_but_keeps_the_find_query() {
+        let mut state = SearchState { query: "图书馆".into(), current: Some(2), target: Some(3), ..Default::default() };
+        let old = state.navigation.clone();
+        state.restart_navigation();
+        assert!(old.is_cancelled());
+        assert!(!state.navigation.is_cancelled());
+        assert_eq!(state.navigation_serial, 1);
+        assert_eq!(state.target, None);
+        assert_eq!(state.current, Some(2));
+        assert_eq!(state.query, "图书馆");
     }
 }

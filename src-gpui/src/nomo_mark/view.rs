@@ -66,6 +66,24 @@ struct ImeGeometry {
     needs_update: bool,
 }
 
+/// 段旁标记只记录本帧可见行的命中范围和批注索引，浮卡使用同一份几何。
+pub(super) struct ReviewRow {
+    pub bounds: Bounds<Pixels>,
+    pub indices: Vec<usize>,
+}
+
+// 同一栏的可见片段共享本帧的悬停候选。实际命中还要等浮层完成 prepaint 后确认。
+pub(super) type ReviewHover = Rc<std::cell::Cell<Option<(gpui::HitboxId, usize)>>>;
+
+pub(super) struct ReviewMarks {
+    pub identity: WindowIdentity,
+    pub book: std::sync::Arc<crate::reviews::Book>,
+    pub ranges: Vec<Range<u64>>,
+    pub active: Option<usize>,
+    pub hover: ReviewHover,
+    pub rows: RefCell<Vec<ReviewRow>>,
+}
+
 pub struct NomoMark {
     heading_indicator: node_controls::HeadingIndicator,
     pub(super) table_scrolls: std::rc::Rc<super::table_widths::TableScrolls>,
@@ -90,6 +108,7 @@ pub struct NomoMark {
     table_drag_anchor: Option<(usize, usize, usize)>,
     implicit_cell: Option<(WindowIdentity, ImplicitCell)>,
     pub(super) search_hit: Option<DocumentSelection>,
+    pub(super) review_marks: Option<ReviewMarks>,
     pub(super) find_marks: Option<Box<search_highlights::VisibleMatches>>,
     pub host: WindowHostAdapter,
     pub mode: ViewMode,
@@ -152,6 +171,7 @@ impl NomoMark {
     pub fn new(host: WindowHostAdapter, cx: &mut Context<Self>) -> Self {
         Self {
             search_hit: None,
+            review_marks: None,
             find_marks: None,
             heading_indicator: Default::default(),
             table_scrolls: Default::default(),
@@ -322,6 +342,13 @@ impl NomoMark {
     pub(crate) fn rebase_passive(&mut self, revision: u64, edits: &[SourceEdit], cx: &mut Context<Self>) -> Result<(), ControlError> {
         let previous = self.host.parsed.identity.clone();
         self.host.rebase_passive(revision, edits)?;
+        self.rekey_layout_identity(&previous);
+        cx.notify();
+        Ok(())
+    }
+    pub(crate) fn advance_review(&mut self, revision: u64, cx: &mut Context<Self>) -> Result<(), ControlError> {
+        let previous = self.host.parsed.identity.clone();
+        self.host.advance_review(revision)?;
         self.rekey_layout_identity(&previous);
         cx.notify();
         Ok(())
@@ -1661,7 +1688,18 @@ impl NomoMark {
             }
         }
     }
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.host.interaction.dragging && self.horizontal_drag.is_none() && self.code_scroll_drag.is_none()
+            && self.host.selection.range().is_empty() && !event.modifiers.modified()
+            && self.host.pending_count() == 0 && let Some(marks) = &self.review_marks
+            && marks.identity == self.host.parsed.identity {
+            let at = self.host.selection.head_byte;
+            if let Some(note) = marks.book.items.iter().find(|r| !r.resolved && !r.detached && r.from <= at && at <= r.to &&
+                self.search_hit_rects(DocumentSelection { anchor_byte: r.from, head_byte: r.to })
+                    .iter().any(|rect| rect.contains(&event.position))) {
+                cx.emit(ControlEvent::Review(Some(note.id.clone())));
+            }
+        }
         self.table_drag_anchor = None;
         self.horizontal_drag = None;
         self.code_scroll_drag = None;
@@ -1817,6 +1855,11 @@ impl NomoMark {
     }
     pub(crate) fn content_bounds(&self) -> Option<Bounds<Pixels>> {
         (self.layout_key.as_ref()?.0.identity == self.host.parsed.identity).then_some(self.bounds).flatten()
+    }
+    pub(super) fn visible_review_layout(&self) -> Option<(&BlockLayout, Point<Pixels>, Bounds<Pixels>)> {
+        let bounds = self.content_bounds()?;
+        let clip = self.visible_bounds?.intersect(&bounds);
+        (!clip.is_empty()).then_some((self.layout.as_deref()?, bounds.origin, clip))
     }
     /// 严格命中当前窗口的正文几何，段间空白不吸附到最近段落。
     pub(crate) fn paragraph_at_y(&self, y: Pixels) -> Option<(Range<usize>, Range<Pixels>)> {
@@ -2445,6 +2488,7 @@ impl NomoMark {
                 &self.selected_cell_ranges(),
                 self.search_hit.filter(|_| self.host.pending_count() == 0).map(|s| s.range()),
                 self.find_marks.as_deref().filter(|marks| marks.revision == self.host.parsed.identity.revision && self.host.pending_count() == 0),
+                self.review_marks.as_ref().filter(|marks| marks.identity == self.host.parsed.identity && self.host.pending_count() == 0),
                 base,
                 &theme,
                 cx.global::<ImageStore>(),

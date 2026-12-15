@@ -1,4 +1,4 @@
-//! 单行输入框（搜索、替换用）。基于 gpui `examples/input.rs` 改写：支持输入法组字，
+//! 输入框（默认单行，批注可选多行）。基于 gpui `examples/input.rs` 改写：支持输入法组字，
 //! 并修正示例中组字新选区误加 `range.end` 导致的越界。
 
 use crate::theme::{Family, Theme, font_for};
@@ -10,6 +10,8 @@ use gpui::{
 };
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+
+mod multiline;
 
 actions!(text_field, [FieldBackspace, FieldDelete, FieldLeft, FieldRight, FieldExtendLeft, FieldExtendRight, FieldSelectAll, FieldHome, FieldEnd, FieldPaste, FieldCopy, FieldCut, FieldSubmit, FieldSubmitBack, FieldCancel]);
 
@@ -30,6 +32,7 @@ pub struct TextField {
     scroll_x: Pixels,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    multiline: Option<Box<multiline::Rows>>,
     popover_style: bool,
     settings_style: bool,
     settings_mono: bool,
@@ -61,6 +64,7 @@ impl TextField {
             scroll_x: px(0.),
             last_layout: None,
             last_bounds: None,
+            multiline: None,
             popover_style: false,
             settings_style: false,
             settings_mono: false,
@@ -77,7 +81,8 @@ impl TextField {
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.reversed = false;
         self.content = text.to_string();
-        self.selected = 0..self.content.len();
+        let end = self.content.len();
+        self.selected = if self.multiline.is_some() { end..end } else { 0..end };
         self.marked = None;
         cx.emit(FieldEvent::Changed);
         cx.notify();
@@ -205,7 +210,7 @@ impl TextField {
     fn on_paste(&mut self, _: &FieldPaste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let range = self.selected.clone();
-            self.replace(range, &text.replace("\r\n", " ").replace(['\r', '\n'], " "), cx);
+            self.replace(range, &paste_text(&text, self.multiline.is_some()), cx);
         }
     }
 
@@ -224,14 +229,13 @@ impl TextField {
         self.replace(range, "", cx);
     }
 
-    fn on_submit(&mut self, _: &FieldSubmit, _: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, backwards: bool, cx: &mut Context<Self>) {
         if self.is_composing() { return; }
-        cx.emit(FieldEvent::Submit { backwards: false });
-    }
-
-    fn on_submit_back(&mut self, _: &FieldSubmitBack, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_composing() { return; }
-        cx.emit(FieldEvent::Submit { backwards: true });
+        if self.multiline.is_some() {
+            self.replace(self.selected.clone(), "\n", cx);
+        } else {
+            cx.emit(FieldEvent::Submit { backwards });
+        }
     }
 
     fn on_cancel(&mut self, _: &FieldCancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -246,17 +250,20 @@ impl TextField {
         cx.notify();
     }
 
-    fn mouse_offset(&self, x: Pixels) -> usize {
+    fn mouse_offset(&self, position: Point<Pixels>) -> usize {
+        if let Some(rows) = &self.multiline {
+            return self.last_bounds.and_then(|b| rows.offset_at(&self.content, b, position)).unwrap_or(self.content.len());
+        }
         match (&self.last_layout, self.last_bounds) {
             (Some(layout), Some(bounds)) if self.layout_matches(layout) =>
-                self.content_offset(layout.closest_index_for_x(x - bounds.left() + self.scroll_x)),
+                self.content_offset(layout.closest_index_for_x(position.x - bounds.left() + self.scroll_x)),
             _ => self.content.len(),
         }
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        let offset = self.mouse_offset(event.position.x);
+        let offset = self.mouse_offset(event.position);
         self.dragging = event.click_count == 1;
         if event.click_count >= 3 {
             self.on_select_all(&FieldSelectAll, window, cx);
@@ -346,8 +353,11 @@ impl EntityInputHandler for TextField {
         cx.notify();
     }
 
-    fn bounds_for_range(&mut self, range_utf16: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(&mut self, range_utf16: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let bounds = self.last_bounds.unwrap_or(bounds);
+        if let Some(rows) = &self.multiline {
+            return Some(rows.ime_bounds(self, self.range_from_utf16(&range_utf16), bounds, window));
+        }
         if self.content.is_empty() { return Some(Bounds::new(bounds.origin, size(px(0.), bounds.size.height))); }
         let layout = self.last_layout.as_ref().filter(|line| self.layout_matches(line))?;
         let range = self.range_from_utf16(&range_utf16);
@@ -360,6 +370,9 @@ impl EntityInputHandler for TextField {
     fn character_index_for_point(&mut self, position: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         if self.content.is_empty() { return Some(0); }
         let bounds = self.last_bounds?;
+        if let Some(rows) = &self.multiline {
+            return rows.offset_at(&self.content, bounds, position).map(|index| self.utf8_to_utf16(index));
+        }
         let layout = self.last_layout.as_ref().filter(|layout| self.layout_matches(layout))?;
         let index = layout.index_for_x(position.x - bounds.left() + self.scroll_x)?;
         Some(self.utf8_to_utf16(self.content_offset(index)))
@@ -377,13 +390,14 @@ impl Render for TextField {
             .key_context("TextField")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
-            .h(px(if self.code_language_style {30.0}else if self.popover_style {34.0}else{26.0}))
-            .px(px(if self.emoji_search_style {0.0}else if self.popover_style || self.code_language_style {10.0}else{8.0}))
-            .rounded(px(if self.popover_style {4.0}else{6.0}))
-            .bg(if self.emoji_search_style {theme.rail_bg}else if self.popover_style && !self.settings_style {theme.app_bg}else{theme.surface})
-            .border_1()
-            .border_color(border)
-            .when(self.code_language_style, |field| field.border_0().rounded_none().bg(theme.surface))
+            .when(self.multiline.is_none(), |field| field
+                .h(px(if self.code_language_style {30.0}else if self.popover_style {34.0}else{26.0}))
+                .px(px(if self.emoji_search_style {0.0}else if self.popover_style || self.code_language_style {10.0}else{8.0}))
+                .rounded(px(if self.popover_style {4.0}else{6.0}))
+                .bg(if self.emoji_search_style {theme.rail_bg}else if self.popover_style && !self.settings_style {theme.app_bg}else{theme.surface})
+                .border_1()
+                .border_color(border)
+                .when(self.code_language_style, |field| field.border_0().rounded_none().bg(theme.surface)))
             .flex()
             .items_center()
             .overflow_hidden()
@@ -399,19 +413,27 @@ impl Render for TextField {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
-            .on_action(cx.listener(Self::on_submit))
-            .on_action(cx.listener(Self::on_submit_back))
+            .on_action(cx.listener(|field, _: &FieldSubmit, _, cx| field.submit(false, cx)))
+            .on_action(cx.listener(|field, _: &FieldSubmitBack, _, cx| field.submit(true, cx)))
             .on_action(cx.listener(Self::on_cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(|field, event: &gpui::MouseMoveEvent, _, cx| {
                 if field.dragging && event.pressed_button == Some(MouseButton::Left) {
-                    field.extend_to(field.mouse_offset(event.position.x), cx);
+                    field.extend_to(field.mouse_offset(event.position), cx);
                 } else { field.dragging = false; }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|field, _, _, _| field.dragging = false))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|field, _, _, _| field.dragging = false))
+            .when(self.multiline.is_some(), |el| el
+                .on_scroll(cx.listener(Self::scroll_rows))
+                .on_key_down(cx.listener(Self::vertical)))
             .child(FieldElement { field: cx.entity() })
     }
+}
+
+fn paste_text(text: &str, multiline: bool) -> String {
+    if multiline { text.replace("\r\n", "\n").replace('\r', "\n") }
+    else { text.replace("\r\n", " ").replace(['\r', '\n'], " ") }
 }
 
 struct FieldElement {
@@ -427,7 +449,7 @@ impl IntoElement for FieldElement {
 }
 
 struct FieldPrepaint {
-    line: Option<ShapedLine>,
+    line: ShapedLine,
     scroll_x: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
@@ -435,7 +457,7 @@ struct FieldPrepaint {
 
 impl Element for FieldElement {
     type RequestLayoutState = ();
-    type PrepaintState = FieldPrepaint;
+    type PrepaintState = Option<FieldPrepaint>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -448,13 +470,17 @@ impl Element for FieldElement {
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
+        if self.field.read(cx).multiline.is_some() {
+            return (multiline::request_layout(self.field.clone(), style, window), ());
+        }
         style.size.height = px(20.0).into();
         (window.request_layout(style, [], cx), ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> FieldPrepaint {
-        let theme = Theme::ui(cx);
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Self::PrepaintState {
         let field = self.field.read(cx);
+        if field.multiline.is_some() { return None; }
+        let theme = Theme::ui(cx);
         let (text, color): (SharedString, Hsla) = if field.content.is_empty() {
             (field.placeholder.clone(), theme.muted)
         } else {
@@ -496,19 +522,22 @@ impl Element for FieldElement {
                 None,
             )
         };
-        FieldPrepaint { line: Some(line), scroll_x, cursor, selection }
+        Some(FieldPrepaint { line, scroll_x, cursor, selection })
     }
 
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), prepaint: &mut FieldPrepaint, window: &mut Window, cx: &mut App) {
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), prepaint: &mut Self::PrepaintState, window: &mut Window, cx: &mut App) {
         let focus = self.field.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.field.clone()), cx);
-        if let Some(selection) = prepaint.selection.take() {
+        let Some(prepaint) = prepaint.take() else {
+            return multiline::paint(&self.field, bounds, window, cx);
+        };
+        if let Some(selection) = prepaint.selection {
             window.paint_quad(selection);
         }
-        let line = prepaint.line.take().expect("prepaint");
+        let line = prepaint.line;
         let _ = line.paint(bounds.origin - point(prepaint.scroll_x, px(0.)), px(20.0), gpui::TextAlign::Left, None, window, cx);
         if focus.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
+            if let Some(cursor) = prepaint.cursor {
                 window.paint_quad(cursor);
             }
         }

@@ -101,6 +101,7 @@ pub(super) struct Pane {
     pub mode: ViewMode,
     pub viewport: viewport_ui::Viewport,
     pub scroll: gpui::ScrollHandle,
+    pub(super) review_hover: super::super::view::ReviewHover,
     wheel_scroll: Option<WheelScroll>,
     pub(super) scrollbar_drag: Option<f32>,
     scrollbar_activity: ScrollbarActivity,
@@ -118,6 +119,7 @@ impl Pane {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self { id:NEXT.fetch_add(1,Ordering::Relaxed), control:control.clone(), mode,
             viewport:viewport_ui::Viewport::new(control,subscription), scroll:gpui::ScrollHandle::new(), wheel_scroll:None,
+            review_hover: Default::default(),
             scrollbar_drag:None, scrollbar_activity:ScrollbarActivity::default(), reveal_selection:false, stale:false, load_error:None, reading_restore:None, last_visible_position:None, sync_requested:false, layout_width:None }
     }
 
@@ -1267,6 +1269,7 @@ impl DocumentHost {
     pub(super) fn render_panes(&mut self, window:&mut Window, cx:&mut Context<Self>) -> gpui::AnyElement {
         self.sync_code_projection(window,cx);
         self.sync_search_marks(cx);
+        self.sync_review_marks(cx);
         self.prepare_reading_layouts(window,cx);
         // prepaint 前推进，子控件几何、双栏阅读锚点和预取看到的都是本帧实际位置。
         for pane in 0..self.panes.len() {

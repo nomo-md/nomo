@@ -505,6 +505,10 @@ impl WindowHostAdapter {
     ) -> Result<(), ControlError> {
         self.rebase_outside_with_selection(expected, revision, generation, edits, None)
     }
+    pub(crate) fn advance_review(&mut self, revision: u64) -> Result<(), ControlError> {
+        let id = self.parsed.identity.clone();
+        self.rebase_outside_with_selection(&id, revision, id.view_generation, &[], Some(self.selection))
+    }
     /// 已确认的邻窗编辑不改变只读片段的正文，保留现有排版并移动全局锚点。
     pub(crate) fn rebase_passive(&mut self, revision: u64, edits: &[SourceEdit]) -> Result<(), ControlError> {
         if !self.readonly { return Err(ControlError::ReadOnly); }

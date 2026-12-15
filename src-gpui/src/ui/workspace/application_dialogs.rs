@@ -204,6 +204,8 @@ impl Workspace {
             let _=this.update_in(cx,|workspace,window,cx| {
                 workspace.application_dialogs.checking=false;
                 if generation!=workspace.application_dialogs.generation || workspace.document().as_ref()!=Some(&document) || window.has_active_prompt() || workspace.application_dialogs.busy || !workspace.opening.is_empty() || workspace.pending_document_transition.is_some() || document.read(cx).ready(cx).is_err() {return;}
+                // 侧栏编辑尚未提交，待草稿收尾后再由下一轮检测处理外部变更。
+                if workspace.review_ui.has_draft(&document) { return; }
                 if result.is_ok() { workspace.application_dialogs.probe_failure = None; }
                 match result {
                     Ok(Some(change)) if document.read(cx).status().revision==change.revision && document.read(cx).path().as_ref()==Some(&change.path) => {

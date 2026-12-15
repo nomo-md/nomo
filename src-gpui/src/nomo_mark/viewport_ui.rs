@@ -680,7 +680,8 @@ impl DocumentHost {
     pub(super) fn pane_mount(&self, pane:usize, view:Entity<NomoMark>, cx:&Context<Self>) -> gpui::AnyElement {
         // 高度由子控件本帧测量决定，不能让上一帧组高度阻止段落收缩。
         let gutter = (view.read(cx).effective_mode() == ViewMode::Semantic).then(|| self.paragraph_gutter(pane, &view, cx));
-        div().relative().w_full().min_w_0().flex_shrink_0().child(view.clone()).children(gutter).capture_any_mouse_down(cx.listener(move |host,event:&gpui::MouseDownEvent,window,cx| {
+        let notes = view.read(cx).review_marks.is_some().then(|| self.review_gutter(pane, &view, cx));
+        div().relative().w_full().min_w_0().flex_shrink_0().child(view.clone()).children(gutter).children(notes).capture_any_mouse_down(cx.listener(move |host,event:&gpui::MouseDownEvent,window,cx| {
             if matches!(event.button, gpui::MouseButton::Left | gpui::MouseButton::Right) && !host.promote(&view,cx) {
                 window.focus(&host.control.focus_handle(cx), cx);cx.stop_propagation();
             }

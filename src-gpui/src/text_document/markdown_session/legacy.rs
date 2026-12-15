@@ -39,12 +39,13 @@ impl MarkdownDocumentSessionManager {
             markdown_codec::write_encoded(File::open(&added_path)?, &mut std::io::sink(), MarkdownEncoding::Utf8)?;
             let mut history = DiskHistory::open(&staging.path().join("history"))?;
             let event = history.append(&HistoryRecord {
+                reviews: None,
                 previous_event: None, group: "legacy-import".into(), parent_undo: None, previous_redo: None,
                 edits: vec![TreeEdit { from: 0, to: map.utf8_len, pieces: if length == 0 {Vec::new()} else {vec![Piece {source: PieceSource::Added {offset: 0, length}, line_breaks: None}]} }],
                 inverse: Vec::new(), group_entries: Vec::new(), selection_before: None, selection_after: None, templates_before: None, templates_after: None,
             })?;
             drop(history);
-            let manifest = Manifest { legacy_unconfirmed: !as_copy && draft.path.is_some(), version: 1, document_id: draft.id.clone(), path: if as_copy {None} else {draft.path.clone()}, identity: None,
+            let manifest = Manifest { review_index: Default::default(), legacy_unconfirmed: !as_copy && draft.path.is_some(), version: 1, document_id: draft.id.clone(), path: if as_copy {None} else {draft.path.clone()}, identity: None,
                 source_map: map, revision: 1, event: Some(event), undo: None, redo: None, selection: None, saved_tree: None, inline_templates: Vec::new(), derived: false };
             let bytes = serde_json::to_vec(&manifest).map_err(|cause| error("legacy-manifest", cause.to_string()))?;
             crate::file_system::write_file_atomically(&staging.path().join("manifest.json"), &bytes).map_err(|cause| error("legacy-manifest", cause))?;

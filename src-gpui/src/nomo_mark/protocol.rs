@@ -228,6 +228,7 @@ pub struct GeometryRect {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlEvent {
+    Review(Option<String>),
     ContextMenuOpened,
     CodeViewStateChanged,
     ObjectExit { forward: bool },

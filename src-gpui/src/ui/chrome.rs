@@ -101,13 +101,14 @@ impl Default for ChromeState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Menu { File, Edit, Paragraph, Format, View, ViewText, ViewCorner, ViewAppearance, Recent, Export, Heading, Diagram, Window }
+enum Menu { File, Edit, Paragraph, Format, View, ViewReviews, ViewText, ViewCorner, ViewAppearance, Recent, Export, Heading, Diagram, Window }
 
 impl Menu {
     fn label(self, locale: ToolbarLocale) -> &'static str {
         match self {
             Self::File => locale.app_text("menu.file"), Self::Edit => locale.app_text("menu.edit"), Self::Paragraph => locale.app_text("chrome.paragraph"),
             Self::Format => locale.app_text("menu.format"), Self::View => locale.app_text("menu.view"), Self::Recent => locale.app_text("chrome.openRecent"),
+            Self::ViewReviews => locale.app_text("review.title"),
             Self::ViewText => locale.app_text("menu.viewText"), Self::ViewCorner => locale.app_text("menu.viewCorner"), Self::ViewAppearance => locale.app_text("menu.viewAppearance"),
             Self::Export => locale.app_text("chrome.export"), Self::Heading => locale.app_text("chrome.quickInsertHeading"), Self::Diagram => locale.app_text("chrome.diagram"),
             Self::Window => locale.app_text("chrome.window"),
@@ -264,7 +265,7 @@ impl Chrome {
                 action(locale.app_text("chrome.imageMenu"), "", || Box::new(action::InsertImage), doc), separator(),
                 event(locale.app_text("shortcuts.clear"), r"Ctrl + \", E::Command(Cmd::ClearFormatting), C::ClearFormatting, true),
             ],
-            Menu::View | Menu::ViewText | Menu::ViewCorner | Menu::ViewAppearance => self.state.view_menu.items(menu, locale),
+            Menu::View | Menu::ViewReviews | Menu::ViewText | Menu::ViewCorner | Menu::ViewAppearance => self.state.view_menu.items(menu, locale),
             Menu::Heading => vec![
                 action(locale.app_text("menu.heading1"), "Ctrl + 1", || Box::new(action::Heading1), doc),
                 action(locale.app_text("menu.heading2"), "Ctrl + 2", || Box::new(action::Heading2), doc),

@@ -29,10 +29,10 @@ pub(super) fn centered_offset(offset: f32, extent: f32, start: f32, end: f32) ->
 }
 
 impl NomoMark {
-    pub(crate) fn select_search_hit(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) {
+    pub(crate) fn select_navigation_target(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) {
         self.cell_selection = None;
         self.table_drag_anchor = None;
-        self.search_hit = Some(selection);
+        self.search_hit = (!selection.range().is_empty()).then_some(selection);
         self.restore_session_selection(selection, cx);
     }
 

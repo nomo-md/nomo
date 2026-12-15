@@ -39,7 +39,7 @@ impl ContextMenu {
 #[derive(Clone)]
 pub(super) enum MenuAction {
     None, Edit(EditIntent), Undo, Redo, Cut, Copy, CopyMarkdown, Paste(bool), SelectAll, Find,
-    LinkEdit, LinkOpen, LinkCopy, LinkRemove, InlineComment, InlineMath, ChooseImage,
+    LinkEdit, LinkOpen, LinkCopy, LinkRemove, AddReview, InlineComment, InlineMath, ChooseImage,
     ObjectEdit, ObjectCopy, CodeLanguage, CodeParagraph, Delete,
     Table(TableIntent), FitTableWidths, DetailsDefault, DetailsUnwrap,
     ImageAlign(&'static str), ImageOriginal, ImageSize, ImageAlt, ImageLocation, ImageReload, ImageCopy, ImagePath,
@@ -282,6 +282,11 @@ impl NomoMark {
                     item("deleteAction", "trash-2", MenuAction::Delete).enabled(editable).danger()]
             }
         };
+        if self.workspace_hosted {
+            let entry = item("addReview", "message-square", MenuAction::AddReview).enabled(editable);
+            let at = items.iter().position(|i| i.key == "find").unwrap_or(items.len());
+            items.insert(at, entry);
+        }
         fn update(items: &mut [Item], cx: &App) {
             for item in items {
                 let id = match item.key {
@@ -339,7 +344,7 @@ impl NomoMark {
         let target_at = match &menu.target { Target::Link(at) => Some(*at), Target::Block(r, _) | Target::Image(r) | Target::Details(r, _) => Some(r.start),
             Target::Table { source, row, column, .. } => self.context_table_cell(source, *row, *column), Target::Heading(_) => Some(menu.hit), _ => None };
         // 通用编辑命令保留右键打开时的选区；只有结构／对象动作重新定位到命中处。
-        let selection_action = matches!(&action, A::Cut | A::Copy | A::CopyMarkdown | A::Paste(_) | A::SelectAll | A::Find | A::Undo | A::Redo | A::Edit(EditIntent::Replace(_)));
+        let selection_action = matches!(&action, A::Cut | A::Copy | A::CopyMarkdown | A::Paste(_) | A::SelectAll | A::Find | A::AddReview | A::Undo | A::Redo | A::Edit(EditIntent::Replace(_)));
         if !selection_action { if let Some(at) = target_at { self.move_to(at, false, cx); } }
         match action {
             A::None => {}, A::Edit(intent) => self.command(intent, cx),
@@ -347,6 +352,7 @@ impl NomoMark {
             A::Cut => self.copy(true, false, cx), A::Copy => self.copy(false, false, cx),
             A::CopyMarkdown => self.copy(false, true, cx), A::Paste(plain) => self.paste(plain, cx),
             A::SelectAll => cx.emit(ControlEvent::SelectAll), A::Find => window.dispatch_action(Box::new(crate::ui::workspace::Find), cx),
+            A::AddReview => cx.emit(ControlEvent::Review(None)),
             A::InlineComment => { if let Err(error) = self.begin_inline_comment(window, cx) { self.error(error, cx); } },
             A::InlineMath => { if let Err(error) = self.begin_inline_math(window, cx) { self.error(error, cx); } },
             A::LinkEdit => {

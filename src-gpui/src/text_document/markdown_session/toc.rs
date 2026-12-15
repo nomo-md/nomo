@@ -136,7 +136,7 @@ impl MarkdownDocumentSessionManager {
                 return Err(TextDocumentError::revision_conflict(identity.revision, session.current.revision));
             }
             let mut original = session.current.clone();
-            original.tree = PieceTree::from_original(session.manifest.source_map.utf8_len);
+            original.tree = PieceTree::from_original(session.manifest.body_length());
             original.revision = 0;
             (session.current.clone(), original, session.manifest.derived)
         };

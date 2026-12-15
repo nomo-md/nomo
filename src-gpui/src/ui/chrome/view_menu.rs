@@ -57,10 +57,16 @@ impl ViewMenuState {
                 action("menu.toggleToolbar", "", || Box::new(action::ToggleToolbar), true).checked(self.toolbar_visible),
                 action("menu.toggleOutline", "Ctrl + Alt + O", || Box::new(action::ToggleOutline), document).checked(self.outline_visible),
                 action("outline.resetPosition", "", || Box::new(action::ResetOutlinePosition), true),
+                MenuItem::submenu(Menu::ViewReviews, locale),
                 MenuItem::submenu(Menu::ViewText, locale),
                 MenuItem::submenu(Menu::ViewCorner, locale),
                 separator(),
                 MenuItem::submenu(Menu::ViewAppearance, locale),
+            ],
+            Menu::ViewReviews => vec![
+                action("review.open", "", || Box::new(action::BrowseOpenReviews), document),
+                action("review.resolved", "", || Box::new(action::BrowseResolvedReviews), document),
+                action("review.detached", "", || Box::new(action::BrowseDetachedReviews), document),
             ],
             Menu::ViewText => vec![
                 action("menu.splitGuide", "", || Box::new(action::ToggleSplitGuide), self.split_guide.is_some())
@@ -127,6 +133,36 @@ pub(crate) fn native_edit_lock_item(cx: &App) -> gpui::MenuItem {
     let locale = ToolbarLocale::current(cx);
     let state = native_state(cx);
     state.native_item(state.edit_lock_item(locale), locale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_menu_requires_a_document_but_allows_read_only_browsing() {
+        let locale = ToolbarLocale::fallback();
+        for mode in [None, Some(EditorMode::Semantic)] {
+            let state = ViewMenuState { mode, editing_locked: true, ..Default::default() };
+            let view = state.native_menu(Menu::View, locale);
+            let reviews = view.items.into_iter().find_map(|entry| match entry {
+                gpui::MenuItem::Submenu(menu) if menu.name.as_ref() == locale.app_text("review.title") => Some(menu),
+                _ => None,
+            }).expect("review submenu");
+            let expected = [
+                ("review.open", action::BrowseOpenReviews.name()),
+                ("review.resolved", action::BrowseResolvedReviews.name()),
+                ("review.detached", action::BrowseDetachedReviews.name()),
+            ];
+            assert_eq!(reviews.items.len(), expected.len());
+            for (entry, (key, command)) in reviews.items.into_iter().zip(expected) {
+                let gpui::MenuItem::Action { name, action, disabled, .. } = entry else { panic!("review action") };
+                assert_eq!(name.as_ref(), locale.app_text(key));
+                assert_eq!(action.name(), command);
+                assert_eq!(disabled, mode.is_none());
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
