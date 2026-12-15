@@ -69,6 +69,36 @@ impl Item {
     fn separator(locale: ToolbarLocale) -> Self { Self { separator: true, ..Self::new(locale, "", "", MenuAction::None) } }
 }
 
+fn insert_review_item(items: &mut Vec<Item>, locale: ToolbarLocale, settings: &Settings, hosted: bool, editable: bool) {
+    if !hosted || !settings.reviews_enabled { return; }
+    let entry = Item::new(locale, "addReview", "message-square", MenuAction::AddReview).enabled(editable);
+    let at = items.iter().position(|i| i.key == "find").unwrap_or(items.len());
+    items.insert(at, entry);
+}
+
+#[test]
+fn review_menu_is_opt_in_and_leaves_markdown_comments_alone() {
+    let locale = ToolbarLocale::fallback();
+    let mut settings = Settings::default();
+    for (enabled, hosted, editable) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
+        settings.reviews_enabled = enabled;
+        let mut items = vec![
+            Item::new(locale, "insertInlineComment", "", MenuAction::InlineComment),
+            Item::new(locale, "find", "", MenuAction::Find),
+        ];
+        insert_review_item(&mut items, locale, &settings, hosted, editable);
+        assert!(matches!(items[0].action, MenuAction::InlineComment));
+        assert!(matches!(items.last().unwrap().action, MenuAction::Find));
+        if enabled && hosted {
+            assert_eq!(items.len(), 3);
+            assert!(matches!(items[1].action, MenuAction::AddReview));
+            assert_eq!(items[1].enabled, editable);
+        } else {
+            assert_eq!(items.len(), 2);
+        }
+    }
+}
+
 impl NomoMark {
     pub(crate) fn open_context_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.host.interaction.protected() || self.auxiliary_input { return; }
@@ -294,11 +324,7 @@ impl NomoMark {
                 items
             }
         };
-        if self.workspace_hosted {
-            let entry = item("addReview", "message-square", MenuAction::AddReview).enabled(editable);
-            let at = items.iter().position(|i| i.key == "find").unwrap_or(items.len());
-            items.insert(at, entry);
-        }
+        insert_review_item(&mut items, locale, cx.global::<Settings>(), self.workspace_hosted, editable);
         fn update(items: &mut [Item], cx: &App) {
             for item in items {
                 let id = match item.key {
@@ -364,7 +390,9 @@ impl NomoMark {
             A::Cut => self.copy(true, false, cx), A::Copy => self.copy(false, false, cx),
             A::CopyMarkdown => self.copy(false, true, cx), A::Paste(plain) => self.paste(plain, cx),
             A::SelectAll => cx.emit(ControlEvent::SelectAll), A::Find => window.dispatch_action(Box::new(crate::ui::workspace::Find), cx),
-            A::AddReview => cx.emit(ControlEvent::Review(None)),
+            A::AddReview => {
+                if self.workspace_hosted && cx.global::<Settings>().reviews_enabled { cx.emit(ControlEvent::Review(None)); }
+            }
             A::InlineComment => { if let Err(error) = self.begin_inline_comment(window, cx) { self.error(error, cx); } },
             A::InlineMath => { if let Err(error) = self.begin_inline_math(window, cx) { self.error(error, cx); } },
             A::LinkEdit => {

@@ -141,7 +141,7 @@ impl DocumentHost {
     pub(crate) fn set_review_outline(&mut self, outline: Option<Bounds<Pixels>>, cx: &mut Context<Self>) {
         if self.metadata.review_outline != outline {
             self.metadata.review_outline = outline;
-            if !self.reviews().is_empty() { cx.notify(); }
+            if cx.global::<crate::settings::Settings>().reviews_enabled && !self.reviews().is_empty() { cx.notify(); }
         }
     }
 
@@ -303,13 +303,15 @@ impl DocumentHost {
 
     pub(super) fn sync_review_marks(&self, cx: &mut Context<Self>) {
         let book = &self.metadata.reviews;
+        // 关闭时仍要走一遍已挂载窗口，清掉上次绘制的虚线和气泡命中区域。
+        let visible = cx.global::<crate::settings::Settings>().reviews_enabled && !book.items.is_empty();
         let active = active_review_index(&book.items, self.metadata.active_review.as_deref());
         for pane in &self.panes {
             pane.review_hover.set(None);
             for view in std::iter::once(&pane.control).chain(pane.viewport.mounts.iter().map(|m| &m.view).filter(|v| *v != &pane.control)) {
                 let control = view.read(cx);
                 let id = &control.host.parsed.identity;
-                let show = !book.items.is_empty() && self.status().revision == id.revision;
+                let show = visible && self.status().revision == id.revision;
                 if !show && control.review_marks.is_none() { continue; }
                 let active = active.filter(|&i| book.items[i].from < id.to_byte && book.items[i].to > id.from_byte);
                 if show && let Some(marks) = &control.review_marks && marks.identity == *id

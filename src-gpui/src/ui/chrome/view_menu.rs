@@ -10,6 +10,7 @@ pub(crate) struct ViewMenuState {
     pub outline_visible: bool,
     pub sidebar_visible: bool,
     toolbar_visible: bool,
+    pub(super) reviews_enabled: bool,
     document_line_numbers: bool,
     code_line_numbers: bool,
     zoom_control_visible: bool,
@@ -48,6 +49,7 @@ impl ViewMenuState {
         Self {
             sidebar_visible: settings.show_sidebar,
             toolbar_visible: settings.show_toolbar,
+            reviews_enabled: settings.reviews_enabled,
             document_line_numbers: settings.document_line_numbers,
             code_line_numbers: settings.code_line_numbers,
             zoom_control_visible: settings.zoom_control_visible,
@@ -67,7 +69,7 @@ impl ViewMenuState {
         };
         let separator = MenuItem::separator;
         match menu {
-            Menu::View => vec![
+            Menu::View => [
                 action("menu.modeSemantic", "", || Box::new(action::ModeSemantic), document)
                     .checked(self.mode == Some(EditorMode::Semantic)),
                 action("menu.modeSource", "", || Box::new(action::ModeSource), document)
@@ -79,12 +81,13 @@ impl ViewMenuState {
                 action("menu.toggleToolbar", "", || Box::new(action::ToggleToolbar), true).checked(self.toolbar_visible),
                 action("menu.toggleOutline", "Ctrl + Alt + O", || Box::new(action::ToggleOutline), document).checked(self.outline_visible),
                 action("outline.resetPosition", "", || Box::new(action::ResetOutlinePosition), true),
-                MenuItem::submenu(Menu::ViewReviews, locale),
+            ].into_iter().chain(self.reviews_enabled.then(|| MenuItem::submenu(Menu::ViewReviews, locale))).chain([
                 MenuItem::submenu(Menu::ViewText, locale),
                 MenuItem::submenu(Menu::ViewCorner, locale),
                 separator(),
                 MenuItem::submenu(Menu::ViewAppearance, locale),
-            ],
+            ]).collect(),
+            Menu::ViewReviews if !self.reviews_enabled => Vec::new(),
             Menu::ViewReviews => vec![
                 action("review.open", "", || Box::new(action::BrowseOpenReviews), document),
                 action("review.resolved", "", || Box::new(action::BrowseResolvedReviews), document),
@@ -144,7 +147,11 @@ impl ViewMenuState {
 }
 
 fn native_state(cx: &App) -> ViewMenuState {
-    cx.try_global::<ViewMenuState>().copied().unwrap_or_else(|| ViewMenuState::from_settings(cx.global::<Settings>()))
+    // 设置窗口重建系统菜单时，当前文档可能还没有收到下一帧。
+    let settings = cx.global::<Settings>();
+    let mut state = cx.try_global::<ViewMenuState>().copied().unwrap_or_else(|| ViewMenuState::from_settings(settings));
+    state.reviews_enabled = settings.reviews_enabled;
+    state
 }
 
 pub(crate) fn native_view_menu(cx: &App) -> gpui::Menu {
@@ -165,7 +172,13 @@ mod tests {
     fn review_menu_requires_a_document_but_allows_read_only_browsing() {
         let locale = ToolbarLocale::fallback();
         for mode in [None, Some(EditorMode::Semantic)] {
-            let state = ViewMenuState { mode, editing_locked: true, ..Default::default() };
+            let mut settings = Settings::default();
+            let off = ViewMenuState { mode, ..ViewMenuState::from_settings(&settings) };
+            assert!(off.items(Menu::ViewReviews, locale).is_empty());
+            assert!(!off.native_menu(Menu::View, locale).items.iter().any(|entry|
+                matches!(entry, gpui::MenuItem::Submenu(menu) if menu.name.as_ref() == locale.app_text("review.title"))));
+            settings.reviews_enabled = true;
+            let state = ViewMenuState { mode, editing_locked: true, ..ViewMenuState::from_settings(&settings) };
             let view = state.native_menu(Menu::View, locale);
             let reviews = view.items.into_iter().find_map(|entry| match entry {
                 gpui::MenuItem::Submenu(menu) if menu.name.as_ref() == locale.app_text("review.title") => Some(menu),

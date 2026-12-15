@@ -78,6 +78,7 @@ pub const CATEGORIES: &[Category] = &[
                 item("lineHeight", "settings.lineHeight.label", "settings.lineHeight.description", Control::Range { min: 1.4, max: 2.1, step: 0.05, unit: "" }, Support::Full),
                 item("contentWidthPercent", "settings.contentWidthPercent.label", "settings.contentWidthPercent.description", Control::Range { min: 45.0, max: 90.0, step: 1.0, unit: "%" }, Support::Full),
                 item("documentLineNumbersVisible", "settings.documentLineNumbersVisible.label", "settings.documentLineNumbersVisible.description", Control::Toggle, Support::Full),
+                item("reviewsEnabled", "settings.reviewsEnabled.label", "settings.reviewsEnabled.description", Control::Toggle, Support::Full),
                 item("smoothWheelScrolling", "settings.smoothWheelScrolling.label", "settings.smoothWheelScrolling.description", Control::Toggle, Support::Full),
                 item("codeBlockIndent", "settings.codeBlockIndent.label", "settings.codeBlockIndent.description", Control::Choice(&[("spaces-2", "settings.codeBlockIndent.choice.spaces-2"), ("spaces-4", "settings.codeBlockIndent.choice.spaces-4"), ("tab", "settings.codeBlockIndent.choice.tab")]), Support::Full),
                 item("codeBlockPreviewLines", "settings.codeBlockPreviewLines.label", "settings.codeBlockPreviewLines.description", Control::Text { placeholder: "", compact: true }, Support::Full),

@@ -182,7 +182,8 @@ impl Workspace {
         let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let document = self.document();
         let locked = document.as_ref().is_some_and(|document| document.read(cx).editing_locked());
-        let show_reviews = !self.mini.active() && document.as_ref().is_some_and(|doc| !doc.read(cx).reviews().is_empty());
+        let show_reviews = settings.reviews_enabled && !self.mini.active()
+            && document.as_ref().is_some_and(|doc| !doc.read(cx).reviews().is_empty());
         let marks = document.map_or(0, |document| document.read(cx).toolbar_marks());
         type Action = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
         let tool = |id: &'static str, name: IconName, _tip: &'static str, active: bool, action: Action, cx: &mut Context<Self>| {

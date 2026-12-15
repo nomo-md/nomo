@@ -83,6 +83,8 @@ impl Workspace {
         if let Some(document) = self.document() { self.start_output(document, OutputCommand::Print, window, cx); }
     }
     fn start_output(&mut self, document: Entity<DocumentHost>, command: OutputCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let reviews_enabled = cx.global::<Settings>().reviews_enabled;
+        if !reviews_enabled && matches!(command, OutputCommand::Export(Format::CleanMarkdown | Format::AnnotatedPdf)) { return; }
         if window.has_active_prompt() || self.closing_window || self.application_dialogs.busy { return; }
         if self.export_job.is_some() { self.notice = Some(ToolbarLocale::current(cx).app_text("export.busy").into()); cx.notify(); return; }
         let weak = document.downgrade();
@@ -112,7 +114,7 @@ impl Workspace {
                 let directory=local.as_deref().unwrap_or(directory);
                 let suffix = if format == Format::CleanMarkdown { "-clean" } else { "" };
                 let filename = format!("{}{suffix}.{}", Path::new(&title).file_stem().unwrap_or_else(|| std::ffi::OsStr::new("未命名")).to_string_lossy(), format.extension());
-                if format == Format::Pdf && snapshot.has_pdf_reviews() {
+                if reviews_enabled && format == Format::Pdf && snapshot.has_pdf_reviews() {
                     Some(prompt_pdf(directory.to_owned(), filename, request.clone(), window, cx))
                 } else {
                     let response = cx.prompt_for_new_path(directory, Some(&filename));

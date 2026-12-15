@@ -180,6 +180,11 @@ impl Chrome {
     /// 宿主仅传当前标签摘要；最近项上限与主分支一致，不保留文档 Entity。
     pub fn set_state(&mut self, mut state: ChromeState, cx: &mut Context<Self>) {
         state.recent.truncate(10);
+        if self.state.view_menu.reviews_enabled != state.view_menu.reviews_enabled {
+            self.submenu = None;
+            self.selected = None;
+            self.subselected = None;
+        }
         if self.state != state { self.state = state; cx.notify(); }
     }
 
@@ -268,13 +273,18 @@ impl Chrome {
                 event(locale.app_text("chrome.heading5"), "Ctrl + 5", E::Command(Cmd::Heading(5)), C::HeadingLevels, true),
                 event(locale.app_text("chrome.heading6"), "Ctrl + 6", E::Command(Cmd::Heading(6)), C::HeadingLevels, true),
             ],
-            Menu::Export => vec![
-                event(locale.app_text("shortcuts.exportHtml"), "", E::Export(ExportFormat::Html), C::ExportHtml, true),
-                event(locale.app_text("shortcuts.exportPdf"), "", E::Export(ExportFormat::Pdf), C::ExportPdf, true),
-                MenuItem::new(locale.app_text("chrome.exportWord"), "", A::Emit(E::Export(ExportFormat::Word)), doc && self.capable(C::ExportWord) && !self.state.word_export_busy),
-                separator(),
-                event(locale.app_text("review.cleanMarkdown"), "", E::Export(ExportFormat::CleanMarkdown), C::ExportCleanMarkdown, true),
-            ],
+            Menu::Export => {
+                let mut items = vec![
+                    event(locale.app_text("shortcuts.exportHtml"), "", E::Export(ExportFormat::Html), C::ExportHtml, true),
+                    event(locale.app_text("shortcuts.exportPdf"), "", E::Export(ExportFormat::Pdf), C::ExportPdf, true),
+                    MenuItem::new(locale.app_text("chrome.exportWord"), "", A::Emit(E::Export(ExportFormat::Word)), doc && self.capable(C::ExportWord) && !self.state.word_export_busy),
+                ];
+                if self.state.view_menu.reviews_enabled {
+                    items.push(separator());
+                    items.push(event(locale.app_text("review.cleanMarkdown"), "", E::Export(ExportFormat::CleanMarkdown), C::ExportCleanMarkdown, true));
+                }
+                items
+            }
             Menu::Diagram => {
                 let mut entries = vec![event(locale.app_text("chrome.defaultDiagram"), "", E::Command(Cmd::Diagram(DiagramKind::Default)), C::Diagrams, true), event(locale.app_text("chrome.blankDiagram"), "mermaid", E::Command(Cmd::Diagram(DiagramKind::Blank)), C::Diagrams, true), separator()];
                 for (label, shortcut, kind) in [

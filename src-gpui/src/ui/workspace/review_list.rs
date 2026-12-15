@@ -91,6 +91,7 @@ impl Workspace {
     }
 
     fn show_review_list(&mut self, show: bool, filter: Option<Filter>, window: &mut Window, cx: &mut Context<Self>) {
+        if show && !cx.global::<Settings>().reviews_enabled { return; }
         let Some(doc) = self.document() else { return; };
         let owner = doc.entity_id();
         if self.mini.active() {

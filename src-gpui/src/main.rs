@@ -378,6 +378,15 @@ fn open_workspace_window(
 fn set_menus(cx: &mut App) {
     use workspace::*;
     let locale = ui::toolbar_i18n::ToolbarLocale::current(cx);
+    let mut exports = vec![
+        MenuItem::action(locale.app_text("menu.exportHtml"), ExportHtml),
+        MenuItem::action(locale.app_text("menu.exportPdf"), ExportPdf),
+        MenuItem::action(locale.app_text("menu.exportWord"), ExportWord),
+    ];
+    if cx.global::<settings::Settings>().reviews_enabled {
+        exports.push(MenuItem::separator());
+        exports.push(MenuItem::action(locale.app_text("review.cleanMarkdown"), ExportCleanMarkdown));
+    }
     cx.set_menus(vec![
         Menu { disabled: false, name: "Nomo".into(), items: vec![MenuItem::action(locale.app_text("menu.openSettings"), OpenSettings), MenuItem::separator(), MenuItem::action(locale.app_text("menu.quit"), Quit)] },
         Menu { disabled: false,
@@ -390,13 +399,7 @@ fn set_menus(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action(locale.app_text("menu.save"), Save),
                 MenuItem::action(locale.app_text("menu.saveAs"), SaveAs),
-                MenuItem::submenu(Menu::new(locale.app_text("chrome.export")).items([
-                    MenuItem::action(locale.app_text("menu.exportHtml"), ExportHtml),
-                    MenuItem::action(locale.app_text("menu.exportPdf"), ExportPdf),
-                    MenuItem::action(locale.app_text("menu.exportWord"), ExportWord),
-                    MenuItem::separator(),
-                    MenuItem::action(locale.app_text("review.cleanMarkdown"), ExportCleanMarkdown),
-                ])),
+                MenuItem::submenu(Menu::new(locale.app_text("chrome.export")).items(exports)),
                 MenuItem::action(locale.app_text("menu.print"), PrintDocument),
                 MenuItem::separator(),
                 MenuItem::action(locale.app_text("menu.closeTab"), CloseTab),

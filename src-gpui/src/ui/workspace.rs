@@ -2126,7 +2126,9 @@ impl Render for Workspace {
                 if let Some(document) = self.document() {
                     document.update(cx, |host, cx| host.set_review_outline(floating_outline, cx));
                 }
-                let reviews = if shell_visible && !self.mini.active() { self.render_review_list(floating_outline, &theme, cx) } else { None };
+                let reviews = if settings.reviews_enabled && shell_visible && !self.mini.active() {
+                    self.render_review_list(floating_outline, &theme, cx)
+                } else { None };
                 let search = self.render_search(floating_outline, &theme, cx);
                 let reveal_toolbar = (shell_visible && !settings.show_toolbar && self.toolbar_motion.is_none()).then(|| {
                     div().id("reveal-toolbar").absolute().top_0().right(px(16.0)).w(px(32.0)).h(px(18.0))
@@ -2151,7 +2153,7 @@ impl Render for Workspace {
             }
         }};
         let popover=self.popover.as_ref().map(|pending|gpui::deferred(pending.view.clone()).with_priority(4));
-        let review_popup = self.render_review_popup(floating_outline, &theme, window, cx);
+        let review_popup = if settings.reviews_enabled { self.render_review_popup(floating_outline, &theme, window, cx) } else { None };
         let toolbar_popup = self.render_toolbar_popup(&theme, cx);
         let tab_context = self.render_tab_context(&theme, cx);
         let tab_drag_ghost = self.drag_ghost(&theme,cx);
@@ -2205,7 +2207,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ExportHtml, window, cx| w.export_document(crate::document_export::Format::Html, window, cx)))
             .on_action(cx.listener(|w, _: &ExportPdf, window, cx| w.export_document(crate::document_export::Format::Pdf, window, cx)))
             .on_action(cx.listener(|w, _: &ExportWord, window, cx| w.export_document(crate::document_export::Format::Word, window, cx)))
-            .when(mode.is_some() && self.export_job.is_none(), |root| root
+            .when(settings.reviews_enabled && mode.is_some() && self.export_job.is_none(), |root| root
                 .on_action(cx.listener(|w, _: &ExportCleanMarkdown, window, cx| w.export_document(crate::document_export::Format::CleanMarkdown, window, cx))))
             .on_action(cx.listener(|w, _: &PrintDocument, window, cx| w.print_document(window, cx)))
             .on_action(cx.listener(|w, _: &SaveAs, window, cx| {
@@ -2246,10 +2248,11 @@ impl Render for Workspace {
                 .on_action(cx.listener(|w, _: &ModeSemantic, window, cx| w.set_mode(EditorMode::Semantic, window, cx)))
                 .on_action(cx.listener(|w, _: &ModeSource, window, cx| w.set_mode(EditorMode::Source, window, cx)))
                 .on_action(cx.listener(|w, _: &ToggleEditLock, window, cx| w.toggle_editing_lock(window, cx)))
+                .on_action(cx.listener(|w, _: &ToggleOutline, _, cx| w.toggle_outline(cx))))
+            .when(settings.reviews_enabled && mode.is_some(), |root| root
                 .on_action(cx.listener(|w, _: &BrowseOpenReviews, window, cx| w.browse_reviews(reviews::Filter::Open, window, cx)))
                 .on_action(cx.listener(|w, _: &BrowseResolvedReviews, window, cx| w.browse_reviews(reviews::Filter::Resolved, window, cx)))
-                .on_action(cx.listener(|w, _: &BrowseDetachedReviews, window, cx| w.browse_reviews(reviews::Filter::Detached, window, cx)))
-                .on_action(cx.listener(|w, _: &ToggleOutline, _, cx| w.toggle_outline(cx))))
+                .on_action(cx.listener(|w, _: &BrowseDetachedReviews, window, cx| w.browse_reviews(reviews::Filter::Detached, window, cx))))
             .when(mode.is_some() && view_menu.split_available, |root| root
                 .on_action(cx.listener(|w, _: &ModeSplit, window, cx| w.set_mode(EditorMode::Split, window, cx))))
             .on_action(cx.listener(|w, _: &ToggleSidebar, window, cx| w.toggle_sidebar(window, cx)))

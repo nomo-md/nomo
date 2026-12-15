@@ -66,6 +66,7 @@ pub fn default_value(key: &str) -> Value {
         "typographyEnabled" => json!(false),
         "contentWidthPercent" => json!(60),
         "documentLineNumbersVisible" => json!(false),
+        "reviewsEnabled" => json!(false),
         "openDefaultBehavior" => json!("ask-every-time"),
         "restoreSessionOnStartup" => json!(true),
         "filePreviewEnabled" => json!(true),
@@ -143,6 +144,7 @@ pub struct Settings {
     pub reading_time: bool,
     pub outline_level: u8,
     pub document_line_numbers: bool,
+    pub reviews_enabled: bool,
     pub code_line_numbers: bool,
     pub code_preview_lines: u32,
     /// 代码块中 Tab 插入的缩进文本。
@@ -185,6 +187,7 @@ impl Default for Settings {
             reading_time: false,
             outline_level: 2,
             document_line_numbers: false,
+            reviews_enabled: false,
             code_line_numbers: true,
             code_preview_lines: 24,
             code_indent: "  ",
@@ -200,8 +203,12 @@ impl Default for Settings {
 impl Settings {
     /// 从共享配置文件加载；文件不存在或损坏时使用默认值（不覆盖损坏的文件）。
     pub fn load() -> Self {
+        Self::from_config(read_config())
+    }
+
+    fn from_config(config: Option<Value>) -> Self {
         let mut settings = Self::default();
-        if let Some(Value::Object(stored)) = read_config().and_then(|config| config.pointer("/app/settings").cloned()) {
+        if let Some(Value::Object(stored)) = config.and_then(|config| config.pointer("/app/settings").cloned()) {
             for (key, record) in stored {
                 if default_value(&key).is_null() {
                     continue;
@@ -296,6 +303,10 @@ impl Settings {
             image[field]=value;
             return Self::set_with(cx,"imageHandlingSettings",image,persist);
         }
+        if key == "reviewsEnabled" && cx.global::<Settings>().reviews_enabled && value.as_bool() != Some(true)
+            && !crate::ui::workspace::Workspace::prepare_disable_reviews(cx) {
+            return;
+        }
         let settings = cx.global_mut::<Settings>();
         let changed = settings.value(key) != value;
         if !changed && !persist {
@@ -313,6 +324,7 @@ impl Settings {
         }
         if key == "shortcutPreferences" { crate::ui::reload_key_bindings(cx); crate::set_menus(cx); }
         if key == "interfaceLanguage" { crate::set_menus(cx); cx.defer(crate::ui::workspace::refresh_interface_locales); }
+        if key == "reviewsEnabled" { crate::set_menus(cx); }
         // 影响排版结果的设置需要让文本与块布局缓存失效。
         if matches!(key, "documentFontFamily" | "monoFontFamily" | "codeBlockLineNumbersVisible" | "codeBlockPreviewLines" | "inlineCodeRenderingEnabled") {
             layout::bump_generation();
@@ -381,6 +393,7 @@ impl Settings {
         self.code_preview_lines = self.value("codeBlockPreviewLines").as_u64()
             .and_then(|n| u32::try_from(n).ok()).filter(|&n| n == 0 || n >= 3).unwrap_or(24);
         self.document_line_numbers = self.bool("documentLineNumbersVisible");
+        self.reviews_enabled = self.bool("reviewsEnabled");
         self.code_line_numbers = self.bool("codeBlockLineNumbersVisible");
         self.code_indent = match self.string("codeBlockIndent").as_str() {
             "spaces-4" => "    ",
@@ -424,6 +437,10 @@ pub(crate) fn config_lock_file(root: &std::path::Path) -> std::io::Result<std::f
 
 fn write_setting(key: &str, value: &Value, zoom_control_visible: bool) -> std::io::Result<()> {
     let path = config_path().ok_or_else(|| std::io::Error::other("无法确定配置目录"))?;
+    write_setting_at(path, key, value, zoom_control_visible)
+}
+
+fn write_setting_at(path: PathBuf, key: &str, value: &Value, zoom_control_visible: bool) -> std::io::Result<()> {
     let lock = config_lock_file(path.parent().ok_or_else(|| std::io::Error::other("配置目录无效"))?)?;
     lock.lock()?;
     let mut config = match std::fs::read_to_string(&path) {
@@ -452,6 +469,23 @@ fn write_setting(key: &str, value: &Value, zoom_control_visible: bool) -> std::i
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn reviews_default_off_and_persist_changes() {
+        assert!(!Settings::default().reviews_enabled);
+        assert_eq!(default_value("reviewsEnabled"), json!(false));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = || Settings::from_config(Some(serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()));
+        write_setting_at(path.clone(), "documentLineNumbersVisible", &json!(true), true).unwrap();
+        assert!(!load().reviews_enabled);
+        for enabled in [true, false] {
+            write_setting_at(path.clone(), "reviewsEnabled", &json!(enabled), true).unwrap();
+            let settings = load();
+            assert_eq!(settings.reviews_enabled, enabled);
+            assert!(settings.document_line_numbers);
+        }
+    }
 
     #[test]
     fn document_line_numbers_are_opt_in_and_independent_of_code() {

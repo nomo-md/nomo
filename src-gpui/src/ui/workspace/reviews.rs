@@ -147,6 +147,24 @@ fn elapsed_label(created: u64, now: u64, locale: ToolbarLocale) -> String {
 }
 
 impl Workspace {
+    // 设置作用于所有窗口。先按离开文档时的规则确认草稿，失败时让输入框和开关保持原状。
+    pub(crate) fn prepare_disable_reviews(cx: &mut App) -> bool {
+        for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workspace>()) {
+            let ready = handle.update(cx, |workspace, window, cx| {
+                if let Some(doc) = workspace.review_ui.draft.as_ref().and_then(|draft| draft.document.upgrade())
+                    && !workspace.finish_review_draft(&doc, window, cx) {
+                    window.activate_window();
+                    return false;
+                }
+                workspace.dismiss_review_popup(window, cx);
+                workspace.review_ui.list = None;
+                true
+            });
+            if !matches!(ready, Ok(true)) { return false; }
+        }
+        true
+    }
+
     pub(super) fn open_review(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         // 重新关联时允许选中已有批注的文字，不跳转到那条批注。
         if id.is_some() && self.review_ui.choosing_target() { return; }
@@ -159,6 +177,7 @@ impl Workspace {
     }
 
     fn show_review_popup(&mut self, kind: PopupKind, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.global::<Settings>().reviews_enabled { return; }
         let Some(document) = self.document() else { return; };
         if self.mini.active() {
             self.notice = Some(ToolbarLocale::current(cx).app_text("review.fullWindow").into());
