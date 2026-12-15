@@ -30,8 +30,8 @@ const CARD_PREVIEW_GAP: f32 = 12.0;
 const CARD_FOOTER_HEIGHT: f32 = 18.0;
 const CARD_LIFT: f32 = 3.0;
 const PREVIEW_FADE: Duration = Duration::from_millis(140);
-const MIN_CARD_WIDTH: f32 = 240.0;
-const MAX_CARD_WIDTH: f32 = 300.0;
+const MIN_CARD_WIDTH: f32 = 212.0;
+const MAX_CARD_WIDTH: f32 = 248.0;
 const GRID_GAP: f32 = 16.0;
 const GRID_SHADOW_INSET: f32 = 12.0;
 pub(super) const COMPACT_WINDOW_WIDTH: f32 = 850.0;
@@ -172,15 +172,15 @@ impl GridLayout {
 
 #[cfg(test)]
 mod grid_layout_tests {
-    use super::{GRID_GAP, GridLayout, MAX_CARD_WIDTH, MIN_CARD_WIDTH};
+    use super::{CARD_LIFT, GRID_GAP, GRID_SHADOW_INSET, GridLayout, MAX_CARD_WIDTH, MIN_CARD_WIDTH, card_height};
     use crate::ui::motion::SidebarFrame;
 
     #[test]
     fn closing_sidebar_expands_existing_columns_to_the_live_width() {
-        let available = 1040.0;
+        let available = 940.0;
         let sidebar = SidebarFrame {
             full_width: 250.0,
-            progress: 0.5,
+            progress: 0.75,
             target_visible: false,
         };
 
@@ -190,6 +190,35 @@ mod grid_layout_tests {
         let occupied = layout.card_width * layout.columns as f32
             + GRID_GAP * (layout.columns - 1) as f32;
         assert!((occupied - (available - sidebar.occupied_width())).abs() < 0.01);
+    }
+
+    #[test]
+    fn closing_sidebar_never_stretches_past_the_card_limit() {
+        let sidebar = SidebarFrame { full_width: 250.0, progress: 0.5, target_visible: false };
+        let layout = GridLayout::for_width(1040.0, sidebar);
+        assert_eq!((layout.columns, layout.card_width), (3, 248.0));
+    }
+
+    #[test]
+    fn compact_grid_fits_two_full_rows_in_the_standard_window() {
+        let sidebar = SidebarFrame { full_width: 252.0, progress: 1.0, target_visible: true };
+        let layout = GridLayout::for_width(1280.0 - 2.0 * (24.0 + GRID_SHADOW_INSET), sidebar);
+        assert_eq!((layout.columns, layout.card_width), (4, 227.0));
+        let row_height = card_height(layout.card_width) + CARD_LIFT + GRID_GAP;
+        assert!(2.0 * (row_height + GRID_SHADOW_INSET) <= 820.0 - 148.0);
+    }
+
+    #[test]
+    fn compact_grid_uses_the_available_width_in_narrow_and_wide_windows() {
+        for (width, sidebar_width, padding, columns) in [(760.0, 208.0, 18.0, 2), (1920.0, 252.0, 24.0, 7)] {
+            let sidebar = SidebarFrame { full_width: sidebar_width, progress: 1.0, target_visible: true };
+            let available = width - 2.0 * (padding + GRID_SHADOW_INSET);
+            let layout = GridLayout::for_width(available, sidebar);
+            assert_eq!(layout.columns, columns);
+            assert!((212.0..=248.0).contains(&layout.card_width));
+            let occupied = layout.card_width * columns as f32 + GRID_GAP * (columns - 1) as f32;
+            assert!((occupied - (available - sidebar_width)).abs() < 0.01);
+        }
     }
 
     #[test]
@@ -212,7 +241,7 @@ mod grid_layout_tests {
         let available = 2488.0;
         let layout = GridLayout::for_width(available, SidebarFrame::default());
 
-        assert_eq!(layout.columns, 8);
+        assert_eq!(layout.columns, 10);
         let occupied = layout.card_width * layout.columns as f32
             + GRID_GAP * (layout.columns - 1) as f32;
         assert!((occupied - available).abs() < 0.01);
@@ -222,7 +251,9 @@ mod grid_layout_tests {
     fn cards_grow_before_shrinking_to_fit_another_column() {
         let sidebar = SidebarFrame::default();
         let layout = GridLayout::for_width(600.0, sidebar);
-        assert_eq!((layout.columns, layout.card_width), (2, 292.0));
+        assert_eq!((layout.columns, layout.card_width), (2, 248.0));
+        let layout = GridLayout::for_width(480.0, sidebar);
+        assert_eq!((layout.columns, layout.card_width), (2, 232.0));
 
         let third_column_width = 3.0 * MIN_CARD_WIDTH + 2.0 * GRID_GAP;
         let layout = GridLayout::for_width(third_column_width - 1.0, sidebar);
