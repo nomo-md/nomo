@@ -1,1 +1,8 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Nomo 用户 QQ 群
+    url: https://nomo-md.pages.dev/community/#qq
+    about: 使用上有疑问，或者还不确定是不是 Bug？来群里聊聊。
+  - name: Nomo Discord
+    url: https://nomo-md.pages.dev/en/community/#discord
+    about: Ask a question or discuss an idea with Nomo users and contributors.

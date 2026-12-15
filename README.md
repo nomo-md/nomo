@@ -13,6 +13,8 @@
   <a href="https://github.com/nomo-md/nomo/releases"><img src="https://img.shields.io/github/v/release/nomo-md/nomo?style=flat-square&amp;label=release&amp;color=2f7d6f" alt="已发布版本"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows、macOS 与 Linux">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2f7d6f?style=flat-square" alt="AGPL-3.0-or-later 许可证"></a>
+  <a href="https://nomo-md.pages.dev/community/#qq"><img src="https://img.shields.io/badge/QQ%20%E7%BE%A4-144095237-1685d1?style=flat-square" alt="加入 QQ 群 144095237"></a>
+  <a href="https://nomo-md.pages.dev/community/#discord"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat-square&amp;logo=discord&amp;logoColor=white" alt="加入 Discord"></a>
 </p>
 
 <p align="center">
@@ -96,6 +98,8 @@ pwsh -File scripts/package-windows.ps1
 安装包与便携 ZIP 输出到 `.artifacts/packages/`。NomoMark 开发入口、测试方法与代码归属分别见[开发记录](./docs/nomo-mark.md)、[原生测试工具](./test-lab/README.md)和 [CLASSMAP](./CLASSMAP.md)。
 
 ## 参与与许可
+
+想问问 Nomo 怎么用，或聊聊正在做的功能？来 [Nomo 社区](https://nomo-md.pages.dev/community/) 加入 QQ 群或 Discord。
 
 通过 [Issue](https://github.com/nomo-md/nomo/issues) 反馈问题时，请附系统、应用版本、复现步骤与可分享的样例；也欢迎提交 [Pull Request](https://github.com/nomo-md/nomo/pulls)。
 

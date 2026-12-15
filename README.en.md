@@ -13,6 +13,8 @@
   <a href="https://github.com/nomo-md/nomo/releases"><img src="https://img.shields.io/github/v/release/nomo-md/nomo?style=flat-square&amp;label=release&amp;color=2f7d6f" alt="Published release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows, macOS, and Linux">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2f7d6f?style=flat-square" alt="AGPL-3.0-or-later license"></a>
+  <a href="https://nomo-md.pages.dev/en/community/#discord"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat-square&amp;logo=discord&amp;logoColor=white" alt="Join Discord"></a>
+  <a href="https://nomo-md.pages.dev/en/community/#qq"><img src="https://img.shields.io/badge/QQ-144095237-1685d1?style=flat-square" alt="Join QQ group 144095237"></a>
 </p>
 
 <p align="center">
@@ -96,6 +98,8 @@ pwsh -File scripts/package-windows.ps1
 The installer and portable ZIP are written to `.artifacts/packages/`. See [NomoMark notes](./docs/nomo-mark.md) for the development entrypoint, [native test tools](./test-lab/README.md) for verification, and [CLASSMAP](./CLASSMAP.md) for code ownership.
 
 ## Contribute and license
+
+Join the [Nomo community](https://nomo-md.pages.dev/en/community/) on Discord or QQ to ask questions and discuss features in development.
 
 When reporting an [issue](https://github.com/nomo-md/nomo/issues), include your system, app version, reproduction steps, and a shareable sample. [Pull requests](https://github.com/nomo-md/nomo/pulls) are welcome.
 

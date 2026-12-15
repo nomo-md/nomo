@@ -51,8 +51,11 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          notes=".github/release-notes/$RELEASE_TAG.md"
-          test -f "$notes" || { echo "Missing release notes: $notes" >&2; exit 1; }
+          source_notes=".github/release-notes/$RELEASE_TAG.md"
+          test -f "$source_notes" || { echo "Missing release notes: $source_notes" >&2; exit 1; }
+          notes="$RUNNER_TEMP/release-notes.md"
+          cp "$source_notes" "$notes"
+          printf '\n\n---\n\n%s\n' '[加入 Nomo 社区](https://nomo-md.pages.dev/community/) · [Join the Nomo community](https://nomo-md.pages.dev/en/community/)' >> "$notes"
           if gh release view "$RELEASE_TAG" --json isDraft > existing-release.json 2>/dev/null; then
             test "$(jq -r '.isDraft' existing-release.json)" = true || { echo 'Refusing to replace a published release' >&2; exit 1; }
           else

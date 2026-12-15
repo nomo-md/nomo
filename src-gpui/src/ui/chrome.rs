@@ -106,19 +106,21 @@ impl Default for ChromeState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Menu { File, Edit, Paragraph, Format, View, Recent, Export, Heading, Diagram, Window }
+enum Menu { File, Edit, Paragraph, Format, View, Help, Recent, Export, Heading, Diagram, Window }
 
 impl Menu {
+    const TOP_LEVEL: [Self; 6] = [Self::File, Self::Edit, Self::Paragraph, Self::Format, Self::View, Self::Help];
+
     fn label(self, locale: ToolbarLocale) -> &'static str {
         match self {
             Self::File => locale.app_text("menu.file"), Self::Edit => locale.app_text("menu.edit"), Self::Paragraph => locale.app_text("chrome.paragraph"),
             Self::Format => locale.app_text("menu.format"), Self::View => locale.app_text("chrome.view"), Self::Recent => locale.app_text("chrome.openRecent"),
             Self::Export => locale.app_text("chrome.export"), Self::Heading => locale.app_text("chrome.quickInsertHeading"), Self::Diagram => locale.app_text("chrome.diagram"),
-            Self::Window => locale.app_text("chrome.window"),
+            Self::Help => locale.app_text("menu.help"), Self::Window => locale.app_text("chrome.window"),
         }
     }
     fn index(self) -> usize {
-        match self { Self::File => 0, Self::Edit => 1, Self::Paragraph => 2, Self::Format => 3, Self::View => 4, _ => 0 }
+        Self::TOP_LEVEL.iter().position(|menu| *menu == self).expect("top-level menu")
     }
 }
 
@@ -270,6 +272,10 @@ impl Chrome {
                 action(locale.app_text("chrome.switchTheme"), "Ctrl + Shift + L", || Box::new(action::ToggleTheme), true),
                 action(locale.app_text("shortcuts.toggleSidebar"), "Ctrl + Shift + F", || Box::new(action::ToggleSidebar), true),
             ],
+            Menu::Help => vec![
+                action(locale.app_text("menu.community"), "", || Box::new(action::OpenCommunity), true),
+                action(locale.app_text("settings.issue"), "", || Box::new(action::ReportIssue), true),
+            ],
             Menu::Heading => vec![
                 action(locale.app_text("menu.heading1"), "Ctrl + 1", || Box::new(action::Heading1), doc),
                 action(locale.app_text("menu.heading2"), "Ctrl + 2", || Box::new(action::Heading2), doc),
@@ -387,12 +393,12 @@ impl Chrome {
                 if let Some(item) = current.and_then(|index| entries.get(index)).filter(|item| matches!(item.action, MenuAction::Submenu(_))) {
                     self.run(item, window, cx);
                 } else if self.submenu.is_none() && menu != Menu::Window {
-                    self.open([Menu::File, Menu::Edit, Menu::Paragraph, Menu::Format, Menu::View][(menu.index() + 1) % 5], window, cx);
+                    self.open(Menu::TOP_LEVEL[(menu.index() + 1) % Menu::TOP_LEVEL.len()], window, cx);
                 }
             }
             "left" => {
                 if self.submenu.take().is_some() { self.subselected = None; cx.notify(); }
-                else if menu != Menu::Window { self.open([Menu::File, Menu::Edit, Menu::Paragraph, Menu::Format, Menu::View][(menu.index() + 4) % 5], window, cx); }
+                else if menu != Menu::Window { self.open(Menu::TOP_LEVEL[(menu.index() + Menu::TOP_LEVEL.len() - 1) % Menu::TOP_LEVEL.len()], window, cx); }
             }
             "tab" => self.dismiss(window, cx),
             _ => return,
@@ -511,9 +517,10 @@ impl Render for Chrome {
         if !cfg!(target_os = "macos") {
             root = root.child(div().text_size(px(14.0)).font_weight(FontWeight(650.0)).opacity(0.9).mr(px(6.0)).child("Nomo"));
             let mut nav = div().flex().items_center().gap(px(1.0)).flex_none();
-            for menu in [Menu::File, Menu::Edit, Menu::Paragraph, Menu::Format, Menu::View] {
+            let menu_padding = if viewport.width < px(740.0) { px(3.0) } else { px(8.0) };
+            for menu in Menu::TOP_LEVEL {
                 let open = self.menu == Some(menu);
-                let trigger = div().id(("chrome-menu-trigger", menu.index())).h(px(32.0)).px(px(8.0))
+                let trigger = div().id(("chrome-menu-trigger", menu.index())).h(px(32.0)).px(menu_padding)
                     .flex().items_center().rounded(px(4.0)).cursor_pointer()
                     .when(cfg!(target_os = "windows"), |el| el.occlude())
                     .when(open, |el| el.bg(gpui::rgba(0x80808026))).hover(|style| style.bg(gpui::rgba(0x80808026))).child(menu.label(locale))
@@ -533,7 +540,7 @@ impl Render for Chrome {
                 }
                 nav = nav.child(item);
             }
-            root = root.child(nav.child(div().id("chrome-settings").h(px(32.0)).px(px(8.0)).flex().items_center()
+            root = root.child(nav.child(div().id("chrome-settings").h(px(32.0)).px(menu_padding).flex().items_center()
                 .rounded(px(4.0)).cursor_pointer().hover(|style| style.bg(theme.hover)).child(locale.app_text("chrome.settings"))
                 .when(cfg!(target_os = "windows"), |el| el.occlude())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
