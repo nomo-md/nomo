@@ -69,7 +69,7 @@ actions!(
         CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind,
         ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
-        ResetOutlinePosition, ToggleSplitGuide, ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
+        ResetOutlinePosition, ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
         Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, ClearFormatting, Paragraph, Quote, BulletList, OrderedList, TaskList, CodeBlock, Table,
         MathBlock, InsertImage, InsertFootnote, InsertToc, InsertCallout, InsertDetails, BlockComment, EditFrontMatter, Rule, PromoteHeading, DemoteHeading, OpenSettings, ShowHome, RecoverDocuments, ToggleMini, Quit
@@ -287,7 +287,6 @@ pub struct Workspace {
     toolbar_mode_target: Option<f32>,
     toolbar_mode_motion: Option<(Instant, usize, f32, f32)>,
     toolbar_mode_motion_id: usize,
-    split_guide_visible: bool,
     tab_overflow: Rc<Cell<bool>>,
     tab_menu_open: bool,
     tab_menu_button_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -470,7 +469,6 @@ impl Workspace {
             toolbar_mode_target: None,
             toolbar_mode_motion: None,
             toolbar_mode_motion_id: 0,
-            split_guide_visible: false,
             tab_overflow: Rc::new(Cell::new(false)),
             tab_menu_open: false,
             tab_menu_button_bounds: Rc::new(Cell::new(None)),
@@ -1860,11 +1858,6 @@ impl Workspace {
             .child(documents)
     }
 
-    fn toggle_split_guide(&mut self, cx: &mut Context<Self>) {
-        self.split_guide_visible = !self.split_guide_visible;
-        cx.notify();
-    }
-
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.home_visible {
             Settings::toggle(cx, "homeSidebarHidden");
@@ -2056,7 +2049,6 @@ impl Render for Workspace {
         view_menu.editing_locked = status.as_ref().is_some_and(|status| status.editing_locked);
         view_menu.split_available = self.active_pair().is_none();
         view_menu.outline_visible = outline_visible;
-        view_menu.split_guide = (mode == Some(EditorMode::Split) && !mini).then_some(self.split_guide_visible);
         #[cfg(target_os = "macos")]
         if cx.try_global::<crate::LastActiveWorkspace>().is_some_and(|active| active.0 == window.window_handle()) {
             view_menu.sync_native(cx);
@@ -2136,12 +2128,6 @@ impl Render for Workspace {
                 }
                 let reviews = if shell_visible && !self.mini.active() { self.render_review_list(floating_outline, &theme, cx) } else { None };
                 let search = self.render_search(floating_outline, &theme, cx);
-                let split_guide = (mode == EditorMode::Split && self.split_guide_visible).then(|| {
-                    gpui::canvas(|_, _, _| (), |bounds, _, window, _| {
-                        let origin = bounds.origin + gpui::point(px(0.0), px(f32::from(bounds.size.height) * 0.3));
-                        window.paint_quad(gpui::fill(gpui::Bounds::new(origin, gpui::size(bounds.size.width, px(1.0))), gpui::rgba(0xef4444b8)));
-                    }).absolute().size_full()
-                });
                 let reveal_toolbar = (shell_visible && !settings.show_toolbar && self.toolbar_motion.is_none()).then(|| {
                     div().id("reveal-toolbar").absolute().top_0().right(px(16.0)).w(px(32.0)).h(px(18.0))
                         .opacity(shell_visibility)
@@ -2160,7 +2146,7 @@ impl Render for Workspace {
                     .child(div().relative().flex_1().min_h_0()
                         .children((shell_visible || self.search.is_some()).then_some(outline_measure))
                         .child(self.mini.render_paper(editors, &theme)).children(outline)
-                        .children(reviews).children(search).children(split_guide).children(reveal_toolbar))
+                        .children(reviews).children(search).children(reveal_toolbar))
                     .into_any_element()
             }
         }};
@@ -2266,8 +2252,6 @@ impl Render for Workspace {
                 .on_action(cx.listener(|w, _: &ToggleOutline, _, cx| w.toggle_outline(cx))))
             .when(mode.is_some() && view_menu.split_available, |root| root
                 .on_action(cx.listener(|w, _: &ModeSplit, window, cx| w.set_mode(EditorMode::Split, window, cx))))
-            .when(view_menu.split_guide.is_some(), |root| root
-                .on_action(cx.listener(|w, _: &ToggleSplitGuide, _, cx| w.toggle_split_guide(cx))))
             .on_action(cx.listener(|w, _: &ToggleSidebar, window, cx| w.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|w, _: &GlobalFind, window, cx| w.open_global_search(None, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleToolbar, _, cx| w.toggle_toolbar(cx)))
