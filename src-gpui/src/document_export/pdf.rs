@@ -8,6 +8,9 @@ use std::{collections::BTreeMap, path::Path};
 use unicode_bidi::{BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "pdf_reviews.rs"]
+mod reviews;
+
 const PAGE_W: f32 = 595.28;
 const PAGE_H: f32 = 841.89;
 const MARGIN: f32 = 56.69;
@@ -16,7 +19,7 @@ const HEIGHT: f32 = PAGE_H - 2.0 * MARGIN;
 #[derive(Clone)]
 enum ItemKind { Text { text: String, glyphs: Vec<KrillaGlyph>, font: usize, size: f32, style: Style }, Image(usize) }
 #[derive(Clone)]
-struct Item { kind: ItemKind, width: f32, height: f32, level: Level, whitespace: bool }
+struct Item { kind: ItemKind, width: f32, height: f32, level: Level, whitespace: bool, source: Option<std::ops::Range<usize>> }
 #[derive(Clone, Default)]
 struct Line { items: Vec<Item>, width: f32, height: f32 }
 enum Draw { Item { item: Item, x: f32, y: f32 }, Rect { x: f32, y: f32, w: f32, h: f32, color: [u8; 3] } }
@@ -28,7 +31,7 @@ struct Layout<'a> {
 pub(super) fn rgb_bytes(value: gpui::Hsla) -> [u8; 3] {
     let c: gpui::Rgba = value.into(); [(c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8]
 }
-pub(super) fn render(model: &Model, mut media: PreparedMedia, title: &str, appearance: &Appearance, path: Option<&Path>, job: &Job, report: &mut ExportReport) -> Result<Vec<u8>, String> {
+pub(super) fn render(model: &Model, mut media: PreparedMedia, title: &str, appearance: &Appearance, path: Option<&Path>, job: &Job, report: &mut ExportReport, reviews: &[crate::reviews::Review]) -> Result<Vec<u8>, String> {
     let mut layout = Layout { fonts: Fonts::new(appearance), placements: &media.placements, image_uses: vec![0; media.image_count()],
         pages: vec![Vec::new()], y: MARGIN, bytes: 0, glyphs: 0, prepared: 0,
         destinations: BTreeMap::new(), headings: Vec::new(), appearance, job, report };
@@ -88,6 +91,7 @@ pub(super) fn render(model: &Model, mut media: PreparedMedia, title: &str, appea
         for node in nodes(&headings, &mut 0, 0) { outline.push_child(node); }
         doc.set_outline(outline);
     }
+    let mut review_layout = reviews::ReviewLayout::new(reviews, report);
     for draws in pages {
         job.check()?;
         let mut page = doc.start_page_with(PageSettings::from_wh(paper.0, paper.1).ok_or("PDF 页面尺寸无效")?);
@@ -98,6 +102,7 @@ pub(super) fn render(model: &Model, mut media: PreparedMedia, title: &str, appea
             rectangle(&mut surface, 0.0, 0.0, PAGE_W, PAGE_H, rgb_bytes(appearance.theme.document_bg));
             for draw in draws {
                 job.check()?;
+                review_layout.record(&draw)?;
                 match draw {
                     Draw::Rect { x, y, w, h, color } => rectangle(&mut surface, x, y, w, h, color),
                     Draw::Item { item, x, y } => match item.kind {
@@ -142,11 +147,13 @@ pub(super) fn render(model: &Model, mut media: PreparedMedia, title: &str, appea
             if sheet_transform.is_some() { surface.pop(); }
             surface.finish();
         }
+        review_layout.finish_page(&mut annotations)?;
         for annotation in annotations { page.add_annotation(annotation); } page.finish();
     }
     job.check()?;
     drop(media);
-    let output = doc.finish().map_err(|e| format!("PDF 封装失败：{e:?}"))?;
+    let mut output = doc.finish().map_err(|e| format!("PDF 封装失败：{e:?}"))?;
+    review_layout.finish(&mut output, job, report)?;
     job.check()?; Ok(output)
 }
 pub(super) fn percent_decode(id: &str) -> String {
@@ -189,17 +196,24 @@ impl Layout<'_> {
         for block in blocks { self.job.check()?; match block {
             Block::Paragraph(p) => self.paragraph(p)?, Block::Table(t) => self.table(t)?,
             Block::Rule => { self.ensure(18.0)?; self.add(Draw::Rect { x: MARGIN, y: self.y + 6.0, w: WIDTH, h: 0.7, color: rgb_bytes(self.appearance.theme.border) })?; self.y += 18.0; },
-            Block::Code { text, language } => {
+            Block::Code { text, language, offsets } => {
                 let spans = (text.len() <= 256 * 1024).then(|| crate::markdown::highlight::code_block_uncached(text, language));
                 for (index, line) in text.lines().enumerate() {
+                    let at = line.as_ptr() as usize - text.as_ptr() as usize;
+                    let origin = |part: std::ops::Range<usize>| {
+                        let start = at + part.start;
+                        let index = offsets.partition_point(|&(from, _)| from <= start).checked_sub(1)?;
+                        let (from, source) = offsets[index];
+                        Some(source + (start - from)..source + (at + part.end - from))
+                    };
                     let mut runs = Vec::new();
-                    if self.appearance.line_numbers { runs.push(Run { content: Content::Text(format!("{:>4}  ", index + 1)), style: Style { mono: true, ..Default::default() } }); }
+                    if self.appearance.line_numbers { runs.push(Run { content: Content::Text(format!("{:>4}  ", index + 1)), source: None, style: Style { mono: true, ..Default::default() } }); }
                     let mut cursor = 0;
                     if let Some(spans) = spans.as_ref().and_then(|s| s.get(index)) { for (range, s) in spans {
-                        if range.start > cursor { runs.push(Run { content: Content::Text(line[cursor..range.start].into()), style: Style { mono: true, ..Default::default() } }); }
-                        if let Some(value) = line.get(range.clone()) { runs.push(Run { content: Content::Text(value.into()), style: Style { mono: true, bold: s.bold, italic: s.italic, color: Some(rgb_bytes(s.color.resolve(&self.appearance.theme))), ..Default::default() } }); cursor = range.end; }
+                        if range.start > cursor { runs.push(Run { content: Content::Text(line[cursor..range.start].into()), source: origin(cursor..range.start), style: Style { mono: true, ..Default::default() } }); }
+                        if let Some(value) = line.get(range.clone()) { runs.push(Run { content: Content::Text(value.into()), source: origin(range.clone()), style: Style { mono: true, bold: s.bold, italic: s.italic, color: Some(rgb_bytes(s.color.resolve(&self.appearance.theme))), ..Default::default() } }); cursor = range.end; }
                     } }
-                    if cursor < line.len() || runs.is_empty() { runs.push(Run { content: Content::Text(line[cursor..].into()), style: Style { mono: true, ..Default::default() } }); }
+                    if cursor < line.len() || runs.is_empty() { runs.push(Run { content: Content::Text(line[cursor..].into()), source: origin(cursor..line.len()), style: Style { mono: true, ..Default::default() } }); }
                     let lines = self.lines(&runs, WIDTH - 12.0, (self.appearance.size * 0.7).clamp(7.0, 24.0))?;
                     for line in lines { self.ensure(line.height)?; let h = line.height; self.draw_line(line, MARGIN + 6.0, self.y, WIDTH - 12.0, Alignment::Left)?; self.y += h; }
                 }
@@ -224,7 +238,7 @@ impl Layout<'_> {
                     let asset = &self.placements[*id];
                     let scale = (available / asset.width).min((HEIGHT - 10.0) / asset.height).min(1.0);
                     if asset.block && !line.items.is_empty() { lines.push(std::mem::take(&mut line)); }
-                    let item = Item { kind: ItemKind::Image(asset.image), width: asset.width*scale, height: asset.height*scale, level, whitespace: false };
+                    let item = Item { kind: ItemKind::Image(asset.image), width: asset.width*scale, height: asset.height*scale, level, whitespace: false, source: run.source.clone() };
                     append(item, &mut line, &mut lines, available);
                     if asset.block { lines.push(std::mem::take(&mut line)); }
                     offset += '\u{fffc}'.len_utf8();
@@ -233,6 +247,7 @@ impl Layout<'_> {
                     let mut style = run.style.clone();
                     let text = match &run.content { Content::Footnote(label) => { style.shift = 1; style.link = Some(format!("#nomo-footnote-{label}")); label.as_str() }, _ => run.label() };
                     let run_size = size * style.scale() * if style.shift != 0 { 0.75 } else { 1.0 };
+                    let run_start = offset;
                     for word in text.split_word_bounds() {
                         if word.contains(['\n','\r']) { for ch in word.chars() { if ch == '\n' { lines.push(std::mem::take(&mut line)); line.height = size*1.5; } offset += ch.len_utf8(); } continue; }
                         let original_length = word.len(); let start = offset;
@@ -241,13 +256,22 @@ impl Layout<'_> {
                             let level = bidi.levels.get(offset).copied().unwrap_or(level);
                             let (glyphs, width) = self.fonts.shape(font, &part, run_size, level.is_rtl())?;
                             let chunks: Vec<&str> = if width > available { part.graphemes(true).collect() } else { vec![&part] };
+                            let mut local = offset - run_start;
                             for (i, chunk) in chunks.iter().enumerate() {
                                 count += 1;
                                 if count > 100_000 { return Err("单段落排版超过预算。".into()); }
                                 let (shaped, width) = if chunks.len() == 1 && i == 0 { (glyphs.clone(), width) } else { self.fonts.shape(font, chunk, run_size, level.is_rtl())? };
                                 self.prepared += shaped.len() * std::mem::size_of::<KrillaGlyph>() + chunk.len() + 256;
                                 if self.prepared > 64 * 1024 * 1024 { return Err("PDF 待分页字形超过 64 MiB 预算。".into()); }
-                                let item = Item { kind: ItemKind::Text { text: chunk.to_string(), glyphs: shaped, font, size: run_size, style: style.clone() }, width,
+                                let source = run.source.as_ref().map(|span| {
+                                    if span.len() != text.len() { span.clone() }
+                                    else if word.len() != original_length {
+                                        let from = span.start + start - run_start;
+                                        from..from + original_length
+                                    } else { span.start + local..span.start + local + chunk.len() }
+                                });
+                                local += chunk.len();
+                                let item = Item { source, kind: ItemKind::Text { text: chunk.to_string(), glyphs: shaped, font, size: run_size, style: style.clone() }, width,
                                     height: size * style.scale() * self.appearance.line_height.clamp(1.0,2.5), level, whitespace: !style.mono && chunk.chars().all(char::is_whitespace) };
                                 append(item, &mut line, &mut lines, available);
                             }

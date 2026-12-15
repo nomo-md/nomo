@@ -108,7 +108,7 @@ impl Media<'_> {
             match block {
                 Block::Paragraph(p) => self.runs(&mut p.runs)?,
                 Block::Table(t) => { for c in &mut t.cells { self.runs(&mut c.runs)?; } },
-                Block::Code { text, language } if language.eq_ignore_ascii_case("mermaid") => {
+                Block::Code { text, language, offsets } if language.eq_ignore_ascii_case("mermaid") => {
                     self.enhancements += 1;
                     let image = if self.enhancements <= 256 && text.len() <= 64 * 1024 {
                         self.picture(SourceKind::Mermaid, text, |media| {
@@ -120,7 +120,8 @@ impl Media<'_> {
                     match image {
                         Some(picture) => {
                             let content = self.place(picture, true, "Mermaid 图表", "", "");
-                            *block = Block::Paragraph(Paragraph { runs: vec![Run { content, style: Style::default() }], ..Default::default() });
+                            let source = offsets.first().zip(offsets.last()).map(|(&(_, start), &(at, last))| start..last + text.len() - at);
+                            *block = Block::Paragraph(Paragraph { runs: vec![Run { content, style: Style::default(), source }], ..Default::default() });
                         }
                         None => self.report.warn("部分 Mermaid 图表未能渲染，已保留源码"),
                     }

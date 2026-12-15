@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::sync::oneshot;
 use windows::{
-    core::{Error, HRESULT, HSTRING, PCWSTR, Result, w},
+    core::{Error, HRESULT, HSTRING, Interface, PCWSTR, Result, w},
     Win32::{
         Foundation::{ERROR_CANCELLED, E_HANDLE, HWND},
         System::Com::{
@@ -18,7 +18,7 @@ use windows::{
         UI::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FileSaveDialog, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
-                IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+                IFileDialogCustomize, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::{KillTimer, SetTimer},
         },
@@ -32,6 +32,57 @@ pub(crate) fn prompt(
     locale: ToolbarLocale,
     request: WindowRequest,
 ) -> std::result::Result<oneshot::Receiver<Result<Option<PathBuf>>>, ControlError> {
+    with_dialog(window, locale, move |owner, dialog| {
+        let markdown = HSTRING::from(locale.app_text("save.markdownFiles"));
+        let all = HSTRING::from(locale.app_text("save.allFiles"));
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: PCWSTR(markdown.as_ptr()), pszSpec: w!("*.md") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
+        ];
+        let is_md = Path::new(&filename).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        unsafe {
+            dialog.SetFileTypes(&filters)?;
+            dialog.SetFileTypeIndex(if is_md { 1 } else { 2 })?;
+            // 由当前筛选器提供扩展名；通配符筛选器没有后备扩展名。
+            dialog.SetDefaultExtension(w!(""))?;
+        }
+        choose_path(owner, dialog, &directory, &filename, request)
+    })
+}
+
+const INCLUDE_REVIEWS: u32 = 1001;
+
+fn pdf_controls(dialog: &IFileSaveDialog, locale: ToolbarLocale) -> Result<IFileDialogCustomize> {
+    let controls: IFileDialogCustomize = dialog.cast()?;
+    let label = HSTRING::from(locale.app_text("review.includePdf"));
+    unsafe {
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("PDF"), pszSpec: w!("*.pdf") }])?;
+        dialog.SetDefaultExtension(w!("pdf"))?;
+        controls.AddCheckButton(INCLUDE_REVIEWS, &label, false)?;
+    }
+    Ok(controls)
+}
+
+pub(crate) fn prompt_pdf(
+    window: &Window,
+    directory: PathBuf,
+    filename: String,
+    locale: ToolbarLocale,
+    request: WindowRequest,
+) -> std::result::Result<oneshot::Receiver<Result<Option<(PathBuf, bool)>>>, ControlError> {
+    with_dialog(window, locale, move |owner, dialog| {
+        let controls = pdf_controls(dialog, locale)?;
+        let Some(path) = choose_path(owner, dialog, &directory, &filename, request)? else { return Ok(None); };
+        let include = unsafe { controls.GetCheckButtonState(INCLUDE_REVIEWS)? }.as_bool();
+        Ok(Some((path, include)))
+    })
+}
+
+fn with_dialog<T: Send + 'static>(
+    window: &Window,
+    locale: ToolbarLocale,
+    show: impl FnOnce(HWND, &IFileSaveDialog) -> Result<Option<T>> + Send + 'static,
+) -> std::result::Result<oneshot::Receiver<Result<Option<T>>>, ControlError> {
     let handle = HasWindowHandle::window_handle(window).map_err(|error| dialog_error(error, locale))?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return Err(dialog_error(Error::from_hresult(E_HANDLE), locale));
@@ -41,7 +92,11 @@ pub(crate) fn prompt(
     // Shell 的模态循环独占一个 STA，GPUI 主线程继续响应窗口消息。
     std::thread::Builder::new().name("nomo-save-dialog".into()).spawn(move || {
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.and_then(|()| {
-            let result = choose_path(HWND(owner.get() as _), &directory, &filename, locale, request);
+            let result = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }
+                .and_then(|dialog: IFileSaveDialog| {
+                    unsafe { dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?; }
+                    show(HWND(owner.get() as _), &dialog)
+                });
             unsafe { CoUninitialize() };
             result
         });
@@ -51,24 +106,9 @@ pub(crate) fn prompt(
 }
 
 fn choose_path(
-    owner: HWND, directory: &Path, filename: &str, locale: ToolbarLocale, request: WindowRequest,
+    owner: HWND, dialog: &IFileSaveDialog, directory: &Path, filename: &str, request: WindowRequest,
 ) -> Result<Option<PathBuf>> {
-    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
-    let markdown = HSTRING::from(locale.app_text("save.markdownFiles"));
-    let all = HSTRING::from(locale.app_text("save.allFiles"));
-    let filters = [
-        COMDLG_FILTERSPEC { pszName: PCWSTR(markdown.as_ptr()), pszSpec: w!("*.md") },
-        COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
-    ];
-    let is_md = Path::new(filename).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-    unsafe {
-        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
-        dialog.SetFileTypes(&filters)?;
-        dialog.SetFileTypeIndex(if is_md { 1 } else { 2 })?;
-        // 由当前筛选器提供扩展名；通配符筛选器没有后备扩展名。
-        dialog.SetDefaultExtension(w!(""))?;
-        dialog.SetFileName(&HSTRING::from(filename))?;
-    }
+    unsafe { dialog.SetFileName(&HSTRING::from(filename))?; }
     let folder = explorer_path(directory)?;
     let folder = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(folder.as_ptr()), None) };
     if let Err(error) = folder.and_then(|folder| unsafe { dialog.SetFolder(&folder) }) {
@@ -105,4 +145,23 @@ unsafe extern "system" fn close_if_cancelled(_: HWND, _: u32, _: usize, _: u32) 
     if let Some(dialog) = dialog {
         let _ = unsafe { dialog.Close(HRESULT::from_win32(ERROR_CANCELLED.0)) };
     }
+}
+
+#[test]
+fn pdf_export_native_checkbox_starts_clear_for_each_dialog() -> Result<()> {
+    // 仅创建控件并读取状态，不调用 Show 或写入文件。
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?; }
+    struct Apartment;
+    impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+    let _apartment = Apartment;
+    for _ in 0..2 {
+        let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
+        let controls = pdf_controls(&dialog, ToolbarLocale::fallback())?;
+        unsafe {
+            assert!(!controls.GetCheckButtonState(INCLUDE_REVIEWS)?.as_bool());
+            controls.SetCheckButtonState(INCLUDE_REVIEWS, true)?;
+            assert!(controls.GetCheckButtonState(INCLUDE_REVIEWS)?.as_bool());
+        }
+    }
+    Ok(())
 }

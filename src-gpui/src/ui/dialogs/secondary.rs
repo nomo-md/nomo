@@ -5,7 +5,11 @@ use std::sync::Arc;
 
 pub(super) const REMEMBER: usize = 1 << 16;
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum SecondaryKind { External, Folder, Close, Recovery, Update, UpdateSuccess }
+pub(crate) enum SecondaryKind {
+    External, Folder, Close, Recovery, Update, UpdateSuccess,
+    #[cfg(any(not(windows), test))]
+    Export,
+}
 #[derive(Clone, Copy)]
 pub(crate) enum Tone { Normal, Primary, Accent, TextAccent, Quiet, Warning, Danger, DangerSoft }
 pub(crate) struct SecondaryAction { pub label: UiMessage, pub icon: IconName, pub tone: Tone }
@@ -24,7 +28,12 @@ pub(crate) struct SecondaryDialog {
     pub leading: Vec<UiMessage>,
 }
 impl SecondaryDialog {
-    fn width(&self) -> f32 { match self.kind { SecondaryKind::External => 560.0, SecondaryKind::Folder => 420.0, SecondaryKind::Close | SecondaryKind::Recovery => 392.0, _ => 640.0 } }
+    fn width(&self) -> f32 { match self.kind {
+        SecondaryKind::External => 560.0, SecondaryKind::Folder => 420.0,
+        #[cfg(any(not(windows), test))]
+        SecondaryKind::Export => 360.0,
+        SecondaryKind::Close | SecondaryKind::Recovery => 392.0, _ => 640.0,
+    } }
     pub(super) fn backdrop(&self) -> f32 { if self.kind == SecondaryKind::Folder { 0.45 } else if matches!(self.kind,SecondaryKind::Update|SecondaryKind::UpdateSuccess) {0.32} else { 0.34 } }
 }
 #[derive(Clone, Copy)]

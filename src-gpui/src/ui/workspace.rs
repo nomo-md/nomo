@@ -65,7 +65,7 @@ use explorer::ExplorerState;
 actions!(
     workspace,
     [
-        NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, PrintDocument,
+        NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, ExportCleanMarkdown, PrintDocument,
         CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind,
         ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
@@ -2067,7 +2067,12 @@ impl Render for Workspace {
             can_redo:status.as_ref().is_some_and(|s|s.can_redo && !s.editing_locked),
             recent, update:crate::ui::updates::chrome_state(cx),
             capabilities:vec![ChromeCapability::Recent,ChromeCapability::NewWindow,ChromeCapability::HeadingLevels,ChromeCapability::HeadingAdjustment,ChromeCapability::ClearFormatting,ChromeCapability::LinkPicker,ChromeCapability::TablePicker,ChromeCapability::MathInline,ChromeCapability::Callout,ChromeCapability::Details,ChromeCapability::InlineComment,ChromeCapability::BlockComment,ChromeCapability::FrontMatter,ChromeCapability::Diagrams,ChromeCapability::Footnote,ChromeCapability::Toc,ChromeCapability::UnavailableNotice]
-                .into_iter().chain([ChromeCapability::SoftwareUpdate]).chain([ChromeCapability::ExportHtml, ChromeCapability::ExportPdf, ChromeCapability::ExportWord, ChromeCapability::Print].into_iter().filter(|_| self.export_job.is_none())).chain((self.active_pair().is_none() && status.is_some() && crate::ui::mini::unavailable_reason(window).is_none()).then_some(ChromeCapability::Mini)).collect(),
+                .into_iter().chain([ChromeCapability::SoftwareUpdate])
+                .chain([
+                    ChromeCapability::ExportHtml, ChromeCapability::ExportPdf, ChromeCapability::ExportWord,
+                    ChromeCapability::ExportCleanMarkdown, ChromeCapability::Print,
+                ].into_iter().filter(|_| self.export_job.is_none()))
+                .chain((self.active_pair().is_none() && status.is_some() && crate::ui::mini::unavailable_reason(window).is_none()).then_some(ChromeCapability::Mini)).collect(),
             ..Default::default()
         },cx));
         let chrome = shell_visible.then(|| mini::shell_row(self.chrome.clone().into_any_element(), px(crate::ui::chrome::TITLEBAR_HEIGHT), shell_visibility));
@@ -2206,6 +2211,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ExportHtml, window, cx| w.export_document(crate::document_export::Format::Html, window, cx)))
             .on_action(cx.listener(|w, _: &ExportPdf, window, cx| w.export_document(crate::document_export::Format::Pdf, window, cx)))
             .on_action(cx.listener(|w, _: &ExportWord, window, cx| w.export_document(crate::document_export::Format::Word, window, cx)))
+            .when(mode.is_some() && self.export_job.is_none(), |root| root
+                .on_action(cx.listener(|w, _: &ExportCleanMarkdown, window, cx| w.export_document(crate::document_export::Format::CleanMarkdown, window, cx))))
             .on_action(cx.listener(|w, _: &PrintDocument, window, cx| w.print_document(window, cx)))
             .on_action(cx.listener(|w, _: &SaveAs, window, cx| {
                 if let Some(buffer) = w.document() {

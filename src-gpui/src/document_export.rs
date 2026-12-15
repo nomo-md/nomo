@@ -16,10 +16,10 @@ mod word;
 #[cfg(test)] mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Format { Html, Pdf, Word }
+pub(crate) enum Format { Html, Pdf, Word, CleanMarkdown, AnnotatedPdf }
 impl Format {
-    pub(crate) fn extension(self) -> &'static str { match self { Self::Html => "html", Self::Pdf => "pdf", Self::Word => "docx" } }
-    pub(crate) fn label(self) -> &'static str { match self { Self::Html => "HTML", Self::Pdf => "PDF", Self::Word => "Word" } }
+    pub(crate) fn extension(self) -> &'static str { match self { Self::Html => "html", Self::Pdf | Self::AnnotatedPdf => "pdf", Self::Word => "docx", Self::CleanMarkdown => "md" } }
+    pub(crate) fn label(self) -> &'static str { match self { Self::Html => "HTML", Self::Pdf | Self::AnnotatedPdf => "PDF", Self::Word => "Word", Self::CleanMarkdown => "Markdown" } }
 }
 
 // 只由用户触发；排版、字体和资源均随这次任务释放。
@@ -62,6 +62,9 @@ impl Snapshot {
         Ok(snapshot)
     }
     pub(crate) fn id(&self) -> &str { &self.handle.snapshot_id }
+    pub(crate) fn has_pdf_reviews(&self) -> bool {
+        self.handle.reviews.items.iter().any(|review| !review.resolved && review.range().is_some())
+    }
     pub(crate) fn release(&self) -> Result<(), String> {
         if !self.released.swap(true, Ordering::AcqRel) {
             if let Err(error) = self.port.manager.release(&self.port.owner, &self.handle.snapshot_id) {
@@ -132,7 +135,10 @@ pub(crate) struct PrintSheet {
 }
 
 #[derive(Default)]
-pub(crate) struct ExportReport { pub(crate) warnings: Vec<&'static str> }
+pub(crate) struct ExportReport {
+    pub(crate) warnings: Vec<&'static str>,
+    pub(crate) pdf_reviews: usize,
+}
 impl ExportReport {
     fn warn(&mut self, message: &'static str) { if !self.warnings.contains(&message) { self.warnings.push(message); } }
 }
@@ -213,7 +219,25 @@ pub(crate) fn export(format: Format, snapshot: Arc<Snapshot>, target: &Path, tit
         return Err("导出路径不能覆盖当前 Markdown 原文。".into());
     }
     let job = Job { request: &request, started: Instant::now() };
+    // WebDAV 的逻辑路径和磁盘上的离线文件也是同一份文档。
+    if format == Format::CleanMarkdown && let Some(path) = snapshot.path.as_deref().filter(|p| crate::webdav::is_remote(p)) {
+        let local = crate::webdav::offline::local_path(path).map_err(|e| e.to_string())?;
+        if local == target || local.canonicalize().ok().zip(target.canonicalize().ok()).is_some_and(|(a,b)| a == b) {
+            return Err("导出路径不能覆盖当前 Markdown 原文。".into());
+        }
+    }
+    // 快照正文不含批注附件。只有用户选择带批注的 PDF 时才将同一修订的批注传入排版器。
     let source = snapshot.read(&request, job.started)?;
+    if format == Format::CleanMarkdown {
+        crate::file_system::write_file_atomically_checked(target, |file| {
+            for chunk in source.as_bytes().chunks(64 * 1024) {
+                job.check()?;
+                file.write_all(chunk).map_err(|e| e.to_string())?;
+            }
+            job.check()
+        }, || job.check())?;
+        return Ok(ExportReport::default());
+    }
     let mut report = ExportReport::default();
     let mut appearance = appearance;
     if format == Format::Word { appearance.theme = Theme::light(); }
@@ -223,13 +247,14 @@ pub(crate) fn export(format: Format, snapshot: Arc<Snapshot>, target: &Path, tit
     job.check()?;
     crate::file_system::write_file_atomically_checked(target, |file| {
         match format {
-            Format::Pdf => {
-                let bytes = pdf::render(&model, assets, title, &appearance, snapshot.path.as_deref(), &job, &mut report)?;
+            Format::Pdf | Format::AnnotatedPdf => {
+                let reviews = if format == Format::AnnotatedPdf { snapshot.handle.reviews.items.as_slice() } else { &[] };
+                let bytes = pdf::render(&model, assets, title, &appearance, snapshot.path.as_deref(), &job, &mut report, reviews)?;
                 if bytes.len() as u64 > MAX_OUTPUT_BYTES { return Err("PDF 超过 128 MiB，已有输出文件未改动。".into()); }
                 for chunk in bytes.chunks(64 * 1024) { job.check()?; file.write_all(chunk).map_err(|e| e.to_string())?; }
             },
             Format::Word => word::write(file, &model, assets, title, snapshot.path.as_deref(), &appearance, &job, &mut report)?,
-            Format::Html => unreachable!(),
+            Format::Html | Format::CleanMarkdown => unreachable!(),
         }
         job.check()
     }, || job.check())?;

@@ -24,7 +24,7 @@ const MENU_WIDTH: f32 = 278.0;
 /// 只有宿主已经实现并订阅的业务能力才能启用菜单项。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromeCapability {
-    NewWindow, Recent, ExportHtml, ExportPdf, ExportWord, Print, TablePicker, LinkPicker,
+    NewWindow, Recent, ExportHtml, ExportPdf, ExportWord, ExportCleanMarkdown, Print, TablePicker, LinkPicker,
     HeadingLevels, HeadingAdjustment, MathInline, Callout, Details, BlockComment,
     InlineComment, Diagrams, Footnote, Toc, FrontMatter, ClearFormatting,
     Mini, SoftwareUpdate, UnavailableNotice,
@@ -278,6 +278,8 @@ impl Chrome {
                 event(locale.app_text("shortcuts.exportHtml"), "", E::Export(ExportFormat::Html), C::ExportHtml, true),
                 event(locale.app_text("shortcuts.exportPdf"), "", E::Export(ExportFormat::Pdf), C::ExportPdf, true),
                 MenuItem::new(locale.app_text("chrome.exportWord"), "", A::Emit(E::Export(ExportFormat::Word)), doc && self.capable(C::ExportWord) && !self.state.word_export_busy),
+                separator(),
+                event(locale.app_text("review.cleanMarkdown"), "", E::Export(ExportFormat::CleanMarkdown), C::ExportCleanMarkdown, true),
             ],
             Menu::Diagram => {
                 let mut entries = vec![event(locale.app_text("chrome.defaultDiagram"), "", E::Command(Cmd::Diagram(DiagramKind::Default)), C::Diagrams, true), event(locale.app_text("chrome.blankDiagram"), "mermaid", E::Command(Cmd::Diagram(DiagramKind::Blank)), C::Diagrams, true), separator()];

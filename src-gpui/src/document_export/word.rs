@@ -112,7 +112,7 @@ impl Word<'_> {
         for block in blocks { match block {
             Block::Paragraph(p) => self.paragraph(p)?, Block::Table(t) => self.table(t)?,
             Block::Rule => self.raw("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"4\" w:color=\"D9DDE3\"/></w:pBdr></w:pPr></w:p>")?,
-            Block::Code { text, .. } => { for line in text.lines() { self.paragraph(&Paragraph { runs: vec![Run { content: Content::Text(line.into()), style: Style { mono: true, ..Default::default() } }], ..Default::default() })?; } },
+            Block::Code { text, .. } => { for line in text.lines() { self.paragraph(&Paragraph { runs: vec![Run { content: Content::Text(line.into()), style: Style { mono: true, ..Default::default() }, source: None }], ..Default::default() })?; } },
         } } Ok(())
     }
     fn paragraph(&mut self, p: &Paragraph) -> Result<(), String> {
