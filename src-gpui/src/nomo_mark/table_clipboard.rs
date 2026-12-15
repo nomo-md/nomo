@@ -1,6 +1,9 @@
 //! 矩形单元格选区与粘贴；编辑仍合并为宿主的一笔事务。
 use super::*;
-use crate::nomo_mark::{commands::EditResult, clipboard_content::{self, Payload}, parse::ParsedWindow};
+use crate::nomo_mark::{
+    clipboard_content::{self, Payload}, commands::EditResult,
+    html_table::{Cell as HtmlCell, HtmlTable}, parse::ParsedWindow, table::Table,
+};
 
 #[derive(Clone)]
 pub(super) struct CellSelection {
@@ -99,13 +102,7 @@ fn paste_spans(parsed: &ParsedWindow, original: &Grid, row: usize, column: usize
         output.push_str("<tr>");
         while next.peek().is_some_and(|(cell, _)| cell.row == row) {
             let (cell, content) = next.next().unwrap();
-            let tag = if cell.header { "th" } else { "td" };
-            output.push_str(&format!("<{tag}"));
-            if cell.rowspan > 1 { output.push_str(&format!(" rowspan=\"{}\"", cell.rowspan)); }
-            if cell.colspan > 1 { output.push_str(&format!(" colspan=\"{}\"", cell.colspan)); }
-            if !cell.widths.is_empty() { output.push_str(&format!(" data-colwidth=\"{}\"", cell.widths.iter().map(u32::to_string).collect::<Vec<_>>().join(","))); }
-            if let Some(align) = &cell.align { output.push_str(&format!(" data-align=\"{align}\"")); }
-            output.push('>'); output.push_str(content); output.push_str(&format!("</{tag}>"));
+            append_html_cell(&mut output, cell, content, &(0..rows), &(0..columns));
             if output.len() > budget { return Err(too_large()); }
         }
         output.push_str("</tr>");
@@ -308,45 +305,133 @@ fn paste_grid(parsed: std::sync::Arc<ParsedWindow>, original: Grid, table_at: us
 
 fn copy_selection(parsed: &ParsedWindow, selection: &CellSelection, markdown: bool) -> Option<Result<Payload, ControlError>> {
     if selection.identity != parsed.identity { return None; }
-    let t = grid(parsed, selection.table)?;
+    let rows = selection.anchor.0.min(selection.head.0)..selection.anchor.0.max(selection.head.0) + 1;
+    let columns = selection.anchor.1.min(selection.head.1)..selection.anchor.1.max(selection.head.1) + 1;
+    if let Some(table) = parsed.html_tables.iter().find(|t| t.source.contains(&selection.table)) {
+        return Some(Ok(copy_html_cells(parsed, table, rows, columns, markdown)));
+    }
+    let table = Table::at(parsed, selection.table)?;
+    Some(copy_markdown_cells(parsed, &table, rows, columns, markdown))
+}
+
+/// 语义正文粘贴优先读取内部源码，不能从对外提供的 HTML 反推 Markdown。
+fn markdown_source(parsed: &ParsedWindow, table: &Table, rows: Range<usize>, columns: Range<usize>) -> String {
+    use pulldown_cmark::{Alignment, Event, Tag};
+
+    // 引用和列表的续行带有容器前缀，分页片段也不一定含表头，均需独立成表。
+    if rows == (0..table.rows.len()) && columns == (0..table.separator.cells.len())
+        && parsed.context.table_slice.is_none() && parsed.context.ancestors.is_empty()
+        && parsed.nodes.iter().any(|n| n.kind == "table" && n.source == table.source && n.parent.is_none())
+        && table.rows.iter().all(|row| row.cells.len() <= columns.end)
+    {
+        return parsed.source[table.source.clone()].to_owned();
+    }
+
+    let alignments = parsed.events.iter().find_map(|(event, range)| match event {
+        Event::Start(Tag::Table(align)) if *range == table.source => Some(align.as_slice()),
+        _ => None,
+    }).unwrap_or_default();
+    let eol = commands::line_ending(&parsed.source, table.source.start);
+    let mut source = String::new();
+    for (index, row) in table.rows[rows].iter().enumerate() {
+        if index > 0 { source.push_str(eol); }
+        source.push('|');
+        for column in columns.clone() {
+            source.push(' ');
+            if let Some(range) = row.cells.get(column) {
+                source.push_str(&parsed.source[range.clone()]);
+            }
+            source.push_str(" |");
+        }
+        if index == 0 {
+            source.push_str(eol);
+            source.push('|');
+            for column in columns.clone() {
+                source.push_str(match alignments.get(column) {
+                    Some(Alignment::Left) => " :--- |",
+                    Some(Alignment::Center) => " :---: |",
+                    Some(Alignment::Right) => " ---: |",
+                    _ => " --- |",
+                });
+            }
+        }
+    }
+    source
+}
+
+fn copy_markdown_cells(parsed: &ParsedWindow, table: &Table,
+    rows: Range<usize>, columns: Range<usize>, markdown: bool) -> Result<Payload, ControlError> {
     let mut text = String::new();
     let mut html = String::from("<table><tbody>");
-    for row in selection.anchor.0.min(selection.head.0)..=selection.anchor.0.max(selection.head.0) {
-        if row > selection.anchor.0.min(selection.head.0) { text.push('\n'); }
+    for row in rows.clone() {
+        let cells = &table.rows.get(row).ok_or(ControlError::InvalidRange)?.cells;
+        if !markdown && row != rows.start { text.push('\n'); }
         html.push_str("<tr>");
-        if markdown { text.push('|'); }
-        for column in selection.anchor.1.min(selection.head.1)..=selection.anchor.1.max(selection.head.1) {
-            if column > selection.anchor.1.min(selection.head.1) && !markdown { text.push('\t'); }
-            let Some(cell) = t.cells.iter().find(|c| c.row <= row && row < c.row + c.rowspan && c.column <= column && column < c.column + c.colspan) else {
-                if markdown { text.push_str("  |"); } html.push_str("<td></td>"); continue;
-            };
-            let first_row = cell.row.max(selection.anchor.0.min(selection.head.0));
-            let first_column = cell.column.max(selection.anchor.1.min(selection.head.1));
-            if row != first_row || column != first_column {
-                if markdown { text.push_str("  |"); }
-                continue;
+        let header = row == 0 && parsed.context.table_slice.as_ref().is_none_or(|s| s.preceding_bytes == 0);
+        for column in columns.clone() {
+            if !markdown && column != columns.start { text.push('\t'); }
+            html.push_str(if header { "<th>" } else { "<td>" });
+            if let Some(range) = cells.get(column) {
+                let cell = clipboard_content::selected(parsed, range.clone(), CopyFormat::Readable)?;
+                if !markdown { text.push_str(&cell.text); }
+                html.push_str(&cell.html);
             }
-            let payload = match clipboard_content::selected(parsed, cell.content.clone(), CopyFormat::Readable) {
-                Ok(p) => p, Err(error) => return Some(Err(error)),
-            };
-            if markdown { text.push(' '); text.push_str(&crate::nomo_mark::table_inline::markdown_input("", 0, payload.source.trim()).replace('\n', "<br>")); text.push_str(" |"); }
-            else { text.push_str(&payload.text); }
-            let rowspan = (cell.row + cell.rowspan).min(selection.anchor.0.max(selection.head.0) + 1) - first_row;
-            let colspan = (cell.column + cell.colspan).min(selection.anchor.1.max(selection.head.1) + 1) - first_column;
-            html.push_str(&format!("<td rowspan=\"{rowspan}\" colspan=\"{colspan}\">")); html.push_str(&payload.html); html.push_str("</td>");
+            html.push_str(if header { "</th>" } else { "</td>" });
         }
         html.push_str("</tr>");
-        if markdown && row == selection.anchor.0.min(selection.head.0) {
-            text.push_str("\n|"); text.push_str(&" --- |".repeat(selection.anchor.1.abs_diff(selection.head.1) + 1));
-        }
     }
     html.push_str("</tbody></table>");
-    let source = clipboard_content::from_html(&html);
-    // Markdown 管道表不能表达合并格；HTML 是 Markdown 支持的无损结构形式。
-    if markdown && (t.html || t.cells.iter().any(|c| selection.includes(c) && (c.rowspan > 1 || c.colspan > 1))) {
-        text = source.clone();
+    let source = markdown_source(parsed, table, rows, columns);
+    if markdown { text = source.clone(); }
+    Ok(Payload { text, html, source })
+}
+
+fn append_html_cell(output: &mut String, cell: &HtmlCell, content: &str,
+    rows: &Range<usize>, columns: &Range<usize>) {
+    let tag = if cell.header { "th" } else { "td" };
+    let rowspan = (cell.row + cell.rowspan).min(rows.end) - cell.row.max(rows.start);
+    let colspan = (cell.column + cell.colspan).min(columns.end) - cell.column.max(columns.start);
+    output.push_str(&format!("<{tag}"));
+    if rowspan > 1 { output.push_str(&format!(" rowspan=\"{rowspan}\"")); }
+    if colspan > 1 { output.push_str(&format!(" colspan=\"{colspan}\"")); }
+    let offset = columns.start.saturating_sub(cell.column);
+    if let Some(widths) = cell.widths.get(offset..offset + colspan) {
+        output.push_str(&format!(" data-colwidth=\"{}\"", widths.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
     }
-    Some(Ok(Payload { text, html, source }))
+    if let Some(align) = &cell.align { output.push_str(&format!(" data-align=\"{align}\"")); }
+    output.push('>'); output.push_str(content); output.push_str(&format!("</{tag}>"));
+}
+
+fn copy_html_cells(parsed: &ParsedWindow, table: &HtmlTable,
+    rows: Range<usize>, columns: Range<usize>, markdown: bool) -> Payload {
+    // 合并格被选区截断时，内容落在交集左上角，其余位置在 TSV 中留空。
+    let position = |cell: &HtmlCell| (cell.row.max(rows.start), cell.column.max(columns.start));
+    let mut cells: Vec<_> = table.cells.iter().filter(|cell|
+        cell.row < rows.end && rows.start < cell.row + cell.rowspan
+        && cell.column < columns.end && columns.start < cell.column + cell.colspan).collect();
+    cells.sort_unstable_by_key(|cell| position(cell));
+    let mut cells = cells.into_iter().peekable();
+    let whole = parsed.context.table_slice.is_none() && rows == (0..table.rows) && columns == (0..table.columns);
+    let mut source = if whole { parsed.source[table.source.clone()].to_owned() }
+        else { String::from("<table data-nomo-table=\"semantic\"><tbody>") };
+    let mut text = String::new();
+    for row in rows.clone() {
+        if !markdown && row != rows.start { text.push('\n'); }
+        if !whole { source.push_str("<tr>"); }
+        for column in columns.clone() {
+            if !markdown && column != columns.start { text.push('\t'); }
+            let Some(cell) = cells.next_if(|cell| position(cell) == (row, column)) else { continue; };
+            if !markdown {
+                for run in &cell.runs { text.push_str(&run.text); }
+            }
+            if !whole { append_html_cell(&mut source, cell, &parsed.source[cell.content.clone()], &rows, &columns); }
+        }
+        if !whole { source.push_str("</tr>"); }
+    }
+    if !whole { source.push_str("</tbody></table>"); }
+    if markdown { text = source.clone(); }
+    let html = clipboard_content::sanitize_html(&source);
+    Payload { text, html, source }
 }
 
 #[cfg(test)]
@@ -357,6 +442,91 @@ mod clipboard_tests {
         ParsedWindow::parse(DocumentWindow { document_id: "grid".into(), revision: 0,
             from_byte: 0, to_byte: source.len() as u64, text: source.into(), inline_templates: Vec::new() },
             "grid", 0, WindowContext::Complete).unwrap()
+    }
+
+    fn paste_in_body(copied: &Payload) -> String {
+        let rich = crate::nomo_mark::clipboard_fragment::encode(&copied.text, &copied.html, &copied.source).unwrap();
+        clipboard_content::from_rich_clipboard(&copied.text, &rich)
+    }
+
+    #[test]
+    fn clipboard_reverse_selection_keeps_markdown_in_another_document() {
+        let table = "步骤 | 技能 | 输出\r\n:---- | :---: | ----:\r\n1 | **编辑** | a\\|b\r\n2 | `x*y` | [链接](https://example.com)";
+        let original = parsed(&format!("前文\r\n\r\n{table}"));
+        let start = original.source.find("步骤").unwrap();
+        let selection = CellSelection { identity: original.identity.clone(), table: start, anchor: (2, 2), head: (0, 0) };
+        for markdown in [false, true] {
+            let copied = copy_selection(&original, &selection, markdown).unwrap().unwrap();
+            let pasted = paste_in_body(&copied);
+            assert_eq!(pasted, table);
+            if markdown { assert_eq!(copied.text, table); }
+            else { assert!(copied.text.starts_with("步骤\t技能\t输出\n1\t编辑\t")); }
+            let mut body = String::from("已有正文\n\n\n\n后文");
+            let at = "已有正文\n\n".len();
+            let result = commands::apply_semantic(&parsed(&body), DocumentSelection::caret(at as u64),
+                EditIntent::Replace(pasted)).unwrap();
+            for edit in result.edits.iter().rev() {
+                body.replace_range(edit.from_byte as usize..edit.to_byte as usize, &edit.inserted_text);
+            }
+            assert_eq!(body, format!("已有正文\n\n{table}\n\n后文"));
+            let destination = parsed(&body);
+            assert!(destination.html_tables.is_empty());
+            let t = Table::at(&destination, at).unwrap();
+            assert_eq!((t.rows.len(), t.separator.cells.len()), (3, 3));
+        }
+    }
+
+    #[test]
+    fn clipboard_partial_table_keeps_selected_alignment_and_empty_cells() {
+        let original = parsed("| A | B | C |\n| :--- | :---: | ---: |\n| skip | **中** | a\\|b |\n| skip | last |\n| skip | x | y |");
+        let selection = CellSelection { identity: original.identity.clone(), table: 0, anchor: (1, 1), head: (3, 2) };
+        let expected = "| **中** | a\\|b |\n| :---: | ---: |\n| last |  |\n| x | y |";
+        let copied = copy_selection(&original, &selection, false).unwrap().unwrap();
+        assert_eq!(paste_in_body(&copied), expected);
+        assert_eq!(copy_selection(&original, &selection, true).unwrap().unwrap().text, expected);
+        let markup = clipboard_content::from_html(&copied.html);
+        let grid = crate::nomo_mark::html_table::HtmlTable::parse(&markup, 0..markup.len()).unwrap();
+        assert_eq!((grid.rows, grid.columns), (3, 2));
+        assert!(markup.contains("<strong>中</strong>"));
+    }
+
+    #[test]
+    fn clipboard_quoted_table_pastes_as_a_standalone_table_or_into_existing_cells() {
+        let original = parsed("> | A | B |\r\n> | :--- | ---: |\r\n> | **中** | a\\|b |");
+        let selection = CellSelection { identity: original.identity.clone(), table: 2, anchor: (1, 1), head: (0, 0) };
+        let copied = copy_selection(&original, &selection, false).unwrap().unwrap();
+        assert_eq!(paste_in_body(&copied), "| A | B |\r\n| :--- | ---: |\r\n| **中** | a\\|b |");
+
+        let rich = crate::nomo_mark::clipboard_fragment::encode(&copied.text, &copied.html, &copied.source).unwrap();
+        let markup = clipboard_content::from_html(&rich);
+        let incoming = HtmlTable::parse(&markup, 0..markup.len()).unwrap();
+        assert!(incoming.cells[0].header);
+        let values = incoming.cells.chunks_exact(incoming.columns).map(|row| row.iter()
+            .map(|cell| clipboard_content::from_html(&markup[cell.content.clone()])).collect()).collect();
+        let destination = parsed("| X | Y | Z |\n| --- | --- | --- |\n| 1 | x | y |\n| 2 | a | b |");
+        let target = grid(&destination, 0).unwrap();
+        let result = paste_grid(destination.into(), target, 0, 1, 1, values, Some((incoming, markup))).unwrap();
+        let edits = result.edits.iter().map(|e| e.inserted_text.as_str()).collect::<Vec<_>>();
+        assert_eq!(edits, ["A", "B", "**中**", "a\\|b"]);
+    }
+
+    #[test]
+    fn clipboard_html_selection_clips_merged_header_and_column_widths() {
+        let table = r#"<table data-nomo-table="semantic"><tbody><tr><th colspan="2" data-colwidth="80,120" data-align="center"><p>标题</p></th><th><p>C</p></th></tr><tr><td><p>a</p></td><td><p>b</p></td><td><p>c</p></td></tr></tbody></table>"#;
+        let original = parsed(table);
+        let mut selection = CellSelection { identity: original.identity.clone(), table: 0, anchor: (1, 2), head: (0, 0) };
+        let full = copy_selection(&original, &selection, false).unwrap().unwrap();
+        assert_eq!(paste_in_body(&full), table);
+        selection.anchor = (1, 1);
+        selection.head = (0, 2);
+        let copied = copy_selection(&original, &selection, false).unwrap().unwrap();
+        let pasted = paste_in_body(&copied);
+        let clipped = crate::nomo_mark::html_table::HtmlTable::parse(&pasted, 0..pasted.len()).unwrap();
+        assert_eq!((clipped.rows, clipped.columns), (2, 2));
+        assert!(clipped.cells[0].header);
+        assert_eq!(clipped.cells[0].align.as_deref(), Some("center"));
+        assert_eq!(clipped.cells[0].widths, [120]);
+        assert_eq!(copied.text, "标题\tC\nb\tc");
     }
 
     #[test]
