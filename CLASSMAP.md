@@ -4,7 +4,7 @@
 
 | 职责 | 主入口 | 边界 |
 |---|---|---|
-| 根构建、版本、锁文件 | `Cargo.toml`、`Cargo.lock` | 单成员 workspace；唯一产品版本；根 target；`vendor/gpui-pre-windows` 管理隐藏窗口停帧和 GIF 独立纹理；`vendor/merman-export` 按字体快照实际长度分配 |
+| 根构建、版本、锁文件 | `Cargo.toml`、`Cargo.lock` | 单成员 workspace；唯一产品版本；根 target；`vendor/gpui-pre-windows` 管理隐藏窗口停帧、GIF 独立纹理和 Windows 选段光标；`vendor/merman-export` 按字体快照实际长度分配 |
 | 启动、菜单、平台打开事件 | `src-gpui/src/main.rs`、`open_instance.rs`、`window_placement.rs` | 默认 Workspace 与 feature 开发入口；首个主窗口恢复上次的位置、大小与最大化状态；系统打开路由、Windows 同数据目录／会话的有界实例消息转交，无参数再次启动唤醒最近使用的工作区窗口，没有工作区窗口时才新建 |
 | 文档主页、收藏与最近记录 | `src-gpui/src/ui/home.rs`、`home/browser.rs`、`home/navigation.rs`、`home/folder_card.rs`、`home/document_card.rs`、`home/library.rs`、`home/library_order.rs`、`home/thumbnail.rs` | 无文件参数且关闭启动恢复或无可用布局时进入主页，支持继续上次编辑和单独恢复草稿；左侧收藏／文件夹／最近文档分组，右侧文件与文件夹卡片，主页目录按打开方式设置选择窗口，已选目标不被工作区复用覆盖；卡片悬停时星标淡入、移出时淡出，指向星标时显示底色，点亮时星标回弹并向外散开彩点，减少动态效果时直接切换；文档与文件夹卡片可切换收藏，文件树目录右键支持收藏，主页收藏按项目类型显示图标；目录收藏定位到所属工作区的文件树，收藏路径独立于最近记录持久化且随应用内重命名更新；路径规范化去重，有界封面快照，灰白档案套仅前页使用正文缩略图、背页绘制线条；纸页同向错层与低前套独立弹簧，卡片和排序浮层共用封面 |
 | 旧版记录兼容 | `src-gpui/src/legacy_records.rs`、`legacy_records/workspace_cleanup.rs`、`text_document/markdown_session/legacy.rs`、`ui/workspace/comparison_legacy.rs` | 按标签结构导入旧布局，清理坏记录前保留可恢复的草稿；读取失败静默重试，已导入的布局与已处理的草稿按标记去重 |
@@ -55,7 +55,7 @@
 | NomoMark 视图与对象 | `src-gpui/src/nomo_mark/view.rs`、`composition.rs`、`source_view.rs`、`paint.rs`、`object_ui.rs`、`table.rs`、`html_table.rs`、`table_inline.rs` | 键鼠、IME、跨窗口临时组字、两种表格共用对象边界、图像与对象交互 |
 | 表格交互与结构控件 | `src-gpui/src/nomo_mark/table_insert.rs`、`table_controls.rs`、`table_clipboard.rs`、`node_controls.rs` | 工具栏与快捷菜单共用容器内插表；基于实际单元格几何的行列按钮、尺寸选择、矩形选区；标题、代码语言、Callout、Details、脚注及卡片控件；不创建第二套编辑模型 |
 | 编辑区右键菜单与图片控件 | `src-gpui/src/nomo_mark/context_menu.rs`、`context_menu_ui.rs`、`context_image.rs`、`image_controls.rs` | 按正文、选区、链接及对象生成菜单。图片悬浮宽度按钮复用可见位图几何、局部属性事务和撤销历史 |
-| 正文左侧选段 | `src-gpui/src/nomo_mark/window_panes.rs`、`viewport_ui.rs`、`view.rs` | 语义模式复用当前可见片段几何和选区事件，悬停短竖线命中非空顶层段落或标题，点击切换到目标片段并选中整段 |
+| 正文左侧选段 | `src-gpui/src/nomo_mark/window_panes.rs`、`viewport_ui.rs`、`view.rs`、`gutter_selection.rs` | 语义模式下短竖线命中非空顶层段落或标题，单击选段、向右拖选文字、纵向拖选视觉行。复用当前可见布局和正文拖选事件 |
 | 链接编辑与导航 | `src-gpui/src/nomo_mark/link_edit.rs`、`link_selection.rs`、`link_display.rs`、`link_target.rs`、`document_host.rs`、`src-gpui/src/ui/workspace.rs` | 局部链接弹层、按选区拆分／合并链接、可读地址与源码映射、本地 Markdown 标签／锚点导航、白名单附件后台预检及系统打开，正文仍按窗口加载 |
 | 脚注悬停预览 | `src-gpui/src/nomo_mark/footnote_preview.rs`、`workspace_queries.rs` | 共享结构索引定位，最多读取 8 KiB／显示 360 字；提示关闭、文档隐藏和后续悬停取消旧请求 |
 | 键盘与局部资源失效 | `src-gpui/src/nomo_mark/keyboard.rs`、`keyboard_session.rs`、`navigation.rs`、`resources.rs` | 按词、行、文档与翻页动作；有界跨窗查询；按资源依赖失效，无全文镜像 |

@@ -962,6 +962,7 @@ impl Workspace {
         self.outline_ui.panel_drag = None;
         self.outline_ui.section_drag = None;
         self.outline_ui.auto_scroll = None;
+        self.outline_ui.menu = None;
         cx.notify();
     }
     pub(super) fn outline_mouse_up_out(&mut self, event: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {

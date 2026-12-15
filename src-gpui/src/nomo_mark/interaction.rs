@@ -9,7 +9,6 @@ pub struct EditorInteraction {
     pub composing: bool,
     pub(super) marked: Option<Range<usize>>,
     pub dragging: bool,
-    pub drag_selection_started: bool,
     pub draft: bool,
     /// 全局源码锚点上的临时展开状态，不改写 Details 的默认 open 属性。
     pub details_open: std::collections::BTreeMap<u64, bool>,
@@ -57,16 +56,13 @@ impl EditorInteraction {
     }
     pub fn markers(&mut self, parsed: &ParsedWindow, selection: Range<usize>) -> &[Range<usize>] {
         let selection = self.composition_anchor.map_or(selection, |at| at..at);
-        let next = parsed.markers_for(&selection);
-        if !self.drag_selection_started && !self.composing {
+        // 只有输入法组字需要固定已展开的标记。拖选回退时，立刻收起移出选区的标记。
+        if !self.composing {
             self.revealed.clear();
         }
-        for range in next {
-            if !self.revealed.contains(&range) {
-                self.revealed.push(range);
-            }
-        }
-        self.revealed.sort_by_key(|r| (r.start, r.end));
+        self.revealed.extend(parsed.markers_for(&selection));
+        self.revealed.sort_unstable_by_key(|r| (r.start, r.end));
+        self.revealed.dedup();
         &self.revealed
     }
     pub fn prepare_detach(
@@ -139,24 +135,46 @@ mod tests {
         assert_eq!(host.interaction.marked, None);
     }
     #[test]
-    fn drag_reveals_union_and_composition_pins_window() {
+    fn drag_markers_follow_both_edges_without_releasing_the_mouse() {
+        let parsed = crate::nomo_mark::parse::fixture("字 **甲** 和 [乙](url) 尾");
+        let source = &parsed.source;
+        let bold = source.find("**").unwrap();
+        let link = source.find('[').unwrap();
+        let end = source.find(')').unwrap() + 1;
+        let mut state = EditorInteraction::default();
+        state.dragging = true;
+        let markers = |state: &mut EditorInteraction, range| {
+            state.markers(&parsed, range).iter().map(|r| &source[r.clone()]).collect::<Vec<_>>()
+        };
+        assert_eq!(markers(&mut state, 0..end), ["**", "**", "[", "](url)"]);
+        assert_eq!(markers(&mut state, 0..link), ["**", "**"]);
+        assert!(markers(&mut state, 0..bold).is_empty());
+        assert_eq!(markers(&mut state, bold..source.len()), ["**", "**", "[", "](url)"]);
+        assert_eq!(markers(&mut state, link..source.len()), ["[", "](url)"]);
+        assert!(markers(&mut state, end..source.len()).is_empty());
+        assert_eq!(markers(&mut state, link..end), ["[", "](url)"]);
+        assert!(state.protected());
+    }
+
+    #[test]
+    fn drag_and_composition_pin_window_and_ime_keeps_its_markers() {
         let parsed = crate::nomo_mark::parse::fixture("**甲** *乙*");
         let mut state = EditorInteraction::default();
         state.dragging = true;
-        state.drag_selection_started = true;
-        assert_eq!(state.markers(&parsed, 3..3).len(), 2);
-        assert_eq!(state.markers(&parsed, 11..11).len(), 4);
         assert_eq!(
             state.prepare_detach(0, Presentation::Editable),
             Err(ControlError::Busy)
         );
         state.dragging = false;
-        state.begin_composition(3);
+        state.begin_composition(2);
+        assert_eq!(state.markers(&parsed, 2..2), &[0..2, 5..7]);
+        assert_eq!(state.markers(&parsed, 9..9), &[0..2, 5..7]);
         assert_eq!(
             state.prepare_detach(0, Presentation::Editable),
             Err(ControlError::Busy)
         );
         state.end_composition();
+        assert_eq!(state.markers(&parsed, 9..9), &[8..9, 12..13]);
         assert!(state.prepare_detach(0, Presentation::Editable).is_ok());
     }
 }

@@ -571,10 +571,7 @@ impl NomoMark {
             self.unmark_text(window, cx);
             window.notify_text_input_changed(&self.focus);
         }
-        self.host.interaction.dragging = false;
-        self.host.interaction.drag_selection_started = false;
-        self.table_drag_anchor = None;
-        self.horizontal_drag = None;
+        self.end_drag();
         if let Some(object) = &self.object {
             if !object.child.update(cx, |child, cx| child.finish_input(window, cx))? { return Ok(false); }
             self.try_finish_object(true, window, cx)?;

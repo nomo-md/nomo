@@ -925,7 +925,7 @@ impl DocumentHost {
             if self.promote(&view, cx) {
                 view.update(cx, |view, cx| {
                     if event.button == gpui::MouseButton::Right { view.open_context_menu(event.position, window, cx); }
-                    else { view.place_caret_at(event.position, window, cx); }
+                    else { view.start_paper_selection(event.position, window, cx); }
                 });
             }
         }
@@ -981,7 +981,7 @@ impl DocumentHost {
                             gpui::point(strip.right() - px(4.0 * zoom), y), gpui::size(px(2.0 * zoom), height),
                         );
                         crate::layout::paint_box(marker, cx.global::<Theme>().accent, zoom, None, window);
-                        window.set_cursor_style(gpui::CursorStyle::PointingHand, &strip);
+                        window.set_cursor_style(crate::nomo_mark::view::GUTTER_CURSOR, &strip);
                     }
                 }
                 let repaint = window.current_view();
@@ -1006,7 +1006,7 @@ impl DocumentHost {
                             return;
                         };
                         if host.promote(&view, cx) {
-                            view.update(cx, |view, cx| view.select_paragraph(source, window, cx));
+                            view.update(cx, |view, cx| view.start_gutter_selection(event.position, source, window, cx));
                             cx.stop_propagation();
                         }
                     });

@@ -13,6 +13,7 @@ mod display;
 mod events;
 mod keyboard;
 mod platform;
+mod selection_cursor;
 mod system_notifications;
 mod system_settings;
 mod util;
@@ -38,6 +39,9 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+// GPUI 0.3.10 has no custom cursor slot. Nomo reserves the otherwise unused
+// ContextualMenu style on this backend for its text selection margin.
+pub const LINE_SELECTION_CURSOR: gpui::CursorStyle = gpui::CursorStyle::ContextualMenu;
 pub use platform::WindowsPlatform;
 pub use directx_atlas::paint_animation_frame;
 

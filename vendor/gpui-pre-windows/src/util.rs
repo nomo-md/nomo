@@ -100,6 +100,13 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
     static SIZENWSE: OnceLock<SafeCursor> = OnceLock::new();
     static SIZENESW: OnceLock<SafeCursor> = OnceLock::new();
     static NO: OnceLock<SafeCursor> = OnceLock::new();
+    if style == LINE_SELECTION_CURSOR {
+        static MIRRORED_ARROW: OnceLock<Option<SafeCursor>> = OnceLock::new();
+        return MIRRORED_ARROW.get_or_init(|| {
+            let arrow = load_cursor(CursorStyle::Arrow)?;
+            Some(selection_cursor::mirrored_arrow(arrow).unwrap_or(arrow).into())
+        }).map(|cursor| *cursor);
+    }
     let (lock, name) = match style {
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => (&IBEAM, IDC_IBEAM),
         CursorStyle::Crosshair => (&CROSS, IDC_CROSS),
