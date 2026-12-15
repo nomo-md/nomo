@@ -83,11 +83,8 @@ pub(crate) struct TreeDrag {
     target: Option<Target>,
     workspace_folder: bool,
     layout: Layout,
-    folder_section: Option<usize>,
-    favorite_section: usize,
     positions: HashMap<Arc<Path>, RowPosition>,
     gap_position: Option<(Position, Position)>,
-    section_position: Option<Position>,
     groups: Vec<Group>,
     frame: u64,
     frame_time: Option<Instant>,
@@ -96,28 +93,8 @@ pub(crate) struct TreeDrag {
 }
 
 impl TreeDrag {
-    /// 主页恢复分组平铺入口；标题和收藏行占空间，但不参与原有入口排序。
-    pub fn set_sections(&mut self, folders: usize, favorites: usize) {
-        self.folder_section = Some(folders);
-        self.favorite_section = favorites;
-    }
-    pub fn home_section_headings(&self) -> Option<(usize, usize)> {
-        self.folder_section.map(|folders| {
-            let folder_heading = self.favorite_section + usize::from(self.favorite_section > 0);
-            let after_folder_gap = self.target.as_ref().is_some_and(|target| target.parent.is_some())
-                || self.item.as_ref().is_some_and(|item| item.directory);
-            let recent_heading = folder_heading + 1 + self.layout.boundary(folders, after_folder_gap);
-            (folder_heading, recent_heading)
-        })
-    }
-    fn visual_index(headings: Option<(usize, usize)>, index: usize, end: bool) -> usize {
-        headings.map_or(index, |(folder_heading, recent_heading)| {
-            let row = index + folder_heading + 1;
-            row + usize::from(row > recent_heading || (row == recent_heading && !end))
-        })
-    }
     fn row_indent(&self, depth: usize) -> f32 {
-        (if self.folder_section.is_some() { 12.0 } else { 34.0 }) + depth as f32 * 12.0
+        34.0 + depth as f32 * 12.0
     }
     pub fn active(&self) -> bool { self.item.is_some() }
     pub fn item(&self) -> Option<&PathDrag> { self.item.as_ref() }
@@ -184,7 +161,7 @@ impl TreeDrag {
         let ready = if let Some(index) = rows.iter().position(|row| row.path.as_ref() == path) {
             let depth = rows[index].depth;
             let next = rows[index + 1..].iter().take_while(|row| row.depth >= depth)
-                .find(|row| row.depth == depth && (self.folder_section.is_none() || row.folder == item.directory));
+                .find(|row| row.depth == depth);
             // 折叠目录在拖动快照里没有子行，展开后无法用快照推断新项的右邻。
             (moved && self.workspace_folder && placement.siblings.is_empty())
                 || next.map(|row| row.path.as_ref()) == placement.before.as_deref()
@@ -215,19 +192,7 @@ impl TreeDrag {
             };
             return self.set_target(target, reduced);
         }
-        let display = if let Some((folder_heading, recent_heading)) = self.home_section_headings() {
-            if physical < folder_heading {
-                return self.set_target(None, reduced);
-            }
-            if physical == folder_heading || physical == recent_heading {
-                let boundary = if physical == folder_heading { 0 } else { self.folder_section.unwrap_or(0) };
-                return self.set_target(Some(Target::between(None, boundary)), reduced);
-            }
-            physical - folder_heading - 1 - usize::from(physical > recent_heading)
-        } else { physical };
-        if self.folder_section.is_some() {
-            return self.reorder_at(display, part >= 0.5, reduced);
-        }
+        let display = physical;
         let candidate = if display >= count {
             // 文件夹最后一个子项以下的空白仍属于该文件夹。
             let last = count.checked_sub(1).and_then(|index| self.layout.original(index)
@@ -236,7 +201,7 @@ impl TreeDrag {
         } else if let Some(index) = self.layout.original(display) {
             let previous_folder = display.checked_sub(1).and_then(|previous| self.layout.original(previous))
                 .and_then(|previous| if self.rows[previous].folder { Some(previous) } else { self.parents[previous] })
-                .filter(|previous| part < 0.25 && self.ends[*previous] == index && self.folder_section != Some(index)
+                .filter(|previous| part < 0.25 && self.ends[*previous] == index
                     && x >= self.row_indent(self.rows[*previous].depth));
             if let Some(previous) = previous_folder {
                 Some(Target::between(Some(previous), index))
@@ -282,13 +247,11 @@ impl TreeDrag {
                 if same_parent && (target.inside || source.contains(&target.boundary) || target.boundary == source.end) { return false; }
             } else if !same_parent { return false; }
         }
-        if self.folder_section.is_some() && target.parent.is_some() { return false; }
         if let Some(index) = target.parent {
             let parent = self.rows[index].path.as_ref();
             parent != item.path && !(item.directory && parent.starts_with(&item.path))
         } else {
             self.layout.source.as_ref().is_some_and(|source| self.rows[source.start].depth == 0)
-                && self.folder_section.is_none_or(|folders| if item.directory { target.boundary <= folders } else { target.boundary >= folders })
         }
     }
 
@@ -327,12 +290,9 @@ impl TreeDrag {
         let (parent, root) = target.parent.map(|index| (self.rows[index].path.to_path_buf(), self.rows[index].root.to_path_buf())).unwrap_or_default();
         let siblings: Vec<_> = self.rows.iter().enumerate().filter(|(index, _)| self.parents[*index] == target.parent && !self.layout.source.as_ref().is_some_and(|source| source.contains(index)))
             .map(|(index, row)| (index, row.path.to_path_buf())).collect();
-        let same_group = |index: usize| self.folder_section.is_none()
-            || self.item.as_ref().is_some_and(|item| item.directory == self.rows[index].folder);
-        let before = siblings.iter().find(|(index, _)| *index >= target.boundary && same_group(*index)).map(|(_, path)| path.clone());
-        let after = self.folder_section.and_then(|_| siblings.iter().rev()
-            .find(|(index, _)| *index < target.boundary && same_group(*index)).map(|(_, path)| path.clone()));
-        if self.folder_section.is_some() && before.is_none() && after.is_none() { return None; }
+        let before = siblings.iter().find(|(index, _)| *index >= target.boundary).map(|(_, path)| path.clone());
+        // 主页只展示排序集合的一个子集，落在末尾时也要保留可见的相邻项。
+        let after = if target.parent.is_none() && before.is_none() { siblings.last().map(|(_, path)| path.clone()) } else { None };
         Some(Placement { root, parent, before, after, siblings: siblings.into_iter().map(|(_, path)| path).collect() })
     }
 
@@ -387,10 +347,8 @@ impl TreeDrag {
         let previous = self.frame.wrapping_sub(1);
         self.positions.retain(|path, position| position.frame == previous || self.item.as_ref().is_some_and(|item| item.path.as_path() == path.as_ref()));
         self.frame_time = Some(now);
-        if let Some(position) = &mut self.section_position { position.retarget(position.spring.target[0], now, reduced); }
-        let headings = self.home_section_headings();
         if let Some(index) = self.layout.gap().filter(|_| !self.workspace_folder) {
-            let top = Self::visual_index(headings, index, false) as f32 * ROW_HEIGHT;
+            let top = index as f32 * ROW_HEIGHT;
             let depth = self.target.as_ref().and_then(|target| target.parent).map_or(0, |index| self.rows[index].depth + 1);
             let left = self.row_indent(depth);
             let (y, x) = self.gap_position.get_or_insert_with(|| (Position::new(top, now), Position::new(left, now)));
@@ -399,8 +357,8 @@ impl TreeDrag {
         } else { self.gap_position = None; }
         if self.active() {
             for group in &mut self.groups {
-                let top = Self::visual_index(headings, self.layout.boundary(group.start, false), false) as f32 * ROW_HEIGHT;
-                let bottom = Self::visual_index(headings, self.layout.boundary(group.end, true), true) as f32 * ROW_HEIGHT;
+                let top = self.layout.boundary(group.start, false) as f32 * ROW_HEIGHT;
+                let bottom = self.layout.boundary(group.end, true) as f32 * ROW_HEIGHT;
                 let initial_top = self.positions.get(group.path.as_ref()).map_or(top, |position| position.motion.borrow().y());
                 let initial_bottom = group.end.checked_sub(1).and_then(|index| self.rows.get(index))
                     .and_then(|row| self.positions.get(row.path.as_ref())).map_or(bottom, |position| position.motion.borrow().y() + ROW_HEIGHT);
@@ -419,19 +377,10 @@ impl TreeDrag {
         ItemMotion::draw(position.motion.clone(), [0.0, index as f32 * ROW_HEIGHT], child, true, now, reduced, theme)
     }
 
-    pub fn section_offset(&mut self, index: usize, reduced: bool) -> f32 {
-        let now = self.frame_time.unwrap_or_else(Instant::now);
-        let top = index as f32 * ROW_HEIGHT;
-        let position = self.section_position.get_or_insert_with(|| Position::new(top, now));
-        position.retarget(top, now, reduced);
-        position.value(now) - top
-    }
-
     pub fn running(&self) -> bool {
         let now = Instant::now();
         self.positions.iter().any(|(path, position)| (self.committing || self.item.as_ref().is_none_or(|item| item.path.as_path() != path.as_ref())) && position.motion.borrow().running())
             || self.gap_position.as_ref().is_some_and(|(y, x)| y.running(now) || x.running(now))
-            || self.section_position.as_ref().is_some_and(|position| position.running(now))
             || self.groups.iter().any(|group| group.alpha.running() || group.edges.as_ref().is_some_and(|(start, end)| start.running(now) || end.running(now)))
     }
 

@@ -368,26 +368,7 @@ fn remap_tree_path(path: &mut PathBuf, paths: &[(PathBuf, PathBuf)]) {
     }
 }
 
-pub(super) fn display_tree_path(path: &Path) -> String {
-    if let Some(label) = crate::webdav::display_path(path) { return label; }
-    let value = path.to_string_lossy();
-    #[cfg(target_os = "windows")]
-    {
-        use std::path::{Component, Prefix};
-
-        let mut value = value.replace('/', "\\");
-        if let Some(Component::Prefix(prefix)) = Path::new(&value).components().next() {
-            match prefix.kind() {
-                Prefix::VerbatimDisk(_) => value.replace_range(..r"\\?\".len(), ""),
-                Prefix::VerbatimUNC(..) => value.replace_range(..r"\\?\UNC\".len(), r"\\"),
-                _ => {}
-            }
-        }
-        value
-    }
-    #[cfg(not(target_os = "windows"))]
-    value.into_owned()
-}
+pub(super) use crate::ui::file_manager::display_path as display_tree_path;
 
 #[cfg(target_os = "windows")]
 fn copy_file_to_clipboard(path: &Path, _: &mut App) -> Result<(), UiMessage> {

@@ -122,6 +122,7 @@ impl Workspace {
     pub(super) fn route_open_request(&mut self,mut request:OpenRequest,window:&mut Window,cx:&mut Context<Self>) {
         let Some(path)=request.path.take() else {self.open_request_here(request,window,cx);return;};
         let foreground = request.generation == self.open_requests.generation;
+        if request.new_window { crate::open_workspace(vec![path],cx); return; }
         if request.favorite_folder {
             self.open_favorite_folder(path, foreground, window, cx);
             return;

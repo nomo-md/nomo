@@ -176,6 +176,15 @@ impl DocumentHost {
     pub(crate) fn path(&self) -> Option<PathBuf> {
         self.status().path.as_ref().map(PathBuf::from)
     }
+    /// 只借用已加载且与已保存文档一致的页首。不会调窗、取全文或把草稿存入主页。
+    pub(crate) fn loaded_start<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        let view = self.control.read(cx);
+        let parsed = &view.host.parsed;
+        if parsed.identity.from_byte != 0 || parsed.identity.revision != self.status().revision
+            || self.status().dirty || view.host.pending_count() > 0 { return None; }
+        let source: &str = &parsed.source;
+        Some(&source[..source.floor_char_boundary(4096.min(source.len()))])
+    }
     pub(crate) fn title(&self) -> String {
         self.path()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))

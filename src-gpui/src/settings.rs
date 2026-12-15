@@ -67,6 +67,7 @@ pub fn default_value(key: &str) -> Value {
         "contentWidthPercent" => json!(60),
         "documentLineNumbersVisible" => json!(false),
         "reviewsEnabled" => json!(false),
+        "homeRecentView" | "homeFoldersView" | "homeFavoritesView" | "homeArchiveView" | "homeSearchView" => json!("list"),
         "openDefaultBehavior" => json!("ask-every-time"),
         "restoreSessionOnStartup" => json!(true),
         "filePreviewEnabled" => json!(true),
