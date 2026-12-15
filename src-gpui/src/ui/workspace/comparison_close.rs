@@ -177,6 +177,7 @@ impl Workspace {
             };
             let host = doc.read(cx);
             if host.status().revision != revision
+                || self.review_ui.has_draft(&doc)
                 || host.ready_for_close(decision == CloseDisposition::Discard, cx).is_err()
                 || (decision == CloseDisposition::Clean && host.is_dirty(cx))
             {

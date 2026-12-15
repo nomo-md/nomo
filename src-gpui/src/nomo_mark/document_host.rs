@@ -20,6 +20,8 @@ mod viewport_ui;
 mod window_panes;
 #[path = "workspace_host.rs"]
 mod workspace_host;
+#[path = "review_host.rs"]
+mod review_host;
 #[path = "resource_lifecycle.rs"]
 mod resource_lifecycle;
 #[path = "save_dialog.rs"]
@@ -320,6 +322,9 @@ impl DocumentHost {
                 if self.control.read(cx).host.parsed.identity == *identity {
                     self.clipboard(*selection, *cut, *format, cx);
                 }
+            }
+            ControlEvent::Review(id) => {
+                if self.embedded { cx.emit(DocumentEvent::Review(id.clone())); }
             }
             ControlEvent::SelectAll => {
                 self.control.update(cx, |view, cx| {

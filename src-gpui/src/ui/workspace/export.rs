@@ -7,6 +7,58 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 enum OutputCommand { Export(Format), Print }
 
+type Target = Option<(Format, PathBuf)>;
+
+fn pdf_target(choice: Option<(PathBuf, bool)>) -> Target {
+    choice.map(|(path, include)| (if include { Format::AnnotatedPdf } else { Format::Pdf }, path))
+}
+
+// 只针对本次快照询问，不把勾选状态带到下一个文档或下次导出。
+fn prompt_pdf(directory: PathBuf, filename: String, request: WindowRequest, window: &mut Window, cx: &mut App)
+    -> Task<Result<Target, String>>
+{
+    #[cfg(windows)]
+    {
+        let response = match crate::nomo_mark::document_host::save_dialog::windows::prompt_pdf(
+            window, directory, filename, ToolbarLocale::current(cx), request,
+        ) {
+            Ok(response) => response,
+            Err(error) => return Task::ready(Err(error.to_string())),
+        };
+        cx.spawn(async move |_| {
+            let choice = response.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(pdf_target(choice))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        // GPUI 的通用系统保存框不提供自定义控件，沿用应用的勾选框和取消流程。
+        let options = dialogs::choose(pdf_options(&filename), window, cx);
+        cx.spawn(async move |cx| {
+            let choice = options.await;
+            if choice.index != 0 || request.is_cancelled() { return Ok(None); }
+            let response = cx.update(|cx| cx.prompt_for_new_path(&directory, Some(&filename)));
+            let path = response.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(pdf_target(path.map(|path| (path, choice.remember))))
+        })
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn pdf_options(filename: &str) -> dialogs::SecondaryDialog {
+    use dialogs::{SecondaryAction, SecondaryDialog, SecondaryKind, Tone};
+    SecondaryDialog {
+        kind: SecondaryKind::Export, title: UiMessage::new("shortcuts.exportPdf"),
+        message: UiMessage::raw(filename), detail: None, notes: None, leading: Vec::new(),
+        remember: Some(UiMessage::new("review.includePdf")),
+        actions: vec![
+            SecondaryAction::new(UiMessage::toolbar("confirm"), IconName::Check, Tone::Primary),
+            SecondaryAction::new(UiMessage::toolbar("cancel"), IconName::Close, Tone::Normal),
+        ],
+        cancel: 1,
+    }
+}
+
 pub(super) struct ExportJob {
     document: gpui::WeakEntity<DocumentHost>,
     snapshot: Arc<Snapshot>,
@@ -51,28 +103,36 @@ impl Workspace {
             Ok(value) => value,
             Err(error) => { self.failure_notice = Some(error.into()); cx.notify(); return; }
         };
+        let request = WindowRequest::default();
         let response = match command {
             OutputCommand::Export(format) => {
                 let directory = snapshot.path.as_deref().and_then(Path::parent)
                     .or_else(|| self.tree.as_ref().map(|tree| tree.root.as_path())).unwrap_or(Path::new("."));
                 let local=crate::webdav::is_remote(directory).then(||crate::webdav::offline::local_path(directory).ok()).flatten();
                 let directory=local.as_deref().unwrap_or(directory);
-                let filename = format!("{}.{}", Path::new(&title).file_stem().unwrap_or_else(|| std::ffi::OsStr::new("未命名")).to_string_lossy(), format.extension());
-                Some((format, cx.prompt_for_new_path(directory, Some(&filename))))
+                let suffix = if format == Format::CleanMarkdown { "-clean" } else { "" };
+                let filename = format!("{}{suffix}.{}", Path::new(&title).file_stem().unwrap_or_else(|| std::ffi::OsStr::new("未命名")).to_string_lossy(), format.extension());
+                if format == Format::Pdf && snapshot.has_pdf_reviews() {
+                    Some(prompt_pdf(directory.to_owned(), filename, request.clone(), window, cx))
+                } else {
+                    let response = cx.prompt_for_new_path(directory, Some(&filename));
+                    Some(cx.spawn(async move |_, _| {
+                        let path = response.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                        Ok(path.map(|path| (format, path)))
+                    }))
+                }
             }
             OutputCommand::Print => None,
         };
         let appearance = Appearance::capture(cx);
-        let request = WindowRequest::default();
         let worker_request = request.clone();
         let worker_snapshot = snapshot.clone();
         let id = snapshot.id().to_owned();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                let target = if let Some((format, response)) = response {
-                    let path = response.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-                    let Some(path) = path else { return Ok(None); };
-                    Some((format, path))
+                let target = if let Some(response) = response {
+                    let Some(target) = response.await? else { return Ok(None); };
+                    Some(target)
                 } else { None };
                 worker_request.check().map_err(|e| e.to_string())?;
                 let valid = this.update_in(cx, |workspace, _, cx| {
@@ -94,8 +154,7 @@ impl Workspace {
                     cx.background_executor().spawn(async move {
                         let _permit = permit;
                         let report = document_export::export(format, worker_snapshot, &path, &title, appearance, worker_request).map_err(UiMessage::raw)?;
-                        let message = UiMessage::new("export.complete").arg("format", format.label()).arg("path", path.display());
-                        Ok(Some((message, report)))
+                        Ok(Some((UiMessage::new("export.complete"), report)))
                     }).await
                 } else {
                     let report = super::print::document(worker_snapshot, title, appearance, worker_request, permit, cx).await?;
@@ -127,5 +186,28 @@ impl Workspace {
         });
         self.export_job = Some(ExportJob { document: document.downgrade(), snapshot, request, _task: task });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_export_requires_explicit_opt_in_and_keeps_the_confirmed_filename() {
+        let path = PathBuf::from("报告.pdf");
+        assert_eq!(pdf_target(None), None);
+        for (include, expected) in [(false, Format::Pdf), (true, Format::AnnotatedPdf), (false, Format::Pdf)] {
+            assert_eq!(pdf_target(Some((path.clone(), include))), Some((expected, path.clone())));
+        }
+    }
+
+    #[test]
+    fn pdf_export_has_one_localized_option_and_a_short_success_message() {
+        let options = pdf_options("walk.pdf");
+        assert_eq!(options.cancel, 1);
+        let locale = ToolbarLocale::fallback();
+        assert_eq!(options.remember.unwrap().render(locale), "包含批注");
+        assert_eq!(UiMessage::new("export.complete").render(locale), "导出成功");
     }
 }

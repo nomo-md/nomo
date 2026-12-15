@@ -45,7 +45,8 @@ fn prepare_front_matter(
 impl DocumentHost {
     pub(super) fn updated_date_edit(&self) -> Result<Option<SourceEdit>, ControlError> {
         let status = self.status();
-        if !status.dirty { return Ok(None); }
+        // 仅添加或处理批注时，不改动正文中的更新时间。
+        if !status.body_dirty { return Ok(None); }
         let limit = status.byte_length.min(policy().group_bytes);
         let mut prefix = self.port.read_window(status.revision, 0..limit.min(512))?.text;
         if !prefix.starts_with("---\n") && !prefix.starts_with("---\r\n") { return Ok(None); }

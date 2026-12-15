@@ -206,10 +206,45 @@ impl MarkdownDocumentSessionManager {
         markdown_templates::map_templates(&mut templates, forward.iter().map(|e| (e.from, e.to, e.pieces.iter().map(Piece::len).sum())), false);
         let selection = Some(MarkdownSelection { anchor_byte: insertion + if prefix { newline.len() as u64 } else { 0 }, head_byte: insertion + if prefix { newline.len() as u64 } else { 0 } });
         let group = id("outline-move");
-        let record = HistoryRecord { previous_event: session.manifest.event, group: group.clone(), parent_undo: session.manifest.undo,
+        let mut reviews = session.reviews.clone();
+        if !reviews.items.is_empty() {
+            let book = Arc::make_mut(&mut reviews);
+            let moved_start = selection.as_ref().unwrap().head_byte;
+            // 标题层级变动只改名称前的 Markdown 标记，章节内的锚点随之移动。
+            let inside = |at: u64| {
+                let mut offset = at - source.from;
+                for patch in &patches {
+                    if patch.to <= at {
+                        offset = offset.saturating_add_signed(patch.text.len() as i64 - (patch.to - patch.from) as i64);
+                    }
+                }
+                moved_start + offset
+            };
+            for note in &mut book.items {
+                if note.detached { continue; }
+                if note.from >= source.from && note.to <= source.to {
+                    note.from = inside(note.from); note.to = inside(note.to);
+                } else if note.from < source.to && note.to > source.from ||
+                    (note.from < destination && note.to > destination) {
+                    note.detached = true;
+                } else {
+                    for edit in &forward {
+                        let delta = edit.pieces.iter().map(Piece::len).sum::<u64>() as i64 - (edit.to - edit.from) as i64;
+                        if note.from >= edit.to {
+                            note.from = note.from.saturating_add_signed(delta);
+                            note.to = note.to.saturating_add_signed(delta);
+                        }
+                    }
+                }
+            }
+            candidate.tree = tree.clone();
+            book.body_len = candidate.len();
+            book.refresh(|from, len| candidate.read_range(from, len), session.manifest.source_map.encoding == MarkdownEncoding::Gbk)?;
+        }
+        let record = HistoryRecord { reviews: None, previous_event: session.manifest.event, group: group.clone(), parent_undo: session.manifest.undo,
             previous_redo: session.manifest.redo, edits: forward, inverse, group_entries: vec![], selection_before: request.selection,
             selection_after: selection.clone(), templates_before: Some(session.manifest.inline_templates.clone()), templates_after: Some(templates) };
-        let status = session.publish(record, tree, HistoryPointer::This, HistoryPointer::Existing(None))?;
+        let status = session.publish(record, tree, HistoryPointer::This, HistoryPointer::Existing(None), reviews)?;
         session.active_group = Some((group.clone(), group));
         session.ack.insert(request.operation.clone(), (fingerprint, status.clone())); session.ack_order.push_back(request.operation);
         if session.ack_order.len() > 128 { if let Some(old) = session.ack_order.pop_front() { session.ack.remove(&old); } }
@@ -242,6 +277,36 @@ mod tests {
     fn contents(manager: &MarkdownDocumentSessionManager, status: &MarkdownStatus) -> String {
         manager.read_window("main", &status.document_id, status.revision, 0, status.byte_length).unwrap().text
     }
+    #[test]
+    fn review_moves_with_its_chapter_and_history() {
+        use crate::reviews::{Change, Target};
+        let folder = tempfile::tempdir().unwrap();
+        let manager = MarkdownDocumentSessionManager::new(folder.path().join("session")).unwrap();
+        let original = "# A\r\nAlpha\r\n## Sub\r\nB\r\n# C\r\n中文🙂";
+        let mut status = manager.open("main", None, Some(original.into())).unwrap();
+        let doc = status.document_id.clone();
+        for label in ["Alpha", "B", "中文🙂"] {
+            let from = original.find(label).unwrap() as u64;
+            let target = Target { document: doc.clone(), revision: status.revision, range: from..from + label.len() as u64, paragraph: false };
+            status = manager.change_review("main", &doc, status.revision, Change::Add(target, label.into()), MarkdownSelection::default()).unwrap();
+        }
+        let identity = indexed(&manager, &status);
+        let headings = keys(&manager, &identity);
+        let moved = manager.move_outline_section("main", OutlineMove { identity, source: headings[0].clone(), target: headings[2].clone(),
+            placement: OutlinePlacement::Inside, operation: "move".into(), selection: None }).unwrap().status;
+        let undo = manager.history("main", &doc, moved.revision, false).unwrap();
+        assert_eq!(contents(&manager, &undo), original);
+        let redo = manager.history("main", &doc, undo.revision, true).unwrap();
+        let body = contents(&manager, &redo);
+        let book = manager.review_book("main", &doc, redo.revision).unwrap();
+        assert_eq!(book.items.len(), 3);
+        assert_eq!(book.items[0].body, "中文🙂");
+        for r in &book.items {
+            assert!(!r.detached);
+            assert_eq!(r.body, body[r.from as usize..r.to as usize]);
+        }
+    }
+
     #[test]
     fn outline_move_subtree_crlf_and_undo_redo() {
         let root = std::env::temp_dir().join(id("outline-move-test"));

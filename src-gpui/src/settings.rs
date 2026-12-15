@@ -81,7 +81,7 @@ pub fn default_value(key: &str) -> Value {
         "documentNavigationFilesCollapsed" | "documentNavigationOutlineCollapsed" => json!(false),
         "documentSidebarWidth" => json!("auto"),
         "outlinePanelWidth" => json!("auto"),
-        "outlinePanelPosition" => json!({"positioned": false}),
+        "outlinePanelPosition" | "reviewListPosition" => json!({"positioned": false}),
         "writingStatsVisible" | "zoomControlVisible" | "markdownLintIndicatorVisible" | "editLockButtonVisible" => json!(true),
         "writingStatsMetric" => json!("words"),
         "readingTimeVisible" => json!(false),

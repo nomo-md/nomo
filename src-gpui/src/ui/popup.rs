@@ -20,8 +20,11 @@ impl PopupAnchor {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum PopupPlacement { BelowLeft, BelowRight, AboveLeft, AboveRight, Right }
+pub(crate) enum PopupPlacement {
+    BelowLeft, BelowRight, AboveLeft, AboveRight, Right,
+    /// 先限定宽高，再根据本帧实测尺寸和可见内容选择纵向位置。
+    Within { area: Bounds<Pixels>, top: Box<dyn Fn(Bounds<Pixels>, Size<Pixels>, &gpui::App) -> Pixels> },
+}
 
 const GAP: f32 = 6.0;
 const MARGIN: f32 = 8.0;
@@ -59,7 +62,7 @@ fn popup_panel(
     let id = id.into();
     canvas(
         move |bounds, window, cx| {
-            let anchor = match anchor {
+            let mut anchor = match anchor {
                 PopupAnchor::Parent => bounds,
                 PopupAnchor::Bounds(bounds) => bounds,
                 PopupAnchor::Tracked(bounds, fallback) => bounds.get()
@@ -71,11 +74,15 @@ fn popup_panel(
                 (viewport.width - margin * 2.0).max(px(0.0)),
                 (viewport.height - margin * 2.0).max(px(0.0)),
             ));
+            let limits = match placement {
+                PopupPlacement::Within { area, .. } if area.intersects(&limits) => area.intersect(&limits),
+                _ => limits,
+            };
             let gap = px(if status { 10.0 } else { GAP });
             let below = (limits.bottom() - anchor.bottom() - gap).max(px(0.0));
             let above = (anchor.top() - gap - limits.top()).max(px(0.0));
             let max_height = match placement {
-                PopupPlacement::Right => limits.size.height,
+                PopupPlacement::Right | PopupPlacement::Within { .. } => limits.size.height,
                 _ => below.max(above),
             };
             let max_width = match placement {
@@ -101,6 +108,9 @@ fn popup_panel(
                 })
                 .into_any_element() };
             let measured = panel.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
+            if let PopupPlacement::Within { top, .. } = &placement {
+                anchor.origin.y = top(limits, measured, cx);
+            }
             let origin = popup_origin(anchor, measured, limits, placement, below, above, gap);
             panel.prepaint_at(origin, window, cx);
             panel
@@ -131,6 +141,7 @@ fn popup_origin(
                 else { anchor.bottom() + gap };
             (x, y)
         }
+        PopupPlacement::Within { .. } => (limits.left(), anchor.top()),
         PopupPlacement::Right => {
             let right = anchor.right() + px(2.0);
             let left = anchor.left() - px(2.0) - measured.width;
@@ -142,6 +153,19 @@ fn popup_origin(
         x.clamp(limits.left(), (limits.right() - measured.width).max(limits.left())).round(),
         y.clamp(limits.top(), (limits.bottom() - measured.height).max(limits.top())).round(),
     )
+}
+
+#[test]
+fn review_popup_stays_in_its_slot_as_the_editor_grows() {
+    let area = Bounds::new(point(px(380.), px(86.)), size(px(211.), px(414.)));
+    for (y, height, expected_top) in [(70., 42., 86.), (200., 64., 200.), (462., 130., 370.)] {
+        let anchor = Bounds::new(point(px(342.), px(y)), size(px(30.), px(22.)));
+        let card = size(area.size.width, px(height));
+        let placement = PopupPlacement::Within { area, top: Box::new(move |_, _, _| anchor.top()) };
+        let origin = popup_origin(anchor, card, area, placement, px(0.), px(0.), px(GAP));
+        assert_eq!(origin, point(area.left(), px(expected_top)));
+        assert!(origin.y + card.height <= area.bottom());
+    }
 }
 
 pub(crate) fn reduced_motion(cx: &gpui::App) -> bool {

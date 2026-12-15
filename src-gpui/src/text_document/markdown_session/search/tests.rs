@@ -77,6 +77,31 @@ impl Fixture {
         result
     }
 }
+#[test]
+fn review_replace_all_follows_partial_changes_and_detaches_lost_quotes() {
+    use crate::reviews::{Change, Target};
+    let mut f = Fixture::new("abc aa");
+    let doc = f.status.document_id.clone();
+    for range in [0..3, 4..6] {
+        let target = Target { document: doc.clone(), revision: f.status.revision, range, paragraph: false };
+        f.status = f.manager.change_review("main", &doc, f.status.revision, Change::Add(target, "a in note".into()), MarkdownSelection::default()).unwrap();
+    }
+    let task = f.prepare("a", "XX");
+    let result = f.commit(&task);
+    assert_eq!(result.changed_count, 3);
+    let read = |revision| f.manager.review_book("main", &doc, revision).unwrap();
+    let notes = read(f.status.revision);
+    assert_eq!(notes.items[0].quote, "XXbc");
+    assert_eq!(notes.items[0].body, "a in note");
+    assert!(notes.items[1].detached);
+    let undo = f.manager.history("main", &doc, f.status.revision, false).unwrap();
+    let previous = read(undo.revision);
+    assert_eq!(previous.items[0].quote, "abc");
+    assert!(!previous.items[1].detached);
+    let redo = f.manager.history("main", &doc, undo.revision, true).unwrap();
+    assert_eq!(read(redo.revision), notes);
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.manager.search.cancel_owner("main");

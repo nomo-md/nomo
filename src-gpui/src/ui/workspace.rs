@@ -40,6 +40,7 @@ mod explorer_ui;
 mod explorer_label;
 mod explorer_search;
 mod outline;
+mod reviews;
 mod search;
 mod global_search;
 use search::SearchPanel;
@@ -64,8 +65,10 @@ use explorer::ExplorerState;
 actions!(
     workspace,
     [
-        NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, PrintDocument, CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext,
-        FindPrev, GlobalFind, ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
+        NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, ExportCleanMarkdown, PrintDocument,
+        CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind,
+        ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
+        BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
         ResetOutlinePosition, ToggleSplitGuide, ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
         Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, ClearFormatting, Paragraph, Quote, BulletList, OrderedList, TaskList, CodeBlock, Table,
@@ -302,6 +305,7 @@ pub struct Workspace {
     popover: Option<PendingPopover>,
     outline_scroll: UniformListScrollHandle,
     outline_ui: outline::OutlineUi,
+    review_ui: reviews::ReviewUi,
     navigation: navigation::NavigationState,
     tree_scroll: UniformListScrollHandle,
     /// 待显示的短提示；渲染时消费，同一条消息再次出现也会重新计时。
@@ -483,6 +487,7 @@ impl Workspace {
             popover: None,
             outline_scroll: UniformListScrollHandle::new(),
             outline_ui: outline::OutlineUi::new(window, cx),
+            review_ui: reviews::ReviewUi::default(),
             navigation: navigation::NavigationState::new(cx),
             tree_scroll: UniformListScrollHandle::new(),
             notice: None,
@@ -899,7 +904,7 @@ impl Workspace {
                         let mut tab_key=match &source {application_dialogs::OpenSource::Layout(key,_)=>*key,_=>id};
                         if let application_dialogs::OpenSource::Recovery(_,false,Some(previous),revision)=&source {
                             let Some(index)=workspace.tabs.iter().position(|tab|tab.document==*previous) else {return false;};
-                            if previous.read(cx).status().revision!=*revision || previous.read(cx).is_dirty(cx) {
+                            if workspace.review_ui.has_draft(previous) || previous.read(cx).status().revision!=*revision || previous.read(cx).is_dirty(cx) {
                                 workspace.failure_notice=Some(ToolbarLocale::current(cx).app_text("workspace.draftChanged").into());return false;
                             }
                             workspace.cancel_export_for(previous);
@@ -912,7 +917,7 @@ impl Workspace {
                         let replacement=match &source {application_dialogs::OpenSource::Reload(previous,revision)=>Some((previous,*revision,true)),application_dialogs::OpenSource::DiskRecovery(_,Some(previous),revision)=>Some((previous,*revision,false)),_=>None};
                         if let Some((previous,revision,discard))=replacement {
                             let Some(index)=workspace.tabs.iter().position(|tab|tab.document==*previous) else {return false;};
-                            if previous.read(cx).status().revision!=revision {workspace.failure_notice=Some(ToolbarLocale::current(cx).app_text("workspace.reloadChanged").into());return false;}
+                            if workspace.review_ui.has_draft(previous) || previous.read(cx).status().revision!=revision {workspace.failure_notice=Some(ToolbarLocale::current(cx).app_text("workspace.reloadChanged").into());return false;}
                             reload_selection=Some(previous.read(cx).selection(cx));
                             workspace.cancel_export_for(previous);
                             if let Err(error)=previous.update(cx,|host,cx|host.close_document(discard,cx)) {workspace.failure_notice=Some(error.to_string().into());return false;}
@@ -1053,6 +1058,11 @@ impl Workspace {
                             }
                         }
                     },
+                    DocumentEvent::Review(id) => {
+                        if workspace.document().as_ref() == Some(document) {
+                            workspace.open_review(id.clone(), window, cx);
+                        }
+                    }
                     DocumentEvent::Saved=>{workspace.refresh_tree(cx);workspace.sync_tree_selection(false,cx);},
                     DocumentEvent::FileStateChanged=>workspace.record_layout(cx),
                     DocumentEvent::Status|DocumentEvent::ToolbarState=>{},
@@ -1206,6 +1216,7 @@ impl Workspace {
         let index=self.tabs.iter().position(|tab|tab.document==*document)?;
         application_dialogs::clear_external_after_save(self,document,cx);
         self.forget_document_transition(document);
+        self.review_ui.forget(document);
         if self.popover.as_ref().and_then(|p|p.document.upgrade()).as_ref()==Some(document) {self.popover=None;}
         self.pending_saves.retain(|pending| &pending.document != document);
         let pos=self.comparison.position(self.tabs[index].key).unwrap_or(0);
@@ -1362,6 +1373,8 @@ impl Workspace {
     }
     fn save_path(&mut self,document:Entity<DocumentHost>,path:PathBuf,follow_current:bool,close_after:bool,window:&mut Window,cx:&mut Context<Self>) {
         if !self.tabs.iter().any(|tab|tab.document==document) {return;}
+        // 另存为选择器或关闭确认返回前，侧栏可能又开始输入。自动保存不抢先提交草稿。
+        if (!follow_current || close_after) && !self.finish_review_draft(&document, window, cx) { self.cancel_close(cx); return; }
         let remote_target = crate::webdav::is_remote(&path);
         if remote_target && follow_current && !close_after && document.update(cx, |host, _| host.queue_webdav_save_if_busy()) {
             return;
@@ -1397,7 +1410,7 @@ impl Workspace {
                         if queued { workspace.save_document(&document, false, false, window, cx); }
                         else { workspace.schedule_autosave(document.clone(), window, cx); }
                     }
-                    if close_after && workspace.comparison.closing.is_some() {workspace.continue_group_save(&document,window,cx);} else if close_after {if document.read(cx).is_dirty(cx) {workspace.cancel_close(cx);workspace.notice=Some(ToolbarLocale::current(cx).app_text("workspace.saveChanged").into());}else{workspace.remove_tab(&document,false,window,cx);}}
+                    if close_after && workspace.comparison.closing.is_some() {workspace.continue_group_save(&document,window,cx);} else if close_after {if workspace.review_ui.has_draft(&document) || document.read(cx).is_dirty(cx) {workspace.cancel_close(cx);workspace.notice=Some(ToolbarLocale::current(cx).app_text("workspace.saveChanged").into());}else{workspace.remove_tab(&document,false,window,cx);}}
                 }else{workspace.cancel_close(cx);}
                 cx.notify();
             });
@@ -2016,7 +2029,12 @@ impl Render for Workspace {
         if mode.is_none() { self.outline_ui.clear_document(); }
         if let Some(pair) = self.active_pair() {
             for key in [pair.left, pair.right] {
-                if let Some(document) = self.host_for(key) { document.update(cx, |host, cx| host.set_workspace_focus(key == pair.focused, cx)); }
+                if let Some(document) = self.host_for(key) {
+                    document.update(cx, |host, cx| {
+                        host.set_workspace_focus(key == pair.focused, cx);
+                        host.set_review_outline(None, cx);
+                    });
+                }
             }
         }
         if !mini && let Some(area) = self.outline_ui.bounds.get() && let Some(document) = self.document() {
@@ -2058,7 +2076,7 @@ impl Render for Workspace {
                 .into_iter().chain([ChromeCapability::SoftwareUpdate])
                 .chain([
                     ChromeCapability::ExportHtml, ChromeCapability::ExportPdf, ChromeCapability::ExportWord,
-                    ChromeCapability::Print,
+                    ChromeCapability::ExportCleanMarkdown, ChromeCapability::Print,
                 ].into_iter().filter(|_| self.export_job.is_none()))
                 .chain((self.active_pair().is_none() && status.is_some() && crate::ui::mini::unavailable_reason(window).is_none()).then_some(ChromeCapability::Mini)).collect(),
             ..Default::default()
@@ -2082,6 +2100,7 @@ impl Render for Workspace {
         } else {
             self.render_workspace_sidebar(sidebar_frame, &theme, window, cx)
         };
+        let mut floating_outline = None;
         let main: AnyElement = if self.home_visible {
             let count = self.tabs.len();
             let offer_restore = count==0 && self.has_saved_layout(cx);
@@ -2101,7 +2120,7 @@ impl Render for Workspace {
                 let tab = self.tab().expect("active tab");
                 tab.document.update(cx, |host, _| host.set_save_directory(self.tree.as_ref().map(|tree|tree.root.as_path())));
                 let editors = if let Some(pair)=self.active_pair() { self.render_comparison(pair, &theme, window, cx) } else { div().size_full().child(tab.document.clone()).into_any_element() };
-                let floating_outline = self.outline_ui.panel_bounds.get();
+                let previous_outline = self.outline_ui.panel_bounds.get();
                 let outline = if !shell_visible || self.active_pair().is_some() { None } else { self.render_outline_panel(&theme, mini_frame.map_or(mode, |frame| frame.mode), window, cx) };
                 let measured = self.outline_ui.bounds.clone();
                 let weak = cx.entity().downgrade();
@@ -2111,8 +2130,12 @@ impl Render for Workspace {
                         window.on_next_frame(move |_, cx| { let _ = weak.update(cx, |_, cx| cx.notify()); });
                     }
                 }, |_, _, _, _| {}).absolute().top_0().left_0().size_full();
-                let obstacle = outline.as_ref().and(floating_outline).filter(|_| self.outline_visible(cx));
-                let search = self.render_search(obstacle, &theme, cx);
+                floating_outline = outline.as_ref().and(previous_outline).filter(|_| self.outline_visible(cx));
+                if let Some(document) = self.document() {
+                    document.update(cx, |host, cx| host.set_review_outline(floating_outline, cx));
+                }
+                let reviews = if shell_visible && !self.mini.active() { self.render_review_list(floating_outline, &theme, cx) } else { None };
+                let search = self.render_search(floating_outline, &theme, cx);
                 let split_guide = (mode == EditorMode::Split && self.split_guide_visible).then(|| {
                     gpui::canvas(|_, _, _| (), |bounds, _, window, _| {
                         let origin = bounds.origin + gpui::point(px(0.0), px(f32::from(bounds.size.height) * 0.3));
@@ -2135,13 +2158,14 @@ impl Render for Workspace {
                     .flex_col()
                     .children(toolbar)
                     .child(div().relative().flex_1().min_h_0()
-                        .children(((shell_visible && self.active_pair().is_none()) || self.search.is_some()).then_some(outline_measure))
+                        .children((shell_visible || self.search.is_some()).then_some(outline_measure))
                         .child(self.mini.render_paper(editors, &theme)).children(outline)
-                        .children(search).children(split_guide).children(reveal_toolbar))
+                        .children(reviews).children(search).children(split_guide).children(reveal_toolbar))
                     .into_any_element()
             }
         }};
         let popover=self.popover.as_ref().map(|pending|gpui::deferred(pending.view.clone()).with_priority(4));
+        let review_popup = self.render_review_popup(floating_outline, &theme, window, cx);
         let toolbar_popup = self.render_toolbar_popup(&theme, cx);
         let tab_context = self.render_tab_context(&theme, cx);
         let tab_drag_ghost = self.drag_ghost(&theme,cx);
@@ -2195,6 +2219,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ExportHtml, window, cx| w.export_document(crate::document_export::Format::Html, window, cx)))
             .on_action(cx.listener(|w, _: &ExportPdf, window, cx| w.export_document(crate::document_export::Format::Pdf, window, cx)))
             .on_action(cx.listener(|w, _: &ExportWord, window, cx| w.export_document(crate::document_export::Format::Word, window, cx)))
+            .when(mode.is_some() && self.export_job.is_none(), |root| root
+                .on_action(cx.listener(|w, _: &ExportCleanMarkdown, window, cx| w.export_document(crate::document_export::Format::CleanMarkdown, window, cx))))
             .on_action(cx.listener(|w, _: &PrintDocument, window, cx| w.print_document(window, cx)))
             .on_action(cx.listener(|w, _: &SaveAs, window, cx| {
                 if let Some(buffer) = w.document() {
@@ -2217,6 +2243,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|w, _: &crate::nomo_mark::view::Dismiss, window, cx| {
+                if w.cancel_review_popup(window, cx) { return; }
                 if w.search.is_some() { w.close_search(window, cx); } else { cx.propagate(); }
             }))
             .on_action(cx.listener(|w, _: &Find, window, cx| w.open_search(false, window, cx)))
@@ -2233,6 +2260,9 @@ impl Render for Workspace {
                 .on_action(cx.listener(|w, _: &ModeSemantic, window, cx| w.set_mode(EditorMode::Semantic, window, cx)))
                 .on_action(cx.listener(|w, _: &ModeSource, window, cx| w.set_mode(EditorMode::Source, window, cx)))
                 .on_action(cx.listener(|w, _: &ToggleEditLock, window, cx| w.toggle_editing_lock(window, cx)))
+                .on_action(cx.listener(|w, _: &BrowseOpenReviews, window, cx| w.browse_reviews(reviews::Filter::Open, window, cx)))
+                .on_action(cx.listener(|w, _: &BrowseResolvedReviews, window, cx| w.browse_reviews(reviews::Filter::Resolved, window, cx)))
+                .on_action(cx.listener(|w, _: &BrowseDetachedReviews, window, cx| w.browse_reviews(reviews::Filter::Detached, window, cx)))
                 .on_action(cx.listener(|w, _: &ToggleOutline, _, cx| w.toggle_outline(cx))))
             .when(mode.is_some() && view_menu.split_available, |root| root
                 .on_action(cx.listener(|w, _: &ModeSplit, window, cx| w.set_mode(EditorMode::Split, window, cx))))
@@ -2297,6 +2327,7 @@ impl Render for Workspace {
             .children(chrome)
             .children(mini_bar)
             .children(popover)
+            .children(review_popup)
             .children(toolbar_popup)
             .children(tab_drag_ghost).children(tab_context).children(outline_menu)
             .children(outline_drag_preview)

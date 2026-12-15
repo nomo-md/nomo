@@ -174,6 +174,76 @@ pub(super) fn prepaint_cursors(
     }
 }
 
+/// 普通范围已合并且有序。活动与悬停可能互相覆盖，也可能只覆盖一条普通线的中间。
+/// 每段只画一次，避免两套虚线的间隙互相填平。已解决的批注被选中时也可单独强调。
+fn review_strokes<'a>(ranges: &'a [Range<u64>], mut strong: Vec<Range<u64>>)
+    -> (Cow<'a, [Range<u64>]>, Vec<Range<u64>>)
+{
+    if strong.is_empty() { return (Cow::Borrowed(ranges), strong); }
+    strong.sort_unstable_by_key(|r| r.start);
+    strong.dedup_by(|next, prev| {
+        if next.start > prev.end { return false; }
+        prev.end = prev.end.max(next.end);
+        true
+    });
+    let mut normal = Vec::with_capacity(ranges.len() + strong.len());
+    for r in ranges {
+        let mut start = r.start;
+        for s in &strong {
+            if s.start >= r.end { break; }
+            if s.end <= start { continue; }
+            if start < s.start { normal.push(start..s.start); }
+            start = s.end;
+        }
+        if start < r.end { normal.push(start..r.end); }
+    }
+    (Cow::Owned(normal), strong)
+}
+
+fn review_weights(zoom: f32, scale: f32) -> (Pixels, Pixels) {
+    // 按物理像素对齐，避免 1× 屏上两种线宽被舍入成同一粗细。
+    let strong = (2.0 * zoom * scale).round().max(2.0);
+    let normal = (1.5 * zoom * scale).round().clamp(1.0, strong - 1.0);
+    (px(normal / scale), px(strong / scale))
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn review_strokes_leave_idle_ranges_borrowed() {
+        let ranges = [2..6, 12..22];
+        let (normal, strong) = review_strokes(&ranges, Vec::new());
+        assert!(matches!(normal, Cow::Borrowed(_)));
+        assert_eq!(normal.as_ref(), ranges);
+        assert!(strong.is_empty());
+    }
+
+    #[test]
+    fn review_strokes_cover_overlap_only_once_and_keep_resolved_focus() {
+        let ranges = [2..12, 16..21];
+        let (normal, strong) = review_strokes(&ranges, vec![8..18, 4..10]);
+        assert_eq!(normal.as_ref(), [2..4, 18..21]);
+        assert_eq!(strong, vec![4..18]);
+        let (normal, strong) = review_strokes(&ranges, vec![26..30, 5..8]);
+        assert_eq!(normal.as_ref(), [2..5, 8..12, 16..21]);
+        assert_eq!(strong, vec![5..8, 26..30]);
+    }
+
+    #[test]
+    fn review_dashes_stay_visible_and_distinct_at_screen_scales() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for zoom in [0.5, 0.9, 1., 1.5, 2.] {
+                let (thin, thick) = review_weights(zoom, scale);
+                assert!(thin * scale >= px(1.));
+                assert!(thick * scale >= thin * scale + px(1.));
+            }
+        }
+        assert_eq!(review_weights(1., 2.), (px(1.5), px(2.)));
+    }
+}
+
 pub(super) fn paint_block(
     layout: &BlockLayout,
     bounds: Bounds<Pixels>,
@@ -182,6 +252,7 @@ pub(super) fn paint_block(
     cell_selections: &[Range<usize>],
     hit: Option<Range<u64>>,
     search: Option<&super::view::search_highlights::VisibleMatches>,
+    reviews: Option<&super::view::ReviewMarks>,
     base: u64,
     theme: &Theme,
     store: &ImageStore,
@@ -198,6 +269,32 @@ pub(super) fn paint_block(
         if previous_row != Some((y, h)) {
             paint_box(Bounds::new(origin + point(px(0.), px(y)), size(bounds.size.width, px(h))), theme.accent.opacity(0.09), 0.0, None, window);
             previous_row = Some((y, h));
+        }
+    }
+    if let Some(marks) = reviews.filter(|marks| marks.active.is_some() || !marks.ranges.is_empty()) {
+        let zoom = cx.global::<crate::settings::Settings>().zoom;
+        // 悬停预览不切换正在编辑的批注。指针移出、浮层遮挡或标记滚出时立即失效。
+        let hover = marks.hover.get().filter(|(hit, _)| window.is_window_hovered() && hit.is_hovered(window))
+            .map(|(_, i)| i).filter(|&i| Some(i) != marks.active);
+        let strong = [marks.active, hover].into_iter().flatten()
+            .filter_map(|i| marks.book.items.get(i)?.range())
+            .filter(|r| r.end > marks.identity.from_byte && r.start < marks.identity.to_byte).collect();
+        let (normal, strong) = review_strokes(&marks.ranges, strong);
+        let (thin, thick) = review_weights(zoom, window.scale_factor());
+        for (ranges, weight, color) in [(normal.as_ref(), thin, theme.accent.opacity(0.72)), (strong.as_slice(), thick, theme.accent)] {
+            for (x, y, w, h) in layout.source_ranges_rects(ranges, base, clip.clone()) {
+                // GPUI 按边宽的 2:1 绘制虚线。两种状态共用同一节距，只裁掉普通线的上沿。
+                let height = weight.min(px(h));
+                let bottom = origin.y + px(y) + px(h - zoom).max(height);
+                let left = origin.x + px(x);
+                let bounds = Bounds::new(point(left, bottom - height), size(px(w), height));
+                if bounds.is_empty() { continue; }
+                let strip = Bounds::new(point(left, bottom - thick * 2.0), size(px(w), thick * 2.0));
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    window.paint_quad(gpui::quad(strip, px(0.), gpui::transparent_black(),
+                        gpui::Edges { bottom: thick, ..Default::default() }, color, gpui::BorderStyle::Dashed));
+                });
+            }
         }
     }
     if let Some(marks) = search {

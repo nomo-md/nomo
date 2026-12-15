@@ -155,13 +155,14 @@ fn recovery_snapshot(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::At
     let added=Arc::new(AddedStore::open_read_only(root.join("added"))?);
     if fs::metadata(root.join("history"))?.len()>32*1024*1024 {return Err(error("recovery-budget","恢复历史较大，请手动恢复检查"));}
     let mut history=DiskHistory::open_read_only(&root.join("history"))?;
-    let tree=history.replay_cancelled(PieceTree::from_original(manifest.source_map.utf8_len),manifest.event,cancel)?;
+    let tree=history.replay_cancelled(PieceTree::from_original(manifest.body_length()),manifest.event,cancel)?;
     Ok(DocumentSnapshot {revision:manifest.revision,tree,original,added})
 }
 
 fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::AtomicBool)->TextDocumentResult<bool> {
     if manifest.legacy_unconfirmed {return Ok(true);}
     let current = recovery_snapshot(root, manifest, cancel)?;
+    let mut saved_reviews=manifest.review_index.saved;
     let mut saved_tree_name=manifest.saved_tree.clone();
     let pending=root.join("pending-save.json");
     if pending.exists() {
@@ -170,7 +171,7 @@ fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::
         let pending:PendingSave=serde_json::from_reader(file).map_err(|cause|error("recovery-corrupt",cause.to_string()))?;
         let disk_path=if crate::webdav::is_remote(&pending.path){crate::webdav::offline::local_path(&pending.path)?}else{pending.path.clone()};
         if fs::metadata(disk_path)?.len()>32*1024*1024 {return Err(error("recovery-budget","待确认保存文件较大，请手动恢复检查"));}
-        if digest_file(&pending.path).ok()==Some(pending.digest) {saved_tree_name=Some(pending.saved_tree);}
+        if digest_file(&pending.path).ok()==Some(pending.digest) {saved_tree_name=Some(pending.saved_tree);saved_reviews=pending.reviews;}
     }
     let saved_tree=if let Some(name)=saved_tree_name {
         if !valid_saved_tree_name(&name) {return Err(error("recovery-corrupt","保存点引用无效"));}
@@ -178,9 +179,10 @@ fn has_unsaved_changes(root:&Path,manifest:&Manifest,cancel:&std::sync::atomic::
         if file.metadata()?.len()>8*1024*1024 {return Err(error("recovery-budget","保存点较大，请手动恢复检查"));}
         let pieces:Vec<Piece>=serde_json::from_reader(file).map_err(|cause|error("recovery-corrupt",cause.to_string()))?;
         apply_tree_edits(PieceTree::from_original(0),&[TreeEdit {from:0,to:0,pieces}])?
-    }else{PieceTree::from_original(manifest.source_map.utf8_len)};
+    }else{PieceTree::from_original(manifest.body_length())};
     let saved=DocumentSnapshot {revision:0,tree:saved_tree,original:current.original.clone(),added:current.added.clone()};
-    Ok(!snapshots_equal_cancelled(&current,&saved,cancel)?)
+    Ok(review::load(&current, &manifest.review_index.current, manifest.source_map.encoding)?.items != review::load(&saved, &saved_reviews, manifest.source_map.encoding)?.items ||
+        !snapshots_equal_cancelled(&current,&saved,cancel)?)
 }
 
 impl MarkdownDocumentSessionManager {

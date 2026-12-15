@@ -24,7 +24,7 @@ impl Workspace {
         }
         // 失败事务无法通过收尾门禁，关闭须先进入明确的放弃确认；此处不清理任何输入。
         if closing && document.read(cx).has_failed_input(cx) {
-            return true;
+            return self.finish_review_before_transition(document, window, cx);
         }
         #[cfg(target_os = "windows")]
         if document.read(cx).has_composition(cx) {
@@ -61,7 +61,8 @@ impl Workspace {
             }
         }
         match document.update(cx, |host, cx| host.finish_input(window, cx)) {
-            Ok(true) => true,
+            // 先等正文组字和待确认事务结清，再按新修订核验批注草稿。
+            Ok(true) => self.finish_review_before_transition(document, window, cx),
             Ok(false) => {
                 let subscription = cx.observe_in(document, window, |workspace, document, window, cx| {
                     workspace.resume_document_transition(&document, window, cx);
@@ -95,6 +96,7 @@ impl Workspace {
             Ok(false) => {}
             Ok(true) => {
                 let pending = self.pending_document_transition.take().expect("pending transition");
+                if !self.finish_review_before_transition(document, window, cx) { return; }
                 (pending.resume)(self, window, cx);
                 self.drain_open_requests(window,cx);
             }
@@ -107,6 +109,12 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    fn finish_review_before_transition(&mut self, document: &Entity<DocumentHost>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.finish_review_draft(document, window, cx) { return true; }
+        self.cancel_close(cx);
+        false
     }
 
     pub(super) fn forget_document_transition(&mut self, document: &Entity<DocumentHost>) {

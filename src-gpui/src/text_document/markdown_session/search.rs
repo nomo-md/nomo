@@ -11,6 +11,8 @@ const HISTORY_BATCH_ITEMS: usize = 4096;
 const HISTORY_BATCH_BYTES: usize = 1024 * 1024;
 
 pub(in crate::text_document) struct PreparedReplacement {
+    reviews: Arc<Book>,
+    review_refs: ReviewRefs,
     operation_id: String,
     tree: PieceTree,
     head: Option<u64>,
@@ -24,6 +26,7 @@ pub(in crate::text_document) struct PreparedReplacement {
 }
 
 struct Batch {
+    reviews: ReviewRefs,
     group: String,
     head: Option<u64>,
     undo: Option<u64>,
@@ -79,6 +82,7 @@ impl Batch {
         }
         self.inverse.reverse();
         let record = HistoryRecord {
+            reviews: std::mem::take(&mut self.reviews),
             templates_before: (self.templates_before != self.templates).then(|| self.templates_before.clone()),
             templates_after: (self.templates_before != self.templates).then(|| self.templates.clone()),
             previous_event: self.head,
@@ -92,7 +96,7 @@ impl Batch {
             selection_after,
         };
         // 正文批次原预算不变；稀疏来源元数据另计，历史热缓存仍按完整序列化字节计量。
-        let metadata_bytes = serde_json::to_vec(&(&record.templates_before, &record.templates_after)).unwrap().len() + 128;
+        let metadata_bytes = serde_json::to_vec(&(&record.templates_before, &record.templates_after, &record.reviews)).unwrap().len() + 128;
         debug_assert!(serde_json::to_vec(&record).unwrap().len() <= HISTORY_BATCH_BYTES + metadata_bytes);
         self.templates_before = self.templates.clone();
         let offset = session.history.append_staged(&record)?;
@@ -263,7 +267,7 @@ impl MarkdownDocumentSessionManager {
         request: ReplaceQuery,
     ) -> TextDocumentResult<()> {
         let handle = self.session(&task.query.document_id)?;
-        let (mut batch, history_file) = {
+        let (mut batch, history_file, mut reviews, gbk) = {
             let session = lock(&handle)?;
             session.owner(&task.owner)?;
             session.ensure_editable()?;
@@ -275,6 +279,7 @@ impl MarkdownDocumentSessionManager {
             }
             (
                 Batch {
+                    reviews: None,
                     group: id("replace-all"),
                     head: session.manifest.event,
                     undo: session.manifest.undo,
@@ -287,6 +292,8 @@ impl MarkdownDocumentSessionManager {
                     templates: session.manifest.inline_templates.clone(),
                 },
                 session.history.durability_handle()?,
+                (*session.reviews).clone(),
+                session.manifest.source_map.encoding == MarkdownEncoding::Gbk,
             )
         };
         let mut points: Vec<MappedPoint> = vec![];
@@ -312,6 +319,8 @@ impl MarkdownDocumentSessionManager {
             association: 1,
             mapped: None,
         }));
+        // 复用一次替换扫描的坐标映射；无需保存所有命中位置。
+        let mut review_points = reviews.items.iter().map(|r| r.range().map(crate::reviews::RangeMap::new)).collect::<Vec<_>>();
         let mut tree = task.snapshot.tree.clone();
         let mut replacement_piece: Option<Piece> = None;
         let replacement = request.replacement.as_bytes();
@@ -331,6 +340,7 @@ impl MarkdownDocumentSessionManager {
                 for point in &mut points {
                     point.apply(from, to, replacement.len() as u64, delta);
                 }
+                for map in review_points.iter_mut().flatten() { map.apply(from, to, replacement.len() as u64); }
                 if replacement_piece.is_none() && !replacement.is_empty() {
                     replacement_piece = Some(Piece::added(
                         task.snapshot.added.append(replacement)?,
@@ -412,6 +422,20 @@ impl MarkdownDocumentSessionManager {
             .skip(if selection.is_some() { 2 } else { 0 })
             .map(normalize)
             .collect::<TextDocumentResult<Vec<_>>>()?;
+        let mut review_refs = None;
+        if changed > 0 && !reviews.items.is_empty() {
+            for (note, mapper) in reviews.items.iter_mut().zip(&review_points) {
+                let Some(mapper) = mapper else { continue; };
+                if let Some(range) = mapper.finish().0 {
+                    note.from = range.start;
+                    note.to = range.end;
+                } else { note.detached = true; }
+            }
+            reviews.body_len = candidate.len();
+            reviews.refresh(|at, n| candidate.read_range(at, n), gbk)?;
+            review_refs = lock(&handle)?.store_reviews(&reviews)?;
+            batch.reviews = review_refs;
+        }
         batch.flush(self, task, selection.clone())?;
         // 同步准备好的内容和日志时不持有 Session 锁，普通输入仍可继续。
         if changed > 0 {
@@ -425,6 +449,7 @@ impl MarkdownDocumentSessionManager {
         let dirty = changed > 0 && !snapshots_equal_cancelled(&candidate, &saved, &task.cancel)?;
         check_cancel(&task.cancel)?;
         lock(&task.data)?.prepared = Some(PreparedReplacement {
+            reviews: Arc::new(reviews), review_refs,
             operation_id: request.operation_id,
             tree,
             head: batch.head,
@@ -518,6 +543,7 @@ impl MarkdownDocumentSessionManager {
                 let mut manifest = session.manifest.clone();
                 manifest.revision += 1;
                 manifest.event = prepared.head;
+                manifest.review_index.current = prepared.review_refs;
                 manifest.undo = prepared.head;
                 manifest.redo = None;
                 manifest.selection = prepared.selection.clone();
@@ -526,7 +552,9 @@ impl MarkdownDocumentSessionManager {
                 session.current.tree = prepared.tree.clone();
                 session.current.revision = manifest.revision;
                 session.manifest = manifest;
-                session.dirty = dirty;
+                session.reviews = prepared.reviews.clone();
+                session.body_dirty = session.manifest.legacy_unconfirmed || dirty;
+                session.dirty = session.body_dirty || session.reviews.items != session.saved_reviews.items;
                 session.active_group = None;
             }
             let result = ReplaceResult {

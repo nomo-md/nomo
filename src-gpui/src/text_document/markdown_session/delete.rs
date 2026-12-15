@@ -66,6 +66,8 @@ impl MarkdownDocumentSessionManager {
         }
         for (session, destination) in copies {
             let snapshot = CapturedSnapshot {
+                reviews: session.reviews.clone(),
+                review_refs: session.manifest.review_index.current,
                 document_id: session.manifest.document_id.clone(),
                 content: session.current.clone(),
                 root: session.root.clone(),

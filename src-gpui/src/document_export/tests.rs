@@ -65,12 +65,251 @@ fn pdf_embeds_chinese_and_paginates_tables_without_losing_tail() {
     for n in 0..120 { source.push_str(&format!("| {n} | 分页中文行内容 |\n")); }
     source.push_str("\n# 尾页标题\n\n结束标记。\n");
     let model = model::parse(&source, &job, &mut report).unwrap();
-    let bytes = pdf::render(&model, Default::default(), "中文分页验证", &appearance(), None, &job, &mut report).unwrap();
+    let bytes = pdf::render(&model, Default::default(), "中文分页验证", &appearance(), None, &job, &mut report, &[]).unwrap();
     assert!(bytes.starts_with(b"%PDF-"));
     let raw = String::from_utf8_lossy(&bytes);
     assert!(raw.contains("/ToUnicode")); assert!(raw.contains("/FontFile"));
     assert!(regex::Regex::new(r"/Type\s*/Page\b").unwrap().find_iter(&raw).count() > 1, "PDF must paginate");
     assert!(raw.contains("/Outlines") && raw.contains("/Annots")); artifact("paginated.pdf", &bytes);
+}
+
+#[test]
+fn reviews_stay_private_except_in_explicit_annotated_pdf() {
+    use crate::reviews::{Book, Review};
+    let folder = Folder::new();
+    let source = "---\r\nkey: value\r\n---\r\n# 讨论\r\n\r\nalpha **标记** [site](https://example.com/)\r\n\r\n尾段 <!--ordinary-->\r\n";
+    let review = |id: &str, quote: &str, body: &str| {
+        let from = source.find(quote).unwrap() as u64;
+        Review { id: id.into(), body: body.into(), quote: quote.into(), from, to: from + quote.len() as u64, ..Default::default() }
+    };
+    let book = Book { body_len: source.len() as u64, items: vec![
+        review("a", "标记", "中文"),
+        Review { paragraph: true, ..review("b", "尾段", "PARAGRAPH-NOTE") },
+        Review { resolved: true, ..review("c", "alpha", "RESOLVED-NOTE") },
+        Review { detached: true, ..review("d", "site", "DETACHED-NOTE") },
+    ] };
+    let path = folder.0.join("reviews.md");
+    let original = format!("{source}{}", book.encode(true).unwrap());
+    std::fs::write(&path, &original).unwrap();
+    let port = NativeWindowPort::open(folder.0.join("sessions"), "reviews-export".into(), Some(path.clone()), None).unwrap();
+    let revision = port.status().unwrap().revision;
+    let capture = || Snapshot::capture(port.clone(), revision, Some(path.clone())).unwrap();
+    assert!(export(Format::CleanMarkdown, capture(), &path, "原文", appearance(), WindowRequest::default()).is_err());
+
+    for format in [Format::CleanMarkdown, Format::Html, Format::Word, Format::Pdf, Format::AnnotatedPdf] {
+        let target = folder.0.join(format!("copy-{format:?}.{}", format.extension()));
+        let snapshot = capture();
+        assert_eq!(snapshot.handle.reviews.items.len(), 4);
+        assert!(snapshot.has_pdf_reviews());
+        let report = export(format, snapshot, &target, "讨论", appearance(), WindowRequest::default()).unwrap();
+        assert_eq!(report.pdf_reviews, if format == Format::AnnotatedPdf { 2 } else { 0 });
+        let data = std::fs::read(&target).unwrap();
+        let text = if format == Format::Word { contents(&data, "word/document.xml") } else { String::from_utf8_lossy(&data).into_owned() };
+        assert!(!text.contains("nomo-reviews:") && !text.contains("DETACHED-NOTE") && !text.contains("RESOLVED-NOTE"));
+        if format == Format::AnnotatedPdf {
+            assert!(text.contains("PARAGRAPH-NOTE") && text.contains("<FEFF4E2D6587>"));
+            for kind in ["Text", "Highlight", "Link"] {
+                assert!(regex::Regex::new(&format!(r"/Subtype\s*/{kind}\b")).unwrap().is_match(&text), "{kind}");
+            }
+            assert!(text.contains("/QuadPoints") && text.contains("https://example.com/"));
+            assert!(!text.contains("nomo-review:"));
+            assert!(report.warnings.iter().any(|warning| warning.contains("批注")));
+            artifact("annotated.pdf", &data);
+        } else {
+            assert!(!text.contains("PARAGRAPH-NOTE") && !text.contains("中文") && !text.contains("<FEFF4E2D6587>"));
+            if format == Format::CleanMarkdown { assert_eq!(text, source); }
+            if matches!(format, Format::Word | Format::Html) { assert!(text.contains("ordinary") && text.contains("标记")); }
+            if format == Format::Pdf { assert!(!text.contains("/QuadPoints") && text.contains("https://example.com/")); }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(port.status().unwrap().revision, revision);
+    port.close(true).unwrap();
+}
+
+#[test]
+fn reviews_export_text_and_caret_notes_from_a_saved_document() {
+    let folder = Folder::new();
+    let source = concat!(
+        "# 周末城市漫步\r\n\r\n",
+        "周六上午九点在图书馆南门集合。全程约四公里，预计十一点半到达老街。\r\n\r\n",
+        "## 沿河步道\r\n\r\n",
+        "从图书馆出发，沿河向东走。第二座桥下有一段石阶，推婴儿车的朋友可以走旁边的缓坡。\r\n\r\n",
+        "十点左右在河边咖啡馆休息二十分钟。天气好的话，可以把咖啡带到桥边的小广场。\r\n\r\n",
+        "## 老街午餐\r\n\r\n",
+        "过桥后沿石板路走到旧书店，午餐安排在对面的面馆。周四晚上八点前确认人数，方便提前订座。\r\n",
+    );
+    let mut book = crate::reviews::Book { body_len: source.len() as u64, ..Default::default() };
+    for (quote, paragraph, body) in [
+        ("图书馆南门", false, "补一下地铁出口编号，方便大家找到集合点。"),
+        ("河边咖啡馆", false, "周末人多，提前问问有没有座位。"),
+        ("面馆", true, "报名时记得问一下有没有人需要素食。"),
+    ] {
+        let at = source.find(quote).unwrap() as u64;
+        let end = if paragraph { at } else { at + quote.len() as u64 };
+        book.attach(None, at..end, paragraph, body, |pos, len| Ok(source.as_bytes()[pos as usize..][..len].to_vec())).unwrap();
+    }
+    let path = folder.0.join("walk.md");
+    let original = format!("{source}{}", book.encode(true).unwrap());
+    std::fs::write(&path, &original).unwrap();
+    artifact("walk.md", original.as_bytes());
+    let port = NativeWindowPort::open(folder.0.join("sessions"), "walk".into(), Some(path.clone()), None).unwrap();
+    for (format, name, count) in [(Format::AnnotatedPdf, "walk-review.pdf", 3), (Format::Pdf, "walk.pdf", 0)] {
+        let target = folder.0.join(name);
+        let snapshot = Snapshot::capture(port.clone(), port.status().unwrap().revision, Some(path.clone())).unwrap();
+        let report = export(format, snapshot, &target, "周末城市漫步", appearance(), WindowRequest::default()).unwrap();
+        assert_eq!(report.pdf_reviews, count);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let bytes = std::fs::read(&target).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        let annotations = |kind| regex::Regex::new(&format!(r"/Subtype\s*/{kind}\b")).unwrap().find_iter(&raw).count();
+        assert_eq!(annotations("Highlight"), if count == 0 { 0 } else { 2 });
+        assert_eq!(annotations("Text"), if count == 0 { 0 } else { 1 });
+        assert_eq!(regex::Regex::new(r"/Type\s*/Page\b").unwrap().find_iter(&raw).count(), 1);
+        assert_eq!(annotations("FreeText") + annotations("Link"), 0);
+        assert_eq!(raw.contains("/Annots"), count > 0);
+        artifact(name, &bytes);
+    }
+    port.close(true).unwrap();
+}
+
+#[test]
+fn reviews_keep_paragraph_notes_separate_near_the_page_bottom() {
+    let request = WindowRequest::default();
+    let job = Job { request: &request, started: Instant::now() };
+    let mut report = ExportReport::default();
+    let source = format!("{}集合地点", "沿河向东走。\n\n".repeat(31));
+    let model = model::parse(&source, &job, &mut report).unwrap();
+    let notes: Vec<_> = (1..=6).map(|i| crate::reviews::Review {
+        id: i.to_string(), body: format!("NOTE-{i}"), paragraph: true, quote: "集合地点".into(),
+        from: source.find("集合地点").unwrap() as u64, to: source.len() as u64, ..Default::default()
+    }).collect();
+    let data = pdf::render(&model, Default::default(), "页末便签", &appearance(), None, &job, &mut report, &notes).unwrap();
+    artifact("margin-notes.pdf", &data);
+    let raw = String::from_utf8_lossy(&data);
+    assert_eq!(raw.matches("/Annots").count(), 1);
+    let rects = regex::Regex::new(r"/Subtype\s*/Text\s*/Rect\s*\[([^\]]+)\]").unwrap();
+    let mut origins: Vec<(f32, f32)> = Vec::new();
+    for values in rects.captures_iter(&raw) {
+        let rect: Vec<f32> = values[1].split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let (x, top) = (rect[0], rect[3]);
+        // 阅读器可能用固定的 22pt 便签图标，不能只比较字典中的矩形。
+        assert!(x >= 538.59 && x + 22.0 <= 595.28 && top >= 22.0 && top < 300.0, "{rect:?}");
+        for &(left, y) in &origins {
+            assert!((x - left).abs() >= 22.0 || (top - y).abs() >= 22.0, "{rect:?} overlaps {origins:?}");
+        }
+        origins.push((x, top));
+    }
+    assert_eq!(origins.len(), notes.len());
+}
+
+#[test]
+fn reviews_follow_pages_and_merge_adjacent_glyphs() {
+    let request = WindowRequest::default();
+    let job = Job { request: &request, started: Instant::now() };
+    let mut report = ExportReport::default();
+    let source = "跨页文字 12345\n\n".repeat(90);
+    let model = model::parse(&source, &job, &mut report).unwrap();
+    let review = crate::reviews::Review {
+        id: "spanning".into(), body: "ACROSS-PAGES".into(), quote: source.clone(), to: source.len() as u64, ..Default::default()
+    };
+    let data = pdf::render(&model, Default::default(), "跨页", &appearance(), None, &job, &mut report, &[review]).unwrap();
+    assert_eq!(report.pdf_reviews, 1);
+    let raw = String::from_utf8_lossy(&data);
+    let pages = regex::Regex::new(r"/Type\s*/Page\b").unwrap().find_iter(&raw).count();
+    assert!(pages > 1);
+    assert_eq!(raw.matches("/Annots").count(), pages);
+    assert_eq!(raw.matches("/Highlight").count(), pages);
+    assert_eq!(raw.matches("ACROSS-PAGES").count(), pages);
+    let quads = regex::Regex::new(r"/QuadPoints\s*\[([^\]]+)\]").unwrap();
+    let mut lines = 0;
+    for points in quads.captures_iter(&raw) {
+        let coordinates: Vec<f32> = points[1].split_whitespace().map(|v| v.parse().unwrap()).collect();
+        assert_eq!(coordinates.len() % 8, 0);
+        for row in coordinates.chunks_exact(8) {
+            assert!(row[0] < row[2] && row[1] > row[5]);
+            assert!(row[0] >= 50.0 && row[2] < 545.0 && row[5] > 0.0 && row[1] < 842.0);
+            lines += 1;
+        }
+    }
+    assert_eq!(lines, 90);
+}
+
+#[test]
+fn reviews_use_source_occurrence_and_partial_word_glyphs_without_reflow() {
+    let request = WindowRequest::default();
+    let job = Job { request: &request, started: Instant::now() };
+    let mut report = ExportReport::default();
+    let source = "---\ntitle: ignored\n---\n\n[abcdef](https://example.com/)\n\n**abcdef**";
+    let model = model::parse(source, &job, &mut report).unwrap();
+    let from = source.rfind("abcdef").unwrap() as u64;
+    let whole = crate::reviews::Review {
+        id: "whole".into(), body: "WHOLE".into(), quote: "abcdef".into(), from, to: from + 6, ..Default::default()
+    };
+    let part = crate::reviews::Review {
+        id: "part".into(), body: "PART".into(), quote: "cd".into(), from: from + 2, to: from + 4, ..Default::default()
+    };
+    let data = pdf::render(&model, Default::default(), "部分单词", &appearance(), None, &job, &mut report, &[whole, part]).unwrap();
+    let raw = String::from_utf8_lossy(&data);
+    let link = regex::Regex::new(r"/Subtype\s*/Link\s*/Rect\s*\[([^\]]+)\]").unwrap();
+    let quads = regex::Regex::new(r"/QuadPoints\s*\[([^\]]+)\]").unwrap();
+    let coords = |s: &str| s.split_whitespace().map(|v| v.parse::<f32>().unwrap()).collect::<Vec<_>>();
+    let hyperlink = coords(&link.captures(&raw).unwrap()[1]);
+    let mut positions: Vec<_> = quads.captures_iter(&raw).map(|values| coords(&values[1])).collect();
+    assert_eq!(positions.len(), 2);
+    positions.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let (full, inner) = (&positions[0], &positions[1]);
+    assert!(full[0] < inner[0] && full[2] > inner[2] && full[1] == inner[1]);
+    assert!(full[1] < hyperlink[1], "the second occurrence is below the linked one");
+    let ordinary = pdf::render(&model, Default::default(), "部分单词", &appearance(), None, &job, &mut report, &[]).unwrap();
+    let clean = String::from_utf8_lossy(&ordinary);
+    assert_eq!(coords(&link.captures(&clean).unwrap()[1]), hyperlink);
+}
+
+#[test]
+fn reviews_keep_long_chinese_text_in_one_native_highlight() {
+    let request = WindowRequest::default();
+    let job = Job { request: &request, started: Instant::now() };
+    let mut report = ExportReport::default();
+    let source = "沿河步道";
+    let model = model::parse(source, &job, &mut report).unwrap();
+    let body = (1..=100).map(|i| format!("路线第{i}段，沿河向东，在桥下等候。")).collect::<String>();
+    assert!(body.len() <= crate::reviews::MAX_BODY_BYTES);
+    let review = crate::reviews::Review {
+        id: "long".into(), body: body.clone(), quote: source.into(), to: source.len() as u64, ..Default::default()
+    };
+    let data = pdf::render(&model, Default::default(), "长批注", &appearance(), None, &job, &mut report, &[review]).unwrap();
+    artifact("long-reviews.pdf", &data);
+    assert_eq!(report.pdf_reviews, 1);
+    let raw = String::from_utf8_lossy(&data);
+    assert_eq!(regex::Regex::new(r"/Type\s*/Page\b").unwrap().find_iter(&raw).count(), 1);
+    assert_eq!(raw.matches("/Highlight").count(), 1);
+    let encoded = body.encode_utf16().map(|unit| format!("{unit:04X}")).collect::<String>();
+    assert!(raw.contains(&format!("<FEFF{encoded}>")));
+}
+
+#[test]
+fn reviews_identical_quotes_and_comments_stay_on_their_own_pages() {
+    let request = WindowRequest::default();
+    let job = Job { request: &request, started: Instant::now() };
+    let mut report = ExportReport::default();
+    let source = format!("集合地点\n\n{}集合地点", "沿河向东走。\n\n".repeat(40));
+    let model = model::parse(&source, &job, &mut report).unwrap();
+    let notes = [0, source.rfind("集合地点").unwrap()].map(|start| crate::reviews::Review {
+        id: start.to_string(), body: "确认时间".into(), quote: "集合地点".into(),
+        from: start as u64, to: (start + "集合地点".len()) as u64, ..Default::default()
+    });
+    let data = pdf::render(&model, Default::default(), "重复批注", &appearance(), None, &job, &mut report, &notes).unwrap();
+    assert_eq!(report.pdf_reviews, 2);
+    let raw = String::from_utf8_lossy(&data);
+    assert_eq!(regex::Regex::new(r"/Type\s*/Page\b").unwrap().find_iter(&raw).count(), 2);
+    assert_eq!(raw.matches("/Annots").count(), 2);
+    assert_eq!(raw.matches("/Highlight").count(), 2);
+    assert_eq!(raw.matches("<FEFF786E8BA465F695F4>").count(), 2);
+    let quads = regex::Regex::new(r"/QuadPoints\s*\[\S+\s+([0-9.]+)").unwrap();
+    let tops: Vec<f32> = quads.captures_iter(&raw).map(|c| c[1].parse().unwrap()).collect();
+    assert_eq!(tops.len(), 2);
+    assert!(tops[0] > tops[1]);
 }
 
 #[test]
@@ -85,7 +324,7 @@ fn embeds_formula_diagram_and_local_media_in_both_formats() {
         let mut model = model::parse(&source, &job, &mut report).unwrap();
         let appearance = appearance(); let assets = media::prepare(&mut model, None, &appearance, &job, &mut report).unwrap();
         assert_eq!(assets.image_count(), 3, "{:?}", report.warnings);
-        let bytes = if format == Format::Pdf { pdf::render(&model, assets, "媒体验证", &appearance, None, &job, &mut report).unwrap() }
+        let bytes = if format == Format::Pdf { pdf::render(&model, assets, "媒体验证", &appearance, None, &job, &mut report, &[]).unwrap() }
         else { let folder = Folder::new(); let path = folder.0.join("media.docx"); let mut file = File::create(&path).unwrap(); word::write(&mut file, &model, assets, "媒体验证", None, &appearance, &job, &mut report).unwrap(); drop(file); std::fs::read(path).unwrap() };
         artifact(&format!("media.{}", format.extension()), &bytes);
         if format == Format::Word { assert!(contents(&bytes, "word/document.xml").contains("<w:drawing>")); }
@@ -98,6 +337,7 @@ fn export_uses_captured_revision_and_preserves_history() {
     let folder = Folder::new(); let source = "# 捕获时的内容\n";
     let port = NativeWindowPort::open(folder.0.join("sessions"), "export-test".into(), None, Some(source.into())).unwrap();
     let first = port.status().unwrap(); let snapshot = Snapshot::capture(port.clone(), first.revision, None).unwrap();
+    assert!(!snapshot.has_pdf_reviews());
     port.submit(DocumentTransaction { base_revision: first.revision, operation_id: "append".into(), history_group_id: "append".into(),
         edits: vec![SourceEdit { from_byte: source.len() as u64, to_byte: source.len() as u64, inserted_text: "后来输入".into() }],
         selection_before: DocumentSelection::default(), selection_after: DocumentSelection::default(), template_update: None }).unwrap();
@@ -221,6 +461,7 @@ fn base64_html_pdf_and_word_preserve_real_images() {
             Format::Html => assert_eq!(String::from_utf8(data).unwrap().matches(&url).count(),3,"{:?}", report.warnings),
             Format::Pdf => assert!(String::from_utf8_lossy(&data).contains("/Image"),"{:?}",report.warnings),
             Format::Word => assert_eq!(contents(&data,"word/document.xml").matches("<w:drawing>").count(),3,"{:?}",report.warnings),
+            Format::CleanMarkdown | Format::AnnotatedPdf => unreachable!("media test only exercises HTML, PDF and Word"),
         }
     }
     port.close(true).unwrap();

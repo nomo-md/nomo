@@ -2,6 +2,9 @@
 pub(super) mod search;
 mod structure;
 mod lint;
+mod review;
+pub(super) use review::ReviewRefs;
+use crate::reviews::Book;
 mod outline_move;
 pub(crate) use outline_move::{OutlineMove, OutlinePlacement};
 mod toc;
@@ -96,6 +99,10 @@ pub(crate) struct MarkdownStatus {
     pub(crate) byte_length: u64,
     pub(crate) dirty: bool,
     #[serde(skip)]
+    pub(crate) body_dirty: bool,
+    #[serde(skip)]
+    pub(crate) has_reviews: bool,
+    #[serde(skip)]
     pub(crate) editing_locked: bool,
     pub(crate) can_undo: bool,
     pub(crate) can_redo: bool,
@@ -120,6 +127,8 @@ pub(crate) struct MarkdownWindow {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SnapshotHandle {
+    #[serde(skip)]
+    pub(crate) reviews: Arc<Book>,
     pub(crate) snapshot_id: String,
     pub(crate) document_id: String,
     pub(crate) revision: u64,
@@ -128,6 +137,8 @@ pub(crate) struct SnapshotHandle {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "review::ReviewIndex::empty")]
+    review_index: review::ReviewIndex,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_unconfirmed: bool,
     #[serde(default)]
@@ -148,6 +159,8 @@ struct Manifest {
 }
 #[derive(Serialize, Deserialize)]
 struct PendingSave {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviews: ReviewRefs,
     path: PathBuf,
     saved_tree: String,
     digest: [u8; 32],
@@ -163,6 +176,8 @@ pub(crate) struct SessionMember {
 pub(crate) enum CloseDisposition { Clean, Discard, KeepDraft }
 
 struct Session {
+    reviews: Arc<Book>,
+    saved_reviews: Arc<Book>,
     root: PathBuf,
     owner: String,
     manifest: Manifest,
@@ -170,6 +185,7 @@ struct Session {
     saved: DocumentSnapshot,
     history: DiskHistory,
     dirty: bool,
+    body_dirty: bool,
     editing_locked: bool,
     // 锚在不可变正文片段上，编辑、章节移动及历史切换无需扫描或重映射全文。
     code_view_states: std::collections::BTreeMap<(bool, u64), CodeViewState>,
@@ -231,6 +247,8 @@ impl Session {
             revision: self.manifest.revision,
             byte_length: self.current.len(),
             dirty: self.dirty,
+            body_dirty: self.body_dirty,
+            has_reviews: !self.reviews.items.is_empty(),
             editing_locked: self.editing_locked,
             can_undo: self.manifest.undo.is_some(),
             can_redo: self.manifest.redo.is_some(),
@@ -267,28 +285,34 @@ impl Session {
     }
     fn publish(
         &mut self,
-        record: HistoryRecord,
+        mut record: HistoryRecord,
         tree: PieceTree,
         undo: HistoryPointer,
         redo: HistoryPointer,
+        reviews: Arc<Book>,
     ) -> TextDocumentResult<MarkdownStatus> {
         let mut candidate = self.current.clone();
         candidate.tree = tree.clone();
-        let dirty = self.manifest.legacy_unconfirmed || !snapshots_equal(&candidate, &self.saved)?;
+        let body_dirty = self.manifest.legacy_unconfirmed || !snapshots_equal(&candidate, &self.saved)?;
+        let dirty = body_dirty || reviews.items != self.saved_reviews.items;
+        record.reviews = self.store_reviews(&reviews)?;
         self.current.added.sync()?;
         let offset = self.history.append(&record)?;
         let mut manifest = self.manifest.clone();
         manifest.revision += 1;
         manifest.event = Some(offset);
+        manifest.review_index.current = record.reviews;
         manifest.undo = undo.resolve(offset);
         manifest.redo = redo.resolve(offset);
         manifest.selection = record.selection_after;
         if let Some(templates) = record.templates_after { manifest.inline_templates = templates; }
         // 游标持久化成功才确认事务。任何失败均保留旧树、旧历史以及可重试输入。
         self.persist(&manifest)?;
+        self.reviews = reviews;
         self.current.tree = tree;
         self.current.revision = manifest.revision;
         self.manifest = manifest;
+        self.body_dirty = body_dirty;
         self.dirty = dirty;
         Ok(self.status())
     }
@@ -308,6 +332,8 @@ impl HistoryPointer {
 
 #[derive(Clone)]
 struct CapturedSnapshot {
+    reviews: Arc<Book>,
+    review_refs: ReviewRefs,
     document_id: String,
     content: DocumentSnapshot,
     root: PathBuf,
@@ -433,13 +459,15 @@ impl MarkdownDocumentSessionManager {
         let original = Arc::new(OriginalFile::open(working_path, body_offset)?);
         let added = Arc::new(AddedStore::open_persistent(root.join("added"))?);
         let tree = PieceTree::from_original(map.utf8_len);
-        let content = DocumentSnapshot {
+        let mut content = DocumentSnapshot {
             revision: 0,
             tree: tree.clone(),
             original,
             added,
         };
+        let (review_index, reviews) = review::ReviewIndex::open(&mut content, map.encoding)?;
         let manifest = Manifest {
+            review_index,
             legacy_unconfirmed: false,
             inline_templates: Vec::new(),
             derived: false,
@@ -456,6 +484,8 @@ impl MarkdownDocumentSessionManager {
             saved_tree: None,
         };
         let session = Session {
+            saved_reviews: reviews.clone(),
+            reviews,
             history: DiskHistory::open(&root.join("history"))?,
             cleanup: SessionCleanup {
                 root: root.clone(),
@@ -467,6 +497,7 @@ impl MarkdownDocumentSessionManager {
             current: content.clone(),
             saved: content,
             dirty: false,
+            body_dirty: false,
             editing_locked: false,
             code_view_states: Default::default(),
             ack: HashMap::new(),
@@ -532,6 +563,7 @@ impl MarkdownDocumentSessionManager {
                 manifest.identity = Some(BaselineIdentity::read(&pending.path)?);
                 manifest.path = Some(pending.path);
                 manifest.saved_tree = Some(pending.saved_tree);
+                manifest.review_index.saved = pending.reviews;
                 manifest.legacy_unconfirmed = false;
             }
         }
@@ -556,7 +588,7 @@ impl MarkdownDocumentSessionManager {
         let added = Arc::new(AddedStore::open_persistent(root.join("added"))?);
         let mut history = DiskHistory::open(&root.join("history"))?;
         let tree = history.replay(
-            PieceTree::from_original(manifest.source_map.utf8_len),
+            PieceTree::from_original(manifest.body_length()),
             manifest.event,
         )?;
         let saved_tree = if let Some(name) = &manifest.saved_tree {
@@ -574,7 +606,7 @@ impl MarkdownDocumentSessionManager {
                 }],
             )?
         } else {
-            PieceTree::from_original(manifest.source_map.utf8_len)
+            PieceTree::from_original(manifest.body_length())
         };
         let current = DocumentSnapshot {
             revision: manifest.revision,
@@ -594,11 +626,16 @@ impl MarkdownDocumentSessionManager {
             MarkdownEncoding::Utf8,
         )?;
         File::open(root.join("raw"))?;
-        let dirty = manifest.legacy_unconfirmed || !snapshots_equal(&current, &saved)?;
+        let reviews = review::load(&current, &manifest.review_index.current, manifest.source_map.encoding)?;
+        let saved_reviews = review::load(&saved, &manifest.review_index.saved, manifest.source_map.encoding)?;
+        let body_dirty = manifest.legacy_unconfirmed || !snapshots_equal(&current, &saved)?;
+        let dirty = body_dirty || reviews.items != saved_reviews.items;
         // 正文恢复不承诺重启后撤销；日志仍保留供正文 replay，新的历史从当前正文开始。
         manifest.undo = None;
         manifest.redo = None;
         let session = Session {
+            reviews,
+            saved_reviews,
             cleanup: SessionCleanup {
                 root: root.clone(),
                 remove: false,
@@ -610,6 +647,7 @@ impl MarkdownDocumentSessionManager {
             saved,
             history,
             dirty,
+            body_dirty,
             editing_locked: false,
             code_view_states: Default::default(),
             ack: HashMap::new(),
@@ -807,7 +845,9 @@ impl MarkdownDocumentSessionManager {
         markdown_templates::canonicalize(&mut templates);
         if !markdown_templates::valid_set(&templates) { return Err(error("invalid-template", "空模板内容或嵌套关系无效")); }
         let template_change = templates != session.manifest.inline_templates;
+        let reviews = session.mapped_reviews(&candidate, &forward)?;
         let record = HistoryRecord {
+            reviews: None,
             templates_before: template_change.then(|| session.manifest.inline_templates.clone()),
             templates_after: template_change.then_some(templates),
             previous_event: session.manifest.event,
@@ -837,6 +877,7 @@ impl MarkdownDocumentSessionManager {
                     HistoryPointer::This
                 },
                 HistoryPointer::Existing(if transaction.derived { redo } else { None }),
+                reviews,
             );
             if result.is_err() {
                 session.manifest.derived = previous_derived;
@@ -894,7 +935,8 @@ impl MarkdownDocumentSessionManager {
             }
             tree = apply_tree_edits(tree.clone(), &edits)?;
             let record = HistoryRecord {
-            templates_before: None,
+                reviews: None,
+                templates_before: None,
             templates_after: None,
                 previous_event: staged_head, group: if redo { "redo" } else { "undo" }.into(),
                 parent_undo: session.manifest.undo, previous_redo: session.manifest.redo,
@@ -936,12 +978,12 @@ impl MarkdownDocumentSessionManager {
             (entries, parent, HistoryPointer::This, selection)
         };
         // 派生目录改变旧坐标时按不可变片段恢复，仍分批记录，不物化整个片段数组。
+        let target = if redo { entries.first().copied() } else {
+            match entries.last() { Some(offset) => session.history.read(*offset)?.previous_event, None => None }
+        };
         if derived {
-            let target = if redo { entries.first().copied() } else {
-                match entries.last() { Some(offset) => session.history.read(*offset)?.previous_event, None => None }
-            };
             templates = session.history.templates_at(target)?;
-            let base_length = session.manifest.source_map.utf8_len;
+            let base_length = session.manifest.body_length();
             let restored = session.history.replay(PieceTree::from_original(base_length), target)?;
             let current_length = session.current.len();
             stage(&mut session, vec![TreeEdit { from: 0, to: current_length, pieces: vec![] }])?;
@@ -956,7 +998,15 @@ impl MarkdownDocumentSessionManager {
             if !batch.is_empty() { stage(&mut session, batch)?; }
         }
         drop(stage);
+        let refs = match target {
+            Some(offset) => session.history.read(offset)?.reviews,
+            None => session.manifest.review_index.initial,
+        };
+        let mut restored = session.current.clone();
+        restored.tree = tree.clone();
+        let reviews = review::load(&restored, &refs, session.manifest.source_map.encoding)?;
         let record = HistoryRecord {
+            reviews: None,
             templates_before: Some(session.manifest.inline_templates.clone()),
             templates_after: Some(templates),
             previous_event: staged_head, group: if redo { "redo" } else { "undo" }.into(),
@@ -964,7 +1014,7 @@ impl MarkdownDocumentSessionManager {
             edits: vec![], inverse: vec![], group_entries: entries,
             selection_before: session.manifest.selection.clone(), selection_after: selection,
         };
-        let result = session.publish(record, tree, HistoryPointer::Existing(undo), next_redo)?;
+        let result = session.publish(record, tree, HistoryPointer::Existing(undo), next_redo, reviews)?;
         self.writing_stats.invalidate(document_id, false);
         if let Some(change) = structure_invalidation {
             self.structure.edited(document_id, result.revision, &[(change.from, change.to, (change.to - change.from).saturating_add_signed(change.delta))]);
@@ -1020,11 +1070,14 @@ impl MarkdownDocumentSessionManager {
         session.owner(owner)?;
         let mut content = session.current.clone();
         if original {
-            content.tree = PieceTree::from_original(session.manifest.source_map.utf8_len);
+            content.tree = PieceTree::from_original(session.manifest.body_length());
             content.revision = 0;
         }
         let snapshot_id = id("snapshot");
+        let review_refs = if original { &session.manifest.review_index.initial } else { &session.manifest.review_index.current };
+        let reviews = if original { review::load(&content, review_refs, session.manifest.source_map.encoding)? } else { session.reviews.clone() };
         let handle = SnapshotHandle {
+            reviews: reviews.clone(),
             snapshot_id: snapshot_id.clone(),
             document_id: document_id.into(),
             revision: content.revision,
@@ -1033,6 +1086,8 @@ impl MarkdownDocumentSessionManager {
         lock(&self.snapshots)?.insert(
             snapshot_id,
             CapturedSnapshot {
+                reviews,
+                review_refs: *review_refs,
                 document_id: document_id.into(),
                 content,
                 root: session.root.clone(),
@@ -1148,7 +1203,7 @@ impl MarkdownDocumentSessionManager {
                     if let Some(identity) = &mut identity { identity.path = target.to_string_lossy().into_owned(); }
                 }
                 let saved = (!overwrite_external && identity.as_ref().is_some_and(BaselineIdentity::needs_content_check))
-                    .then(|| session.saved.clone());
+                    .then(|| (session.saved.clone(), session.saved_reviews.clone(), session.manifest.saved_tree.is_none()));
                 (identity, saved)
             } else {
                 (None, None)
@@ -1187,6 +1242,7 @@ impl MarkdownDocumentSessionManager {
         let mut digest = DigestWriter(Sha256::new());
         write_snapshot(&snapshot, &mut digest)?;
         let pending = PendingSave {
+            reviews: snapshot.review_refs.clone(),
             path: target.clone(), saved_tree: saved_tree.clone(), digest: digest.0.finalize().into(),
         };
         let pending_bytes = serde_json::to_vec(&pending).map_err(|e| error("save-intent", e.to_string()))?;
@@ -1195,11 +1251,15 @@ impl MarkdownDocumentSessionManager {
         let write = |output: &mut File| write_snapshot(&snapshot, output).map_err(|e| e.to_string());
         let before_replace = || {
             verify().map_err(|e| e.to_string())?;
-            if let Some(content) = saved_content {
-                let saved = CapturedSnapshot { content, ..snapshot.clone() };
-                let mut hash = DigestWriter(Sha256::new());
-                write_snapshot(&saved, &mut hash).map_err(|e| e.to_string())?;
-                let expected: [u8; 32] = hash.0.finalize().into();
+            if let Some((content, reviews, original)) = saved_content {
+                let expected: [u8; 32] = if original {
+                    digest_file(&snapshot.root.join("raw")).map_err(|e| e.to_string())?
+                } else {
+                    let saved = CapturedSnapshot { content, reviews, ..snapshot.clone() };
+                    let mut hash = DigestWriter(Sha256::new());
+                    write_snapshot(&saved, &mut hash).map_err(|e| e.to_string())?;
+                    hash.0.finalize().into()
+                };
                 if digest_file(&target).map_err(|e| e.to_string())? != expected {
                     return Err("文件内容已被外部修改，当前编辑仍然保留；请重新加载或另存为。".into());
                 }
@@ -1224,11 +1284,14 @@ impl MarkdownDocumentSessionManager {
         manifest.path = Some(target);
         manifest.identity = identity;
         manifest.legacy_unconfirmed = false;
+        manifest.review_index.saved = snapshot.review_refs;
         let old_saved_tree = manifest.saved_tree.replace(saved_tree);
         let persisted = session.persist(&manifest);
         session.manifest = manifest;
         session.saved = snapshot.content;
-        session.dirty = !snapshots_equal(&session.current, &session.saved)?;
+        session.saved_reviews = snapshot.reviews;
+        session.body_dirty = !snapshots_equal(&session.current, &session.saved)?;
+        session.dirty = session.body_dirty || session.reviews.items != session.saved_reviews.items;
         session.persistence_warning = match persisted {
             Ok(()) => fs::remove_file(session.root.join("pending-save.json"))
                 .err()
@@ -1816,6 +1879,104 @@ mod tests {
             .text
     }
     #[test]
+    fn review_history_shares_the_body_revision_and_round_trips_after_save() {
+        use crate::reviews::{Change, Target};
+        let (root, manager) = fixture();
+        let path = root.join("review.md");
+        let body = "# 讨论\r\n\r\n下周五交付 🚲\r\n\r\n<!-- 普通注释 -->\r\n";
+        fs::write(&path, body).unwrap();
+        let opened = manager.open("main", Some(path.clone()), None).unwrap();
+        let doc = opened.document_id.clone();
+        let start = body.find("下周").unwrap() as u64;
+        let target = Target { document: doc.clone(), revision: 0, range: start..start+9, paragraph: false };
+        let change = |revision, change| manager.change_review("main", &doc, revision, change, MarkdownSelection::default());
+        let book = |revision| manager.review_book("main", &doc, revision).unwrap();
+        let added = change(0, Change::Add(target.clone(), "确认时间 --> 🙂".into())).unwrap();
+        let note = book(added.revision).items[0].clone();
+        assert!(added.dirty && !added.body_dirty && added.can_undo && added.has_reviews);
+        assert_eq!(note.quote, "下周五");
+        assert_eq!(content(&manager, &added), body);
+        assert!(change(added.revision, Change::Add(target, "旧选区".into())).is_err());
+        let undo = manager.history("main", &doc, added.revision, false).unwrap();
+        assert!(!undo.dirty && book(undo.revision).items.is_empty());
+        let redo = manager.history("main", &doc, undo.revision, true).unwrap();
+        assert_eq!(book(redo.revision).items, [note.clone()]);
+        let frozen = manager.capture_for_save("main", &doc).unwrap();
+        let changed = change(redo.revision, Change::Edit(note.id.clone(), "新意见".into())).unwrap();
+        let saved = manager.save("main", &frozen.snapshot_id, path.clone(), false).unwrap();
+        assert!(saved.dirty);
+        assert_eq!(frozen.reviews.items, [note.clone()]);
+        let file = fs::read_to_string(&path).unwrap();
+        assert!(file.starts_with(body));
+        assert_eq!(Book::parse(&file).items, [note.clone()]);
+        manager.release("main", &frozen.snapshot_id).unwrap();
+        let resolved = change(changed.revision, Change::Resolve(note.id.clone(), true)).unwrap();
+        assert!(book(resolved.revision).items[0].resolved);
+        let prefix = edit(&manager, &resolved, "before", "type", 0, 0, "🙂");
+        let inside = edit(&manager, &prefix, "inside", "type", start+10, start+13, "六");
+        assert!(inside.body_dirty);
+        assert_eq!(book(inside.revision).items[0].quote, "下周六");
+        assert_eq!(book(inside.revision).items[0].from, start + 4);
+        let undo = manager.history("main", &doc, inside.revision, false).unwrap();
+        assert_eq!(content(&manager, &undo), body);
+        assert_eq!(book(undo.revision).items[0].quote, "下周五");
+        let deleted = edit(&manager, &undo, "remove", "remove", start, start+9, "");
+        assert!(book(deleted.revision).items[0].detached);
+        let attach = Target { document: doc.clone(), revision: deleted.revision, range: start..start+6, paragraph: false };
+        let linked = change(deleted.revision, Change::Reattach(note.id.clone(), attach)).unwrap();
+        assert_eq!(book(linked.revision).items[0].quote, "交付");
+        assert_eq!(book(linked.revision).items[0].body, "新意见");
+        manager.detach("main", &doc).unwrap();
+        let recovered = manager.recover("main", &doc).unwrap();
+        assert!(recovered.dirty && book(recovered.revision).items[0].resolved);
+        manager.close("main", &doc, true).unwrap();
+        let reopened = manager.open("main", Some(path.clone()), None).unwrap();
+        assert_eq!(content(&manager, &reopened), body);
+        let book = manager.review_book("main", &reopened.document_id, 0).unwrap();
+        assert_eq!(book.items, [note.clone()]);
+        let deleted = manager.change_review("main", &reopened.document_id, 0, Change::Delete(note.id.clone()), MarkdownSelection::default()).unwrap();
+        let restored = manager.history("main", &reopened.document_id, deleted.revision, false).unwrap();
+        assert!(!restored.dirty);
+        let deleted = manager.history("main", &reopened.document_id, restored.revision, true).unwrap();
+        let snap = manager.capture_for_save("main", &deleted.document_id).unwrap();
+        manager.save("main", &snap.snapshot_id, path.clone(), false).unwrap();
+        manager.release("main", &snap.snapshot_id).unwrap();
+        assert_eq!(fs::read(path).unwrap(), body.as_bytes());
+        manager.close("main", &reopened.document_id, false).unwrap();
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_gbk_keeps_body_bytes_and_handles_unicode_notes() {
+        use crate::reviews::{Change, Target};
+        let (root, manager) = fixture();
+        let path = root.join("gbk-review.md");
+        let original = b"# \xd6\xd0\xce\xc4\r\n\r\n";
+        fs::write(&path, original).unwrap();
+        let opened = manager.open("main", Some(path.clone()), None).unwrap();
+        let target = Target { document: opened.document_id.clone(), revision: 0, range: 2..8, paragraph: false };
+        let note = "意见🌻";
+        manager.set_editing_locked("main", &opened.document_id, true).unwrap();
+        let add = || manager.change_review("main", &opened.document_id, 0, Change::Add(target.clone(), note.into()), MarkdownSelection::default());
+        assert!(add().is_err());
+        manager.set_editing_locked("main", &opened.document_id, false).unwrap();
+        add().unwrap();
+        let snap = manager.capture_for_save("main", &opened.document_id).unwrap();
+        manager.save("main", &snap.snapshot_id, path.clone(), false).unwrap();
+        manager.release("main", &snap.snapshot_id).unwrap();
+        manager.close("main", &opened.document_id, false).unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(original));
+        let opened = manager.open("main", Some(path), None).unwrap();
+        let book = manager.review_book("main", &opened.document_id, 0).unwrap();
+        assert_eq!(book.items[0].body, note);
+        assert_eq!(book.items[0].quote, "中文");
+        manager.close("main", &opened.document_id, false).unwrap();
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn snapshot_save_preserves_tail_and_later_input_and_recovers_after_restart() {
         let (root, manager) = fixture();
         let path = root.join("document.md");
@@ -2190,6 +2351,13 @@ fn digest_file(path: &std::path::Path) -> TextDocumentResult<[u8; 32]> {
     Ok(output.0.finalize().into())
 }
 fn write_snapshot(snapshot: &CapturedSnapshot, output: &mut impl Write) -> TextDocumentResult<()> {
+    write_body(snapshot, output)?;
+    let tail = review::tail(&snapshot.content, &snapshot.reviews, snapshot.source_map.encoding)?;
+    if !tail.is_empty() { markdown_codec::write_encoded(tail.as_bytes(), output, snapshot.source_map.encoding)?; }
+    Ok(())
+}
+
+fn write_body(snapshot: &CapturedSnapshot, output: &mut impl Write) -> TextDocumentResult<()> {
     output.write_all(markdown_codec::bom(snapshot.source_map.encoding))?;
     let raw_path = snapshot.root.join("raw");
     let mut raw = File::open(&raw_path)?;
