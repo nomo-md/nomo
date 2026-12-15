@@ -63,11 +63,11 @@ use window_placement::WindowPlacement;
 
 #[derive(Clone, Copy)]
 enum QuitReason { Normal, Reset(app_data::Scope), #[cfg(any(windows, target_os = "macos", target_os = "linux"))] Install }
-#[derive(Clone, Copy)]
 struct PendingQuit {
     reason: QuitReason,
     preferred_window: Option<gpui::AnyWindowHandle>,
     placement: Option<WindowPlacement>,
+    windows: Vec<(u64, Option<WindowPlacement>)>,
 }
 struct QuitRequested(Option<PendingQuit>);
 impl gpui::Global for QuitRequested {}
@@ -84,7 +84,7 @@ pub(crate) fn cancel_quit(cx:&mut App){
 pub(crate) fn quit_requires_save_confirmation(cx: &App) -> bool {
     #[cfg(windows)]
     if cx.has_global::<ui::tray::windows::SetupQuitCancelled>() { return true; }
-    matches!(cx.try_global::<QuitRequested>().and_then(|request| request.0).map(|q| q.reason),
+    matches!(cx.try_global::<QuitRequested>().and_then(|request| request.0.as_ref()).map(|q| q.reason),
         Some(QuitReason::Reset(app_data::Scope::All | app_data::Scope::Usage)))
 }
 pub(crate) fn quit_workspaces(cx:&mut App){
@@ -126,7 +126,7 @@ fn preferred_workspace(cx: &App) -> Option<gpui::WindowHandle<Workspace>> {
 fn request_quit(reason: QuitReason,cx:&mut App){
     // 批量关闭会改变焦点。先选定窗口，确认关闭时再读取它的最终位置。
     let preferred_window = preferred_workspace(cx).map(gpui::AnyWindowHandle::from);
-    cx.set_global(QuitRequested(Some(PendingQuit { reason, preferred_window, placement: None })));
+    cx.set_global(QuitRequested(Some(PendingQuit { reason, preferred_window, placement: None, windows: Vec::new() })));
     for handle in cx.windows().into_iter().filter_map(|window|window.downcast::<Workspace>()) {
         if cx.global::<QuitRequested>().0.is_none() { break; }
         let _=handle.update(cx,|workspace,window,cx|{if workspace.request_quit(window,cx){window.remove_window();}});
@@ -134,10 +134,11 @@ fn request_quit(reason: QuitReason,cx:&mut App){
     finish_quit(cx);
 }
 fn finish_quit(cx:&mut App){
-    let Some(PendingQuit { reason: _reason, placement, .. }) = cx.try_global::<QuitRequested>().and_then(|request| request.0) else { return; };
+    if !cx.try_global::<QuitRequested>().is_some_and(|request| request.0.is_some()) { return; }
     if cx.windows().iter().any(|window|window.downcast::<Workspace>().is_some()){return;}
     // 此时工作区已全部同意退出。外部安装器以进程退出为成功信号。
-    cx.set_global(QuitRequested(None));
+    let Some(PendingQuit { reason: _reason, placement, windows, .. }) = cx.global_mut::<QuitRequested>().0.take() else { return; };
+    Workspace::remember_quit_windows(windows, cx);
     #[cfg(windows)]
     if cx.has_global::<ui::tray::windows::SetupQuitCancelled>() {
         cx.remove_global::<ui::tray::windows::SetupQuitCancelled>();
@@ -163,12 +164,16 @@ fn finish_quit(cx:&mut App){
 fn save_closing_workspace_placement(workspace: &Workspace, window: &gpui::Window, cx: &mut App) {
     let handle = window.window_handle();
     let last_window = !cx.windows().iter().any(|other| *other != handle && other.downcast::<Workspace>().is_some());
-    if let Some(mut request) = cx.try_global::<QuitRequested>().and_then(|request| request.0) {
-        if request.preferred_window == Some(handle) || (request.placement.is_none() && last_window) {
-            request.placement = workspace.window_placement(window, cx);
-            cx.set_global(QuitRequested(Some(request)));
+    let placement = workspace.window_placement(window, cx);
+    if cx.try_global::<QuitRequested>().is_some_and(|request| request.0.is_some()) {
+        let request = cx.global_mut::<QuitRequested>().0.as_mut().unwrap();
+        let preferred = request.preferred_window == Some(handle);
+        if preferred || (request.placement.is_none() && last_window) {
+            request.placement = placement;
         }
-    } else if last_window && let Some(placement) = workspace.window_placement(window, cx) {
+        let entry = (workspace.layout_id(), placement);
+        if preferred { request.windows.insert(0, entry); } else { request.windows.push(entry); }
+    } else if last_window && let Some(placement) = placement {
         placement.save();
     }
 }
@@ -335,6 +340,12 @@ fn open_workspace(paths: Vec<PathBuf>, cx: &mut App) {
 fn try_open_workspace(paths: Vec<PathBuf>, cx: &mut App) -> Result<gpui::WindowHandle<Workspace>,String> {
     let first_workspace = !cx.windows().iter().any(|window| window.downcast::<Workspace>().is_some());
     let placement = if first_workspace { WindowPlacement::restore(cx) } else { None };
+    open_workspace_window(paths, placement, true, cx)
+}
+
+fn open_workspace_window(
+    paths: Vec<PathBuf>, placement: Option<(WindowBounds, gpui::DisplayId)>, focus: bool, cx: &mut App,
+) -> Result<gpui::WindowHandle<Workspace>, String> {
     let (window_bounds, display_id) = placement.map_or_else(
         || (WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(820.0)), cx)), None),
         |(bounds, display)| (bounds, Some(display)),

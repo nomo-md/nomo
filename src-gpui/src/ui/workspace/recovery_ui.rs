@@ -46,7 +46,7 @@ impl Workspace {
                     let _ = handle.update(cx, |workspace, window, cx| {
                         workspace.continue_folder_open(window, cx);
                         workspace.drain_open_requests(window, cx);
-                        workspace.restore_startup_drafts(window, cx);
+                        if workspace.home_visible { cx.notify(); }
                     });
                 }
             });
@@ -78,6 +78,10 @@ impl Workspace {
         let candidate=catalog.candidates.iter().find(|candidate| candidate.verified && candidate.path.as_ref()==Some(&path)
             && !catalog.offered.contains(&candidate.document_id) && !catalog.busy.contains_key(&candidate.document_id)).cloned();
         if let Some(candidate)=candidate {self.choose_recovery(candidate,window,cx);true} else {false}
+    }
+
+    pub(super) fn has_recoverable_drafts(&self, cx: &App) -> bool {
+        cx.try_global::<RecoveryCatalog>().is_some_and(|catalog| !catalog.candidates.is_empty())
     }
 
     pub(super) fn show_recovery_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -114,6 +118,25 @@ impl Workspace {
     }
 
     fn choose_recovery(&mut self,candidate:RecoveryCandidate,window:&mut Window,cx:&mut Context<Self>) {
+        // 恢复列表也包含尚未加载的后台草稿。直接定位其标签，避免创建第二个正文会话。
+        if candidate.verified && !candidate.conflict {
+            let find = |workspace: &Workspace| workspace.deferred_documents()
+                .find_map(|(&key, doc)| (doc.session == candidate.document_id).then_some(key));
+            if let Some(key) = find(self) {
+                self.open_saved_member(key, None, None, window, cx);
+                return;
+            }
+            let current = window.window_handle();
+            for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workspace>()) {
+                if gpui::AnyWindowHandle::from(handle) == current { continue; }
+                if handle.update(cx, |workspace, window, cx| {
+                    let Some(key) = find(workspace) else { return false; };
+                    workspace.reveal_window(window, cx);
+                    workspace.open_saved_member(key, None, None, window, cx);
+                    true
+                }).unwrap_or(false) { return; }
+            }
+        }
         if let Some(path)=&candidate.path {
             let current=window.window_handle();
             for handle in cx.windows().into_iter().filter_map(|handle|handle.downcast::<Workspace>()) {
@@ -212,6 +235,13 @@ impl Workspace {
 
     pub(super) fn recovery_catalog_loading(&self, cx: &App) -> bool {
         cx.try_global::<RecoveryCatalog>().is_some_and(|catalog| catalog.loading)
+    }
+
+    pub(super) fn untitled_recovery_ids<'a>(&self, cx: &'a App) -> HashSet<&'a str> {
+        let Some(catalog) = cx.try_global::<RecoveryCatalog>() else { return HashSet::new(); };
+        catalog.candidates.iter()
+            .filter(|c| c.verified && c.path.is_none() && !catalog.busy.contains_key(&c.document_id))
+            .map(|c| c.document_id.as_str()).collect()
     }
 
     pub(super) fn layout_recovery_candidate(&self,id:&str,cx:&App)->Result<Option<RecoveryCandidate>,String> {

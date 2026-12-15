@@ -35,6 +35,7 @@ pub(super) struct AfterOpen {
 pub(super) struct OpenRequests {
     pub generation: u64,
     pub pending: VecDeque<OpenRequest>,
+    pub fallback_tab: Option<u64>,
     pub checking_record: Option<Task<()>>,
 }
 
@@ -117,7 +118,6 @@ impl Workspace {
     }
 
     pub(super) fn enqueue_open_request(&mut self, mut request: OpenRequest, cx: &mut Context<Self>) {
-        self.restore_drafts_on_start = false;
         if self.open_requests.pending.len() >= MAX_PENDING_OPENS
             || request.path.as_ref().is_some_and(|path| path.as_os_str().len() > 32 * 1024)
             || request.anchor.as_ref().is_some_and(|anchor| anchor.len() > 8192)
@@ -135,6 +135,11 @@ impl Workspace {
     }
 
     pub(super) fn drain_open_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restore_layout_on_start {
+            if self.startup_layout_loading(cx) || self.tab_interaction_busy(window) { return; }
+            self.restore_layout_on_start = false;
+            self.restore_startup_layout(window, cx);
+        }
         if self.open_requests.checking_record.is_some() || !self.opening.is_empty() || self.pending_document_transition.is_some()
             || self.application_dialogs.busy || window.has_active_prompt() || self.closing_window
             || self.folder_open_pending()
@@ -154,6 +159,12 @@ impl Workspace {
             self.route_open_request(request, window, cx);
             if !self.opening.is_empty() || self.pending_document_transition.is_some()
                 || self.application_dialogs.busy || window.has_active_prompt() || self.folder_open_pending() { break; }
+        }
+        if self.open_requests.pending.is_empty() && self.opening.is_empty() && !self.application_dialogs.busy
+            && let Some(key) = self.open_requests.fallback_tab.take()
+            && self.tabs.is_empty() && let Some(item) = self.comparison.item(key)
+        {
+            self.load_saved_item(item, window, cx);
         }
     }
 

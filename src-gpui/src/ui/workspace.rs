@@ -311,7 +311,7 @@ pub struct Workspace {
     toast: Option<Entity<Toast>>,
     /// 工具栏内容宽度滑杆是否正在拖动。
     width_dragging: bool,
-    restore_drafts_on_start: bool,
+    restore_layout_on_start: bool,
     application_dialogs: application_dialogs::ApplicationDialogs,
 }
 
@@ -329,7 +329,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let home_visible = paths.is_empty();
-        let restore_drafts_on_start = home_visible && cx.try_global::<DocumentServices>().is_none();
+        // 只有进程首窗续接上次会话。显式打开目录由目录自己的布局接管。
+        let first_window = cx.try_global::<DocumentServices>().is_none();
         let library = home::library::shared(cx);
         // 编辑页独占连体标签轮廓；主页使用平面左右分栏。
         let surface = WorkspaceSurface::default();
@@ -343,6 +344,7 @@ impl Workspace {
                 ..Default::default()
             }], window, cx),
             HomeEvent::Restore => workspace.restore_last_layout(window,cx),
+            HomeEvent::Recover => workspace.show_recovery_list(window, cx),
             HomeEvent::NewFile => workspace.new_file(window, cx),
             HomeEvent::OpenFile => workspace.prompt_open(false, window, cx),
             HomeEvent::OpenFolder => workspace.prompt_open(true, window, cx),
@@ -488,7 +490,7 @@ impl Workspace {
             last_notice: None,
             toast: None,
             width_dragging: false,
-            restore_drafts_on_start,
+            restore_layout_on_start: false,
             application_dialogs: Default::default(),
             mini: Default::default(),
         };
@@ -496,12 +498,15 @@ impl Workspace {
         workspace.init_layout_store(cx);
         workspace.init_tree_search(window, cx);
         workspace.observe_tree_visibility(window, cx);
+        let restore = first_window && workspace.services.is_some()
+            && cx.global::<Settings>().bool("restoreSessionOnStartup");
         for path in paths {
             workspace.enqueue_open(Some(path), false, None, false, cx);
         }
-        workspace.drain_open_requests(window, cx);
+        workspace.restore_layout_on_start = restore && workspace.has_startup_layout(cx);
         window.focus(&workspace.focus, cx);
         workspace.start_application_dialogs(window, cx);
+        workspace.drain_open_requests(window, cx);
         #[cfg(feature = "automation")]
         workspace.start_automation(window, cx);
         workspace
@@ -668,7 +673,10 @@ impl Workspace {
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
         let anchor = request.anchor.take();
         if let Some(key)=self.saved_path_key(&path) {
-            self.open_saved_member(key,anchor,request.search_jump.take(),window,cx); return;
+            if generation == self.open_requests.generation {
+                self.open_saved_member(key,anchor,request.search_jump.take(),window,cx);
+            }
+            return;
         }
         if let Some(jump) = request.search_jump.take() { self.search_destination = Some((generation, jump)); }
         let preview=request.preview && cx.global::<Settings>().bool("filePreviewEnabled");
@@ -2074,7 +2082,9 @@ impl Render for Workspace {
         let main: AnyElement = if self.home_visible {
             let count = self.tabs.len();
             let offer_restore = count==0 && self.has_saved_layout(cx);
+            let offer_recovery = self.has_recoverable_drafts(cx);
             self.home.update(cx, |home, _| {
+                home.recover_drafts = offer_recovery;
                 home.restore_layout = offer_restore;
                 home.open_tabs = count;
                 home.sidebar_frame = sidebar_frame;

@@ -296,10 +296,7 @@ impl DocumentHost {
         selection.anchor_byte=selection.anchor_byte.min(self.total_bytes);
         selection.head_byte=selection.head_byte.min(self.total_bytes);
         self.control.update(cx,|view,cx|view.restore_session_selection(selection,cx));
-        let pane=&mut self.panes[self.active_pane];
-        pane.reveal_selection=false;
-        pane.reading_restore=Some(ReadingAnchor {byte:byte.min(self.total_bytes),fraction:fraction.clamp(0.0,1.0),revision:None,view_only:false,edge:None,motion:None});
-        self.schedule_viewport(16,cx);
+        self.restore_file_viewport(byte.min(self.total_bytes), fraction.clamp(0.0, 1.0), cx);
     }
     /// 普通打开时光标已随首个窗口装载；双栏从同一行开始显示。
     pub(crate) fn restore_file_viewport(&mut self, byte: u64, fraction: f32, cx: &mut Context<Self>) {

@@ -122,6 +122,7 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         title: "settings.category.files", icon: IconName::FolderOpen,
         page: Page::Groups(&[group("settings.group.files", &[
+            item("restoreSessionOnStartup", "settings.restoreSessionOnStartup.label", "settings.restoreSessionOnStartup.description", Control::Toggle, Support::Full),
             item("openDefaultBehavior", "settings.openDefaultBehavior.label", "settings.openDefaultBehavior.description", Control::Choice(&[("ask-every-time", "settings.openDefaultBehavior.choice.ask-every-time"), ("current-window", "settings.openDefaultBehavior.choice.current-window"), ("new-window", "settings.openDefaultBehavior.choice.new-window")]), Support::Full),
             item("filePreviewEnabled", "settings.filePreviewEnabled.label", "settings.filePreviewEnabled.description", Control::Toggle, Support::Full),
             item("openMarkdownReadOnly", "settings.openMarkdownReadOnly.label", "settings.openMarkdownReadOnly.description", Control::Toggle, Support::Full),

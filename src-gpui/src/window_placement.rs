@@ -1,4 +1,4 @@
-//! 首个工作区窗口的启动位置，与文档会话和用户偏好分开保存。
+//! 工作区窗口的显示器、位置与最大化状态。首窗位置也可独立于会话恢复。
 
 use gpui::{App, Bounds, DisplayId, Pixels, PlatformDisplay, Window, WindowBounds, point};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::{
 
 const MAX_BYTES: u64 = 1024;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub(crate) struct WindowPlacement {
     // 普通窗口的还原尺寸与相对显示器工作区的位置。
     bounds: Bounds<Pixels>,
@@ -60,6 +60,12 @@ impl WindowPlacement {
                 return None;
             }
         };
+        placement.resolve(cx)
+    }
+
+    pub(crate) fn resolve(self, cx: &App) -> Option<(WindowBounds, DisplayId)> {
+        let placement = self;
+        if !valid_bounds(placement.bounds) { return None; }
         let saved_display = placement.display.and_then(|id| {
             cx.displays()
                 .into_iter()
@@ -152,18 +158,32 @@ fn work_area(display: &dyn PlatformDisplay) -> Bounds<Pixels> {
 }
 
 #[cfg(windows)]
-fn minimized_from_maximized(window: &Window) -> bool {
+fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None; };
+    Some(handle.hwnd.get() as _)
+}
+
+// SW_SHOWNOACTIVATE 不改变键盘焦点，但会把后创建的窗口盖在活动窗口上。
+#[cfg(windows)]
+pub(crate) fn place_behind(window: &Window, primary: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    let (Some(hwnd), Some(primary)) = (hwnd(window), hwnd(primary)) else { return; };
+    // SAFETY: 两个句柄都来自当前借用的窗口，只调整叠放顺序。
+    if unsafe { SetWindowPos(hwnd, primary, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) } == 0 {
+        crate::app_logger::warn("Workspace", &std::io::Error::last_os_error().to_string());
+    }
+}
+
+#[cfg(windows)]
+fn minimized_from_maximized(window: &Window) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowPlacement, IsIconic, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     };
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return false;
-    };
-    let hwnd = handle.hwnd.get() as _;
+    let Some(hwnd) = hwnd(window) else { return false; };
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()

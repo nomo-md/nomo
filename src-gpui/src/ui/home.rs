@@ -39,7 +39,7 @@ fn card_height(width: f32) -> f32 {
 
 #[derive(Clone)]
 pub(crate) enum HomeEvent {
-    Open { path: PathBuf, directory: bool }, OpenFavoriteFolder(PathBuf), NewFile, OpenFile, OpenFolder, Resume, Restore,
+    Open { path: PathBuf, directory: bool }, OpenFavoriteFolder(PathBuf), NewFile, OpenFile, OpenFolder, Resume, Restore, Recover,
     Place { item: PathDrag, placement: crate::ui::tree_drag::Placement },
 }
 
@@ -253,6 +253,7 @@ pub(crate) struct Home {
     active: bool,
     pub open_tabs: usize,
     pub restore_layout: bool,
+    pub recover_drafts: bool,
     pub(super) sidebar_frame: motion::SidebarFrame,
     pub title_opacity: f32,
     sidebar_scroll: UniformListScrollHandle,
@@ -315,7 +316,7 @@ impl Home {
             cx.notify();
         });
         cx.on_release(|home, cx| { home.clear_previews(cx); home.browser.suspend(); }).detach();
-        Self { focus: cx.focus_handle(), library, snapshot, _subscription: subscription, active, open_tabs: 0, restore_layout:false, sidebar_frame: Default::default(), title_opacity: 1.0,
+        Self { focus: cx.focus_handle(), library, snapshot, _subscription: subscription, active, open_tabs: 0, restore_layout:false, recover_drafts: false, sidebar_frame: Default::default(), title_opacity: 1.0,
             sidebar_scroll: UniformListScrollHandle::new(), grid_scroll: UniformListScrollHandle::new(),
             preview_theme: thumbnail::Palette::new(cx.global::<Theme>(), ToolbarLocale::current(cx)),
             previews: HashMap::new(), card_motion: HashMap::new(), bytes: 0, clock: 0, visible: Vec::new(), pending: VecDeque::new(), scheduled: false, worker: None, running: None,
@@ -805,6 +806,8 @@ impl Render for Home {
                                 .tooltip(tooltip(ToolbarLocale::current(cx).app_text("home.clearEntries")))
                                 .on_click(cx.listener(|home, _, _, cx| home.library.update(cx, |library, cx| library.change(Change::ClearHome, cx)))))))
                         .child(div().flex_1().min_w(px(0.0)).flex().flex_wrap().items_center().justify_end().gap(px(6.0))
+                            .when(self.recover_drafts, |row| row.child(button("home-recover-drafts", ToolbarLocale::current(cx).app_text("chrome.recover"), Some(IconName::History), ButtonKind::Ghost, &theme)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Recover)))))
                             .when(self.restore_layout, |row| row.child(button("home-restore-layout", ToolbarLocale::current(cx).text("tab_restore_layout"), Some(IconName::Columns), ButtonKind::Ghost, &theme)
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Restore)))))
                             .when(self.open_tabs > 0, |row| row.child(button("home-resume", ToolbarLocale::current(cx).app_text("home.resume"), Some(IconName::SquarePen), ButtonKind::Ghost, &theme)

@@ -42,6 +42,9 @@ pub(super) struct SavedLayout {
     id: u64,
     pub(super) items: Vec<TabItem>,
     pub(super) documents: BTreeMap<u64, SavedDocument>,
+    // 离开目录时仅记住草稿原先的标签键，供下次还原顺序、组合关系和焦点。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    draft_slots: BTreeMap<String, u64>,
     pub(super) active: Option<u64>,
     pub(super) folder: Option<PathBuf>,
     #[serde(default)]
@@ -50,6 +53,9 @@ pub(super) struct SavedLayout {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct LayoutBook {
     windows: Vec<SavedLayout>,
+    // 缺失表示旧版。只记录上一次一起退出的窗口，首项为当时的活动窗口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<Vec<(u64, Option<WindowPlacement>)>>,
     #[serde(default)]
     legacy_imported: bool,
 }
@@ -72,6 +78,7 @@ pub(super) struct LayoutState {
     after_open: AfterOpen,
     pub(super) loading: Option<u64>,
     folder_open: Option<folder::FolderOpen>,
+    startup_folder_source: Option<u64>,
 }
 impl Default for LayoutState {
     fn default() -> Self {
@@ -90,6 +97,7 @@ impl Default for LayoutState {
             after_open: AfterOpen::default(),
             loading: None,
             folder_open: None,
+            startup_folder_source: None,
         }
     }
 }
@@ -103,7 +111,7 @@ impl Store {
         let mut imported = layouts.len();
         if retry && imported == 0 { return Ok(excess != 0); }
         layouts.extend(self.book.windows.iter().cloned());
-        let mut next = LayoutBook { windows: layouts, legacy_imported: !retry };
+        let mut next = LayoutBook { windows: layouts, legacy_imported: !retry, resume: self.book.resume.clone() };
         let mut limited = excess != 0;
         while imported > 0 && serde_json::to_vec(&next).map_err(UiMessage::raw)?.len() > MAX_BYTES {
             next.windows.remove(0);
@@ -114,14 +122,69 @@ impl Store {
         Ok(limited)
     }
 
+    fn unclaimed(&self, id: u64) -> bool {
+        !self.claims.get(&id).is_some_and(|owner| owner.upgrade().is_some())
+    }
     fn available(&self) -> Option<&SavedLayout> {
         self.book.windows.iter().rev().find(|s| {
-            (!s.items.is_empty() || s.folder.is_some())
-                && !self
-                    .claims
-                    .get(&s.id)
-                    .is_some_and(|owner| owner.upgrade().is_some())
+            (!s.items.is_empty() || s.folder.is_some()) && self.unclaimed(s.id)
         })
+    }
+    fn resume_windows(&self) -> Vec<(&SavedLayout, Option<WindowPlacement>)> {
+        let Some(group) = &self.book.resume else {
+            return self.available().map(|s| (s, None)).into_iter().collect();
+        };
+        let mut seen = HashSet::new();
+        group.iter().take(CLOSED_WINDOWS).filter_map(|&(id, placement)| {
+            if !seen.insert(id) || !self.unclaimed(id) { return None; }
+            self.book.windows.iter().find(|s| s.id == id).map(|s| (s, placement))
+        }).collect()
+    }
+    // #166 旧版先保留草稿，再通过文件关联单独打开一个干净文件。
+    // 只补回紧邻的上一次记录，不把无关的历史窗口拼进当前窗口。
+    fn legacy_draft_source(&self, target: &SavedLayout) -> Option<u64> {
+        if self.book.resume.is_some() || self.book.windows.last()?.id != target.id
+            || target.documents.len() != 1
+            || !target.documents.values().all(|doc| !doc.dirty && doc.path.is_some())
+        { return None; }
+        self.book.windows.iter().rev().nth(1).map(|s| s.id)
+    }
+    // 只移动已核实、未被其他窗口使用的未命名草稿。布局 ID 和标签键来自不同进程，
+    // 不能直接拼接键，也不能在两个目录留下同一会话的引用。
+    fn with_untitled_drafts(&self, source_id: u64, target: &mut SavedLayout, eligible: &HashSet<&str>) -> Option<LayoutBook> {
+        if eligible.is_empty() || source_id == target.id || !self.unclaimed(source_id) { return None; }
+        let index = self.book.windows.iter().position(|s| s.id == source_id)?;
+        let source = &self.book.windows[index];
+        let mut next = None;
+        let mut sessions: HashSet<_> = target.documents.values().map(|doc| doc.session.clone()).collect();
+        let reserved: HashSet<_> = target.items.iter().flat_map(|item| item.keys()).collect();
+        let mut key = 0;
+        for old in source.items.iter().flat_map(|item| item.keys()) {
+            let Some(doc) = source.documents.get(&old) else { continue; };
+            if doc.path.is_some() || !eligible.contains(doc.session.as_str()) { continue; }
+            if !sessions.contains(&doc.session) {
+                if target.documents.len() >= MAX_DOCUMENTS { continue; }
+                let slot = target.draft_slots.remove(&doc.session)
+                    .filter(|k| !target.documents.contains_key(k))
+                    .unwrap_or_else(|| {
+                        while target.documents.contains_key(&key) || reserved.contains(&key) { key += 1; }
+                        target.items.push(TabItem::Single(key));
+                        key
+                    });
+                target.documents.insert(slot, doc.clone());
+                sessions.insert(doc.session.clone());
+            }
+            let book = next.get_or_insert_with(|| self.book.clone());
+            let layout = &mut book.windows[index];
+            layout.documents.remove(&old);
+            layout.draft_slots.insert(doc.session.clone(), old);
+        }
+        let mut next = next?;
+        next.resume = Some(vec![(target.id, None)]);
+        target.normalize();
+        next.windows.retain(|s| s.id != target.id && (!s.documents.is_empty() || s.folder.is_some()));
+        next.windows.push(target.clone());
+        Some(next)
     }
     fn update(&mut self, updates: Vec<SavedLayout>) -> Result<(), UiMessage> {
         if let Some(error) = &self.error {
@@ -135,9 +198,15 @@ impl Store {
             next.windows.retain(|s| s.id != layout.id);
             // 空目录记录也是有效状态，避免下次打开时回退到更旧的非空标签列表。
             if !layout.items.is_empty() || layout.folder.is_some() {
+                next.resume = Some(vec![(layout.id, None)]);
                 next.windows.push(layout);
+            } else if let Some(group) = &mut next.resume {
+                group.retain(|(id, _)| *id != layout.id);
             }
         }
+        self.commit_book(next)
+    }
+    fn commit_book(&mut self, mut next: LayoutBook) -> Result<(), UiMessage> {
         self.claims.retain(|_, owner| owner.upgrade().is_some());
         while next
             .windows
@@ -153,7 +222,7 @@ impl Store {
                 .unwrap();
             next.windows.remove(pos);
         }
-        if next.windows == self.book.windows {
+        if next.windows == self.book.windows && next.resume == self.book.resume {
             return Ok(());
         }
         self.persist(next)
@@ -173,6 +242,20 @@ impl Store {
 }
 
 impl Workspace {
+    pub(crate) fn remember_quit_windows(mut windows: Vec<(u64, Option<WindowPlacement>)>, cx: &mut App) {
+        if windows.len() < 2 || !cx.has_global::<Store>() { return; }
+        let store = cx.global_mut::<Store>();
+        if store.error.is_some() { return; }
+        windows.retain(|(id, _)| store.book.windows.iter().any(|layout| layout.id == *id));
+        if windows.is_empty() { return; }
+        windows.truncate(CLOSED_WINDOWS);
+        let mut next = store.book.clone();
+        next.resume = Some(windows);
+        if let Err(error) = store.commit_book(next) {
+            crate::app_logger::warn("Workspace", &error.render(ToolbarLocale::current(cx)));
+        }
+    }
+
     pub(in crate::ui::workspace) fn init_layout_store(&mut self, cx: &mut Context<Self>) {
         if cx.try_global::<Store>().is_some() {
             return;
@@ -236,7 +319,6 @@ impl Workspace {
                         let _ = handle.update(cx, |workspace, window, cx| {
                             workspace.continue_folder_open(window, cx);
                             workspace.drain_open_requests(window, cx);
-                            workspace.restore_startup_drafts(window, cx);
                             cx.notify();
                         });
                     }
@@ -271,7 +353,7 @@ impl Workspace {
         self.comparison.layout.pending.iter()
     }
 
-    pub(in crate::ui::workspace) fn layout_id(&self) -> u64 { self.comparison.layout.id }
+    pub(crate) fn layout_id(&self) -> u64 { self.comparison.layout.id }
 
     pub(super) fn layout_snapshot(&self, cx: &App) -> SavedLayout {
         let mut documents = self.comparison.layout.pending.clone();
@@ -282,6 +364,7 @@ impl Workspace {
             id: self.comparison.layout.id,
             items: self.comparison.items.clone(),
             documents,
+            draft_slots: BTreeMap::new(),
             active: self.tabs.get(self.active).map(|tab| tab.key),
             folder: self.tree.as_ref().map(|tree| tree.root.clone()),
             inferred_folder: self.tree.as_ref().is_some_and(|tree| tree.inferred_from_file),
@@ -392,16 +475,21 @@ impl Workspace {
             cx.notify();
         }
     }
-    pub(in crate::ui::workspace) fn restore_startup_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.restore_drafts_on_start || self.recovery_catalog_loading(cx)
-            || cx.try_global::<Store>().is_some_and(|store| store.importing) { return; }
-        self.restore_drafts_on_start = false;
-        if !self.home_visible || !self.tabs.is_empty() || !self.opening.is_empty() || !self.open_requests.pending.is_empty() { return; }
-        let has_draft = cx.try_global::<Store>().and_then(Store::available).is_some_and(|layout| {
-            layout.documents.values().any(|doc| (doc.kept_in.is_some() || doc.path.is_none())
-                && matches!(self.layout_recovery_candidate(&doc.session, cx), Ok(Some(_))))
-        });
-        if has_draft { self.restore_last_layout(window, cx); }
+    pub(in crate::ui::workspace) fn has_startup_layout(&self, cx: &App) -> bool {
+        cx.try_global::<Store>().is_some_and(|store| store.importing || !store.resume_windows().is_empty())
+    }
+
+    pub(in crate::ui::workspace) fn startup_layout_loading(&self, cx: &App) -> bool {
+        self.recovery_catalog_loading(cx) || cx.try_global::<Store>().is_some_and(|store| store.importing)
+    }
+
+    pub(in crate::ui::workspace) fn restore_startup_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_requests.pending.front().and_then(|req| req.path.as_ref()).is_some_and(|p| p.is_dir()) {
+            self.comparison.layout.startup_folder_source = cx.try_global::<Store>()
+                .and_then(|store| store.resume_windows().first().map(|(s, _)| s.id));
+        } else {
+            self.restore_last_layout(window, cx);
+        }
     }
 
     pub(in crate::ui::workspace) fn restore_last_layout(
@@ -420,14 +508,47 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(saved) = cx
-            .try_global::<Store>()
-            .and_then(|store| store.available())
-            .cloned()
-        else {
-            return;
-        };
+        let Some(store) = cx.try_global::<Store>() else { return; };
+        let mut group = store.resume_windows().into_iter();
+        let Some((primary, _)) = group.next().or_else(|| store.available().map(|s| (s, None))) else { return; };
+        let others: Vec<_> = group.map(|(s, placement)| (s.clone(), placement)).collect();
+        let mut saved = primary.clone();
+        if let Some(id) = store.legacy_draft_source(primary) {
+            saved = self.include_untitled_drafts(id, saved, cx);
+        }
         self.apply_saved_layout(saved, window, cx);
+        let mut reactivate = false;
+        for (saved, placement) in others {
+            let position = placement.and_then(|p| p.resolve(cx));
+            // Windows 上 focus=false 会覆盖 GPUI 的最大化显示标志。
+            let focus = cfg!(windows) && matches!(position, Some((gpui::WindowBounds::Maximized(_), _)));
+            let result = crate::open_workspace_window(Vec::new(), position, focus, cx).and_then(|handle| {
+                reactivate |= focus;
+                handle.update(cx, |other, secondary, cx| {
+                    #[cfg(windows)]
+                    crate::window_placement::place_behind(secondary, window);
+                    other.apply_saved_layout(saved, secondary, cx);
+                }).map_err(|error| error.to_string())
+            });
+            if let Err(error) = result {
+                self.failure_notice = Some(error.into());
+                cx.notify();
+            }
+        }
+        if reactivate { window.activate_window(); }
+    }
+    fn include_untitled_drafts(&mut self, source_id: u64, saved: SavedLayout, cx: &mut Context<Self>) -> SavedLayout {
+        let Some(store) = cx.try_global::<Store>() else { return saved; };
+        let eligible = self.untitled_recovery_ids(cx);
+        if eligible.is_empty() { return saved; }
+        let mut target = saved.clone();
+        let Some(next) = store.with_untitled_drafts(source_id, &mut target, &eligible) else { return saved; };
+        // 标签归属与原目录清单一次写入。失败时原清单仍有效，可从恢复列表重试。
+        if let Err(error) = cx.global_mut::<Store>().commit_book(next) {
+            self.failure_notice = Some(error.render(ToolbarLocale::current(cx)).into());
+            return saved;
+        }
+        target
     }
     fn apply_saved_layout(&mut self, mut saved: SavedLayout, window: &mut Window, cx: &mut Context<Self>) {
         saved.normalize();
@@ -490,7 +611,10 @@ impl Workspace {
             .and_then(|key| keys.get(&key))
             .and_then(|key| self.comparison.item(*key))
             .or_else(|| self.comparison.items.first().copied());
-        if let Some(item) = item {
+        if !self.open_requests.pending.is_empty() {
+            // 双击文件时只挂接标签清单，由打开队列直接加载目标，避免先读上次活动文档再切换。
+            self.open_requests.fallback_tab = item.map(TabItem::focused);
+        } else if let Some(item) = item {
             self.load_saved_item(item, window, cx);
         } else {
             self.record_layout(cx);
@@ -763,6 +887,8 @@ impl Workspace {
 }
 impl SavedLayout {
     fn normalize(&mut self) {
+        // 未再返回的草稿可能已保存、放弃或由其他窗口占用，不能产生空白标签。
+        self.draft_slots.clear();
         let mut paths = HashSet::new();
         let mut sessions = HashSet::new();
         self.documents.retain(|_, doc| {
@@ -816,5 +942,146 @@ impl SavedLayout {
                 .map(TabItem::Single),
         );
         self.items = out;
+        if self.active.is_some_and(|key| !self.documents.contains_key(&key)) {
+            self.active = self.items.first().map(|item| item.focused());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(id: u64, entries: &[(&str, Option<&str>)]) -> SavedLayout {
+        let documents = entries.iter().enumerate().map(|(i, &(session, path))| {
+            (i as u64, SavedDocument {
+                session: session.into(), path: path.map(PathBuf::from),
+                kept_in: path.is_none().then(|| "123-456".into()), dirty: path.is_none(),
+                mode: EditorMode::Semantic, revision: 4, byte: 3, fraction: 0.4,
+                selection: DocumentSelection::caret(3), legacy_line: None,
+            })
+        }).collect();
+        SavedLayout {
+            id, documents, draft_slots: BTreeMap::new(), active: Some(0), folder: Some(format!("folder-{id}").into()),
+            inferred_folder: false, items: (0..entries.len() as u64).map(TabItem::Single).collect(),
+        }
+    }
+
+    fn store(windows: Vec<SavedLayout>) -> Store {
+        Store {
+            book: LayoutBook { windows, legacy_imported: true, resume: None }, path: PathBuf::new(),
+            claims: HashMap::new(), error: None, importing: false,
+        }
+    }
+
+    #[test]
+    fn startup_layout_keeps_latest_clean_file_and_recovers_earlier_untitled_once() {
+        let mut old = layout(1, &[("draft", None), ("named", Some("a.md")), ("discarded", None)]);
+        old.documents.get_mut(&1).unwrap().dirty = true;
+        let last = layout(2, &[("file", Some("b.md"))]);
+        let store = store(vec![old, last]);
+        let mut target = store.available().unwrap().clone();
+        let ids = HashSet::from(["draft", "named"]);
+        let source = store.legacy_draft_source(&target).unwrap();
+        let book = store.with_untitled_drafts(source, &mut target, &ids).unwrap();
+        assert_eq!(target.id, 2);
+        assert_eq!(target.active, Some(0));
+        assert_eq!(target.items, [TabItem::Single(0), TabItem::Single(1)]);
+        assert_eq!(target.documents[&0].session, "file");
+        assert!(target.documents[&1] == store.book.windows[0].documents[&0]);
+        let mut without_draft = book.windows[0].clone();
+        assert_eq!(without_draft.draft_slots.get("draft"), Some(&0));
+        without_draft.normalize();
+        assert_eq!(without_draft.active, Some(1));
+        assert_eq!(without_draft.items, [TabItem::Single(1), TabItem::Single(2)]);
+        assert!(book.windows[0].documents[&1].dirty);
+        assert_eq!(store.book.windows[0].documents.len(), 3);
+        let restored = Store { book, ..store };
+        assert!(restored.with_untitled_drafts(1, &mut target, &ids).is_none());
+    }
+
+    #[test]
+    fn startup_layout_takes_only_the_previous_window_drafts_from_legacy_records() {
+        let history = layout(10, &[("history", None)]);
+        let recent = layout(20, &[("draft", None)]);
+        let last = layout(30, &[("file", Some("open.md"))]);
+        let old = store(vec![history.clone(), recent, last.clone()]);
+        let mut target = last.clone();
+        let source = old.legacy_draft_source(&target).unwrap();
+        let book = old.with_untitled_drafts(source, &mut target, &HashSet::from(["history", "draft"])).unwrap();
+        assert!(book.windows[0] == history);
+        assert_eq!(target.documents.len(), 2);
+        assert_eq!(target.documents[&1].session, "draft");
+        let migrated = Store { book, ..old };
+        assert_eq!(migrated.legacy_draft_source(&last), None);
+        assert_eq!(migrated.resume_windows().len(), 1);
+    }
+
+    #[test]
+    fn startup_layout_quit_group_restores_only_its_windows_in_focus_order() {
+        let mut store = store(vec![
+            layout(1, &[("history", None)]),
+            layout(2, &[("foreground", Some("a.md"))]),
+            layout(3, &[("background", None)]),
+        ]);
+        store.book.resume = Some(vec![(2, None), (3, None), (2, None), (9, None)]);
+        let bytes = serde_json::to_vec(&store.book).unwrap();
+        store.book = serde_json::from_slice(&bytes).unwrap();
+        let group = store.resume_windows();
+        assert_eq!(group.iter().map(|(s, _)| s.id).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(store.legacy_draft_source(group[0].0), None);
+        store.book.resume = Some(Vec::new());
+        assert!(store.resume_windows().is_empty());
+    }
+
+    #[test]
+    fn startup_layout_switch_only_moves_drafts_from_the_departing_window() {
+        let history = layout(1, &[("old", None)]);
+        let current = layout(2, &[("scratch", None), ("named", Some("a.md"))]);
+        let store = store(vec![history.clone(), current]);
+        let mut target = layout(3, &[("file", Some("b.md"))]);
+        let ids = HashSet::from(["old", "scratch", "named"]);
+        let book = store.with_untitled_drafts(2, &mut target, &ids).unwrap();
+        assert!(book.windows[0] == history);
+        assert_eq!(book.windows[1].documents.len(), 1);
+        assert_eq!(book.windows[1].documents[&1].session, "named");
+        assert_eq!(target.documents.len(), 2);
+        assert_eq!(target.documents[&1].session, "scratch");
+        assert!(store.with_untitled_drafts(3, &mut target, &ids).is_none());
+    }
+
+    #[test]
+    fn startup_layout_switch_back_preserves_empty_folder_and_does_not_revive_discarded_drafts() {
+        let mut target = layout(2, &[]);
+        target.active = None;
+        let store = store(vec![layout(1, &[("draft", None)])]);
+        let ids = HashSet::from(["draft"]);
+        let book = store.with_untitled_drafts(1, &mut target, &ids).unwrap();
+        let mut empty = book.windows[0].clone();
+        empty.normalize();
+        assert!(empty.items.is_empty());
+        assert_eq!(book.windows[0].folder, Some("folder-1".into()));
+        assert_eq!(book.windows[1].documents[&0].session, "draft");
+        let switched = Store { book, ..store };
+        let mut original = switched.book.windows[0].clone();
+        assert!(switched.with_untitled_drafts(2, &mut original, &HashSet::new()).is_none());
+        let back = switched.with_untitled_drafts(2, &mut original, &ids).unwrap();
+        assert!(back.windows[0].documents.is_empty());
+        assert_eq!(back.windows[1].documents.len(), 1);
+    }
+
+    #[test]
+    fn startup_layout_switch_back_restores_draft_position_and_focus() {
+        let first = layout(1, &[("draft", None), ("file", Some("a.md"))]);
+        let mut other = layout(2, &[("second", Some("b.md"))]);
+        let store = store(vec![first.clone()]);
+        let ids = HashSet::from(["draft"]);
+        let book = store.with_untitled_drafts(1, &mut other, &ids).unwrap();
+        let mut back = book.windows[0].clone();
+        let switched = Store { book, ..store };
+        let book = switched.with_untitled_drafts(2, &mut back, &ids).unwrap();
+        assert!(first == back);
+        assert_eq!(book.windows[0].documents.len(), 1);
+        assert_eq!(book.windows[0].documents[&0].session, "second");
     }
 }

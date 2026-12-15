@@ -160,15 +160,19 @@ impl Workspace {
         if cx.try_global::<Store>().is_some() {
             cx.global_mut::<Store>().claims.remove(&self.comparison.layout.id);
         }
+        let source = self.comparison.layout.startup_folder_source.unwrap_or(self.layout_id());
         self.comparison.layout = LayoutState::default();
         self.comparison.items.clear();
         self.active = 0;
         let saved = cx.try_global::<Store>().and_then(|store| store.for_folder(&pending.root)).cloned();
         self.library.update(cx, |library, cx| library.change(LibraryChange::AddFolder(pending.root.clone()), cx));
         self.replace_tree(pending.root.clone(), cx);
-        if let Some(mut saved) = saved {
-            saved.folder = Some(pending.root);
-            saved.inferred_folder = false;
+        let existing = saved.is_some();
+        let mut saved = saved.unwrap_or_else(|| self.layout_snapshot(cx));
+        saved.folder = Some(pending.root);
+        saved.inferred_folder = false;
+        let saved = self.include_untitled_drafts(source, saved, cx);
+        if existing || !saved.documents.is_empty() {
             self.apply_saved_layout(saved, window, cx);
         } else {
             self.show_folder_workspace(window, cx);

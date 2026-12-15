@@ -66,6 +66,7 @@ pub fn default_value(key: &str) -> Value {
         "typographyEnabled" => json!(false),
         "contentWidthPercent" => json!(60),
         "openDefaultBehavior" => json!("ask-every-time"),
+        "restoreSessionOnStartup" => json!(true),
         "filePreviewEnabled" => json!(true),
         "openMarkdownReadOnly" => json!(false),
         "closeWindowBehavior" => json!("ask-every-time"),
@@ -443,6 +444,19 @@ fn write_setting(key: &str, value: &Value, zoom_control_visible: bool) -> std::i
     settings.insert(key.to_string(), record(key, value));
     let bytes = serde_json::to_vec_pretty(&config).map_err(std::io::Error::other)?;
     crate::file_system::write_file_atomically(&path, &bytes).map_err(std::io::Error::other)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_layout_defaults_on_and_respects_opt_out() {
+        let mut settings = Settings::default();
+        assert!(settings.bool("restoreSessionOnStartup"));
+        settings.values.insert("restoreSessionOnStartup".into(), json!(false));
+        assert!(!settings.bool("restoreSessionOnStartup"));
+    }
 }
 
 #[cfg(test)]
