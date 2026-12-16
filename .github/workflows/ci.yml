@@ -2,7 +2,7 @@ name: Native CI
 
 on:
   push:
-    branches: [master, gpui-editor]
+    branches: [master]
   pull_request:
     branches: [master]
   workflow_dispatch:

@@ -178,7 +178,7 @@ Linux x64 的应用内更新仅向由系统包数据库登记的 `/usr/bin/nomo`
 | macOS | `Nomo_VERSION_aarch64.dmg`、`Nomo_aarch64.app.tar.gz` |
 | Linux | `Nomo_VERSION_amd64.deb`、`Nomo-VERSION-1.x86_64.rpm` |
 
-日常检查由 `.github/workflows/ci.yml` 执行：`master`、`gpui-editor` 推送和面向 `master` 的 PR 检查三平台默认／开发入口、已有测试、Release 编译、原生依赖与 macOS Quick Look。三平台共用 `native-build.yml`，Windows 使用 PowerShell 7 和显式 MSVC linker，macOS 使用受支持的 `macos-15` arm64 runner，Linux 使用 Ubuntu 24.04。Cargo 依赖缓存按平台、工具链及锁文件区分。
+向 `master` 推送或提交以 `master` 为目标的 PR 时，`.github/workflows/ci.yml` 会在三个平台检查默认入口和开发入口、已有测试、Release 编译、原生依赖与 macOS Quick Look。三平台共用 `native-build.yml`，Windows 使用 PowerShell 7 和显式 MSVC linker，macOS 使用受支持的 `macos-15` arm64 runner，Linux 使用 Ubuntu 24.04。Cargo 依赖缓存按平台、工具链及锁文件区分。
 
 已有 Rust 测试通过 `RUST_TEST_THREADS=1` 串行执行：测试各自创建独立文档服务，但 SQLite 的 32 MiB 堆上限作用于同一进程内全部连接；正式应用多文档共享一个服务。串行执行避免测试服务互相挤占预算，保留全部已有断言和生产资源限制，不改变服务内部后台任务的并发行为。
 

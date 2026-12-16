@@ -44,7 +44,7 @@ struct PreviewTests {
         [安全链接](https://example.com) [不执行](javascript:alert)
         ![Nomo 图标](data:image/png;base64,\(icon.base64EncodedString()))
 
-        ![网络图标](https://raw.githubusercontent.com/nomo-md/nomo/gpui-editor/assets/128x128.png)
+        ![网络图标](https://raw.githubusercontent.com/nomo-md/nomo/master/assets/128x128.png)
 
         ![无效图片](https://example.invalid/image.png)
         """
