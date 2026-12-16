@@ -213,7 +213,9 @@ impl SettingsWindow {
             .child(div().mt(px(16.0)).mb(px(8.0)).flex().gap(px(10.0))
                 .when(f32::from(viewport.width) <= 520.0, |el| el.flex_col())
                 .child(project_link("repository", locale.app_text("settings.repository"), locale.app_text("settings.repositoryDescription"), IconName::Github, "https://github.com/nomo-md/nomo", theme))
-                .child(project_link("issue", locale.app_text("settings.issue"), locale.app_text("settings.issueDescription"), IconName::CircleDot, "https://github.com/nomo-md/nomo/issues/new/choose", theme)))
+                .child(project_link("issue", locale.app_text("settings.issue"), locale.app_text("settings.issueDescription"), IconName::CircleDot, crate::ui::ISSUE_URL, theme)))
+            .child(div().flex().child(project_link("community", locale.app_text("settings.community"),
+                locale.app_text("settings.communityDescription"), IconName::MessageSquare, crate::ui::community_url(locale), theme)))
             .into_any_element()];
         items.extend(ABOUT_ITEMS.iter().map(|item| self.render_item(item, theme, viewport, cx)));
         vec![div().w_full().max_w(px(640.0)).flex().flex_col().children(items).into_any_element()]

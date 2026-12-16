@@ -72,7 +72,7 @@ actions!(
         ResetOutlinePosition, ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
         Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, ClearFormatting, Paragraph, Quote, BulletList, OrderedList, TaskList, CodeBlock, Table,
-        MathBlock, InsertImage, InsertFootnote, InsertToc, InsertCallout, InsertDetails, BlockComment, EditFrontMatter, Rule, PromoteHeading, DemoteHeading, OpenSettings, ShowHome, RecoverDocuments, ToggleMini, Quit
+        MathBlock, InsertImage, InsertFootnote, InsertToc, InsertCallout, InsertDetails, BlockComment, EditFrontMatter, Rule, PromoteHeading, DemoteHeading, OpenSettings, OpenCommunity, ReportIssue, ShowHome, RecoverDocuments, ToggleMini, Quit
     ]
 );
 

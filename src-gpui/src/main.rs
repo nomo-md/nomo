@@ -271,6 +271,10 @@ fn main() {
             finish_quit(cx);
         }).detach();
         cx.on_action(|_: &workspace::OpenSettings, cx| ui::settings_window::open(cx));
+        cx.on_action(|_: &workspace::OpenCommunity, cx| {
+            cx.open_url(ui::community_url(ui::toolbar_i18n::ToolbarLocale::current(cx)));
+        });
+        cx.on_action(|_: &workspace::ReportIssue, cx| cx.open_url(ui::ISSUE_URL));
         set_menus(cx);
 
         #[cfg(feature = "nomo-mark-demo")]
@@ -458,5 +462,12 @@ fn set_menus(cx: &mut App) {
             ],
         },
         ui::chrome::native_view_menu(cx),
+        Menu { disabled: false,
+            name: locale.app_text("menu.help").into(),
+            items: vec![
+                MenuItem::action(locale.app_text("menu.community"), OpenCommunity),
+                MenuItem::action(locale.app_text("settings.issue"), ReportIssue),
+            ],
+        },
     ]);
 }

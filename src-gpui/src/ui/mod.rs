@@ -26,6 +26,16 @@ pub mod workspace;
 pub mod workspace_surface;
 pub(crate) mod webdav_picker;
 
+pub(crate) const ISSUE_URL: &str = "https://github.com/nomo-md/nomo/issues/new/choose";
+
+pub(crate) fn community_url(locale: toolbar_i18n::ToolbarLocale) -> &'static str {
+    if locale.is_chinese() {
+        "https://nomo-md.pages.dev/community/"
+    } else {
+        "https://nomo-md.pages.dev/en/community/"
+    }
+}
+
 /// gpui-pre 的静态 KeyBinding::new 不再解析 secondary，须根据实际平台加载。
 pub(crate) fn key_binding<A: gpui::Action>(
     keys: &str,
