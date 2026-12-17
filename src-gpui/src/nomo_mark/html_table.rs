@@ -7,6 +7,10 @@ use super::{
 };
 use std::{collections::BTreeMap, ops::Range};
 
+// README.md@d65d64f，截图中使用的原始行。
+#[cfg(test)]
+pub(crate) const README_ATOMGIT_BADGE: &str = r#"<a href="https://atomgit.com/nomo-md/nomo"><img src="https://atomgit.com/nomo-md/nomo/star/new_badge.svg" height="32" alt="在 AtomGit 上为 Nomo 加星"></a>"#;
+
 #[derive(Clone, Debug)]
 pub struct InlineRun {
     pub atom: Option<InlineAtom>,
@@ -21,6 +25,7 @@ pub enum InlineAtom {
         src: String,
         alt: String,
         width: Option<super::image_properties::ImageWidth>,
+        height: Option<f32>,
         align: Option<String>,
     },
     Math(String),
@@ -460,7 +465,7 @@ fn inline(
             .map(|value| html_escape::decode_html_entities(value).into_owned())
     };
     let atom = if element.name == "img"
-        && only_attrs(element, &["src", "alt", "title", "width", "align"])
+        && only_attrs(element, &["src", "alt", "title", "width", "height", "align"])
     {
         let src = attr("src")?;
         let lower = src.to_ascii_lowercase();
@@ -479,6 +484,11 @@ fn inline(
             alt: attr("alt").unwrap_or_default(),
             width: attr("width")
                 .and_then(|s| super::image_properties::ImageWidth::parse(&s)),
+            height: attr("height")
+                .and_then(|s| match super::image_properties::ImageWidth::parse(&s)? {
+                    super::image_properties::ImageWidth::Pixels(height) => Some(height),
+                    super::image_properties::ImageWidth::Percent(_) => None,
+                }),
             align: attr("align"),
         })
     } else if element.name == "span"

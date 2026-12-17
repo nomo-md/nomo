@@ -1198,7 +1198,7 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                     let style = InlineStyle { color: ColorRole::Link, ..Default::default() };
                     if !pending && embedded_display(&image.src) {
                         let atom = crate::nomo_mark::html_table::InlineAtom::Image {
-                            src: image.src.clone(), alt: image.alt.clone(), width: ImageWidth::parse(&image.width), align: None,
+                            src: image.src.clone(), alt: image.alt.clone(), width: ImageWidth::parse(&image.width), height: None, align: None,
                         };
                         push_table_atom(&mut builder.para, &atom, image_source.clone(), style, env, builder.window);
                     } else {
@@ -1327,6 +1327,16 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                         continue;
                     }
                 }
+                if html.get(..4).is_some_and(|tag| tag.eq_ignore_ascii_case("<img"))
+                    && let Some(run) = crate::nomo_mark::html_table::atom_at(source, range.start)
+                    && run.source == range
+                    && let Some(atom @ crate::nomo_mark::html_table::InlineAtom::Image { .. }) = run.atom
+                {
+                    builder.image_only = false;
+                    let style = builder.inline.style(&builder.base);
+                    push_table_atom(&mut builder.para, &atom, range, style, env, window);
+                    continue;
+                }
                 match builder.inline.apply_html(&html) {
                 Some(true) => {}
                 Some(false) => builder.line_break(range),
@@ -1432,7 +1442,7 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
                 Some(InlineObject { at: 0, width: info.width * scale, width_percent:None, ascent: (info.height - info.depth) * scale, descent: info.depth * scale, key: InlineAsset::Embed(key) })
             } else { style.color = ColorRole::Accent; None }
         }
-        InlineAtom::Image { src, width, .. } => {
+        InlineAtom::Image { src, width, height, .. } => {
             let path = display_image_path(src, env.base_dir);
             path.and_then(|path| {
                 let size = (env.image_size)(&path);
@@ -1443,9 +1453,8 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
                 size.map(|(w, h)| (path, w, h))
             }).filter(|(_, w, h)| *w > 0 && *h > 0).map(|(path, w, h)| {
                 // 百分比在最终单元格宽度确定后解析；先保留非零的固有比例。
-                let display_w = match *width {Some(ImageWidth::Pixels(value))=>value*env.metrics.zoom,_=>w as f32*env.metrics.zoom};
-                let width_percent=match width {Some(ImageWidth::Percent(value))=>Some(*value),_=>None};
-                InlineObject { at: 0, width: display_w, width_percent, ascent: display_w * h as f32 / w as f32, descent: 0.0, key: InlineAsset::Image(path) }
+                let (display_w, display_h, width_percent) = inline_image_dimensions(w, h, *width, *height, env.metrics.zoom);
+                InlineObject { at: 0, width: display_w, width_percent, ascent: display_h, descent: 0.0, key: InlineAsset::Image(path) }
             })
         }
         InlineAtom::Comment(_) => { style.color = ColorRole::Muted; style.bg = 1; None }
@@ -1462,6 +1471,17 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
         });
     }
     if let Some(map) = para.map.last_mut() { map.source_end = range.end; }
+}
+
+fn inline_image_dimensions(w: u32, h: u32, width: Option<ImageWidth>, height: Option<f32>, zoom: f32) -> (f32, f32, Option<f32>) {
+    let ratio = w as f32 / h as f32;
+    let (width, height, percent) = match (width, height) {
+        (Some(ImageWidth::Pixels(width)), height) => (width, height.unwrap_or(width / ratio), None),
+        (Some(ImageWidth::Percent(percent)), _) => (w as f32, h as f32, Some(percent)),
+        (None, Some(height)) => (height * ratio, height, None),
+        (None, None) => (w as f32, h as f32, None),
+    };
+    (width * zoom, height * zoom, percent)
 }
 
 fn is_revealed(markers: &[Range<usize>], part: Range<usize>) -> bool {
@@ -1530,7 +1550,7 @@ fn collect_table<'a>(events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)
             Event::Start(Tag::Image { dest_url, title, .. }) => {
                 let pending = context.is_some_and(|context| context.reference_target_pending(&range));
                 let (image, range) = table_inline::image(source, events, &dest_url, &title, range);
-                let atom = InlineAtom::Image { src: image.src, alt: image.alt, width: ImageWidth::parse(&image.width), align: Some(image.align) };
+                let atom = InlineAtom::Image { src: image.src, alt: image.alt, width: ImageWidth::parse(&image.width), height: None, align: Some(image.align) };
                 if let Some(cell) = table.rows.last_mut().and_then(|(_, _, cells)| cells.last_mut()) {
                     if pending {
                         cell.push(&atom.display_text(), inline.style(&InlineStyle::default()), Some((range.start, false)));
@@ -2777,6 +2797,25 @@ pub(crate) fn percent_decode(url: &str) -> String {
 mod tests {
     use super::{Container, ParaBuilder, map_to_source, paragraph_end_gap};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    #[test]
+    fn readme_atomgit_badge_uses_its_html_image_size() {
+        use crate::nomo_mark::{html_table::{InlineAtom, README_ATOMGIT_BADGE, atom_at}, parse};
+        let parsed = parse::fixture(README_ATOMGIT_BADGE);
+        let (_, range) = parsed.events.iter().find(|(event, _)| {
+            matches!(event, Event::InlineHtml(tag) if tag.starts_with("<img "))
+        }).unwrap();
+        let image = atom_at(&parsed.source, range.start).unwrap();
+        assert_eq!(&image.source, range);
+        let Some(InlineAtom::Image { src, alt, width, height, .. }) = image.atom else { panic!("expected an inline image") };
+        assert_eq!(src, "https://atomgit.com/nomo-md/nomo/star/new_badge.svg");
+        assert_eq!(alt, "在 AtomGit 上为 Nomo 加星");
+        let path = super::display_image_path(&src, None).unwrap();
+        assert!(crate::images::is_http_image(&path));
+        let (w, h, percent) = super::inline_image_dimensions(125, 54, width, height, 1.0);
+        assert!((w - 125.0 * 32.0 / 54.0).abs() < 0.001);
+        assert_eq!((h, percent), (32.0, None));
+    }
 
     #[test]
     fn enter_after_crlf_soft_break_space_preserves_source_boundaries() {

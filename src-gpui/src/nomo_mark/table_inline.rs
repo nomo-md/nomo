@@ -140,7 +140,7 @@ pub(crate) fn atom_at(parsed: &ParsedWindow, at: usize) -> Option<InlineRun> {
             Event::Start(Tag::Image { dest_url, title, .. }) => {
                 let (image, source) = image(&parsed.source, &mut parsed.events[index + 1..].iter().cloned(), dest_url, title, range.clone());
                 if !source.contains(&at) { continue; }
-                let atom = InlineAtom::Image { src: image.src, alt: image.alt, width: super::image_properties::ImageWidth::parse(&image.width), align: Some(image.align) };
+                let atom = InlineAtom::Image { src: image.src, alt: image.alt, width: super::image_properties::ImageWidth::parse(&image.width), height: None, align: Some(image.align) };
                 return Some(InlineRun { text: atom.display_text(), atom: Some(atom), source, formats: Vec::new(), link: None });
             }
             Event::InlineHtml(_) => {

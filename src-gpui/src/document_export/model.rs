@@ -354,7 +354,7 @@ impl Builder<'_> {
     fn html_run(&mut self, run: html_table::InlineRun, base: usize) -> Result<(), String> {
         let mut style = self.style(); for format in run.formats { style.format(format); } style.link = run.link.or(style.link);
         let content = match run.atom {
-            Some(InlineAtom::Image { src, alt, width, align }) => Content::Image(ImageProperties { src, alt, title: String::new(), width: width.map(|w| match w {
+            Some(InlineAtom::Image { src, alt, width, align, .. }) => Content::Image(ImageProperties { src, alt, title: String::new(), width: width.map(|w| match w {
                 crate::nomo_mark::image_properties::ImageWidth::Pixels(v) => format!("{v}px"),
                 crate::nomo_mark::image_properties::ImageWidth::Percent(v) => format!("{v}%"),
             }).unwrap_or_default(), align: align.unwrap_or_default() }),

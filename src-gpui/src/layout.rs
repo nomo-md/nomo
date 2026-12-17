@@ -309,6 +309,20 @@ pub struct TextLayout {
 }
 
 impl TextLayout {
+    #[cfg(test)]
+    pub(crate) fn inline_object_fixture(object: InlineObject) -> Self {
+        assert_eq!(object.at, 0);
+        let text = OBJECT_CHAR.to_string();
+        Self {
+            lines: vec![VisualLine { start: 0, end: text.len(), origin_x: 0.0, glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None }],
+            line_height: object.ascent + object.descent,
+            baseline: object.ascent,
+            text,
+            objects: vec![object],
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn first_baseline(&self) -> f32 { self.baseline }
     /// 对象点击返回占位符起点，而不是用于光标的最近左右边界。
     pub fn object_at_point(&self, x: f32, y: f32) -> Option<usize> {

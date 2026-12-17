@@ -108,6 +108,7 @@ pub struct NomoMark {
     context_menu: Option<context_menu::ContextMenu>,
     context_form: Option<context_image::ImageForm>,
     image_width_hover: Option<image_controls::ImageWidthHover>,
+    image_link_press: Option<(Point<Pixels>, String)>,
     pub(crate) context_history: (bool, bool),
     cell_selection: Option<table_clipboard::CellSelection>,
     table_drag_anchor: Option<(usize, usize, usize)>,
@@ -203,6 +204,7 @@ impl NomoMark {
             context_menu: None,
             context_form: None,
             image_width_hover: None,
+            image_link_press: None,
             context_history: (false, false),
             cell_selection: None,
             table_drag_anchor: None,
@@ -1426,6 +1428,7 @@ impl NomoMark {
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.image_link_press = None;
         if self.finish_external_composition(true, cx) { return; }
         if self.host.interaction.draft {
             let identity = self.host.parsed.identity.clone();
@@ -1598,13 +1601,18 @@ impl NomoMark {
                 }
             }
         }
-        if event.modifiers.control || event.modifiers.platform {
+        let link_modifier = event.modifiers.control || event.modifiers.platform;
+        if link_modifier || (event.click_count == 1 && !event.modifiers.modified()) {
             let mut target = None;
-            self.visit_visible_links(|rect, url| {
+            self.visit_visible_links(link_modifier, |rect, url| {
                 if rect.contains(&event.position) { target = Some(url.to_owned()); }
             });
             if let Some(target) = target {
-                cx.emit(ControlEvent::OpenLink(target));
+                if link_modifier {
+                    cx.emit(ControlEvent::OpenLink(target));
+                } else {
+                    self.image_link_press = Some((event.position, target));
+                }
                 return;
             }
         }
@@ -1757,6 +1765,16 @@ impl NomoMark {
         }
     }
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some((pressed_at, target)) = self.image_link_press.take() {
+            let mut released_on_link = false;
+            if !event.modifiers.modified() {
+                self.visit_visible_links(false, |rect, url| {
+                    released_on_link |= url == target && rect.contains(&pressed_at) && rect.contains(&event.position);
+                });
+            }
+            if released_on_link { cx.emit(ControlEvent::OpenLink(target)); }
+            return;
+        }
         // 补收快速松手的最后一点。同一点不重复命中，避免标记展开后选区跳动。
         self.extend_drag_selection(event.position, cx);
         if self.gutter_drag.is_none() && self.host.interaction.dragging && self.horizontal_drag.is_none() && self.code_scroll_drag.is_none()
@@ -1775,6 +1793,7 @@ impl NomoMark {
         cx.notify();
     }
     fn end_drag(&mut self) {
+        self.image_link_press = None;
         self.gutter_drag = None;
         self.last_drag_position = None;
         self.table_drag_anchor = None;
@@ -1977,10 +1996,16 @@ impl NomoMark {
             Some((node.source.clone(), (origin + px(*top))..(origin + px(bottom))))
         })
     }
-    fn visit_visible_links(&self, visit: impl FnMut(Bounds<Pixels>, &str)) {
+    fn visit_visible_links(&self, modifier_held: bool, visit: impl FnMut(Bounds<Pixels>, &str)) {
         if self.auxiliary_input || !matches!(self.host.presentation, Presentation::Editable | Presentation::ReadOnly) { return; }
-        if let (Some(layout), Some(bounds), Some(clip)) = (&self.layout, self.content_bounds(), self.visible_bounds) {
-            if !clip.is_empty() { super::paint::visit_links(&self.host.parsed, layout, bounds.origin, clip, visit); }
+        if let (Some(layout), Some(bounds), Some(clip)) = (&self.layout, self.content_bounds(), self.visible_bounds)
+            && !clip.is_empty()
+        {
+            if modifier_held {
+                super::paint::visit_links(&self.host.parsed, layout, bounds.origin, clip, visit);
+            } else if self.layout_resources.has_images() && self.effective_mode() == ViewMode::Semantic {
+                super::paint::visit_inline_html_image_links(&self.host.parsed, layout, bounds.origin, clip, visit);
+            }
         }
     }
     /// 纸面留白沿用正文命中及选区事件，不创建文档补丁或历史记录。
@@ -3472,8 +3497,11 @@ impl Element for ControlElement {
             let dragging = control.horizontal_drag.is_some() || control.code_scroll_drag.is_some();
             let scrollbar_cursor = if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand };
             super::paint::prepaint_cursors(layout, bounds.origin, bounds.intersect(&window.content_mask().bounds), window, &mut cursors, scrollbar_cursor);
-            if modifiers.control || modifiers.platform {
-                control.visit_visible_links(|rect, _| cursors.push((window.insert_hitbox(rect, gpui::HitboxBehavior::Normal), CursorStyle::PointingHand)));
+            let link_modifier = modifiers.control || modifiers.platform;
+            if link_modifier || (!modifiers.modified() && !dragging && !control.dragging_selection()) {
+                control.visit_visible_links(link_modifier, |rect, _| {
+                    cursors.push((window.insert_hitbox(rect, gpui::HitboxBehavior::Normal), CursorStyle::PointingHand));
+                });
             }
         }
         cursors
@@ -3502,7 +3530,8 @@ impl Element for ControlElement {
         let view = self.control.downgrade();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left
-                && let Some(view) = view.upgrade() && view.read(cx).host.interaction.dragging
+                && let Some(view) = view.upgrade()
+                && (view.read(cx).host.interaction.dragging || view.read(cx).image_link_press.is_some())
             {
                 view.update(cx, |view, cx| view.mouse_up(event, cx));
             }

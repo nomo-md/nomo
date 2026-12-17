@@ -228,7 +228,7 @@ impl<'a, 'file> Renderer<'a, 'file> {
                 self.output.raw("</span>")
             }
             InlineAtom::Footnote(label) => self.footnote_link(&label),
-            InlineAtom::Image { src, alt, width, align } => self.image(&ImageProperties { src, alt, title: String::new(),
+            InlineAtom::Image { src, alt, width, align, .. } => self.image(&ImageProperties { src, alt, title: String::new(),
                 width: width.map(|width| match width { ImageWidth::Pixels(n) => format!("{n}px"), ImageWidth::Percent(n) => format!("{n}%") }).unwrap_or_default(), align: align.unwrap_or_default() }),
         }
     }

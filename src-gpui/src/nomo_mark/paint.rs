@@ -87,6 +87,82 @@ pub(super) fn visit_links(
     if !links.is_empty() { visit_link_rects(layout, origin, clip, &links, &mut visit); }
 }
 
+pub(super) fn visit_inline_html_image_links(
+    parsed: &super::parse::ParsedWindow, layout: &BlockLayout, origin: Point<Pixels>, clip: Bounds<Pixels>,
+    mut visit: impl FnMut(Bounds<Pixels>, &str),
+) {
+    let links = link_spans(parsed);
+    if links.is_empty() { return; }
+
+    // 直接点击仅使用已绘制的图片矩形，文字和加载占位仍走既有链接交互。
+    let _ = layout.find_visible_image(origin, clip, &mut |source, bounds| {
+        if parsed.source.get(source.clone()).and_then(|raw| raw.get(..4)).is_some_and(|tag| tag.eq_ignore_ascii_case("<img"))
+            && let Some(link) = links.get(links.partition_point(|link| link.source.end <= source.start))
+                .filter(|link| link.source.start <= source.start && source.end <= link.source.end)
+        {
+            visit(bounds, &link.target);
+        }
+        false
+    });
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::{layout::{InlineAsset, InlineObject, TextLayout}, markdown::render::MapSeg};
+
+    #[test]
+    fn readme_atomgit_badge_hit_opens_the_outer_link() {
+        let badge = super::super::html_table::README_ATOMGIT_BADGE;
+        check_badge_link(badge, "https://atomgit.com/nomo-md/nomo/star/new_badge.svg", 125.0 * 32.0 / 54.0, 32.0);
+    }
+
+    #[test]
+    fn readme_atomgit_badge_inside_html_paragraph_opens_the_outer_link() {
+        // README.md@53e8d84 的首屏徽章使用 HTML 段落。
+        let badge = r#"<p align="center">
+  <a href="https://github.com/nomo-md/nomo/releases"><img src="https://img.shields.io/github/v/release/nomo-md/nomo?style=flat-square&amp;label=release&amp;color=ea7233" alt="已发布版本"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows、macOS 与 Linux">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2f7d6f?style=flat-square" alt="AGPL-3.0-or-later 许可证"></a>
+  <a href="https://nomo-md.pages.dev/community/#qq"><img src="https://img.shields.io/badge/QQ%20%E7%BE%A4-144095237-1685d1?style=flat-square" alt="加入 QQ 群 144095237"></a>
+  <a href="https://nomo-md.pages.dev/community/#discord"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat-square" alt="加入 Discord"></a>
+  <a href="https://atomgit.com/nomo-md/nomo"><img src="https://atomgit.com/nomo-md/nomo/star/badge.svg" alt="在 AtomGit 上为 Nomo 加星"></a>
+</p>"#;
+        let url = "https://atomgit.com/nomo-md/nomo/star/badge.svg";
+        let parsed = super::super::parse::fixture(badge);
+        assert!(parsed.html_cells().flat_map(|cell| &cell.runs).any(|run| {
+            matches!(&run.atom, Some(super::super::html_table::InlineAtom::Image { src, .. }) if src == url)
+        }));
+        check_badge_link(badge, url, 68.0, 20.0);
+    }
+
+    fn check_badge_link(source: &str, image_url: &str, width: f32, height: f32) {
+        let parsed = super::super::parse::fixture(source);
+        let url_start = source.find(image_url).unwrap();
+        let start = source[..url_start].rfind("<img ").unwrap();
+        let end = url_start + source[url_start..].find("</a>").unwrap();
+        let text = TextLayout::inline_object_fixture(InlineObject {
+            at: 0, width, width_percent: None, ascent: height, descent: 0.0,
+            key: InlineAsset::Image(image_url.into()),
+        });
+        let layout = BlockLayout { height: text.height(), items: vec![DisplayItem::Text {
+            x: 0.0, y: 0.0,
+            map: vec![MapSeg { text: 0..text.text.len(), source: start, source_end: end, exact: false }],
+            layout: std::rc::Rc::new(text),
+        }] };
+        let origin = point(px(10.0), px(20.0));
+        let clip = Bounds::new(origin, size(px(200.0), px(100.0)));
+        let mut hits = Vec::new();
+        visit_inline_html_image_links(&parsed, &layout, origin, clip, |bounds, url| hits.push((bounds, url.to_owned())));
+        let [(bounds, url)] = hits.as_slice() else { panic!("expected one clickable badge") };
+        assert!(bounds.contains(&(origin + point(px(width / 2.0), px(height / 2.0)))));
+        assert!(!bounds.contains(&(origin + point(px(width / 2.0), px(height + 1.0)))));
+        assert!(!bounds.contains(&(origin + point(px(width + 1.0), px(height / 2.0)))));
+        let target = super::super::link_target::resolve(url, None).unwrap();
+        assert!(matches!(target, super::super::link_target::LinkTarget::External(url) if url == "https://atomgit.com/nomo-md/nomo"));
+    }
+}
+
 fn visit_link_rects(
     layout: &BlockLayout, origin: Point<Pixels>, clip: Bounds<Pixels>, links: &[LinkSpan<'_>],
     visit: &mut impl FnMut(Bounds<Pixels>, &str),
