@@ -65,7 +65,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-fn certificate_error(error: &reqwest::Error) -> Option<UiMessage> {
+pub(crate) fn certificate_error(error: &reqwest::Error) -> Option<UiMessage> {
     let mut cause = error.source();
     while let Some(current) = cause {
         if let Some(rustls::Error::InvalidCertificate(reason)) = current.downcast_ref() {

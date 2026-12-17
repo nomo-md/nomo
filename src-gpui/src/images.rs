@@ -1,10 +1,10 @@
-//! 本地图片的异步解码与有界缓存（GPUI 全局状态）。
+//! 图片的异步解码与有界缓存（GPUI 全局状态）。
 //!
 //! 解码前检查输入预算；后台任务和排队数量有界，按最长边和像素数缩小后上传；
 //! 缓存按估算字节淘汰最久未用的条目。解码完成后递增 `generation` 并刷新窗口，
 //! 语义视图把 generation 纳入含图片块的布局缓存键，从而在尺寸就绪后重排。
 
-use gpui::{App, Global, RenderImage};
+use gpui::{App, Global, RenderImage, Task};
 use image::{Frame, ImageDecoder, imageops::FilterType};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 mod animation;
 mod gif;
@@ -32,6 +33,8 @@ const MAX_ENTRIES: usize = 512;
 const MAX_METADATA_BYTES: usize = 512 * 1024;
 // 路径元数据淘汰后仍记住近期失败，避免同一屏大量坏图片随每次完成重新排队。
 const MAX_FAILURES: usize = 2048;
+const HTTP_RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15)];
+const HTTP_FAILURE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug)]
 enum Failure { Budget, Read, Missing, NotDownloaded, Decode }
@@ -40,8 +43,33 @@ impl Failure {
         match self { Self::Budget => "editor.imageBudget", Self::Read => "editor.imageReadFailed", Self::Missing => "editor.imageMissing", Self::NotDownloaded => "editor.imageNotDownloaded", Self::Decode => "editor.imageDecodeFailed" }
     }
 }
+
+#[derive(Debug)]
+struct LoadFailure {
+    reason: Failure,
+    retryable: bool,
+    retry_after: Duration,
+}
+
+impl From<Failure> for LoadFailure {
+    fn from(reason: Failure) -> Self {
+        Self { reason, retryable: !matches!(reason, Failure::Budget), retry_after: Duration::ZERO }
+    }
+}
+
+impl LoadFailure {
+    fn permanent_read() -> Self { Self { retryable: false, ..Failure::Read.into() } }
+}
+
+#[derive(Clone, Copy)]
+struct CachedFailure {
+    reason: Failure,
+    version: u64,
+    expires: Option<Instant>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp(u64, Option<std::time::SystemTime>);
+struct FileStamp(u64, Option<SystemTime>);
 impl From<std::fs::Metadata> for FileStamp {
     fn from(meta: std::fs::Metadata) -> Self { Self(meta.len(), meta.modified().ok()) }
 }
@@ -73,9 +101,10 @@ impl From<Decoded> for Loaded {
 enum Entry {
     Queued,
     Loading(u64),
+    Retrying { at: Instant, attempt: usize },
     /// `used` 用 Cell 记录访问时钟，使绘制阶段只需共享借用即可更新 LRU 顺序。
     Ready { image: Arc<RenderImage>, width: u32, height: u32, bytes: usize, used: Cell<u64>, version: u64, stamp: Option<FileStamp>, notice: Option<Failure>, gif: Option<animation::CachedGif> },
-    Failed { reason: Failure, used: Cell<u64>, version: u64 },
+    Failed { failure: CachedFailure, used: Cell<u64> },
 }
 
 #[derive(Default)]
@@ -95,8 +124,9 @@ pub struct ImageStore {
     #[cfg(feature = "automation")]
     animation_frames: Cell<u64>,
     retired_animations: Vec<Arc<RenderImage>>,
-    failures: HashMap<u64, (Failure, u64)>,
+    failures: HashMap<u64, CachedFailure>,
     failure_order: VecDeque<(u64, u64)>,
+    retry_wakeup: Option<(Instant, Task<()>)>,
     pub generation: u64,
     file_checks: std::collections::BTreeSet<PathBuf>,
     checking_files: bool,
@@ -113,7 +143,8 @@ impl ImageStore {
             "animationFrames":self.animation_frames.get(),
             "visibleAnimations":self.animations.keys().filter(|path| self.gif(path).is_some_and(animation::CachedGif::is_visible)).count(),
             "gifPosters":self.entries.values().filter(|entry| matches!(entry, Entry::Ready { gif: Some(_), .. })).count(),
-            "pending":self.running+self.queued.len(),"failed":self.entries.values().filter(|e|matches!(e,Entry::Failed{..})).count(),
+            "pending":self.running+self.queued.len()+self.entries.values().filter(|e|matches!(e,Entry::Retrying{..})).count(),
+            "failed":self.entries.values().filter(|e|matches!(e,Entry::Failed{..})).count(),
             "scope":"process CPU cache; decodedBytes is static/poster bitmaps; animationReservedBytes includes bounded working sets and compressed sources; excludes GPU"})
     }
     fn cache_bytes(&self) -> usize { self.bytes + self.animation_bytes.load(Ordering::Relaxed) }
@@ -130,33 +161,39 @@ impl ImageStore {
         path.hash(&mut hash);
         hash.finish()
     }
-    fn remember_failure(&mut self, path: &Path, failure: Failure) {
+    fn remember_failure(&mut self, path: &Path, failure: CachedFailure) {
         let key = Self::path_key(path);
-        if let Some((stored,version)) = self.failures.get_mut(&key) {
-            if *version == self.generation { *stored = failure; return; }
-        }
         while self.failure_order.len() >= MAX_FAILURES {
             if let Some((key,version)) = self.failure_order.pop_front() {
-                if self.failures.get(&key).is_some_and(|(_,current)| *current == version) { self.failures.remove(&key); }
+                if self.failures.get(&key).is_some_and(|record| record.version == version) { self.failures.remove(&key); }
             }
         }
-        self.failures.insert(key,(failure,self.generation));
-        self.failure_order.push_back((key,self.generation));
+        self.failures.insert(key, failure);
+        self.failure_order.push_back((key, failure.version));
+    }
+
+    fn failure(&self, path: &Path) -> Option<CachedFailure> {
+        let failure = match self.entries.get(path) {
+            Some(Entry::Failed { failure, .. }) => *failure,
+            Some(_) => return None,
+            None => *self.failures.get(&Self::path_key(path))?,
+        };
+        failure.expires.is_none_or(|expires| expires > Instant::now()).then_some(failure)
     }
 
     pub fn version(&self, path: &Path) -> (u8, u64) {
         if Self::metadata_cost(path) > MAX_METADATA_BYTES { return (2,0); }
         match self.entries.get(path) {
             Some(Entry::Ready { version, .. }) => (1, *version),
-            Some(Entry::Failed { version, .. }) => (2, *version),
+            Some(Entry::Failed { .. }) | None => {
+                self.failure(path).map_or((3, self.generation), |failure| (2, failure.version))
+            }
             Some(_) => (0, 0),
-            None => self.failures.get(&Self::path_key(path)).map_or((3,self.generation), |(_,version)| (2,*version)),
         }
     }
     pub fn failure_key(&self, path: &Path) -> Option<&'static str> {
         if Self::metadata_cost(path) > MAX_METADATA_BYTES { return Some(Failure::Budget.message_key()); }
-        match self.entries.get(path) { Some(Entry::Failed { reason, .. }) => Some(reason.message_key()), Some(_) => None,
-            None => self.failures.get(&Self::path_key(path)).map(|(reason,_)| reason.message_key()) }
+        self.failure(path).map(|failure| failure.reason.message_key())
     }
     /// 已解码图片的原始像素尺寸（缩放前）；未就绪返回 None。
     pub fn size(&self, path: &Path) -> Option<(u32, u32)> {
@@ -212,7 +249,10 @@ impl ImageStore {
     }
 
     pub fn is_pending_or_known(&self, path: &Path) -> bool {
-        self.entries.contains_key(path) || Self::metadata_cost(path) > MAX_METADATA_BYTES || self.failures.contains_key(&Self::path_key(path))
+        match self.entries.get(path) {
+            Some(Entry::Failed { .. }) | None => Self::metadata_cost(path) > MAX_METADATA_BYTES || self.failure(path).is_some(),
+            Some(_) => true,
+        }
     }
 
     fn remove(&mut self, path: &Path) -> Option<Entry> {
@@ -241,11 +281,25 @@ impl ImageStore {
         retired.append(&mut self.retired_animations);
         retired
     }
-    fn complete_loaded(&mut self, path: PathBuf, request: u64, loaded: Result<Loaded, Failure>) -> Vec<Arc<RenderImage>> {
+    fn complete_loaded(&mut self, path: PathBuf, request: u64, attempt: usize, loaded: Result<Loaded, LoadFailure>, now: Instant) -> Vec<Arc<RenderImage>> {
         if !matches!(self.entries.get(&path), Some(Entry::Loading(current)) if *current == request) { return Vec::new(); }
-        let loaded = match loaded { Ok(loaded) => loaded, Err(error) => return self.complete(path, request, Err(error)) };
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let remote = is_http_image(&path);
+                if remote && error.retryable
+                    && let Some(delay) = HTTP_RETRY_DELAYS.get(attempt)
+                    && let Some(at) = now.checked_add((*delay).max(error.retry_after))
+                {
+                    self.entries.insert(path, Entry::Retrying { at, attempt: attempt + 1 });
+                    return Vec::new();
+                }
+                let expires = if remote { now.checked_add(HTTP_FAILURE_TTL.max(error.retry_after)) } else { None };
+                return self.insert(path, Err((error.reason, expires)));
+            }
+        };
         let cacheable_gif = loaded.cacheable_gif().is_some();
-        let mut retired = self.complete(path.clone(), request, Ok(loaded.bitmap));
+        let mut retired = self.insert(path.clone(), Ok(loaded.bitmap));
         if let Some(Entry::Ready { notice, stamp, gif, .. }) = self.entries.get_mut(&path) {
             *stamp = loaded.stamp;
             if let Some(source) = loaded.gif {
@@ -262,13 +316,11 @@ impl ImageStore {
         retired.append(&mut self.retired_animations);
         retired
     }
-    fn complete(&mut self, path: PathBuf, request: u64, decoded: Result<Decoded, Failure>) -> Vec<Arc<RenderImage>> {
-        if !matches!(self.entries.get(&path), Some(Entry::Loading(current)) if *current == request) { return Vec::new(); }
-        let failure = decoded.as_ref().err().copied();
-        let retired = self.insert(path.clone(), decoded.ok());
-        if let (Some(reason), Some(Entry::Failed { reason: stored, .. })) = (failure, self.entries.get_mut(&path)) { *stored = reason; }
-        if let Some(reason) = failure { self.remember_failure(&path, reason); }
-        retired
+    fn next_retry(&self) -> Option<(Instant, &Path, usize)> {
+        self.entries.iter().filter_map(|(path, entry)| match entry {
+            Entry::Retrying { at, attempt } => Some((*at, path.as_path(), *attempt)),
+            _ => None,
+        }).min()
     }
     fn evict_oldest(&mut self, retired: &mut Vec<Arc<RenderImage>>) -> bool {
         let oldest = self.entries.iter().filter_map(|(path, entry)| match entry {
@@ -281,8 +333,9 @@ impl ImageStore {
     }
     fn enqueue(&mut self, path: PathBuf, retired: &mut Vec<Arc<RenderImage>>) {
         if self.is_pending_or_known(&path) || self.queued.len() + self.animation_queue.borrow().len() >= MAX_QUEUED { return; }
+        self.remove(&path);
+        self.failures.remove(&Self::path_key(&path));
         let cost = Self::metadata_cost(&path);
-        if cost > MAX_METADATA_BYTES { return; }
         while self.entries.len() >= MAX_ENTRIES || self.metadata_bytes + cost > MAX_METADATA_BYTES {
             if !self.evict_oldest(retired) { return; }
         }
@@ -292,7 +345,7 @@ impl ImageStore {
     }
 
     /// 返回已淘汰位图，由调用方同时释放各窗口的 GPU atlas 条目。
-    fn insert(&mut self, path: PathBuf, decoded: Option<Decoded>) -> Vec<Arc<RenderImage>> {
+    fn insert(&mut self, path: PathBuf, decoded: Result<Decoded, (Failure, Option<Instant>)>) -> Vec<Arc<RenderImage>> {
         let mut retired = Vec::new();
         if let Some(Entry::Ready { image, .. }) = self.remove(&path) {
             retired.push(image);
@@ -301,7 +354,7 @@ impl ImageStore {
         self.metadata_bytes += Self::metadata_cost(&path);
         self.generation = self.generation.wrapping_add(1);
         match decoded {
-            Some((image, width, height, bytes)) => {
+            Ok((image, width, height, bytes)) => {
                 self.failures.remove(&Self::path_key(&path));
                 self.bytes += bytes;
                 self.entries.insert(path, Entry::Ready { image, width, height, bytes, used: Cell::new(self.clock.get()), version: self.generation, stamp: None, notice: None, gif: None });
@@ -309,9 +362,10 @@ impl ImageStore {
                     if !self.evict_oldest(&mut retired) { break; }
                 }
             }
-            None => {
-                self.remember_failure(&path,Failure::Decode);
-                self.entries.insert(path, Entry::Failed { reason: Failure::Decode, used: Cell::new(self.clock.get()), version: self.generation });
+            Err((reason, expires)) => {
+                let failure = CachedFailure { reason, expires, version: self.generation };
+                self.remember_failure(&path, failure);
+                self.entries.insert(path, Entry::Failed { failure, used: Cell::new(self.clock.get()) });
             }
         }
         while self.entries.len() > MAX_ENTRIES || self.metadata_bytes > MAX_METADATA_BYTES {
@@ -344,9 +398,7 @@ impl ImageStore {
     fn file_check(&self, path: &Path) -> Option<(u64, FileCheck)> {
         match self.entries.get(path) {
             Some(Entry::Ready { version, stamp, .. }) => Some((*version, FileCheck::Ready(*stamp))),
-            Some(Entry::Failed { version, reason, .. }) => Some((*version, FileCheck::Failed(*reason))),
-            Some(_) => None,
-            None => self.failures.get(&Self::path_key(path)).map(|(reason, v)| (*v, FileCheck::Failed(*reason))),
+            _ => self.failure(path).map(|failure| (failure.version, FileCheck::Failed(failure.reason))),
         }
     }
 }
@@ -414,7 +466,11 @@ fn start_pending(cx: &mut App) {
     loop {
         let store = cx.global_mut::<ImageStore>();
         if store.running >= MAX_DECODERS { break; }
-        let Some(path) = store.queued.pop_front() else {
+        let job = store.queued.pop_front().map(|path| (path, 0)).or_else(|| {
+            store.next_retry().filter(|(at, _, _)| *at <= Instant::now())
+                .map(|(_, path, attempt)| (path.to_path_buf(), attempt))
+        });
+        let Some((path, attempt)) = job else {
             if animation::start_pending(cx) { continue; }
             break;
         };
@@ -447,7 +503,7 @@ fn start_pending(cx: &mut App) {
                 }
                 let store = cx.global_mut::<ImageStore>();
                 store.running -= 1;
-                let retired = store.complete_loaded(path, request, decoded);
+                let retired = store.complete_loaded(path, request, attempt, decoded, Instant::now());
                 // 此处在 App 任务中，所有窗口都在 App 内，可完整移除纹理。
                 for image in retired { cx.drop_image(image, None); }
                 let store = cx.global::<ImageStore>();
@@ -458,6 +514,17 @@ fn start_pending(cx: &mut App) {
         })
         .detach();
     }
+    let store = cx.global_mut::<ImageStore>();
+    let next = if store.running < MAX_DECODERS { store.next_retry().map(|(at, _, _)| at) } else { None };
+    if next == store.retry_wakeup.as_ref().map(|(at, _)| *at) { return; }
+    let wakeup = next.map(|at| (at, cx.spawn(async move |cx| {
+        cx.background_executor().timer(at.saturating_duration_since(Instant::now())).await;
+        cx.update(|cx| {
+            cx.global_mut::<ImageStore>().retry_wakeup.take();
+            start_pending(cx);
+        });
+    })));
+    cx.global_mut::<ImageStore>().retry_wakeup = wakeup;
 }
 
 pub(crate) fn resume_waiting_animations(cx: &mut App) {
@@ -484,36 +551,51 @@ pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBu
     if path.is_absolute() { Some(path.into()) } else { base.map(|base| base.join(path)) }
 }
 
-async fn download(source: &str) -> Result<Vec<u8>, Failure> {
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse() { return Some(Duration::from_secs(seconds)); }
+    let until = SystemTime::from(chrono::DateTime::parse_from_rfc2822(value).ok()?);
+    Some(until.duration_since(now).unwrap_or_default())
+}
+
+async fn download(source: &str) -> Result<Vec<u8>, LoadFailure> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("Nomo/", env!("CARGO_PKG_VERSION")))
         .referer(false)
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::limited(3))
-        .build().map_err(|_| Failure::Read)?;
+        .build().map_err(|_| LoadFailure::permanent_read())?;
     let mut response = client.get(source)
         .header(reqwest::header::ACCEPT, "image/*")
-        .send().await.map_err(|_| Failure::Read)?
-        .error_for_status().map_err(|_| Failure::Read)?;
-    if response.content_length().is_some_and(|length| length > MAX_INPUT_BYTES) { return Err(Failure::Budget); }
+        .send().await.map_err(|error| {
+            if error.is_builder() || crate::webdav::certificate_error(&error).is_some() {
+                LoadFailure::permanent_read()
+            } else { Failure::Read.into() }
+        })?;
+    if response.error_for_status_ref().is_err() {
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| retry_after(value.to_str().ok()?, SystemTime::now())).unwrap_or_default();
+        return Err(LoadFailure { retry_after, ..Failure::Read.into() });
+    }
+    if response.content_length().is_some_and(|length| length > MAX_INPUT_BYTES) { return Err(Failure::Budget.into()); }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Read)? {
-        if bytes.len() as u64 + chunk.len() as u64 > MAX_INPUT_BYTES { return Err(Failure::Budget); }
+        if bytes.len() as u64 + chunk.len() as u64 > MAX_INPUT_BYTES { return Err(Failure::Budget.into()); }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
 }
 
-fn decode(path: &Path) -> Result<Loaded, Failure> {
+fn decode(path: &Path) -> Result<Loaded, LoadFailure> {
     if crate::embedded_images::is_key(path) {
         let data = crate::embedded_images::lookup(path).ok_or(Failure::Missing)?;
-        return decode_bytes(data.bytes().map_err(|_| Failure::Decode)?);
+        return Ok(decode_bytes(data.bytes().map_err(|_| Failure::Decode)?)?);
     }
     let source = path.to_string_lossy();
     let mut stamp = None;
     let encoded = if source.starts_with("http://") || source.starts_with("https://") {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Failure::Read)?
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| LoadFailure::permanent_read())?
             .block_on(download(&source))?
     } else if crate::webdav::is_remote(path) {
         let mut bytes = Vec::new();
@@ -523,7 +605,7 @@ fn decode(path: &Path) -> Result<Loaded, Failure> {
     } else {
         let file = std::fs::File::open(path).map_err(file_failure)?;
         let meta = file.metadata().map_err(file_failure)?;
-        if meta.len() > MAX_INPUT_BYTES { return Err(Failure::Budget); }
+        if meta.len() > MAX_INPUT_BYTES { return Err(Failure::Budget.into()); }
         let mut bytes = Vec::new();
         stamp = Some(meta.into());
         file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Failure::Read)?;
@@ -619,8 +701,8 @@ mod tests {
     #[test]
     fn closed_resources_release_textures_and_ignore_late_decode() {
         let mut store = ImageStore::default();
-        store.insert("shared".into(), Some((bitmap(), 1, 1, 4)));
-        store.insert("closed".into(), Some((bitmap(), 1, 1, 4)));
+        store.insert("shared".into(), Ok((bitmap(), 1, 1, 4)));
+        store.insert("closed".into(), Ok((bitmap(), 1, 1, 4)));
         store.enqueue("pending".into(), &mut Vec::new());
         store.entries.insert("pending".into(), Entry::Loading(1));
         store.queued.clear();
@@ -629,13 +711,13 @@ mod tests {
         assert!(store.queued.is_empty());
         assert_eq!(store.bytes, 4);
         assert_eq!(store.metadata_bytes, ImageStore::metadata_cost(Path::new("shared")));
-        store.complete("pending".into(), 1, Ok((bitmap(), 1, 1, 4)));
+        store.complete_loaded("pending".into(), 1, 0, Ok((bitmap(), 1, 1, 4).into()), Instant::now());
         assert!(!store.is_pending_or_known(Path::new("pending")));
         store.enqueue("pending".into(), &mut Vec::new());
         store.entries.insert("pending".into(), Entry::Loading(2));
-        store.complete("pending".into(), 1, Err(Failure::Read));
+        store.complete_loaded("pending".into(), 1, 0, Err(Failure::Read.into()), Instant::now());
         assert!(matches!(store.entries.get(Path::new("pending")), Some(Entry::Loading(2))));
-        store.complete("pending".into(), 2, Ok((bitmap(), 1, 1, 4)));
+        store.complete_loaded("pending".into(), 2, 0, Ok((bitmap(), 1, 1, 4).into()), Instant::now());
         assert_eq!(store.bytes, 8);
         assert_eq!(store.retain(|_| false).len(), 2);
         assert_eq!((store.bytes, store.metadata_bytes, store.entries.len()), (0, 0, 0));
@@ -646,16 +728,16 @@ mod tests {
         let mut store = ImageStore::default();
         let images = [bitmap(), bitmap(), bitmap()];
         let bytes = MAX_CACHE_BYTES / 2;
-        assert!(store.insert("a".into(), Some((images[0].clone(), 1, 1, bytes))).is_empty());
-        assert!(store.insert("b".into(), Some((images[1].clone(), 1, 1, bytes))).is_empty());
+        assert!(store.insert("a".into(), Ok((images[0].clone(), 1, 1, bytes))).is_empty());
+        assert!(store.insert("b".into(), Ok((images[1].clone(), 1, 1, bytes))).is_empty());
         store.image(Path::new("a"));
-        let retired = store.insert("c".into(), Some((images[2].clone(), 1, 1, bytes)));
+        let retired = store.insert("c".into(), Ok((images[2].clone(), 1, 1, bytes)));
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &images[1]));
         assert!(!store.is_pending_or_known(Path::new("b")));
         assert!(store.image(Path::new("a")).is_some());
         assert_eq!(store.bytes, MAX_CACHE_BYTES);
-        let retired = store.insert("b".into(), Some((images[1].clone(), 1, 1, bytes)));
+        let retired = store.insert("b".into(), Ok((images[1].clone(), 1, 1, bytes)));
         assert_eq!(retired.len(), 1);
         assert!(store.image(Path::new("b")).is_some());
         assert_eq!(store.bytes, MAX_CACHE_BYTES);
@@ -666,16 +748,130 @@ mod tests {
         let mut store = ImageStore::default();
         let old = bitmap();
         let new = bitmap();
-        store.insert("a".into(), Some((old.clone(), 1, 1, 4)));
-        let retired = store.insert("a".into(), Some((new.clone(), 1, 1, 4)));
+        store.insert("a".into(), Ok((old.clone(), 1, 1, 4)));
+        let retired = store.insert("a".into(), Ok((new.clone(), 1, 1, 4)));
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &old));
         assert_eq!(store.bytes, 4);
-        let retired = store.insert("a".into(), None);
+        let retired = store.insert("a".into(), Err((Failure::Decode, None)));
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &new));
         assert_eq!(store.bytes, 0);
-        assert!(store.insert("a".into(), None).is_empty());
+        assert!(store.insert("a".into(), Err((Failure::Decode, None))).is_empty());
+    }
+
+    #[test]
+    fn exhausted_http_failure_expires_after_one_minute() {
+        let path = PathBuf::from("https://example.invalid/badge.svg");
+        let mut store = ImageStore::default();
+        store.enqueue(path.clone(), &mut Vec::new());
+        store.queued.clear();
+        let now = Instant::now();
+        for (attempt, delay) in HTTP_RETRY_DELAYS.into_iter().enumerate() {
+            store.entries.insert(path.clone(), Entry::Loading(1));
+            store.complete_loaded(path.clone(), 1, attempt, Err(Failure::Read.into()), now);
+            assert_eq!(store.next_retry(), Some((now + delay, path.as_path(), attempt + 1)));
+            assert!(store.is_pending_or_known(&path));
+            assert!(store.failure_key(&path).is_none());
+        }
+        store.entries.insert(path.clone(), Entry::Loading(1));
+        store.complete_loaded(path.clone(), 1, 3, Err(Failure::Read.into()), now);
+        assert!(store.next_retry().is_none());
+        assert_eq!(store.failure(&path).unwrap().expires, Some(now + Duration::from_secs(60)));
+        assert!(store.is_pending_or_known(&path));
+
+        store.entries.insert(path.clone(), Entry::Loading(2));
+        store.complete_loaded(path.clone(), 2, 3, Err(Failure::Read.into()), now - Duration::from_secs(60));
+        assert_eq!(store.version(&path).0, 3);
+        assert!(store.failure_key(&path).is_none());
+        assert!(!store.is_pending_or_known(&path));
+        store.enqueue(path.clone(), &mut Vec::new());
+        assert_eq!(store.queued.front(), Some(&path));
+        assert_eq!(store.metadata_bytes, ImageStore::metadata_cost(&path));
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_date() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_446_540_000);
+        assert_eq!(retry_after("60", now), Some(Duration::from_secs(60)));
+        assert_eq!(retry_after("Tue, 03 Nov 2015 08:44:00 GMT", now), Some(Duration::from_secs(240)));
+        assert_eq!(retry_after("invalid", now), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readme_badge_recovers_after_three_failed_attempts() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let release = include_str!("../../README.md").lines()
+            .find(|line| line.contains("img.shields.io/github/v/release/")).unwrap();
+        let source = format!("<p align=\"center\">\n{}\n</p>", release.replace("https://img.shields.io", &origin));
+        let parsed = crate::nomo_mark::parse::fixture(&source);
+        let path = parsed.html_cells().flat_map(|cell| &cell.runs).find_map(|run| {
+            match &run.atom {
+                Some(crate::nomo_mark::html_table::InlineAtom::Image { src, .. }) => resolve_source(src, None),
+                _ => None,
+            }
+        }).unwrap();
+        let server = std::thread::spawn(move || {
+            let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20"><rect width="80" height="20" fill="#ea7233"/></svg>"##;
+            let responses = [("503 Service Unavailable", "Retry-After: 3\r\n", ""), ("404 Not Found", "", ""),
+                ("200 OK", "", "invalid SVG"), ("200 OK", "Content-Type: image/svg+xml\r\n", svg)];
+            let mut received = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(35);
+            for (status, headers, body) in responses {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("received {} requests: {error}", received.len()),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /github/v/release/nomo-md/nomo?style=flat-square&label=release&color=ea7233 "));
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                received.push(Instant::now());
+                write!(stream, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            received
+        });
+
+        let app = gpui::Application::with_platform(Rc::new(gpui_windows::WindowsPlatform::new(true).unwrap()));
+        let result = Rc::new(Cell::new(None));
+        let image_size = result.clone();
+        app.run(move |cx| {
+            cx.set_global(ImageStore::default());
+            request(vec![path.clone(), path.clone()], cx);
+            cx.spawn(async move |cx| {
+                let deadline = Instant::now() + Duration::from_secs(34);
+                loop {
+                    let ready = cx.update(|cx| cx.global::<ImageStore>().size(&path));
+                    if ready.is_some() || Instant::now() >= deadline {
+                        image_size.set(ready);
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
+            }).detach();
+        });
+        let received = server.join().unwrap();
+        assert_eq!(result.get(), Some((80, 20)));
+        for (pair, seconds) in received.windows(2).zip([3, 5, 15]) {
+            assert!(pair[1] - pair[0] >= Duration::from_secs(seconds));
+        }
     }
 }
 

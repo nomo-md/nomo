@@ -4007,6 +4007,7 @@ dependencies = [
  "arboard",
  "ashpd 0.11.1",
  "base64 0.22.1",
+ "chrono",
  "embed-resource",
  "encoding_rs",
  "gif",
