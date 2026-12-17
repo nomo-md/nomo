@@ -1,0 +1,107 @@
+name: Windows SignPath test
+
+on:
+  push:
+    branches: [codex/signpath-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    if: github.repository == 'nomo-md/nomo' && github.ref == 'refs/heads/codex/signpath-test'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - name: Select the MSVC linker
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir 'bin/Hostx64/x64/link.exe'
+          if (-not (Test-Path -LiteralPath $linker -PathType Leaf)) { throw "Missing MSVC linker: $linker" }
+          (Split-Path $linker) >> $env:GITHUB_PATH
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-native-complete
+          shared-key: native-x86_64-pc-windows-msvc
+      - name: Read workspace version
+        id: version
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -EQ 'nomo-gpui').version
+          if (-not $version) { throw 'Missing Nomo version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Build Nomo x64
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin nomo
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: unsigned-app-${{ github.run_attempt }}
+          path: target/x86_64-pc-windows-msvc/release/nomo.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  sign-app:
+    needs: build
+    uses: ./.github/workflows/signpath-test-file.yml
+    with:
+      artifact-id: ${{ needs.build.outputs.artifact }}
+      version: ${{ needs.build.outputs.version }}
+      filename: nomo.exe
+
+  package:
+    needs: [build, sign-app]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-app.outputs.signed-id }}
+          merge-multiple: true
+          path: target/x86_64-pc-windows-msvc/release
+      - name: Package the verified executable without rebuilding
+        run: |
+          choco install nsis --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+          ./scripts/package-windows.ps1 -SkipBuild
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: unsigned-setup-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: .artifacts/packages/Nomo_${{ needs.build.outputs.version }}_x64-setup.exe
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-signed-portable-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: .artifacts/packages/Nomo_${{ needs.build.outputs.version }}_x64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-setup:
+    needs: [build, package]
+    uses: ./.github/workflows/signpath-test-file.yml
+    with:
+      artifact-id: ${{ needs.package.outputs.artifact }}
+      version: ${{ needs.build.outputs.version }}
+      filename: Nomo_${{ needs.build.outputs.version }}_x64-setup.exe

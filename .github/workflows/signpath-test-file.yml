@@ -1,0 +1,66 @@
+name: Sign and verify one Windows test artifact
+
+on:
+  workflow_call:
+    inputs:
+      artifact-id:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      filename:
+        type: string
+        required: true
+    outputs:
+      signed-id:
+        value: ${{ jobs.sign.outputs.signed-id }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sign:
+    if: github.repository == 'nomo-md/nomo' && github.ref == 'refs/heads/codex/signpath-test'
+    runs-on: ubuntu-24.04
+    environment: signpath-test
+    timeout-minutes: 25
+    outputs:
+      signed-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      # Keep the CI token off build runners and never execute the submitted files.
+      - name: Request Nomo test signature
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: f526122d-7cab-4b35-956b-cf2e85c8b549
+          project-slug: nomo
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: nomo-windows-x64
+          github-artifact-id: ${{ inputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(inputs.version) }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: Verify Authenticode and pin the Nomo test certificate
+        shell: bash
+        env:
+          FILE: signed/${{ inputs.filename }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends osslsigncode
+          # The self-signed certificate is trusted only for this verification.
+          osslsigncode extract-signature -pem -in "$FILE" -out signature.pem
+          openssl pkcs7 -in signature.pem -print_certs -out chain.pem
+          osslsigncode verify -CAfile chain.pem -TSA-CAfile /etc/ssl/certs/ca-certificates.crt \
+            -require-leaf-hash sha1:E7AF7C8539B6269D58B05BF618AC706B8C1CD8C7 -in "$FILE"
+          sha256sum "$FILE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: test-signed-${{ inputs.filename }}-${{ github.run_attempt }}
+          path: signed/${{ inputs.filename }}
+          if-no-files-found: error
+          retention-days: 7

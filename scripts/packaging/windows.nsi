@@ -17,6 +17,7 @@ Var NomoPreviousDir
 Name "Nomo"
 VIProductVersion "${NUMERICVERSION}"
 VIAddVersionKey /LANG=1033 "ProductName" "Nomo"
+VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "FileDescription" "Nomo installer"
 VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "AGPL-3.0-or-later"
