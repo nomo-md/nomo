@@ -57,6 +57,8 @@ jobs:
   sign-app:
     needs: build
     uses: ./.github/workflows/signpath-test-file.yml
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
     with:
       artifact-id: ${{ needs.build.outputs.artifact }}
       version: ${{ needs.build.outputs.version }}
@@ -101,6 +103,8 @@ jobs:
   sign-setup:
     needs: [build, package]
     uses: ./.github/workflows/signpath-test-file.yml
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
     with:
       artifact-id: ${{ needs.package.outputs.artifact }}
       version: ${{ needs.build.outputs.version }}
