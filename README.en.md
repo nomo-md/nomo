@@ -11,7 +11,16 @@
 </p>
 
 <p align="center">
-  <a href="https://nomo-md.pages.dev/en/download/"><strong>Download Nomo</strong></a> &nbsp; Windows · macOS · Linux<br>
+  <a href="https://github.com/nomo-md/nomo/releases"><img src="https://img.shields.io/github/v/release/nomo-md/nomo?style=flat-square&amp;label=release&amp;color=ea7233" alt="Published release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows, macOS, and Linux">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2f7d6f?style=flat-square" alt="AGPL-3.0-or-later license"></a>
+  <a href="https://nomo-md.pages.dev/en/community/#discord"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat-square" alt="Join Discord"></a>
+  <a href="https://nomo-md.pages.dev/en/community/#qq"><img src="https://img.shields.io/badge/QQ-144095237-1685d1?style=flat-square" alt="Join QQ group 144095237"></a>
+  <a href="https://atomgit.com/nomo-md/nomo"><img src="https://atomgit.com/nomo-md/nomo/star/badge.svg" alt="Star Nomo on AtomGit"></a>
+</p>
+
+<p align="center">
+  <a href="https://nomo-md.pages.dev/en/download/"><strong>Download Nomo</strong></a> ·
   <a href="https://nomo-md.pages.dev/en/guide/">Handbook</a> ·
   <a href="https://github.com/nomo-md/nomo/releases">Release notes</a> ·
   <a href="./README.md">简体中文</a>
@@ -80,7 +89,5 @@ Packaging for Windows also requires NSIS 3. Run `pwsh -File scripts/package-wind
 [Discord](https://nomo-md.pages.dev/en/community/#discord) · [QQ](https://nomo-md.pages.dev/en/community/#qq) · [linux.do](https://linux.do/)
 
 To [report a bug](https://github.com/nomo-md/nomo/issues), include your operating system, Nomo version and steps to reproduce it. We welcome [pull requests](https://github.com/nomo-md/nomo/pulls) from branches based on `master`.
-
-<a href="https://atomgit.com/nomo-md/nomo"><img src="https://atomgit.com/nomo-md/nomo/star/new_badge.svg" height="32" alt="Star Nomo on AtomGit"></a>
 
 Nomo is licensed under [AGPL-3.0-or-later](./LICENSE) with no separate commercial license. Lucide icons use the [ISC license](./src-gpui/assets/icons/LICENSE). Other components retain their own licenses. Thanks to GPUI, pulldown-cmark, latex-rust, merman, resvg and the projects behind them.

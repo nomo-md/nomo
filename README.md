@@ -10,7 +10,16 @@
 </p>
 
 <p align="center">
-  <a href="https://nomo-md.pages.dev/download/"><strong>下载 Nomo</strong></a>　Windows · macOS · Linux<br>
+  <a href="https://github.com/nomo-md/nomo/releases"><img src="https://img.shields.io/github/v/release/nomo-md/nomo?style=flat-square&amp;label=release&amp;color=ea7233" alt="已发布版本"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows、macOS 与 Linux">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2f7d6f?style=flat-square" alt="AGPL-3.0-or-later 许可证"></a>
+  <a href="https://nomo-md.pages.dev/community/#qq"><img src="https://img.shields.io/badge/QQ%20%E7%BE%A4-144095237-1685d1?style=flat-square" alt="加入 QQ 群 144095237"></a>
+  <a href="https://nomo-md.pages.dev/community/#discord"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat-square" alt="加入 Discord"></a>
+  <a href="https://atomgit.com/nomo-md/nomo"><img src="https://atomgit.com/nomo-md/nomo/star/badge.svg" alt="在 AtomGit 上为 Nomo 加星"></a>
+</p>
+
+<p align="center">
+  <a href="https://nomo-md.pages.dev/download/"><strong>下载 Nomo</strong></a> ·
   <a href="https://nomo-md.pages.dev/guide/">使用手册</a> ·
   <a href="https://github.com/nomo-md/nomo/releases">更新记录</a> ·
   <a href="./README.en.md">English</a>
@@ -79,7 +88,5 @@ Windows 打包另需 NSIS 3。运行 `pwsh -File scripts/package-windows.ps1` �
 [QQ 群](https://nomo-md.pages.dev/community/#qq) · [Discord](https://nomo-md.pages.dev/community/#discord) · [linux.do](https://linux.do/)
 
 遇到问题，欢迎[提交 Issue](https://github.com/nomo-md/nomo/issues)，附上系统、Nomo 版本和复现步骤。也欢迎从 `master` 创建分支并[提交 PR](https://github.com/nomo-md/nomo/pulls)。
-
-<a href="https://atomgit.com/nomo-md/nomo"><img src="https://atomgit.com/nomo-md/nomo/star/new_badge.svg" height="32" alt="在 AtomGit 上为 Nomo 加星"></a>
 
 Nomo 采用 [AGPL-3.0-or-later](./LICENSE) 许可，不单独提供商业授权。Lucide 图标采用 [ISC 许可](./src-gpui/assets/icons/LICENSE)，其他组件保留各自许可证。感谢 GPUI、pulldown-cmark、latex-rust、merman、resvg 等开源项目。
