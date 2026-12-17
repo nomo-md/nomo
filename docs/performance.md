@@ -1,8 +1,8 @@
 # 首屏可见性能测试
 
-README 展示的是 2026-11-07 最近两批 Windows 测试中的六类主要场景，均使用同一构建，每项运行三轮。指标为从已运行应用收到打开请求，到首屏文字出现的时间；应用启动不在计时范围内。
+README 引用了 10 MiB 混合文档的首屏可见时间。这里列出 2026-11-07 在 Windows 上测量的全部六个场景。每个场景使用同一构建运行三轮，从已运行的应用收到打开请求开始计时，到首屏文字出现为止。
 
-English: the README reports median time to first visible content for six scenarios, measured in three rounds on the same Windows build on November 7, 2026. Timing starts with an open request in an already running app and ends when the first screen's text appears; app startup is excluded.
+The README highlights the 10 MiB mixed Markdown document. All six scenarios ran three times on the same Windows build on November 7, 2026. Timing starts when the running app receives an open request and ends when text appears on screen. App startup is excluded.
 
 ## 测试环境
 
@@ -14,7 +14,7 @@ English: the README reports median time to first visible content for six scenari
 
 ## 首屏可见结果
 
-单位为 ms。README 使用四舍五入后的三轮中位数。
+表中时间以毫秒为单位，取三轮测试的中位数并四舍五入。
 
 | 测试场景 | 中位数 | 最小–最大 |
 | --- | ---: | ---: |
