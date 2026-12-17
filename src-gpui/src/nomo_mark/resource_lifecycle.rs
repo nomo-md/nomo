@@ -62,5 +62,6 @@ pub(super) fn schedule_collection(cx: &mut App) {
         let images = cx.global_mut::<crate::images::ImageStore>().retain(|path| resources.keeps_image(path));
         let embeds = cx.global_mut::<crate::embeds::EmbedStore>().retain(|key| resources.keeps_embed(key));
         for image in images.into_iter().chain(embeds) { cx.drop_image(image, None); }
+        crate::images::resume_waiting_animations(cx);
     });
 }

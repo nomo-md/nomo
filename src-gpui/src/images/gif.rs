@@ -1,5 +1,5 @@
 //! GIF 顺序解码与帧合成；只持有压缩源和当前画布，不保存历史帧。
-use super::{Failure, MAX_ANIMATION_BYTES, MAX_BITMAP_PIXELS, MAX_DECODE_BYTES, MAX_DECODE_WIDTH, MAX_INPUT_PIXELS};
+use super::{Failure, MAX_BITMAP_PIXELS, MAX_DECODE_BYTES, MAX_DECODE_WIDTH, MAX_INPUT_PIXELS};
 use image::{AnimationDecoder, Frame, ImageDecoder, imageops::FilterType};
 use std::{io::Cursor, num::NonZeroU64, sync::Arc};
 
@@ -7,8 +7,14 @@ pub(super) struct DecodedGif {
     pub first: Frame,
     pub width: u32,
     pub height: u32,
-    pub stream: Option<GifStream>,
-    pub notice: Option<Failure>,
+    pub source: Source,
+}
+
+#[derive(Clone)]
+pub(super) struct Source {
+    encoded: Arc<[u8]>,
+    output: (u32, u32),
+    working_bytes: usize,
 }
 
 pub(super) struct GifStream {
@@ -18,8 +24,6 @@ pub(super) struct GifStream {
     output: (u32, u32),
     frames_in_loop: u32,
     repetitions: Option<gif::Repeat>,
-    /// 最坏同时存活的位图、索引缓冲和缩放临时结果；压缩源另计。
-    pub working_bytes: usize,
 }
 
 fn decode_error(error: gif::DecodingError) -> Failure {
@@ -60,24 +64,48 @@ pub(super) fn decode(encoded: Vec<u8>) -> Result<DecodedGif, Failure> {
     // resize 的浮点中间行另作保守预留，不能只按缩小后的像素数决定是否允许播放。
     let resize_bytes = if output == (width, height) { 0 } else { native_bytes * 5 };
     let working_bytes = native_bytes * 3 + pixels as usize * 2 + frame_bytes * 5 + resize_bytes + 256 * 1024;
-    if working_bytes > MAX_ANIMATION_BYTES {
-        drop(decoder);
-        return Ok(DecodedGif {
-            first: first_frame(encoded, output)?, width, height, stream: None, notice: Some(Failure::Budget),
-        });
+    drop(decoder);
+    let first = first_frame(encoded.clone(), output)?;
+    Ok(DecodedGif { first, width, height, source: Source { encoded, output, working_bytes } })
+}
+
+impl Source {
+    pub fn encoded_bytes(&self) -> usize { self.encoded.len() }
+
+    pub fn playback_bytes(&self) -> usize {
+        let first_bytes = self.output.0 as usize * self.output.1 as usize * 4;
+        self.working_bytes - first_bytes + 4096
     }
-    let screen = gif_dispose::Screen::new_decoder(&decoder);
-    let mut stream = GifStream {
-        encoded, reader: decoder, screen, output, frames_in_loop: 0, repetitions: None, working_bytes,
-    };
-    let first = stream.next_frame()?.ok_or(Failure::Decode)?;
-    Ok(DecodedGif { first, width, height, stream: Some(stream), notice: None })
+
+    // 调用方先取得共享额度，再在解码任务中创建画布。
+    pub fn start(self) -> Result<GifStream, Failure> {
+        let reader = reader(self.encoded.clone())?;
+        let screen = gif_dispose::Screen::new_decoder(&reader);
+        let mut stream = GifStream {
+            encoded: self.encoded, reader, screen, output: self.output, frames_in_loop: 0, repetitions: None,
+        };
+        // 首帧已由图片缓存持有，播放器只推进合成状态。
+        stream.advance()?.ok_or(Failure::Decode)?;
+        Ok(stream)
+    }
 }
 
 impl GifStream {
-    pub fn reserved_bytes(&self) -> usize { self.working_bytes + self.encoded.len() + 4096 }
-
     pub fn next_frame(&mut self) -> Result<Option<Frame>, Failure> {
+        let Some(delay) = self.advance()? else { return Ok(None); };
+        let pixels = self.screen.pixels_rgba();
+        // 直接生成 BGRA，避免另留一份 RGBA 全画布。
+        let mut buffer = image::RgbaImage::from_fn(pixels.width() as u32, pixels.height() as u32, |x, y| {
+            let p = pixels.buf()[y as usize * pixels.stride() + x as usize];
+            image::Rgba([p.b, p.g, p.r, p.a])
+        });
+        if buffer.dimensions() != self.output {
+            buffer = image::imageops::resize(&buffer, self.output.0, self.output.1, FilterType::Triangle);
+        }
+        Ok(Some(Frame::from_parts(buffer, 0, 0, delay)))
+    }
+
+    fn advance(&mut self) -> Result<Option<image::Delay>, Failure> {
         // 一次调用最多跨越一次循环边界；空流／单帧 GIF 不产生忙循环。
         for _ in 0..2 {
             if let Some(frame) = self.reader.read_next_frame().map_err(decode_error)? {
@@ -85,16 +113,7 @@ impl GifStream {
                 let delay = image::Delay::from_numer_denom_ms((u32::from(frame.delay) * 10).max(20), 1);
                 self.screen.blit_frame(frame).map_err(|_| Failure::Decode)?;
                 self.frames_in_loop = self.frames_in_loop.saturating_add(1);
-                let pixels = self.screen.pixels_rgba();
-                // 直接生成 BGRA，避免另留一份 RGBA 全画布。
-                let mut buffer = image::RgbaImage::from_fn(pixels.width() as u32, pixels.height() as u32, |x, y| {
-                    let p = pixels.buf()[y as usize * pixels.stride() + x as usize];
-                    image::Rgba([p.b, p.g, p.r, p.a])
-                });
-                if buffer.dimensions() != self.output {
-                    buffer = image::imageops::resize(&buffer, self.output.0, self.output.1, FilterType::Triangle);
-                }
-                return Ok(Some(Frame::from_parts(buffer, 0, 0, delay)));
+                return Ok(Some(delay));
             }
             if self.frames_in_loop < 2 { return Ok(None); }
             let repetitions = self.repetitions.get_or_insert_with(|| self.reader.repeat());
@@ -112,7 +131,7 @@ impl GifStream {
     }
 }
 
-/// 动画工作集过大时仍尝试已有的有界首帧解码，不先分配整段动画。
+/// 首帧与静态图片一起缓存，显示首帧时尚未创建播放器。
 fn first_frame(encoded: Arc<[u8]>, output: (u32, u32)) -> Result<Frame, Failure> {
     let error = |error| if matches!(error, image::ImageError::Limits(_)) { Failure::Budget } else { Failure::Decode };
     let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(encoded)).map_err(error)?;
@@ -122,8 +141,31 @@ fn first_frame(encoded: Arc<[u8]>, output: (u32, u32)) -> Result<Frame, Failure>
     limits.max_image_height = Some(32_768);
     decoder.set_limits(limits).map_err(error)?;
     let frame = decoder.into_frames().next().ok_or(Failure::Decode)?.map_err(error)?;
+    let delay = frame.delay();
     let mut buffer = frame.into_buffer();
     if buffer.dimensions() != output { buffer = image::imageops::resize(&buffer, output.0, output.1, FilterType::Triangle); }
     for pixel in buffer.chunks_exact_mut(4) { pixel.swap(0, 2); }
-    Ok(Frame::new(buffer))
+    Ok(Frame::from_parts(buffer, 0, 0, delay))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gif_readme_samples_can_start_after_decoding_the_poster() {
+        for encoded in [
+            include_bytes!("../../../assets/nomo-editor-zh.gif").as_slice(),
+            include_bytes!("../../../assets/nomo-editor-en.gif").as_slice(),
+        ] {
+            let decoded = decode(encoded.to_vec()).unwrap();
+            assert_eq!((decoded.width, decoded.height), (1350, 806));
+            assert!(decoded.first.buffer().len() + decoded.source.playback_bytes() > 32 * 1024 * 1024);
+            let mut stream = decoded.source.start().unwrap();
+            let changed = (0..179).any(|_| {
+                stream.next_frame().unwrap().unwrap().buffer() != decoded.first.buffer()
+            });
+            assert!(changed, "README GIF must advance beyond its first image");
+        }
+    }
 }
