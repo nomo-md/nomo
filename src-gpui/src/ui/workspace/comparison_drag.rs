@@ -9,12 +9,54 @@ pub(super) enum Destination {
     Origin,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui::workspace) enum Placement {
     Before(u64),
     After(u64),
     Combine(u64),
     End,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TabDragMode {
+    ReorderOnly,
+    MoveGroup,
+    MoveSingle,
+}
+
+#[cfg(any(windows, test))]
+impl TabDragMode {
+    fn for_item(item: TabItem, member: Option<u64>, markdown: impl FnMut(u64) -> bool) -> Self {
+        if !item.keys().into_iter().all(markdown) {
+            Self::ReorderOnly
+        } else if item.pair().is_some() && member.is_none() {
+            Self::MoveGroup
+        } else {
+            Self::MoveSingle
+        }
+    }
+
+    fn placement_on_tab(
+        self,
+        target: TabItem,
+        fraction: f32,
+        markdown: impl FnOnce(u64) -> bool,
+    ) -> Option<Placement> {
+        let key = target.first();
+        if self != Self::ReorderOnly
+            && (0.25..0.75).contains(&fraction)
+            && target.pair().is_none()
+            && markdown(key)
+        {
+            return (self == Self::MoveSingle).then_some(Placement::Combine(key));
+        }
+        Some(if fraction < 0.5 {
+            Placement::Before(key)
+        } else {
+            Placement::After(key)
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -191,7 +233,8 @@ impl Workspace {
             .into_any_element(),
         )
     }
-    fn tab_drop_at(&self, point: Point<Pixels>, combine: bool, cx: &App) -> Option<Placement> {
+    #[cfg(windows)]
+    fn tab_drop_at(&self, point: Point<Pixels>, mode: TabDragMode, cx: &App) -> Option<Placement> {
         if self.closing_window || self.application_dialogs.busy || self.mini.active() {
             return None;
         }
@@ -219,15 +262,7 @@ impl Workspace {
                 continue;
             }
             let fraction = f32::from(point.x - rect.left()) / f32::from(rect.size.width).max(1.);
-            let key = item.first();
-            let eligible = item.pair().is_none() && self.markdown_tab(key, cx);
-            return if eligible && (0.25..0.75).contains(&fraction) {
-                combine.then_some(Placement::Combine(key))
-            } else if fraction < 0.5 {
-                Some(Placement::Before(key))
-            } else {
-                Some(Placement::After(key))
-            };
+            return mode.placement_on_tab(*item, fraction, |key| self.markdown_tab(key, cx));
         }
         // 只有最后一个可见标签右边的空白可以追加；测量缺失或没命中不能变成独立标签。
         last_right
@@ -315,11 +350,10 @@ impl Workspace {
         else {
             return;
         };
-        if self.tab_interaction_busy(window)
-            || !item.keys().iter().all(|key| self.markdown_tab(*key, cx))
-        {
+        if self.tab_interaction_busy(window) {
             return;
         }
+        let mode = TabDragMode::for_item(item, member, |key| self.markdown_tab(key, cx));
         let title = member
             .map(|k| vec![k])
             .unwrap_or_else(|| item.keys())
@@ -355,7 +389,7 @@ impl Workspace {
                     });
                     started |= !cancelled && (pressed || released.is_some()) && crossed_threshold;
                     let (surface, point, mut placement) = if started && !cancelled {
-                        workspace.tab_drag_target(sample.unwrap(), here, member.is_some() || item.pair().is_none(), win, cx)
+                        workspace.tab_drag_target(sample.unwrap(), here, mode, win, cx)
                     } else {
                         (DragWindow::Blocked, None, None)
                     };
@@ -454,7 +488,7 @@ impl Workspace {
         &self,
         at: DragPoint,
         here: Option<Point<Pixels>>,
-        combine: bool,
+        mode: TabDragMode,
         win: &Window,
         cx: &mut Context<Self>,
     ) -> (DragWindow, Option<Point<Pixels>>, Option<Placement>) {
@@ -462,8 +496,11 @@ impl Workspace {
             return (
                 DragWindow::Source,
                 here,
-                here.and_then(|p| self.tab_drop_at(p, combine, cx)),
+                here.and_then(|p| self.tab_drop_at(p, mode, cx)),
             );
+        }
+        if mode == TabDragMode::ReorderOnly {
+            return (DragWindow::Blocked, None, None);
         }
         for any in cx
             .windows()
@@ -485,7 +522,7 @@ impl Workspace {
                     Some((
                         DragWindow::Destination(handle),
                         point,
-                        point.and_then(|p| w.tab_drop_at(p, combine, cx)),
+                        point.and_then(|p| w.tab_drop_at(p, mode, cx)),
                     ))
                 });
                 if let Ok(Some(hit)) = hit {
@@ -970,5 +1007,81 @@ mod native {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_drag_reorders_extensionless_file_between_markdown_tabs() {
+        let first = TabItem::Single(1);
+        let file = TabItem::Single(2);
+        let last = TabItem::Single(3);
+        let markdown = |key| {
+            let name = match key {
+                1 => "first.md",
+                2 => "README",
+                3 => "last.markdown",
+                _ => unreachable!(),
+            };
+            markdown_path(Path::new(name))
+        };
+        let mode = TabDragMode::for_item(file, None, markdown);
+        assert_eq!(mode, TabDragMode::ReorderOnly);
+
+        let locale = ToolbarLocale::fallback();
+        let mut tabs = vec![first, file, last];
+        let right = mode.placement_on_tab(last, 0.65, markdown).unwrap();
+        let moved = extract_item(&mut tabs, file, None).unwrap();
+        insert_item(&mut tabs, moved, right, locale).unwrap();
+        assert_eq!(tabs, [first, last, file]);
+
+        let left = mode.placement_on_tab(first, 0.35, markdown).unwrap();
+        let moved = extract_item(&mut tabs, file, None).unwrap();
+        insert_item(&mut tabs, moved, left, locale).unwrap();
+        assert_eq!(tabs, [file, first, last]);
+    }
+
+    #[test]
+    fn tab_drag_markdown_single_combines_only_with_markdown_targets() {
+        let source = TabItem::Single(1);
+        let target = TabItem::Single(2);
+        let mode = TabDragMode::for_item(source, None, |_| true);
+        assert_eq!(
+            mode.placement_on_tab(target, 0.5, |_| true),
+            Some(Placement::Combine(2))
+        );
+        assert_eq!(
+            mode.placement_on_tab(target, 0.65, |_| false),
+            Some(Placement::After(2))
+        );
+        assert_eq!(
+            mode.placement_on_tab(target, 0.1, |_| true),
+            Some(Placement::Before(2))
+        );
+    }
+
+    #[test]
+    fn tab_drag_combines_a_markdown_member_but_never_a_whole_group() {
+        let group = TabItem::Pair(Pair {
+            left: 1,
+            right: 2,
+            focused: 1,
+            ratio: 0.5,
+        });
+        let target = TabItem::Single(3);
+        let whole = TabDragMode::for_item(group, None, |_| true);
+        let member = TabDragMode::for_item(group, Some(2), |_| true);
+        assert_eq!(whole.placement_on_tab(target, 0.5, |_| true), None);
+        assert_eq!(
+            whole.placement_on_tab(target, 0.9, |_| true),
+            Some(Placement::After(3))
+        );
+        assert_eq!(
+            member.placement_on_tab(target, 0.5, |_| true),
+            Some(Placement::Combine(3))
+        );
     }
 }
