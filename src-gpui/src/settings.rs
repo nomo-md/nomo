@@ -10,6 +10,7 @@
 
 use crate::layout::{self, Wrap};
 use crate::theme::{self, Metrics, Theme};
+use crate::ui::file_tree::FileTreeSort;
 use gpui::{App, Global};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -79,6 +80,8 @@ pub fn default_value(key: &str) -> Value {
         "outlineVisible" => json!(false),
         "documentNavigationLayout" => json!("right-outline"),
         "documentNavigationTab" => json!("files"),
+        // 左侧文件树同级排序：name（名称，默认）、modified-asc（修改时间从早到晚）、modified-desc（修改时间从新到旧）。
+        "fileTreeSort" => json!("name"),
         "documentNavigationSplitRatio" => json!(0.55),
         "documentNavigationFilesCollapsed" | "documentNavigationOutlineCollapsed" => json!(false),
         "documentSidebarWidth" => json!("auto"),
@@ -129,6 +132,8 @@ pub struct Settings {
     pub right_outline_open: bool,
     pub(crate) outline_panel_width: Option<f32>,
     pub document_navigation_layout: DocumentNavigationLayout,
+    /// 左侧文件树同级排序方式，默认按名称。
+    pub file_tree_sort: FileTreeSort,
     pub show_home_sidebar: bool,
     pub show_sidebar: bool,
     pub show_toolbar: bool,
@@ -172,6 +177,7 @@ impl Default for Settings {
             right_outline_open: false,
             outline_panel_width: None,
             document_navigation_layout: DocumentNavigationLayout::RightOutline,
+            file_tree_sort: FileTreeSort::Name,
             show_home_sidebar: true,
             show_sidebar: true,
             show_toolbar: true,
@@ -371,6 +377,7 @@ impl Settings {
             "left-split" => DocumentNavigationLayout::LeftSplit,
             _ => DocumentNavigationLayout::RightOutline,
         };
+        self.file_tree_sort = FileTreeSort::from_setting(&self.string("fileTreeSort"));
         self.show_home_sidebar = !self.bool("homeSidebarHidden");
         self.show_sidebar = !self.bool("sidebarHidden");
         self.show_toolbar = !self.bool("toolbarHidden");
@@ -509,6 +516,23 @@ mod startup_tests {
         assert!(settings.bool("restoreSessionOnStartup"));
         settings.values.insert("restoreSessionOnStartup".into(), json!(false));
         assert!(!settings.bool("restoreSessionOnStartup"));
+    }
+
+    #[test]
+    fn file_tree_sort_defaults_to_name_and_parses_modes() {
+        let mut settings = Settings::default();
+        assert_eq!(default_value("fileTreeSort"), json!("name"));
+        assert_eq!(settings.file_tree_sort, FileTreeSort::Name);
+        for (value, expected) in [
+            ("name", FileTreeSort::Name),
+            ("modified-asc", FileTreeSort::ModifiedAscending),
+            ("modified-desc", FileTreeSort::ModifiedDescending),
+            ("unexpected", FileTreeSort::Name),
+        ] {
+            settings.values.insert("fileTreeSort".into(), json!(value));
+            settings.derive();
+            assert_eq!(settings.file_tree_sort, expected);
+        }
     }
 }
 

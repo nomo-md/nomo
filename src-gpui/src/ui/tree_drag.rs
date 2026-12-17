@@ -82,6 +82,7 @@ pub(crate) struct TreeDrag {
     parents: Vec<Option<usize>>,
     target: Option<Target>,
     workspace_folder: bool,
+    reorder_locked: bool,
     layout: Layout,
     positions: HashMap<Arc<Path>, RowPosition>,
     gap_position: Option<(Position, Position)>,
@@ -114,13 +115,16 @@ impl TreeDrag {
                 && self.target.as_ref().is_some_and(|target| target.parent != Some(parent))
         })
     }
-    pub fn begin_workspace(&mut self, item: &PathDrag, rows: Vec<Row>, revision: usize, reduced: bool) {
+    /// 文件树按修改时间排序时只允许跨目录移动，同目录重排保持禁用以免覆盖自动顺序。
+    pub fn begin_workspace(&mut self, item: &PathDrag, rows: Vec<Row>, revision: usize, reduced: bool, allow_reorder: bool) {
         self.workspace_folder = item.directory;
         self.begin(item, rows, revision, reduced);
+        self.reorder_locked = !allow_reorder;
     }
     pub fn landing_index(&self) -> Option<usize> { self.layout.source.as_ref().filter(|_| self.committing).map(|source| source.start) }
     pub fn begin(&mut self, item: &PathDrag, rows: Vec<Row>, revision: usize, reduced: bool) {
         if self.item.as_ref().is_some_and(|old| old.path == item.path) && self.revision == revision { return; }
+        self.reorder_locked = false;
         self.rows = rows;
         self.revision = revision;
         self.ends = vec![self.rows.len(); self.rows.len()];
@@ -240,9 +244,10 @@ impl TreeDrag {
 
     fn allowed(&self, target: &Target) -> bool {
         let Some(item) = &self.item else { return false; };
+        let same_parent = self.layout.source.as_ref().is_some_and(|source| self.parents[source.start] == target.parent);
+        if self.reorder_locked && same_parent { return false; }
         if item.directory {
             let Some(source) = &self.layout.source else { return false; };
-            let same_parent = self.parents[source.start] == target.parent;
             if self.workspace_folder {
                 if same_parent && (target.inside || source.contains(&target.boundary) || target.boundary == source.end) { return false; }
             } else if !same_parent { return false; }
@@ -313,6 +318,7 @@ impl TreeDrag {
         }
         self.item = None;
         self.workspace_folder = false;
+        self.reorder_locked = false;
         self.target = None;
         self.layout = Layout::default();
         self.gap_position = None;

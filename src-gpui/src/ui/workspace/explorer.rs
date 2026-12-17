@@ -44,6 +44,7 @@ pub(super) struct ExplorerState {
     pub(super) scroll_drag_anchor: f32,
     scroll_hide_task: Option<Task<()>>,
     pub(super) menu: Option<super::explorer_actions::TreeMenu>,
+    pub(super) sort_menu: Option<gpui::Point<gpui::Pixels>>,
     pub(super) edit: Option<super::explorer_actions::TreeEdit>,
     pub(super) search_field: Option<Entity<TextField>>,
     pub(super) search_subscription: Option<Subscription>,
@@ -113,6 +114,7 @@ impl Workspace {
         self.explorer.scroll_visible = false;
         self.explorer.hovered = None;
         self.explorer.menu = None;
+        self.explorer.sort_menu = None;
         self.explorer.edit = None;
         self.explorer.clear_folder_reveal();
         if let Some(tree) = &mut self.tree { tree.cancel_all_loads(); }
@@ -134,6 +136,7 @@ impl Workspace {
         self.explorer.failed.clear();
         self.explorer.hovered = None;
         self.explorer.menu = None;
+        self.explorer.sort_menu = None;
         self.explorer.edit = None;
         self.explorer.clear_folder_reveal();
         self.clear_tree_search(cx);
@@ -142,7 +145,10 @@ impl Workspace {
         self.tree_scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.0), px(0.0)));
         self.explorer.refresh_task.take();
         self.tree = Some(FileTree::new(root.clone()));
-        if let Some(tree) = &mut self.tree { tree.set_order(self.library.read(cx).snapshot.order.clone()); }
+        if let Some(tree) = &mut self.tree {
+            tree.set_order(self.library.read(cx).snapshot.order.clone());
+            tree.set_sort(cx.global::<Settings>().file_tree_sort);
+        }
         self.tree_animation = None;
         self.sync_tree_selection(false, cx);
         self.queue_tree_scan(root, false, cx);

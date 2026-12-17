@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
 /// 缓存估算包含路径、名称、搜索键、Arc 和两份可见行索引；刷新时最多并存一份新快照。
@@ -26,6 +27,38 @@ static NAME_COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
         .expect("compiled ICU data includes Chinese pinyin collation")
 });
 
+/// 左侧目录树同级排序方式；默认按名称，可按修改时间升序或降序排列。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileTreeSort {
+    /// 按名称（中文按拼音）升序，目录在前；保留手动拖拽顺序。
+    #[default]
+    Name,
+    /// 按修改时间从早到晚，目录在前；忽略手动拖拽顺序。
+    ModifiedAscending,
+    /// 按修改时间从新到旧，目录在前；忽略手动拖拽顺序。
+    ModifiedDescending,
+}
+
+impl FileTreeSort {
+    /// 从共享配置值解析；未知值回退到名称排序，兼容其他版本写入的内容。
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "modified-asc" => Self::ModifiedAscending,
+            "modified-desc" => Self::ModifiedDescending,
+            _ => Self::Name,
+        }
+    }
+
+    /// 写入共享配置的稳定取值。
+    pub fn setting_value(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::ModifiedAscending => "modified-asc",
+            Self::ModifiedDescending => "modified-desc",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
@@ -35,6 +68,8 @@ pub struct Entry {
     pub is_dir: bool,
     pub has_children: bool,
     pub pending_download: bool,
+    /// 本机条目元数据的修改时间；WebDAV 等远端条目没有该值时按名称回退排列。
+    pub modified: Option<SystemTime>,
 }
 
 impl Entry {
@@ -44,6 +79,19 @@ impl Entry {
             .then_with(|| NAME_COLLATOR.compare(&self.name, name))
             .then_with(|| self.path.as_path().cmp(path))
     }
+}
+
+/// 修改时间排序：目录始终在前；缺少时间的条目排在已知时间之后；同值按拼音名称与路径稳定区分。
+fn compare_modified(a: &Entry, b: &Entry, descending: bool) -> Ordering {
+    b.is_dir.cmp(&a.is_dir)
+        .then_with(|| match (a.modified, b.modified) {
+            (Some(left), Some(right)) => if descending { right.cmp(&left) } else { left.cmp(&right) },
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        .then_with(|| NAME_COLLATOR.compare(&a.name, &b.name))
+        .then_with(|| a.path.cmp(&b.path))
 }
 
 #[derive(Clone)]
@@ -96,6 +144,7 @@ pub struct FileTree {
     loading: HashSet<PathBuf>,
     rows: Arc<[Row]>,
     order: Arc<super::home::library::TreeOrder>,
+    sort: FileTreeSort,
 }
 
 impl FileTree {
@@ -113,6 +162,7 @@ impl FileTree {
             loading: HashSet::new(),
             rows: Arc::from([]),
             order: Arc::default(),
+            sort: FileTreeSort::Name,
         }
     }
 
@@ -132,6 +182,16 @@ impl FileTree {
         if Arc::ptr_eq(&order, &self.order) { return; }
         self.order = order;
         self.rebuild();
+    }
+
+    pub fn sort(&self) -> FileTreeSort { self.sort }
+
+    /// 切换排序方式并重建可见行；返回值表示排序是否实际变化。
+    pub(crate) fn set_sort(&mut self, sort: FileTreeSort) -> bool {
+        if self.sort == sort { return false; }
+        self.sort = sort;
+        self.rebuild();
+        true
     }
 
     pub fn cached_entries(&self, path: &Path) -> Option<Arc<[Arc<Entry>]>> {
@@ -325,11 +385,19 @@ impl FileTree {
     fn walk(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
         let Some(children) = self.children.get(dir) else { return; };
         let mut ordered;
-        let entries = if self.order.0.contains_key(dir) {
-            ordered = children.entries.to_vec();
-            self.order.sort(dir, &mut ordered, |entry| &entry.path);
-            ordered.as_slice()
-        } else { children.entries.as_ref() };
+        let entries = match self.sort {
+            FileTreeSort::Name => if self.order.0.contains_key(dir) {
+                ordered = children.entries.to_vec();
+                self.order.sort(dir, &mut ordered, |entry| &entry.path);
+                ordered.as_slice()
+            } else { children.entries.as_ref() },
+            FileTreeSort::ModifiedAscending | FileTreeSort::ModifiedDescending => {
+                ordered = children.entries.to_vec();
+                let descending = self.sort == FileTreeSort::ModifiedDescending;
+                ordered.sort_by(|a, b| compare_modified(a, b, descending));
+                ordered.as_slice()
+            }
+        };
         for entry in entries {
             let expanded = entry.is_dir && self.expanded.contains(&entry.path);
             // 展开目录以自己的子项快照为准；首次读取完成前保留收起入口。
@@ -383,7 +451,7 @@ pub(crate) fn scan_directory_message(root: &Path, dir: &Path, cancel: &AtomicBoo
             let search_name = name.to_lowercase().nfc().collect::<String>();
             bytes += path_cost(&path) + name.len() + search_name.len() + std::mem::size_of::<Entry>() + 128;
             if bytes > DIRECTORY_SNAPSHOT_BYTES { return Err(ScanError::Failed(UiMessage::new("tree.snapshotBudget").arg("size", "16 MiB"))); }
-            entries.push(Arc::new(Entry { path, resolved_path: None, name, search_name, is_dir: item.directory, has_children: item.directory, pending_download: item.pending }));
+            entries.push(Arc::new(Entry { path, resolved_path: None, name, search_name, is_dir: item.directory, has_children: item.directory, pending_download: item.pending, modified: None }));
         }
         entries.sort_by(|a,b| a.cmp_sibling(b.is_dir, &b.name, &b.path));
         return Ok(DirectorySnapshot { entries: entries.into(), bytes, unchanged_from: None });
@@ -417,6 +485,9 @@ pub(crate) fn scan_directory_message(root: &Path, dir: &Path, cancel: &AtomicBoo
             dir.ancestors().take_while(|ancestor| ancestor.starts_with(root))
                 .any(|ancestor| ancestor.canonicalize().ok().as_ref() == Some(target))
         });
+        // 排序需要同级条目的修改时间；仅对可见条目读取，失败时按无时间回退名称顺序。
+        let metadata = if linked { metadata } else { item.metadata().ok() };
+        let modified = metadata.and_then(|metadata| metadata.modified().ok());
         bytes = bytes.saturating_add(path_cost(&path))
             .saturating_add(resolved_path.as_deref().map_or(0, path_cost))
             .saturating_add(name.len())
@@ -425,7 +496,7 @@ pub(crate) fn scan_directory_message(root: &Path, dir: &Path, cancel: &AtomicBoo
         if bytes > DIRECTORY_SNAPSHOT_BYTES {
             return Err(ScanError::Failed(UiMessage::new("tree.snapshotBudget").arg("size", "16 MiB")));
         }
-        entries.push((Entry { path, resolved_path, name, search_name, is_dir, has_children: false, pending_download:false }, cyclic));
+        entries.push((Entry { path, resolved_path, name, search_name, is_dir, has_children: false, pending_download: false, modified }, cyclic));
     }
     // 先释放父目录迭代器，再探测子目录，避免长时间占用目录句柄。
     for (entry, cyclic) in &mut entries {
@@ -553,4 +624,74 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     }
     while p < pattern.len() && pattern[p] == b'*' { p += 1; }
     p == pattern.len()
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn write_with_modified(path: &Path, content: &str, modified: SystemTime) {
+        let mut file = std::fs::File::create(path).unwrap();
+        std::io::Write::write_all(&mut file, content.as_bytes()).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    fn row_names(tree: &FileTree) -> String {
+        tree.rows().iter().map(|row| row.entry.name.as_str()).collect::<Vec<_>>().join(",")
+    }
+
+    #[test]
+    fn sort_setting_values_round_trip_and_unknown_falls_back() {
+        for sort in [FileTreeSort::Name, FileTreeSort::ModifiedAscending, FileTreeSort::ModifiedDescending] {
+            assert_eq!(FileTreeSort::from_setting(sort.setting_value()), sort);
+        }
+        assert_eq!(FileTreeSort::from_setting(""), FileTreeSort::Name);
+        assert_eq!(FileTreeSort::from_setting("unexpected"), FileTreeSort::Name);
+    }
+
+    #[test]
+    fn modified_sort_keeps_folders_first_and_orders_by_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        let older = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let newer = older + Duration::from_secs(86_400);
+        write_with_modified(&root.join("a.md"), "# a\n", newer);
+        write_with_modified(&root.join("b.md"), "# b\n", older);
+        let cancel = AtomicBool::new(false);
+        let snapshot = scan_directory_message(&root, &root, &cancel).unwrap();
+        let snapshot_names: Vec<_> = snapshot.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(snapshot_names, vec!["folder", "a.md", "b.md"]);
+        let mut tree = FileTree::new(root.clone());
+        tree.complete_load_message(&root, snapshot).unwrap();
+        assert_eq!(row_names(&tree), "folder,a.md,b.md");
+        assert!(tree.set_sort(FileTreeSort::ModifiedAscending));
+        assert_eq!(row_names(&tree), "folder,b.md,a.md");
+        assert!(tree.cached_folder(&root.join("a.md")).is_some());
+        assert!(tree.set_sort(FileTreeSort::ModifiedDescending));
+        assert_eq!(row_names(&tree), "folder,a.md,b.md");
+        assert!(!tree.set_sort(FileTreeSort::ModifiedDescending));
+    }
+
+    #[test]
+    fn modified_sort_keeps_manual_order_only_for_name_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let older = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        write_with_modified(&root.join("a.md"), "# a\n", older);
+        write_with_modified(&root.join("b.md"), "# b\n", older + Duration::from_secs(60));
+        let cancel = AtomicBool::new(false);
+        let snapshot = scan_directory_message(&root, &root, &cancel).unwrap();
+        let mut tree = FileTree::new(root.clone());
+        tree.complete_load_message(&root, snapshot).unwrap();
+        let mut order = HashMap::new();
+        order.insert(root.clone(), vec![root.join("b.md"), root.join("a.md")]);
+        tree.set_order(Arc::new(super::super::home::library::TreeOrder(order)));
+        assert_eq!(row_names(&tree), "b.md,a.md");
+        tree.set_sort(FileTreeSort::ModifiedAscending);
+        assert_eq!(row_names(&tree), "a.md,b.md");
+        tree.set_sort(FileTreeSort::Name);
+        assert_eq!(row_names(&tree), "b.md,a.md");
+    }
 }
