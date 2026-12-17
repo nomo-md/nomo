@@ -9,7 +9,7 @@ use crate::settings::{DocumentNavigationLayout, EditorMode, Settings, StatsMetri
 use crate::theme::Theme;
 use crate::ui::components::{ButtonKind, IconName, button, floating_card, icon, slider, small_icon_button, tooltip};
 use crate::ui::components::{SIDEBAR_ROW_CONTENT_HEIGHT as TREE_ROW_CONTENT_HEIGHT, SIDEBAR_ROW_GAP as TREE_ROW_GAP, SIDEBAR_ROW_HEIGHT as TREE_ROW_HEIGHT, SIDEBAR_ROW_HOVER as TREE_ROW_HOVER, SIDEBAR_ROW_ICON_SIZE as TREE_ROW_ICON_SIZE, sidebar_row};
-use crate::ui::file_tree::FileTree;
+use crate::ui::file_tree::{FileTree, FileTreeSort};
 use crate::ui::home::{self, Home, HomeEvent, library::{Library, Change as LibraryChange, ReadingPosition}};
 use crate::nomo_mark::{link_edit::LinkDraft, protocol::ControlError};
 use crate::ui::editor_popovers::{EditorPopover, EditorPopoverEvent, EditorPopoverKind};

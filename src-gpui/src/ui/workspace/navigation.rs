@@ -84,6 +84,11 @@ impl Workspace {
 
     pub(super) fn sync_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = cx.global::<Settings>().clone();
+        if self.tree.as_ref().is_some_and(|tree| tree.sort() != settings.file_tree_sort) {
+            if let Some(tree) = &mut self.tree { tree.set_sort(settings.file_tree_sort); }
+            self.sync_tree_selection(false, cx);
+            self.recompute_tree_search(cx);
+        }
         let changed = self.navigation.layout != Some(settings.document_navigation_layout);
         if changed || settings.document_navigation_layout != DocumentNavigationLayout::LeftTabs
             || self.home_visible || self.mini.active() || !self.explorer.sidebar_visible(&settings) {

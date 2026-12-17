@@ -5,7 +5,7 @@ use crate::ui::toolbar_i18n::{ToolbarLocale, UiMessage};
 use std::io::Write;
 
 #[derive(Clone, Copy)]
-pub(super) enum TreeAction { NewFile, NewFolder, Refresh, Collapse, Open, Pin, FolderFavorite(bool), Rename, Duplicate, CopyFile, CopyPath, Reveal, Delete }
+pub(super) enum TreeAction { NewFile, NewFolder, Refresh, Sort, Collapse, Open, Pin, FolderFavorite(bool), Rename, Duplicate, CopyFile, CopyPath, Reveal, Delete }
 
 pub(super) struct TreeMenu {
     path: PathBuf,
@@ -83,6 +83,7 @@ impl Workspace {
 
     pub(super) fn open_tree_menu(&mut self, path: PathBuf, directory: bool, root: bool, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.explorer.clear_folder_reveal();
+        self.explorer.sort_menu = None;
         self.explorer.menu = Some(TreeMenu { path, directory, root, position });
         cx.stop_propagation();
         cx.notify();
@@ -107,8 +108,10 @@ impl Workspace {
         items.push((TreeAction::CopyPath, "tree.copyPath"));
         items.push((TreeAction::Reveal, "tree.reveal"));
         if menu.directory { items.push((TreeAction::Refresh, "tree.refresh")); }
-        if menu.root { items.push((TreeAction::Collapse, "tree.collapseAll")); }
-        else { items.push((TreeAction::Delete, "tree.delete")); }
+        if menu.root {
+            items.push((TreeAction::Sort, "tree.sort"));
+            items.push((TreeAction::Collapse, "tree.collapseAll"));
+        } else { items.push((TreeAction::Delete, "tree.delete")); }
         let mut panel = div().id("tree-context-menu").w(px(if locale.is_chinese() { 198.0 } else { 252.0 })).py(px(5.0)).flex().flex_col()
             .rounded(px(8.0)).bg(theme.surface).border_1().border_color(theme.border).shadow_lg().occlude()
             .on_mouse_down_out(cx.listener(|workspace, _, _, cx| { workspace.explorer.menu = None; cx.notify(); }));
@@ -131,7 +134,56 @@ impl Workspace {
             PopupPlacement::BelowLeft, panel, self.explorer.reduce_motion)).with_priority(3).into_any_element())
     }
 
+    /// 根目录排序菜单：按名称保留手动拖拽顺序，按修改时间时显示系统时间先后。
+    pub(super) fn render_sort_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let position = self.explorer.sort_menu?;
+        let locale = ToolbarLocale::current(cx);
+        let current = cx.global::<Settings>().file_tree_sort;
+        let options = [
+            (FileTreeSort::Name, "tree.sortName"),
+            (FileTreeSort::ModifiedAscending, "tree.sortModifiedAsc"),
+            (FileTreeSort::ModifiedDescending, "tree.sortModifiedDesc"),
+        ];
+        let mut panel = div().id("tree-sort-menu").w(px(if locale.is_chinese() { 210.0 } else { 276.0 })).py(px(5.0)).flex().flex_col()
+            .rounded(px(8.0)).bg(theme.surface).border_1().border_color(theme.border).shadow_lg().occlude()
+            .on_mouse_down_out(cx.listener(|workspace, _, _, cx| { workspace.explorer.sort_menu = None; cx.notify(); }));
+        for (index, (sort, label)) in options.into_iter().enumerate() {
+            let selected = current == sort;
+            panel = panel.child(div().id(("tree-sort-item", index)).h(px(29.0)).px(px(14.0)).flex().flex_none().items_center().gap(px(8.0))
+                .text_size(px(13.0)).text_color(theme.fg).cursor_pointer().hover(|style| style.bg(theme.hover))
+                .child(div().w(px(14.0)).flex_none().when(selected, |el| el.child(icon(IconName::Check, 12.0, theme.accent))))
+                .child(locale.app_text(label))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |workspace, _, _, cx| {
+                    cx.stop_propagation();
+                    workspace.set_tree_sort(sort, cx);
+                })));
+        }
+        Some(gpui::deferred(popup("tree-sort-menu-enter",
+            PopupAnchor::Bounds(gpui::Bounds::new(position, gpui::size(px(0.0), px(0.0)))),
+            PopupPlacement::BelowLeft, panel, self.explorer.reduce_motion)).with_priority(3).into_any_element())
+    }
+
+    pub(super) fn set_tree_sort(&mut self, sort: FileTreeSort, cx: &mut Context<Self>) {
+        self.explorer.sort_menu = None;
+        if cx.global::<Settings>().file_tree_sort == sort { cx.notify(); return; }
+        let changed = self.tree.as_mut().is_some_and(|tree| tree.set_sort(sort));
+        Settings::set(cx, "fileTreeSort", serde_json::json!(sort.setting_value()));
+        if changed {
+            self.explorer.drag.end(self.explorer.reduce_motion);
+            self.sync_tree_selection(false, cx);
+            self.recompute_tree_search(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn run_tree_action(&mut self, action: TreeAction, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, TreeAction::Sort) {
+            self.explorer.menu = None;
+            self.explorer.sort_menu = Some(window.mouse_position());
+            cx.notify();
+            return;
+        }
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy) || busy.starts_with(&path)) {
             self.notice = Some(ToolbarLocale::current(cx).app_text("tree.busy").into());
             cx.notify();
@@ -142,6 +194,8 @@ impl Workspace {
             TreeAction::NewFolder => self.start_tree_edit(EditKind::NewFolder, path, window, cx),
             TreeAction::Rename => self.start_tree_edit(EditKind::Rename, path, window, cx),
             TreeAction::Refresh => { crate::webdav::offline::request(&path);self.refresh_tree(cx); },
+            // 排序不触碰磁盘，已在入口处打开菜单。
+            TreeAction::Sort => {},
             TreeAction::Collapse => {
                 if let Some(tree) = &mut self.tree { tree.collapse_all(); }
                 self.cancel_hidden_tree_scan();

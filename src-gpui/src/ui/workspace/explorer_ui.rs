@@ -18,7 +18,8 @@ impl Workspace {
         if let Some(tree) = &self.tree {
             self.explorer.drag_rows = Some(tree.rows());
             let revision = std::sync::Arc::as_ptr(&tree.rows()) as *const () as usize;
-            self.explorer.drag.begin_workspace(item, self.explorer_drag_rows(), revision, self.explorer.reduce_motion);
+            let allow_reorder = tree.sort() == FileTreeSort::Name;
+            self.explorer.drag.begin_workspace(item, self.explorer_drag_rows(), revision, self.explorer.reduce_motion, allow_reorder);
         }
     }
 
@@ -268,6 +269,7 @@ impl Workspace {
                 .child(thumb)
         });
         let menu = self.render_tree_menu(&theme, cx);
+        let sort_menu = self.render_sort_menu(&theme, cx);
         let search_field = self.explorer.search_field.clone();
         let search_visible = self.explorer.search_visible || !self.explorer.search_query.is_empty();
         let search_count = if self.explorer.search_query.is_empty() { String::new() } else {
@@ -368,7 +370,7 @@ impl Workspace {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|workspace, _, _, cx| workspace.end_tree_scroll_drag(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|workspace, _, _, cx| workspace.end_tree_scroll_drag(cx)))
-            .child(backdrop).child(list).child(feedback).children(scrollbar).children(search).children(tracking).children(menu).into_any_element()
+            .child(backdrop).child(list).child(feedback).children(scrollbar).children(search).children(tracking).children(menu).children(sort_menu).into_any_element()
     }
 
     fn move_tree_scrollbar(&mut self, y: f32, cx: &mut Context<Self>) {
@@ -431,6 +433,7 @@ fn tree_controls(path: &Path, root: bool, theme: &Theme, cx: &mut Context<Worksp
         &[(IconName::FilePlus, "tree.newFile", super::explorer_actions::TreeAction::NewFile),
           (IconName::FolderPlus, "tree.newFolder", super::explorer_actions::TreeAction::NewFolder),
           (IconName::RefreshCw, "tree.refresh", super::explorer_actions::TreeAction::Refresh),
+          (IconName::ChevronsUpDown, "tree.sort", super::explorer_actions::TreeAction::Sort),
           (IconName::ChevronsUp, "tree.collapseAll", super::explorer_actions::TreeAction::Collapse)]
     } else {
         &[(IconName::FilePlus, "tree.newFile", super::explorer_actions::TreeAction::NewFile),
