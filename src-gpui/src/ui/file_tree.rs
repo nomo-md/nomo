@@ -668,7 +668,7 @@ mod sort_tests {
         assert_eq!(row_names(&tree), "folder,a.md,b.md");
         assert!(tree.set_sort(FileTreeSort::ModifiedAscending));
         assert_eq!(row_names(&tree), "folder,b.md,a.md");
-        assert!(tree.cached_folder(&root).is_some());
+        assert!(tree.cached_entries(&root).is_some());
         assert!(tree.set_sort(FileTreeSort::ModifiedDescending));
         assert_eq!(row_names(&tree), "folder,a.md,b.md");
         assert!(!tree.set_sort(FileTreeSort::ModifiedDescending));
