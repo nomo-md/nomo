@@ -633,10 +633,8 @@ fn paint_layer(
                 }
                 let bounds = Bounds::new(origin + point(px(*x), px(*y)), size(px(*w), px(*h)));
                 if bounds.intersect(&window.content_mask().bounds).is_empty() { continue; }
-                match embeds.visible_image(*key, cx) {
-                    Some(image) => {
-                        let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
-                    }
+                match embeds.visible_raster(*key, cx) {
+                    Some(raster) => raster.paint(bounds, window),
                     None => {
                         paint_box(bounds, theme.code_bg, 6.0, None, window);
                         let visible = bounds.intersect(&window.content_mask().bounds);

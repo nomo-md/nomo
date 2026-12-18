@@ -5,6 +5,11 @@ use crate::nomo_mark::resources::ResourceRequest;
 use crate::nomo_mark::{image_gallery::ImageList, session_window::WindowRequest};
 use gpui::Subscription;
 
+enum PreviewMedia {
+    Diagram(std::sync::Arc<crate::embeds::EmbedRaster>),
+    Image(PathBuf),
+}
+
 struct ImageGallery {
     lease: Option<std::sync::Arc<crate::embedded_images::Lease>>,
     list: ImageList,
@@ -64,6 +69,7 @@ impl NomoMark {
         into.extend(&self.layout_resources);
         if let Some(object) = &self.object {
             if let Some(key) = object.preview_key { into.embed(key); }
+            if let Some((key, _)) = self.object_preview(cx) { into.embed(key); }
             if let Some(path) = self.preview_image_path() { into.image(&path); }
             object.child.read(cx).retain_resources(into, cx);
         }
@@ -904,7 +910,12 @@ impl NomoMark {
         let theme = cx.global::<Theme>();
         let color: gpui::Rgba = theme.fg.into();
         let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let magnification = if object.image_preview && kind == EmbedKind::Mermaid {
+            // 放大时按分辨率档位请求，交互期间可以继续使用已有位图。
+            object.image_scale.unwrap_or(1.0).max(1.0).ceil()
+        } else { 1.0 };
         Some(EmbedSpec { kind: kind.with_palette(theme.mermaid), source: source.to_string(), font_family: crate::theme::font_for(crate::theme::Family::Text, false, false).family.to_string(), em_px: cx.global::<Settings>().metrics().body_size(),
+            device_scale: self.device_scale * magnification,
             color: [byte(color.r), byte(color.g), byte(color.b)], dark: theme.dark })
     }
     fn object_preview(&self, cx: &App) -> Option<(u64, crate::embeds::EmbedState)> {
@@ -912,7 +923,13 @@ impl NomoMark {
         let object = self.object.as_ref()?;
         let key = object.preview_key?;
         let store = cx.global::<EmbedStore>();
-        Some((key, store.state(key).unwrap_or(EmbedState::Pending)))
+        let state = store.state(key).unwrap_or(EmbedState::Pending);
+        if matches!(state, EmbedState::Pending) {
+            if let Some((fallback, info)) = self.object_preview_spec(cx).and_then(|spec| store.scaled_fallback(&spec)) {
+                return Some((fallback, EmbedState::Ready(info)));
+            }
+        }
+        Some((key, state))
     }
     pub(super) fn request_object_preview(&mut self, immediate: bool, cx: &mut Context<Self>) {
         let spec = self.object_preview_spec(cx);
@@ -1035,22 +1052,24 @@ impl NomoMark {
             object.image_preview = false;
             object.image_drag = None;
             window.focus(&object.child.focus_handle(cx), cx);
+            self.request_object_preview(true, cx);
             cx.notify();
         } else { self.finish_object(false, window, cx); }
         true
     }
-    fn preview_media(&self, cx: &App) -> Option<(std::sync::Arc<gpui::RenderImage>, (f32, f32))> {
+    fn preview_media(&self, cx: &App) -> Option<(PreviewMedia, (f32, f32))> {
         let object = self.object.as_ref()?;
         if object.draft.kind == ObjectKind::Mermaid {
             let (key, state) = self.object_preview(cx)?;
             let store = cx.global::<EmbedStore>();
             let crate::embeds::EmbedState::Ready(info) = state else { return None; };
-            Some((store.visible_image(key, cx)?, (info.width, info.height)))
+            Some((PreviewMedia::Diagram(store.visible_raster(key, cx)?), (info.width, info.height)))
         } else {
             let path = self.preview_image_path()?;
             let store = cx.global::<ImageStore>();
             let (width, height) = store.size(&path)?;
-            Some((store.image(&path)?, (width as f32, height as f32)))
+            store.image(&path)?;
+            Some((PreviewMedia::Image(path), (width as f32, height as f32)))
         }
     }
     fn preview_scale(&self, window: &Window, cx: &App) -> f32 {
@@ -1073,6 +1092,7 @@ impl NomoMark {
             }
             "0" => if let Some(object) = &mut self.object {
                 object.reset_viewer();
+                self.request_object_preview(true, cx);
                 cx.notify();
             },
             _ => {}
@@ -1091,6 +1111,7 @@ impl NomoMark {
             object.image_offset = pivot - (pivot - object.image_offset) * (next / old);
             object.image_scale = Some(next);
         }
+        self.request_object_preview(false, cx);
         cx.notify();
     }
     fn image_preview_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -1104,18 +1125,17 @@ impl NomoMark {
         let loaded = self.preview_media(cx);
         let scale = self.preview_scale(window, cx);
         let mut contents = div().absolute().inset_0().overflow_hidden().flex().items_center().justify_center();
-        if let Some((image, (width, height))) = loaded {
-            let preview = if let Some(path) = path.clone() {
-                gpui::canvas(|_, _, _| (), move |bounds, _, window, cx| {
+        if let Some((media, (width, height))) = loaded {
+            let preview = match media {
+                PreviewMedia::Image(path) => gpui::canvas(|_, _, _| (), move |bounds, _, window, cx| {
                     if bounds.intersect(&window.content_mask().bounds).is_empty() { return; }
                     let store = cx.global::<ImageStore>();
                     if let Some(image) = store.image(&path) {
                         store.paint_frame(&path, image, bounds, gpui::Corners::default(), window, cx);
                         crate::nomo_mark::paint::paint_image_notice(store, &path, bounds, cx.global::<Theme>(), window, cx);
                     }
-                }).w(px(width * scale)).h(px(height * scale)).into_any_element()
-            } else {
-                gpui::img(image).w(px(width * scale)).h(px(height * scale)).into_any_element()
+                }).w(px(width * scale)).h(px(height * scale)).into_any_element(),
+                PreviewMedia::Diagram(raster) => raster.element(width * scale, height * scale),
             };
             contents = contents.child(div().relative().left(object.image_offset.x).top(object.image_offset.y)
                 .child(preview));
@@ -1179,6 +1199,7 @@ impl NomoMark {
                     if let Some(object) = &mut view.object {
                         object.reset_viewer();
                     }
+                    view.request_object_preview(true, cx);
                     cx.notify();
                 })));
         }
@@ -1290,13 +1311,13 @@ impl NomoMark {
             .when(!diagram, |s| s.mt(px(8.0 * zoom)));
         if let Some((key, state)) = self.object_preview(cx) {
             match state {
-                EmbedState::Ready(info) => if let Some(image) = cx.global::<EmbedStore>().visible_image(key, cx) {
+                EmbedState::Ready(info) => if let Some(raster) = cx.global::<EmbedStore>().visible_raster(key, cx) {
                     let available_width = (content_width - pad * 2.0).max(1.0);
                     let available_height = (preview_height - pad * 2.0).max(1.0);
                     // 维持正常阅读尺寸；宽图／公式在块内滚动，不能为了固定预览框把内容缩成缩略图。
                     preview = preview.child(div().w(px(info.width.max(available_width))).min_h(px(available_height))
                         .flex().items_center().justify_center()
-                        .child(gpui::img(image).w(px(info.width)).h(px(info.height)).flex_shrink_0()));
+                        .child(raster.element(info.width, info.height)));
                 } else { preview = preview.text_color(theme.muted).child(locale.app_text(cx.global::<EmbedStore>().notice_key(key))); },
                 EmbedState::Failed(message) => preview = preview.text_color(theme.warning).child(message.to_string()),
                 EmbedState::Pending => preview = preview.text_color(theme.muted).child(locale.app_text("preview.generating")),
@@ -1372,9 +1393,9 @@ impl NomoMark {
             let mut panel = div().id("object-preview").mt(px(10.0)).h(px(180.0)).overflow_y_scroll()
                 .flex().items_center().justify_center().bg(theme.code_bg).rounded(px(6.0)).text_size(px(12.0));
             match store.state(key) {
-                Some(crate::embeds::EmbedState::Ready(info)) => if let Some(image) = store.visible_image(key, cx) {
+                Some(crate::embeds::EmbedState::Ready(info)) => if let Some(raster) = store.visible_raster(key, cx) {
                     let scale = ((width - 40.0).max(20.0) / info.width.max(1.0)).min(164.0 / info.height.max(1.0)).min(1.0);
-                    panel = panel.child(gpui::img(image).w(px(info.width * scale)).h(px(info.height * scale)));
+                    panel = panel.child(raster.element(info.width * scale, info.height * scale));
                 } else { panel = panel.child(locale.app_text(store.notice_key(key))); },
                 Some(crate::embeds::EmbedState::Failed(message)) => panel = panel.child(message.to_string()),
                 _ => panel = panel.child(locale.app_text("preview.generating")),

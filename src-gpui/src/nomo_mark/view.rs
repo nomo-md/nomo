@@ -128,6 +128,7 @@ pub struct NomoMark {
     focus: FocusHandle,
     layout: Option<Rc<BlockLayout>>,
     layout_key: Option<(LayoutStamp, ViewMode, Vec<Range<usize>>, u64)>,
+    device_scale: f32,
     layout_resources: super::resources::ResourceDependencies,
     recheck_restored_images: bool,
     bounds: Option<Bounds<Pixels>>,
@@ -217,6 +218,7 @@ impl NomoMark {
             focus: cx.focus_handle(),
             layout: None,
             layout_key: None,
+            device_scale: 1.0,
             layout_resources: Default::default(),
             recheck_restored_images: false,
             bounds: None,
@@ -2291,7 +2293,9 @@ impl NomoMark {
         }
         self.layout_external_composition(width, window, cx);
         self.refresh_code_view_state(cx);
-        if self.object.is_some() && self.layout_key.as_ref().is_none_or(|key| key.0.font_generation != crate::layout::generation()) {
+        let dpi_changed = self.device_scale != scale;
+        self.device_scale = scale;
+        if self.object.is_some() && (dpi_changed || self.layout_key.as_ref().is_none_or(|key| key.0.font_generation != crate::layout::generation())) {
             self.request_object_preview(true, cx);
         }
         let settings = cx.global::<Settings>();
@@ -2428,6 +2432,7 @@ impl NomoMark {
                 images: cx.global::<ImageStore>(),
                 embeds: cx.global::<EmbedStore>(),
                 em_px: metrics.body_size(),
+                device_scale: scale,
                 font_family: &document_font,
                 dark: theme.dark,
                 mermaid: theme.mermaid,
