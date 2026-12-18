@@ -14,7 +14,7 @@ gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 merman-export = { path = "vendor/merman-export" }
 
 [workspace.package]
-version = "0.7.9"
+version = "0.8.0"
 
 [profile.release]
 debug = 1
