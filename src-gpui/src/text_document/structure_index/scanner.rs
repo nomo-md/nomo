@@ -150,7 +150,7 @@ fn line_end(source: &str, eof: bool) -> Option<usize> {
         Some(at + 1)
     }
 }
-fn fence(line: &str) -> Option<(u8, usize, bool)> {
+pub(in crate::text_document) fn fence(line: &str) -> Option<(u8, usize, bool)> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return None;

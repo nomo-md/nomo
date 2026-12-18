@@ -137,12 +137,12 @@ impl MarkdownDocumentSessionManager {
         progress: super::super::workspace_search::Progress<'_>,
     ) -> TextDocumentResult<super::super::workspace_search::FileMatches> {
         let handle = self.session(document_id)?;
-        let snapshot = {
+        let (snapshot, path) = {
             let session = lock(&handle)?;
             session.owner(owner)?;
-            session.current.clone()
+            (session.current.clone(), session.manifest.path.clone())
         };
-        search.scan(snapshot.reader(), encoding_rs::UTF_8, limit, cancel, progress)
+        search.scan(snapshot.reader(), encoding_rs::UTF_8, path.as_deref(), limit, cancel, progress)
     }
 
     fn search_task(

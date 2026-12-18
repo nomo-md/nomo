@@ -20,11 +20,40 @@ struct Target {
     path: Option<PathBuf>,
     document: Option<String>,
 }
+impl Target {
+    fn belongs_to(&self, doc: &DocumentHost) -> bool {
+        self.document.as_ref().is_some_and(|id| *id == doc.status().document_id)
+            || self.path.as_ref().is_some_and(|p| doc.path().as_ref() == Some(p))
+    }
+}
 struct Group {
     target: Target,
     title: String,
+    title_matches: Vec<std::ops::Range<usize>>,
     found: FileMatches,
     folded: bool,
+}
+impl Group {
+    fn match_count(&self) -> u64 {
+        self.found.total + u64::from(!self.title_matches.is_empty())
+    }
+}
+
+type ResultRow = (usize, Option<usize>);
+
+fn result_rows(groups: &[Group]) -> Vec<ResultRow> {
+    let mut remaining = MAX_HITS.saturating_sub(groups.iter().filter(|g| !g.title_matches.is_empty()).count());
+    let mut rows = Vec::new();
+    let order = groups.iter().enumerate().filter(|(_, g)| !g.title_matches.is_empty())
+        .chain(groups.iter().enumerate().filter(|(_, g)| g.title_matches.is_empty()));
+    for (index, group) in order {
+        let count = group.found.hits.len().min(remaining);
+        remaining -= count;
+        if count == 0 && group.title_matches.is_empty() { continue; }
+        rows.push((index, None));
+        if !group.folded { rows.extend((0..count).map(|hit| (index, Some(hit)))); }
+    }
+    rows
 }
 #[derive(Clone)]
 pub(super) struct Jump {
@@ -36,15 +65,7 @@ pub(super) struct Jump {
 }
 impl Jump {
     pub(super) fn belongs_to(&self, doc: &DocumentHost) -> bool {
-        self.target
-            .document
-            .as_ref()
-            .is_some_and(|id| *id == doc.status().document_id)
-            || self
-                .target
-                .path
-                .as_ref()
-                .is_some_and(|p| doc.path().as_ref() == Some(p))
+        self.target.belongs_to(doc)
     }
 
     pub(super) fn stale(&self, cx: &mut App) {
@@ -70,8 +91,9 @@ pub(super) struct SearchWindow {
     whole: bool,
     groups: Vec<Group>,
     preview_group: bool,
-    rows: Vec<(usize, Option<usize>)>,
-    selected: Option<(usize, usize)>,
+    rows: Vec<ResultRow>,
+    selected: Option<ResultRow>,
+    selection_manual: bool,
     file_count: usize,
     match_count: u64,
     unreadable: usize,
@@ -212,6 +234,7 @@ impl Workspace {
                     preview_group: false,
                     rows: Vec::new(),
                     selected: None,
+                    selection_manual: false,
                     file_count: 0,
                     match_count: 0,
                     unreadable: 0,
@@ -324,6 +347,7 @@ impl SearchWindow {
         self.cancel = Arc::default();
         self.search_task = None;
         self.selected = None;
+        self.selection_manual = false;
         self.rows.clear();
         self.groups.clear();
         self.preview_group = false;
@@ -365,26 +389,21 @@ impl SearchWindow {
                             return;
                         }
                         let previous = if s.preview_group { s.groups.pop() } else { None };
-                        if previous.is_some() {
-                            s.rows.retain(|(i, _)| *i < s.groups.len());
+                        if let Some(previous) = &previous {
+                            if s.selected.is_some_and(|(i, _)| i == s.groups.len())
+                                && batch.groups.first().is_none_or(|group| group.target != previous.target) {
+                                s.selected = None;
+                            }
                         }
                         s.preview_group = batch.preview;
                         s.file_count += batch.files;
                         s.match_count += batch.total;
                         s.unreadable += batch.failed;
                         for mut group in batch.groups {
-                            let i = s.groups.len();
-                            s.rows.push((i, None));
                             group.folded = previous.as_ref().is_some_and(|p| p.folded && p.target == group.target);
-                            if !group.folded {
-                                s.rows.extend((0..group.found.hits.len()).map(|j| (i, Some(j))));
-                                s.selected.get_or_insert((i, 0));
-                            }
                             s.groups.push(group);
                         }
-                        if previous.is_some() {
-                            s.rebuild_rows();
-                        }
+                        s.rebuild_rows();
                         cx.notify();
                     })
                     .is_err()
@@ -413,45 +432,53 @@ impl SearchWindow {
         let Some(group) = self.groups.get(i) else {
             return;
         };
-        let Some(hit) = group.found.hits.get(j) else {
-            return;
+        let mut jump = match j {
+            Some(j) => {
+                let Some(hit) = group.found.hits.get(j) else { return; };
+                Some(Jump {
+                    center: false,
+                    target: group.target.clone(),
+                    hit: hit.clone(),
+                    results: cx.weak_entity(),
+                    cancel: self.cancel.clone(),
+                })
+            }
+            None if !group.title_matches.is_empty() => None,
+            None => return,
         };
-        let mut jump = Jump {
-            center: false,
-            target: group.target.clone(),
-            hit: hit.clone(),
-            results: cx.weak_entity(),
-            cancel: self.cancel.clone(),
-        };
+        let target = group.target.clone();
+        let cancel = self.cancel.clone();
         let owner = self.owner;
         cx.defer(move |cx| {
-            if jump.cancel.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire) {
                 return;
             }
             let _ = owner.update(cx, |workspace, win, cx| {
-                jump.center = workspace.home_visible || workspace.document().is_none_or(|d| !jump.belongs_to(d.read(cx)));
+                if let Some(jump) = &mut jump {
+                    jump.center = workspace.home_visible || workspace.document().is_none_or(|d| !target.belongs_to(d.read(cx)));
+                }
                 let saved = workspace
                     .deferred_documents()
-                    .find(|(_, d)| jump.target.document.as_ref() == Some(&d.session))
+                    .find(|(_, d)| target.document.as_ref() == Some(&d.session))
                     .map(|(key, _)| *key);
-                if let Some(index) = workspace.tabs.iter().position(|t| jump.belongs_to(t.document.read(cx))) {
+                if let Some(index) = workspace.tabs.iter().position(|t| target.belongs_to(t.document.read(cx))) {
                     let generation = workspace.next_open_intent();
-                    workspace.search_destination = Some((generation, jump));
+                    workspace.search_destination = jump.map(|jump| (generation, jump));
                     workspace.activate_after_open(index, generation, AfterOpen::default(), win, cx);
                 } else if let Some(key) = saved {
-                    workspace.open_saved_member(key, None, Some(jump), win, cx);
-                } else if let Some(path) = jump.target.path.clone() {
+                    workspace.open_saved_member(key, None, jump, win, cx);
+                } else if let Some(path) = target.path {
                     workspace.open_batch(
                         [OpenRequest {
                             path: Some(path),
-                            search_jump: Some(jump),
+                            search_jump: jump,
                             document_only: true,
                             ..Default::default()
                         }],
                         win,
                         cx,
                     );
-                } else {
+                } else if let Some(jump) = jump {
                     jump.stale(cx);
                 }
             });
@@ -460,7 +487,8 @@ impl SearchWindow {
 
     fn refresh_target(&mut self, target: Target, cx: &mut Context<Self>) {
         // 截断或扫描中时，重新计算全局预算才能保证显示数和总数一致。
-        if self.running || self.match_count > MAX_HITS as u64 {
+        if self.running || self.match_count > MAX_HITS as u64
+            || self.groups.iter().any(|g| g.target == target && !g.title_matches.is_empty()) {
             self.restart(cx);
             self.notice = Some("globalSearch.changed");
             return;
@@ -509,6 +537,7 @@ impl SearchWindow {
                     s.file_count -= 1;
                 }
                 s.selected = None;
+                s.selection_manual = false;
                 s.rebuild_rows();
                 s.running = false;
                 cx.notify();
@@ -517,15 +546,14 @@ impl SearchWindow {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows.clear();
-        for (i, group) in self.groups.iter().enumerate() {
-            self.rows.push((i, None));
-            if !group.folded {
-                self.rows.extend((0..group.found.hits.len()).map(|j| (i, Some(j))));
-            }
+        self.rows = result_rows(&self.groups);
+        if !self.selection_manual || self.selected.is_none_or(|row| !self.rows.contains(&row)) {
+            self.selected = self.rows.iter().copied().find(|row| self.selectable(*row));
+            self.selection_manual = false;
         }
-        if self.selected.is_none_or(|(i, j)| !self.rows.contains(&(i, Some(j)))) {
-            self.selected = self.rows.iter().find_map(|(i, j)| j.map(|j| (*i, j)));
-        }
+    }
+
+    fn selectable(&self, (group, hit): ResultRow) -> bool {
+        hit.is_some() || !self.groups[group].title_matches.is_empty()
     }
 }

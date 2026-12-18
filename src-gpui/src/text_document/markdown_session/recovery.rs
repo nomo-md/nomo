@@ -34,7 +34,7 @@ impl RecoveryCandidate {
     pub(crate) fn scan_workspace_draft(&self, pattern: &super::super::workspace_search::Pattern, limit: usize,
         cancel: &std::sync::atomic::AtomicBool, progress: super::super::workspace_search::Progress<'_>) -> TextDocumentResult<super::super::workspace_search::FileMatches> {
         if let Some(draft) = &self.legacy {
-            return draft.with_reader(|r| pattern.scan(r, encoding_rs::UTF_8, limit, cancel, progress).map_err(|e| e.to_string()))
+            return draft.with_reader(|r| pattern.scan(r, encoding_rs::UTF_8, self.path.as_deref(), limit, cancel, progress).map_err(|e| e.to_string()))
                 .map_err(|cause| error("draft-read", cause));
         }
         let root = self.root.join(&self.document_id);
@@ -43,7 +43,7 @@ impl RecoveryCandidate {
         let manifest: Manifest = serde_json::from_reader(file).map_err(|e| error("recovery-corrupt",e.to_string()))?;
         if manifest.document_id != self.document_id { return Err(error("recovery-conflict","草稿身份已变化")); }
         let current = recovery_snapshot(&root, &manifest, cancel)?;
-        pattern.scan(current.reader(), encoding_rs::UTF_8, limit, cancel, progress)
+        pattern.scan(current.reader(), encoding_rs::UTF_8, manifest.path.as_deref(), limit, cancel, progress)
     }
 
     pub(super) fn kept(root: &Path, manifest: &Manifest) -> Self {

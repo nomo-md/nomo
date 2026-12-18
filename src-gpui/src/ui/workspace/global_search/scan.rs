@@ -62,6 +62,7 @@ struct Scanner {
     batch: Batch,
     last_send: Instant,
     remaining: usize,
+    remaining_titles: usize,
 }
 
 impl Scanner {
@@ -69,24 +70,25 @@ impl Scanner {
         &mut self,
         target: Target,
         title: String,
+        title_matches: Vec<std::ops::Range<usize>>,
+        title_matched: bool,
         result: crate::text_document::TextDocumentResult<FileMatches>,
     ) {
-        match result {
-            Ok(found) if found.total > 0 => {
-                self.batch.files += 1;
-                self.batch.total += found.total;
-                self.remaining -= found.hits.len();
-                if !found.hits.is_empty() {
-                    self.batch.groups.push(Group {
-                        target,
-                        title,
-                        found,
-                        folded: false,
-                    });
-                }
+        let found = match result {
+            Ok(found) => found,
+            Err(e) => {
+                if e.code == "task-cancelled" { return; }
+                self.batch.failed += 1;
+                FileMatches::default()
             }
-            Err(e) if e.code != "task-cancelled" => self.batch.failed += 1,
-            _ => {}
+        };
+        if title_matched || found.total > 0 {
+            self.batch.files += 1;
+            self.batch.total += found.total + u64::from(title_matched);
+            self.remaining -= found.hits.len();
+            if !title_matches.is_empty() || !found.hits.is_empty() {
+                self.batch.groups.push(Group { target, title, title_matches, found, folded: false });
+            }
         }
         if self.last_send.elapsed() >= Duration::from_millis(45) && (self.batch.files > 0 || self.batch.failed > 0) {
             self.flush();
@@ -101,31 +103,54 @@ impl Scanner {
     }
 
     fn document(&mut self, doc: OpenDoc) {
+        let mut title_matches = if doc.target.path.is_some() { self.pattern.title_matches(&doc.title) } else { Vec::new() };
+        let title_matched = !title_matches.is_empty();
+        if title_matched {
+            if self.remaining_titles > 0 { self.remaining_titles -= 1; }
+            else { title_matches.clear(); }
+        }
         let start = Instant::now();
         let mut preview = false;
+        let mut body_preview = false;
+        let preview_group = |found| Group {
+            title: doc.title.clone(),
+            target: doc.target.clone(),
+            title_matches: title_matches.clone(),
+            folded: false,
+            found,
+        };
+        let title_preview = !title_matches.is_empty()
+            && (self.remaining_titles == MAX_HITS - 1 || self.last_send.elapsed() >= Duration::from_millis(45));
+        if title_preview {
+            self.flush();
+            preview = self.sender.blocking_send(Batch {
+                preview: true,
+                groups: vec![preview_group(FileMatches::default())],
+                ..Default::default()
+            }).is_ok();
+        }
         let result = doc.search(&self.pattern, self.remaining, &self.cancel, &mut |found| {
             if found.total == 0 {
-                if preview {
-                    let _ = self.sender.blocking_send(Batch::default());
-                    preview = false;
+                if body_preview {
+                    let batch = if title_preview {
+                        Batch { preview: true, groups: vec![preview_group(FileMatches::default())], ..Default::default() }
+                    } else { Batch::default() };
+                    let _ = self.sender.blocking_send(batch);
+                    preview = title_preview;
+                    body_preview = false;
                 }
                 return;
             }
             // 长文件先发布一屏；完成后以最终结果替换，避免每块重复克隆已显示的命中。
-            if preview || found.hits.is_empty() || start.elapsed() < Duration::from_millis(60) {
+            if body_preview || found.hits.is_empty() || start.elapsed() < Duration::from_millis(60) {
                 return;
             }
-            let _ = self.sender.blocking_send(std::mem::take(&mut self.batch));
-            let group = Group {
-                title: doc.title.clone(),
-                target: doc.target.clone(),
-                folded: false,
-                found: FileMatches {
-                    total: found.total,
-                    hits: found.hits.iter().take(64).cloned().collect(),
-                },
-            };
-            preview = self
+            if !preview { let _ = self.sender.blocking_send(std::mem::take(&mut self.batch)); }
+            let group = preview_group(FileMatches {
+                total: found.total,
+                hits: found.hits.iter().take(64).cloned().collect(),
+            });
+            body_preview = self
                 .sender
                 .blocking_send(Batch {
                     preview: true,
@@ -133,8 +158,9 @@ impl Scanner {
                     ..Default::default()
                 })
                 .is_ok();
+            preview |= body_preview;
         });
-        self.collect(doc.target, doc.title, result);
+        self.collect(doc.target, doc.title, title_matches, title_matched, result);
         if preview {
             self.flush();
         }
@@ -256,6 +282,7 @@ pub(super) fn run(
         batch: Batch::default(),
         last_send: Instant::now() - Duration::from_secs(1),
         remaining: MAX_HITS,
+        remaining_titles: MAX_HITS,
     };
     if let Some(root) = root {
         scan.tree(&root, documents, respect_gitignore);
@@ -275,6 +302,53 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filename_and_body_matches_share_results_and_filename_results_have_priority() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("03_2000标题与目录.md"), "unrelated").unwrap();
+        fs::write(nested.join("2000标题笔记.md"), "2000标题").unwrap();
+        fs::write(root.join("manifest.json"), "2000标题\n".repeat(MAX_HITS)).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        run(Some(root.to_path_buf()), Vec::new(), Pattern::new("2000标题", false, false).unwrap(), true, Arc::default(), sender);
+
+        let mut files = 0;
+        let mut total = 0;
+        let mut groups = Vec::new();
+        let mut saw_title_preview = false;
+        while let Some(batch) = receiver.blocking_recv() {
+            assert_eq!(batch.failed, 0);
+            if batch.preview {
+                saw_title_preview |= batch.groups.iter().any(|group| !group.title_matches.is_empty());
+                continue;
+            }
+            files += batch.files;
+            total += batch.total;
+            groups.extend(batch.groups);
+        }
+        assert!(saw_title_preview);
+        assert_eq!(files, 3);
+        assert_eq!(total, MAX_HITS as u64 + 3);
+        let only = groups.iter().find(|g| g.title == "03_2000标题与目录.md").unwrap();
+        assert_eq!(only.found.total, 0);
+        assert_eq!(&only.title[only.title_matches[0].clone()], "2000标题");
+        let both = groups.iter().find(|g| g.title == "2000标题笔记.md").unwrap();
+        assert_eq!(both.found.total, 1);
+        assert_eq!(both.match_count(), 2);
+        assert_eq!(groups.iter().filter(|g| g.title == both.title).count(), 1);
+
+        // 扫描顺序可能先耗尽正文预算，文件名仍须显示在最前面。
+        groups.sort_by_key(|group| !group.title_matches.is_empty());
+        let rows = result_rows(&groups);
+        assert!(!groups[rows[0].0].title_matches.is_empty());
+        let headers: Vec<_> = rows.iter().filter(|row| row.1.is_none()).map(|row| &groups[row.0]).collect();
+        assert_eq!(headers.iter().take(2).filter(|group| !group.title_matches.is_empty()).count(), 2);
+        let visible_matches = rows.iter().filter(|(i, hit)| hit.is_some() || !groups[*i].title_matches.is_empty()).count();
+        assert_eq!(visible_matches, MAX_HITS);
+    }
 
     #[test]
     fn gitignore_preference_controls_workspace_search() {

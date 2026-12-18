@@ -56,7 +56,7 @@ impl SearchWindow {
         }
         let at = self
             .selected
-            .and_then(|(g, h)| self.rows.iter().position(|row| *row == (g, Some(h))))
+            .and_then(|selected| self.rows.iter().position(|row| *row == selected))
             .unwrap_or(if forward { count - 1 } else { 0 });
         for step in 1..=count {
             let index = if forward {
@@ -64,8 +64,10 @@ impl SearchWindow {
             } else {
                 (at + count - step) % count
             };
-            if let (g, Some(h)) = self.rows[index] {
-                self.selected = Some((g, h));
+            let row = self.rows[index];
+            if self.selectable(row) {
+                self.selected = Some(row);
+                self.selection_manual = true;
                 self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
                 cx.notify();
                 break;
@@ -102,7 +104,7 @@ impl SearchWindow {
                 },
             )]);
             return row
-                .when(self.selected == Some((g, h)), |r| r.bg(theme.sidebar_active))
+                .when(self.selected == Some((g, Some(h))), |r| r.bg(theme.sidebar_active))
                 .child(
                     div()
                         .flex_none()
@@ -121,7 +123,8 @@ impl SearchWindow {
                     {
                         return;
                     }
-                    s.selected = Some((g, h));
+                    s.selected = Some((g, Some(h)));
+                    s.selection_manual = true;
                     w.focus(&s.field.focus_handle(cx), cx);
                     s.open_selected(cx);
                     cx.notify();
@@ -142,7 +145,15 @@ impl SearchWindow {
                     .to_string()
             })
             .unwrap_or_default();
-        row.child(icon(
+        let title_matched = !group.title_matches.is_empty();
+        let title = gpui::StyledText::new(group.title.clone()).with_highlights(group.title_matches.iter().cloned().map(|range| (
+            range,
+            gpui::HighlightStyle {
+                color: Some(theme.accent_strong),
+                ..Default::default()
+            },
+        )));
+        let disclosure = icon(
             if group.folded {
                 IconName::ChevronRight
             } else {
@@ -150,13 +161,29 @@ impl SearchWindow {
             },
             14.,
             theme.muted,
-        ))
+        );
+        let toggle_target = target.clone();
+        let toggle_query = query_id.clone();
+        let has_body = !group.found.hits.is_empty()
+            && (group.folded || self.rows.get(index + 1).is_some_and(|row| row.0 == g));
+        row.when(self.selection_manual && self.selected == Some((g, None)), |r| r.bg(theme.sidebar_active))
+        .child(div().id(("global-disclosure", g)).size(px(14.)).flex_none()
+            .when(has_body, |el| el.child(disclosure)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    if !Arc::ptr_eq(&toggle_query, &s.cancel) || !s.groups.get(g).is_some_and(|group| group.target == toggle_target) { return; }
+                    s.groups[g].folded = !s.groups[g].folded;
+                    s.rebuild_rows();
+                    w.focus(&s.field.focus_handle(cx), cx);
+                    cx.notify();
+                })))
+            .when(!has_body && title_matched, |el| el.child(icon(IconName::FileText, 14., theme.muted))))
         .child(
             div()
                 .min_w_0()
                 .truncate()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(group.title.clone()),
+                .child(title),
         )
         .child(
             div()
@@ -171,14 +198,20 @@ impl SearchWindow {
             div()
                 .flex_none()
                 .text_color(theme.muted)
-                .child(group.found.total.to_string()),
+                .child(group.match_count().to_string()),
         )
         .on_click(cx.listener(move |s, _, w, cx| {
             if !Arc::ptr_eq(&query_id, &s.cancel) || !s.groups.get(g).is_some_and(|group| group.target == target) {
                 return;
             }
-            s.groups[g].folded = !s.groups[g].folded;
-            s.rebuild_rows();
+            if title_matched {
+                s.selected = Some((g, None));
+                s.selection_manual = true;
+                s.open_selected(cx);
+            } else {
+                s.groups[g].folded = !s.groups[g].folded;
+                s.rebuild_rows();
+            }
             w.focus(&s.field.focus_handle(cx), cx);
             cx.notify();
         }))
@@ -196,14 +229,9 @@ impl Render for SearchWindow {
             let placeholder = query_placeholder(locale, self.root.as_deref());
             self.field.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
         }
-        let scope = self
-            .root
-            .as_ref()
-            .map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned())
-            .unwrap_or_else(|| locale.app_text("globalSearch.openTabs").into());
         let pending = self.groups.last().filter(|_| self.preview_group);
         let files = self.file_count + usize::from(pending.is_some());
-        let matches = self.match_count + pending.map_or(0, |g| g.found.total);
+        let matches = self.match_count + pending.map_or(0, Group::match_count);
         let has_query = !self.field.read(cx).content.is_empty();
         let no_matches = has_query && matches == 0 && !self.running && self.unreadable == 0 && self.notice.is_none();
         let mut status = Vec::new();
@@ -289,18 +317,14 @@ impl Render for SearchWindow {
             .child(
                 div().flex_none().bg(theme.rail_bg).flex()
                     .items_center()
-                    .gap(px(6.))
+                    .justify_end()
                     .px(px(16.))
                     .py(px(8.))
                     .border_b_1().border_color(theme.workspace_edge)
                     .text_size(px(12.))
                     .text_color(theme.muted)
-                    .child(icon(if self.root.is_some() { IconName::Folder } else { IconName::FileText }, 14., theme.muted))
-                    .child(div().id("global-scope").min_w_0().flex_1().truncate()
-                        .child(locale.app_format("globalSearch.scope", &[("scope", &scope)]))
-                        .tooltip(tooltip(self.root.as_ref().map_or(scope, |root| root.display().to_string()))))
                     .when(!status.is_empty(), |row| row.child(
-                        div().id("global-status").flex_none().max_w(gpui::relative(0.6)).truncate()
+                        div().id("global-status").min_w_0().truncate().text_right()
                             .child(status.clone()).tooltip(tooltip(status)),
                     )),
             )
