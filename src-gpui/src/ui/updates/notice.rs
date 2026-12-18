@@ -1,6 +1,6 @@
 //! 旧版更新角落通知：仅显示期间持有发布元数据、焦点句柄和可取消的 12 秒计时。
 use super::*;
-use crate::{theme::Theme,ui::{components::{icon,tooltip},motion,popup::reduced_motion}};
+use crate::{theme::Theme,ui::{components::{icon,tooltip},dialogs::{mnemonic_key,mnemonic_label},motion,popup::reduced_motion}};
 use gpui::{Animation,AnimationExt,Context,FocusHandle,KeyDownEvent,Render,prelude::*,div,px,relative};
 
 pub(super) struct UpdateNotice {
@@ -14,6 +14,8 @@ pub(super) struct UpdateNotice {
     timer:Option<Task<()>>,
 }
 impl UpdateNotice {
+    const MNEMONICS: [char; 3] = ['d', 'l', 'v'];
+
     pub(super) fn new(release:Release,cx:&mut Context<Self>)->Self {
         let locale=ToolbarLocale::current(cx);
         let item=update_summary(release.body.as_deref().unwrap_or("")).lines().map(str::trim).find(|line| {
@@ -49,16 +51,27 @@ impl UpdateNotice {
         if index==2{show_release(release,false,window,cx);}
         cx.refresh_windows();
     }
-    fn key(&mut self,index:usize,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>) {
-        match event.keystroke.key.as_str(){
-            "enter"|"space"=>self.activate(index,window,cx),
-            "escape"=>self.activate(1,window,cx),
-            "tab"=>{
+    fn key(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>) {
+        let focused = self.controls.iter().position(|focus| focus.is_focused(window));
+        match (event.keystroke.key.as_str(), focused) {
+            ("enter" | "space", Some(index)) => self.activate(index, window, cx),
+            ("escape", _) => self.activate(1, window, cx),
+            ("tab", Some(index)) => {
                 let next=if event.keystroke.modifiers.shift{index.checked_sub(1)}else{(index<2).then_some(index+1)};
                 if let Some(next)=next{window.focus(&self.controls[next],cx);}else if let Some(focus)=&self.return_focus{window.focus(focus,cx);}else{window.focus_next(cx);}
                 cx.notify();window.refresh();
-            },
-            _=>return,
+            }
+            ("tab", None) => {
+                window.focus(&self.controls[if event.keystroke.modifiers.shift { 2 } else { 0 }], cx);
+                cx.notify();
+                window.refresh();
+            }
+            _ => {
+                let Some(index) = mnemonic_key(event)
+                    .and_then(|key| Self::MNEMONICS.iter().position(|&mnemonic| mnemonic == key))
+                else { return; };
+                self.activate(index, window, cx);
+            }
         }
         window.prevent_default();cx.stop_propagation();
     }
@@ -70,7 +83,7 @@ impl UpdateNotice {
             .when(self.controls[index].is_focused(window),|el|el.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(9.0)).border_2().border_color(theme.accent)))
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(move |notice,_,window,cx|window.focus(&notice.controls[index],cx)))
             .on_click(cx.listener(move |notice,_,window,cx|{notice.activate(index,window,cx);cx.stop_propagation();}))
-            .on_key_down(cx.listener(move |notice,event,window,cx|notice.key(index,event,window,cx))).child(label)
+            .child(mnemonic_label(label, Some(Self::MNEMONICS[index])))
     }
 }
 impl Render for UpdateNotice {
@@ -83,14 +96,13 @@ impl Render for UpdateNotice {
         let small=window.viewport_size().width<=px(520.0);let right=if small{14.0}else{22.0};let bottom=if small{38.0}else{44.0};
         let close=div().id("update-notice-close").relative().track_focus(&self.controls[0]).tab_index(0).size(px(26.0)).rounded(px(6.0)).flex_none().flex().items_center().justify_center().cursor_pointer().hover(|style|style.bg(theme.rail_bg))
             .when(self.controls[0].is_focused(window),|el|el.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(8.0)).border_2().border_color(theme.accent)))
-            .tooltip(tooltip(locale.text("softwareUpdateDismissVersion")))
+            .tooltip(tooltip(mnemonic_label(locale.text("softwareUpdateDismissVersion"), Some(Self::MNEMONICS[0]))))
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(|notice,_,window,cx|window.focus(&notice.controls[0],cx)))
             .on_click(cx.listener(|notice,_,window,cx|{notice.activate(0,window,cx);cx.stop_propagation();}))
-            .on_key_down(cx.listener(|notice,event,window,cx|notice.key(0,event,window,cx)))
             .child(icon(IconName::Close,15.0,theme.muted));
         let notice=div().id("software-update-notice").track_focus(&self.focus).tab_index(0).tab_stop(false).absolute().right(px(right)).bottom(px(bottom)).w(px(390.0)).max_w((window.viewport_size().width-px(28.0)).max(px(0.0))).rounded(px(12.0)).border_1().border_color(motion::color(theme.border,theme.accent,0.28)).bg(theme.surface).occlude().shadow_lg()
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(|notice,_,window,cx|{if !notice.controls.iter().any(|focus|focus.is_focused(window)){if !notice.focus.is_focused(window){notice.return_focus=window.focused(cx);}window.focus(&notice.focus,cx);}cx.stop_propagation();}))
-            .on_key_down(cx.listener(|notice,event:&KeyDownEvent,window,cx|{match event.keystroke.key.as_str(){"tab"=>{window.focus(&notice.controls[if event.keystroke.modifiers.shift{2}else{0}],cx);cx.notify();window.refresh();},"escape"=>notice.activate(1,window,cx),_=>return}window.prevent_default();cx.stop_propagation();}))
+            .on_key_down(cx.listener(Self::key))
             .on_hover(cx.listener(|notice,hovered,_,cx|{notice.hovered=*hovered;notice.schedule(cx);}))
             .child(div().h(px(3.0)).rounded_t(px(12.0)).bg(theme.accent))
             .child(div().flex().items_start().gap(px(12.0)).px(px(16.0)).pt(px(16.0)).pb(px(13.0))

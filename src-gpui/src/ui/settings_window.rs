@@ -74,20 +74,19 @@ fn confirm_clear_data(scope: crate::app_data::Scope, window: &mut Window, cx: &m
     if window.has_active_prompt() { return; }
     let locale = ToolbarLocale::current(cx);
     if let Err(error) = crate::app_data::validate(scope) {
-        let _ = window.prompt(gpui::PromptLevel::Warning, locale.app_text("settings.clearData.failed"), Some(&error),
-            &[gpui::PromptButton::cancel(locale.text("close"))], cx);
+        let _ = super::dialogs::message(locale.app_text("settings.clearData.failed"), &error,
+            [(gpui::PromptButton::cancel(locale.text("close")), 'c')], window, cx);
         return;
     }
-    let (title, message, action) = if scope == crate::app_data::Scope::Settings {
-        ("settings.resetSettings.label", "settings.resetSettings.confirm", "settings.resetSettings.action")
-    } else { ("settings.clearData.label", "settings.clearData.confirm", "settings.clearData.action") };
-    let response = window.prompt(gpui::PromptLevel::Warning, locale.app_text(title),
-        Some(locale.app_text(message)), &[
-            gpui::PromptButton::cancel(locale.text("cancel")),
-            gpui::PromptButton::new(locale.app_text(action)),
-        ], cx);
+    let (title, message, action, key) = if scope == crate::app_data::Scope::Settings {
+        ("settings.resetSettings.label", "settings.resetSettings.confirm", "settings.resetSettings.action", 'r')
+    } else { ("settings.clearData.label", "settings.clearData.confirm", "settings.clearData.action", 'd') };
+    let response = super::dialogs::message(locale.app_text(title), locale.app_text(message), [
+        (gpui::PromptButton::cancel(locale.text("cancel")), 'c'),
+        (gpui::PromptButton::new(locale.app_text(action)), key),
+    ], window, cx);
     window.to_async(cx).spawn(async move |context| {
-        if matches!(response.await, Ok(1)) {
+        if response.await == Some(1) {
             let _ = context.update(|_, cx| cx.defer(move |cx| crate::quit_to_reset(scope, cx)));
         }
     }).detach();

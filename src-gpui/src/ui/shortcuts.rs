@@ -13,7 +13,7 @@ pub(crate) enum Scope { Application, Workspace, Document, Editor, History }
 impl Scope {
     fn predicate(self) -> &'static str {
         match self {
-            Self::Application => "!ShortcutRecorder",
+            Self::Application => "!ShortcutRecorder && !ConfirmationDialog",
             Self::Workspace => "Workspace && !ShortcutRecorder",
             Self::Document => "(Workspace || NomoMark) && !TextField && !ShortcutRecorder",
             Self::Editor => "NomoMark && !TextField && !ShortcutRecorder",

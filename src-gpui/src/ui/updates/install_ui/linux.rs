@@ -26,7 +26,7 @@ pub(in crate::ui::updates) fn confirm(window: &mut Window, cx: &mut App) {
         UiMessage::toolbar("softwareUpdateLater"),
         IconName::Close,
         Tone::Normal,
-    );
+    ).with_mnemonic('l');
     let (title, message, actions) = match &install.linux {
         State::Installing => return,
         State::Installed(version) => (
@@ -38,7 +38,7 @@ pub(in crate::ui::updates) fn confirm(window: &mut Window, cx: &mut App) {
                     UiMessage::new("updates.linuxRestart"),
                     IconName::RefreshCw,
                     Tone::Primary,
-                ),
+                ).with_mnemonic('r'),
             ],
         ),
         phase => {
@@ -63,12 +63,12 @@ pub(in crate::ui::updates) fn confirm(window: &mut Window, cx: &mut App) {
                         UiMessage::new("updates.linuxInstall"),
                         IconName::Download,
                         Tone::Primary,
-                    ),
+                    ).with_mnemonic('i'),
                     A::new(
                         UiMessage::new("updates.linuxShowPackage"),
                         IconName::ExternalLink,
                         Tone::Normal,
-                    ),
+                    ).with_mnemonic('o'),
                 ],
             )
         }

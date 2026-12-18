@@ -137,7 +137,18 @@ impl EditorPopover {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_composing(cx) { return; }
         match &mut self.content {
-            PopoverContent::Link { text, href, .. } => {
+            PopoverContent::Link { text, href, can_remove } => {
+                if event.keystroke.modifiers.alt {
+                    match super::dialogs::mnemonic_key(event) {
+                        Some('s') => self.apply_link(cx),
+                        Some('r') if *can_remove => cx.emit(EditorPopoverEvent::RemoveLink),
+                        Some('c') => cx.emit(EditorPopoverEvent::Dismiss),
+                        _ => return,
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "tab" {
                     let title_focus = text.read(cx).focus_handle(cx);
                     let next = if title_focus.is_focused(window) { href.read(cx).focus_handle(cx) } else { title_focus };
@@ -222,13 +233,13 @@ impl Render for EditorPopover {
                 let border = theme.border.blend(theme.accent.opacity(0.28));
                 let mut url_row = div().flex().items_center().gap(px(6.0))
                     .child(div().flex_1().min_w(px(0.0)).child(href.clone()))
-                    .child(self.button("link-apply", Some(IconName::Check), true, &theme).tooltip(tooltip(locale.text("link_apply")))
+                    .child(self.button("link-apply", Some(IconName::Check), true, &theme).tooltip(tooltip(format!("{} (Alt+S)", locale.text("link_apply"))))
                         .on_click(cx.listener(|this, _, _, cx| this.apply_link(cx))));
                 if *can_remove {
-                    url_row = url_row.child(self.button("link-remove", None, false, &theme).child(trash_icon()).tooltip(tooltip(locale.text("link_remove")))
+                    url_row = url_row.child(self.button("link-remove", None, false, &theme).child(trash_icon()).tooltip(tooltip(format!("{} (Alt+R)", locale.text("link_remove"))))
                         .on_click(cx.listener(|this, _, _, cx| { if !this.is_composing(cx) { cx.emit(EditorPopoverEvent::RemoveLink); } })));
                 }
-                url_row = url_row.child(self.button("link-dismiss", Some(IconName::Close), false, &theme).tooltip(tooltip(locale.text("close_link")))
+                url_row = url_row.child(self.button("link-dismiss", Some(IconName::Close), false, &theme).tooltip(tooltip(format!("{} (Alt+C)", locale.text("close_link"))))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorPopoverEvent::Dismiss))));
                 self.shell("link-popover", &theme, animate_theme, cx)
                     .w(px(LINK_POPOVER_WIDTH).min((window.viewport_size().width - px(24.0)).max(px(0.0))))

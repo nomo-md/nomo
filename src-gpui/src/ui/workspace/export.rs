@@ -52,8 +52,8 @@ fn pdf_options(filename: &str) -> dialogs::SecondaryDialog {
         message: UiMessage::raw(filename), detail: None, notes: None, leading: Vec::new(),
         remember: Some(UiMessage::new("review.includePdf")),
         actions: vec![
-            SecondaryAction::new(UiMessage::toolbar("confirm"), IconName::Check, Tone::Primary),
-            SecondaryAction::new(UiMessage::toolbar("cancel"), IconName::Close, Tone::Normal),
+            SecondaryAction::new(UiMessage::toolbar("confirm"), IconName::Check, Tone::Primary).with_mnemonic('o'),
+            SecondaryAction::new(UiMessage::toolbar("cancel"), IconName::Close, Tone::Normal).with_mnemonic('c'),
         ],
         cancel: 1,
     }

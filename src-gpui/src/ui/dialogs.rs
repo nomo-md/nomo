@@ -19,8 +19,37 @@ pub(crate) enum DeleteChoice { Delete, SaveCopies, Cancel }
 enum DialogKind {
     Unsaved(UiMessage),
     Delete { path: SharedString, dirty: Vec<String> },
-    Message,
+    Message(Vec<char>),
     Secondary(SecondaryDialog),
+}
+
+impl DialogKind {
+    fn mnemonic(&self, index: usize) -> Option<char> {
+        match self {
+            Self::Unsaved(_) => ['s', 'd', 'c'].get(index).copied(),
+            Self::Delete { dirty, .. } if dirty.is_empty() => ['d', 'c'].get(index).copied(),
+            Self::Delete { .. } => ['d', 's', 'c'].get(index).copied(),
+            Self::Message(keys) => keys.get(index).copied(),
+            Self::Secondary(dialog) => dialog.actions.get(index)?.mnemonic,
+        }
+    }
+}
+
+pub(super) fn mnemonic_key(event: &KeyDownEvent) -> Option<char> {
+    let modifiers = event.keystroke.modifiers;
+    if event.is_held || modifiers.control || modifiers.platform || modifiers.function || modifiers.shift {
+        return None;
+    }
+    let [key] = event.keystroke.key.as_bytes() else { return None; };
+    key.is_ascii_alphabetic().then_some(char::from(key.to_ascii_lowercase()))
+}
+
+pub(super) fn mnemonic_label(label: impl Into<SharedString>, mnemonic: Option<char>) -> SharedString {
+    let label = label.into();
+    match mnemonic {
+        Some(key) => format!("{label} ({})", key.to_ascii_uppercase()).into(),
+        None => label,
+    }
 }
 
 #[derive(Default)]
@@ -31,10 +60,27 @@ pub(crate) fn init(cx: &mut App) {
     cx.set_global(NextPrompt::default());
     cx.set_prompt_builder(|level, title, message, actions, handle, window, cx| {
         // 元数据只在同步构造提示框时存在，不按文案或按钮数量猜测业务类型。
-        let kind = cx.global_mut::<NextPrompt>().0.take().unwrap_or(DialogKind::Message);
+        let kind = cx.global_mut::<NextPrompt>().0.take().unwrap_or_else(|| DialogKind::Message(Vec::new()));
         let view = cx.new(|cx| Confirmation::new(kind, level, title, message, actions, cx));
         handle.with_view(view, window, cx)
     });
+}
+
+pub(super) fn message<const N: usize>(
+    title: &str,
+    detail: &str,
+    actions: [(PromptButton, char); N],
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = Option<usize>> + use<N> {
+    let response = if window.has_active_prompt() {
+        None
+    } else {
+        let (buttons, keys): (Vec<_>, Vec<_>) = actions.into_iter().unzip();
+        cx.global_mut::<NextPrompt>().0 = Some(DialogKind::Message(keys));
+        Some(window.prompt(PromptLevel::Warning, title, Some(detail), &buttons, cx))
+    };
+    async move { response?.await.ok() }
 }
 
 fn unsaved_title(document: &UiMessage, locale: ToolbarLocale) -> String {
@@ -65,17 +111,17 @@ pub(crate) fn confirm_document_close(title: UiMessage, failed: bool, window: &mu
     -> impl Future<Output = SaveChoice> + use<>
 {
     let normal = (!failed).then(|| confirm_save(title.clone(), window, cx));
-    let response = if failed && !window.has_active_prompt() {
+    let response = failed.then(|| {
         let locale = ToolbarLocale::current(cx);
-        Some(window.prompt(PromptLevel::Warning, &title.render(locale), Some(locale.app_text("host.failedCloseMessage")), &[
-            PromptButton::cancel(locale.text("cancel")),
-            PromptButton::new(locale.app_text("host.discardAndClose")),
-        ], cx))
-    } else { None };
+        message(&title.render(locale), locale.app_text("host.failedCloseMessage"), [
+            (PromptButton::cancel(locale.text("cancel")), 'c'),
+            (PromptButton::new(locale.app_text("host.discardAndClose")), 'd'),
+        ], window, cx)
+    });
     async move {
         if let Some(normal) = normal { return normal.await; }
         match response {
-            Some(response) => match response.await { Ok(1) => SaveChoice::Discard, _ => SaveChoice::Cancel },
+            Some(response) => match response.await { Some(1) => SaveChoice::Discard, _ => SaveChoice::Cancel },
             None => SaveChoice::Cancel,
         }
     }
@@ -209,7 +255,13 @@ impl Confirmation {
                         window.refresh();
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(key) = mnemonic_key(event)
+                        && let Some(index) = (0..self.actions.len()).find(|&index| self.kind.mnemonic(index) == Some(key))
+                    {
+                        self.respond(index, cx);
+                    }
+                }
             }
         }
         // 提示框独占键盘，快捷键和普通字符都不能继续送往背后的编辑器。
@@ -229,6 +281,7 @@ impl Confirmation {
             (DialogKind::Delete { .. }, _) => locale.text("cancel").into(),
             _ => self.actions[index].label().clone(),
         };
+        let label = mnemonic_label(label, self.kind.mnemonic(index));
         let cancel = self.actions[index].is_cancel();
         let unsaved = matches!(self.kind, DialogKind::Unsaved(_));
         let delete = matches!(self.kind, DialogKind::Delete { .. });
@@ -250,8 +303,8 @@ impl Confirmation {
         let hover = self.hover[index].value();
         let leading = if cancel { IconName::Close } else if primary || save_copies { IconName::Save }
             else if delete { IconName::Trash2 } else if unsaved || destructive { IconName::AlertTriangle } else { IconName::Check };
-        let mut button = div().id(("confirmation-action", index)).relative().h(px(if unsaved { 36.0 } else { 32.0 }))
-            .min_w(px(0.0)).px(px(if unsaved { 12.0 } else { 14.0 })).flex().items_center().justify_center()
+        let mut button = div().id(("confirmation-action", index)).relative().min_h(px(if unsaved { 36.0 } else { 32.0 }))
+            .min_w(px(0.0)).py(px(6.0)).px(px(if unsaved { 12.0 } else { 14.0 })).flex().items_center().justify_center()
             .gap(px(if unsaved { 7.0 } else { 6.0 })).rounded(px(4.0)).border_1().border_color(border)
             .bg(if destructive { background } else { motion::color(background, hover_background, hover) })
             .border_color(if destructive { border } else { motion::color(border, hover_border, hover) })
@@ -265,7 +318,7 @@ impl Confirmation {
                 window.refresh();
             }))
             .child(icon(leading, if unsaved { 15.0 } else { 14.0 }, foreground))
-            .child(div().overflow_hidden().whitespace_nowrap().child(label))
+            .child(div().min_w_0().child(label))
             .on_click(cx.listener(move |dialog, _, _, cx| { dialog.respond(index, cx); cx.stop_propagation(); }));
         if self.keyboard_choice == Some(index) {
             // 焦点外框不能用实心阴影，透明的取消按钮会透出阴影色。
@@ -329,7 +382,7 @@ impl Render for Confirmation {
         let mut order: Vec<_> = (0..self.actions.len()).collect();
         if delete { order.reverse(); }
         let buttons = order.into_iter().map(|index| self.action(index, vertical, &theme, cx)).collect::<Vec<_>>();
-        let mut panel = div().id("confirmation-panel").w(px(if unsaved { 392.0 } else { 380.0 })).max_w(available_width)
+        let mut panel = div().id("confirmation-panel").w(px(if unsaved { 424.0 } else { 380.0 })).max_w(available_width)
             .max_h((viewport.height - inset * 2.0 - px(32.0)).max(px(0.0))).overflow_y_scroll()
             .flex().flex_col().rounded(px(8.0)).border_1().border_color(theme.border).bg(theme.app_bg)
             .text_color(theme.fg).shadow(vec![BoxShadow { color: gpui::black().opacity(if theme.dark { 0.42 } else { 0.22 }),
@@ -370,5 +423,49 @@ impl Render for Confirmation {
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |dialog, _, _, cx| { if let Some(index) = cancel { dialog.respond(index, cx); } cx.stop_propagation(); }))
             .child(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(stroke: &'static str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(stroke).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    #[test]
+    fn dialog_mnemonic_accepts_plain_letters_and_alt_only() {
+        for (plain, alt, letter) in [("s", "alt-s", 's'), ("d", "alt-d", 'd'), ("c", "alt-c", 'c')] {
+            assert_eq!(mnemonic_key(&key(plain)), Some(letter));
+            let mut event = key(alt);
+            assert_eq!(mnemonic_key(&event), Some(letter));
+            event.is_held = true;
+            assert_eq!(mnemonic_key(&event), None);
+        }
+        let mut caps_lock = key("d");
+        caps_lock.keystroke.key = "D".to_owned();
+        assert_eq!(mnemonic_key(&caps_lock), Some('d'));
+
+        for stroke in ["ctrl-s", "ctrl-alt-d", "cmd-c", "shift-d", "enter", "1"] {
+            assert_eq!(mnemonic_key(&key(stroke)), None, "{stroke}");
+        }
+    }
+
+    #[test]
+    fn dialog_mnemonic_follows_response_indexes() {
+        let save = DialogKind::Unsaved(UiMessage::raw("draft.md"));
+        assert_eq!([0, 1, 2].map(|index| save.mnemonic(index)), [Some('s'), Some('d'), Some('c')]);
+
+        let delete = DialogKind::Delete { path: "draft.md".into(), dirty: Vec::new() };
+        assert_eq!([0, 1, 2].map(|index| delete.mnemonic(index)), [Some('d'), Some('c'), None]);
+
+        let delete_dirty = DialogKind::Delete { path: "draft.md".into(), dirty: vec!["draft.md".into()] };
+        assert_eq!([0, 1, 2].map(|index| delete_dirty.mnemonic(index)), [Some('d'), Some('s'), Some('c')]);
+        assert_eq!(mnemonic_label("放弃修改", save.mnemonic(1)).as_ref(), "放弃修改 (D)");
     }
 }

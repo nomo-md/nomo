@@ -72,7 +72,10 @@ pub(super) fn handle_action(window: &mut Window, cx: &mut App) -> bool {
         let Some(cancel) = cx.global::<Updates>().install.transfer.as_ref().map(|t| t.cancel.clone()) else { return true; };
         let dialog = SecondaryDialog { kind: SecondaryKind::Update, title: UiMessage::toolbar("nativeUpdateDownload"),
             message: UiMessage::new("updates.downloadProgress").arg("percent",percent), detail: None, notes: None, cancel: 0, remember: None, leading: vec![],
-            actions: vec![A::new(UiMessage::toolbar("close"),IconName::Close,Tone::Normal), A::new(UiMessage::toolbar("nativeUpdateCancel"),IconName::Close,Tone::Warning)] };
+            actions: vec![
+                A::new(UiMessage::toolbar("close"), IconName::Close, Tone::Normal).with_mnemonic('c'),
+                A::new(UiMessage::toolbar("nativeUpdateCancel"), IconName::Close, Tone::Warning).with_mnemonic('d'),
+            ] };
         let reply = dialogs::choose(dialog,window,cx);
         window.to_async(cx).spawn(async move |_| { if reply.await.index == 1 { cancel.cancel(); } }).detach();
     } else { confirm(window, cx); }
@@ -86,7 +89,10 @@ pub(super) fn confirm(window: &mut Window, cx: &mut App) {
     let Some(ready) = &cx.global::<Updates>().install.ready else { return; };
     let dialog = SecondaryDialog { kind: SecondaryKind::Update, title: UiMessage::toolbar("nativeUpdateReady").arg("version",&ready.version),
         message: UiMessage::toolbar("nativeUpdateRestartHint"), detail: None, notes: None, cancel: 0, remember: None, leading: vec![],
-        actions: vec![A::new(UiMessage::toolbar("softwareUpdateLater"),IconName::Close,Tone::Normal), A::new(UiMessage::toolbar("nativeUpdateInstall"),IconName::RefreshCw,Tone::Primary)] };
+        actions: vec![
+            A::new(UiMessage::toolbar("softwareUpdateLater"), IconName::Close, Tone::Normal).with_mnemonic('l'),
+            A::new(UiMessage::toolbar("nativeUpdateInstall"), IconName::RefreshCw, Tone::Primary).with_mnemonic('i'),
+        ] };
     let reply = dialogs::choose(dialog,window,cx);
     window.to_async(cx).spawn(async move |context| {
         if reply.await.index == 1 { let _ = context.update(|_,cx| cx.defer(crate::quit_to_install)); }

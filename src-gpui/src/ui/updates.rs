@@ -105,7 +105,7 @@ fn show_store_update(window:&mut Window,cx:&mut App) {
     let message=UiMessage::new("updates.storeMessage");
     let open=UiMessage::new("updates.storeOpen");
     let dialog=SecondaryDialog {kind:SecondaryKind::Update,title:title.into(),message:message.into(),detail:Some(UiMessage::raw(format!("Nomo {}",env!("CARGO_PKG_VERSION")))),notes:None,
-        actions:vec![A::new(UiMessage::toolbar("close"),IconName::Close,Tone::Normal),A::new(open,IconName::ExternalLink,Tone::Primary)],cancel:0,remember:None,leading:Vec::new()};
+        actions:vec![A::new(UiMessage::toolbar("close"),IconName::Close,Tone::Normal).with_mnemonic('c'),A::new(open,IconName::ExternalLink,Tone::Primary).with_mnemonic('o')],cancel:0,remember:None,leading:Vec::new()};
     let response=dialogs::choose(dialog,window,cx);
     window.to_async(cx).spawn(async move |context| {let choice=response.await;if choice.index==1 {let _=context.update(|window,cx| {
         if let Err(error)=crate::windows_integration::open_store_updates(){show_error(error,window,cx);}
@@ -131,8 +131,16 @@ fn show_release(release:Release,success:bool,window:&mut Window,cx:&mut App) {
     let title=UiMessage::toolbar(if success {"softwareUpdateInstalledTitle"}else{"softwareUpdateReleaseTitle"}).arg("version",release.tag_name.trim_start_matches('v'));
     let message=format!("{}  ·  {}",release.tag_name,release.published_at.as_deref().unwrap_or("").split('T').next().unwrap_or(""));
     let dismiss = if success {"softwareUpdateStartUsing"} else if newer {"softwareUpdateLater"} else {"close"};
-    let mut actions=vec![A::new(UiMessage::toolbar(dismiss),if success{IconName::Check}else{IconName::Close},if success || !newer{Tone::Primary}else{Tone::Normal})];
-    if newer && !success {actions.push(A::new(UiMessage::toolbar(if in_app {"nativeUpdateDownload"}else if download.is_some(){"softwareUpdateDownloadPortable"}else{"nativeViewRelease"}),if in_app {IconName::Download} else {IconName::ExternalLink},Tone::Primary));}
+    let dismiss_key = if success { 's' } else if newer { 'l' } else { 'c' };
+    let mut actions=vec![A::new(UiMessage::toolbar(dismiss),if success{IconName::Check}else{IconName::Close},if success || !newer{Tone::Primary}else{Tone::Normal}).with_mnemonic(dismiss_key)];
+    if newer && !success {
+        let (label, key) = if in_app { ("nativeUpdateDownload", 'd') } else if download.is_some() {
+            ("softwareUpdateDownloadPortable", 'd')
+        } else {
+            ("nativeViewRelease", 'v')
+        };
+        actions.push(A::new(UiMessage::toolbar(label), if in_app { IconName::Download } else { IconName::ExternalLink }, Tone::Primary).with_mnemonic(key));
+    }
     let summary=update_summary(release.body.as_deref().unwrap_or(""));
     let locale=ToolbarLocale::current(cx);
     let notes=format!("{}\n\n[{}]({})",if summary.is_empty(){locale.text("softwareUpdateReleaseFallback")}else{summary},locale.text("softwareUpdateFullReleaseNotes"),release.html_url);
@@ -148,7 +156,10 @@ fn show_release(release:Release,success:bool,window:&mut Window,cx:&mut App) {
     });}).detach();
 }
 pub(crate) fn show_error(error:impl Into<UiMessage>,window:&mut Window,cx:&mut App) {
-    let dialog=SecondaryDialog {kind:SecondaryKind::Update,title:UiMessage::toolbar("nativeUpdateFailed"),message:error.into(),detail:None,notes:None,actions:vec![A::new(UiMessage::toolbar("close"),IconName::Close,Tone::Normal),A::new(UiMessage::toolbar("softwareUpdateCheckAgain"),IconName::RefreshCw,Tone::Primary)],cancel:0,remember:None,leading:Vec::new()};
+    let dialog=SecondaryDialog {kind:SecondaryKind::Update,title:UiMessage::toolbar("nativeUpdateFailed"),message:error.into(),detail:None,notes:None,actions:vec![
+        A::new(UiMessage::toolbar("close"), IconName::Close, Tone::Normal).with_mnemonic('c'),
+        A::new(UiMessage::toolbar("softwareUpdateCheckAgain"), IconName::RefreshCw, Tone::Primary).with_mnemonic('r'),
+    ],cancel:0,remember:None,leading:Vec::new()};
     let response=dialogs::choose(dialog,window,cx);
     window.to_async(cx).spawn(async move |context| {let choice=response.await;if choice.index==1 {let _=context.update(|window,cx|action(window,cx));}}).detach();
 }

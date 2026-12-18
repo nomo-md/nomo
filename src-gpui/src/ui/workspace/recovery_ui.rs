@@ -95,7 +95,7 @@ impl Workspace {
             cx.notify();return;
         }
         let mut actions=candidates.iter().map(|candidate|A::new(candidate.label(),IconName::FileText,Tone::Normal)).collect::<Vec<_>>();
-        actions.push(A::new(UiMessage::new("recovery.later"),IconName::Close,Tone::Normal));
+        actions.push(A::new(UiMessage::new("recovery.later"),IconName::Close,Tone::Normal).with_mnemonic('l'));
         let mut spec=dialog(UiMessage::new("recovery.title"),UiMessage::new("recovery.choose").into(),actions,candidates.len());
         if available>candidates.len() {spec.message=UiMessage::new("recovery.chooseMore").arg("shown",candidates.len()).arg("total",available);}
         if let Some(warning)=&catalog.warning {spec.detail=Some(UiMessage::new("recovery.legacyWarning").arg("error",warning));}
@@ -161,9 +161,10 @@ impl Workspace {
         let named=candidate.path.is_some();
         let message=UiMessage::new(if !candidate.verified {"recovery.unverified"} else if candidate.conflict {"recovery.conflict"} else {"recovery.found"}).arg("name",candidate.label());
         let spec=dialog(UiMessage::new("recovery.title"),message,vec![
-            A::new(UiMessage::new("recovery.saveAs"),IconName::Save,Tone::Accent),A::new(UiMessage::new("recovery.restore"),IconName::FileText,Tone::Primary),
-            A::new(if named {UiMessage::new("recovery.useDisk")}else{UiMessage::new("recovery.discard")},IconName::Trash2,if named {Tone::Normal}else{Tone::DangerSoft}),
-            A::new(UiMessage::new("recovery.later"),IconName::Close,Tone::Normal),
+            A::new(UiMessage::new("recovery.saveAs"), IconName::Save, Tone::Accent).with_mnemonic('s'),
+            A::new(UiMessage::new("recovery.restore"), IconName::FileText, Tone::Primary).with_mnemonic('r'),
+            A::new(if named {UiMessage::new("recovery.useDisk")}else{UiMessage::new("recovery.discard")},IconName::Trash2,if named {Tone::Normal}else{Tone::DangerSoft}).with_mnemonic(if named { 'u' } else { 'd' }),
+            A::new(UiMessage::new("recovery.later"), IconName::Close, Tone::Normal).with_mnemonic('l'),
         ],3);
         self.application_dialogs.busy=true;
         let response=dialogs::choose(spec,window,cx);
@@ -209,7 +210,10 @@ impl Workspace {
         cx.global_mut::<RecoveryCatalog>().busy.insert(candidate.document_id.clone(),owner);
         self.application_dialogs.busy=true;
         let message=UiMessage::new(if candidate.is_legacy() {"recovery.discardLegacy"} else {"recovery.discardPrompt"}).arg("name",candidate.label());
-        let response=dialogs::choose(dialog(UiMessage::new("recovery.discardTitle"),message,vec![A::new(UiMessage::new("recovery.keep"),IconName::Close,Tone::Normal),A::new(UiMessage::new("recovery.discard"),IconName::Trash2,Tone::Danger)],0),window,cx);
+        let response=dialogs::choose(dialog(UiMessage::new("recovery.discardTitle"),message,vec![
+            A::new(UiMessage::new("recovery.keep"), IconName::Close, Tone::Normal).with_mnemonic('k'),
+            A::new(UiMessage::new("recovery.discard"), IconName::Trash2, Tone::Danger).with_mnemonic('d'),
+        ],0),window,cx);
         cx.spawn_in(window,async move |this,cx| {
             let choice=response.await;
             let result=if choice.index==1 {let candidate=candidate.clone();Some(cx.background_executor().spawn(async move{manager.dismiss_recovery(&candidate)}).await)}else{None};

@@ -1,6 +1,7 @@
 //! 云端工作区的保存窗口。目录按需在后台读取，本机保存交给系统选择器。
 use super::{
     components::{button, icon, tooltip, ButtonKind, IconName},
+    dialogs::mnemonic_key,
     text_field::{FieldEvent, TextField},
     toolbar_i18n::ToolbarLocale,
 };
@@ -182,6 +183,20 @@ impl Picker {
         window.remove_window();
     }
 
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !event.keystroke.modifiers.alt || self.local_pending || self.field.read(cx).is_composing() {
+            return;
+        }
+        match mnemonic_key(event) {
+            Some('s') => self.choose(window, cx),
+            Some('l') => self.choose_local(window, cx),
+            Some('c') => window.remove_window(),
+            _ => return,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
     fn breadcrumbs(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let ancestors: Vec<_> = self.directory.ancestors().take_while(|p| p.starts_with(&self.root)).collect();
         let mut bar = div().id("dav-path").track_scroll(&self.breadcrumb_scroll).overflow_x_scroll()
@@ -259,6 +274,7 @@ impl Render for Picker {
         let ready = matches!(self.listing, Some(Ok(_))) && !self.local_pending;
         div().size_full().flex().flex_col().font_family(crate::theme::ui_font_family())
             .text_size(px(14.)).text_color(theme.fg).bg(theme.surface)
+            .capture_key_down(cx.listener(Self::on_key))
             .child(div().flex_1().min_h_0().px(px(16.)).flex().flex_col()
                 .child(self.breadcrumbs(&theme, cx))
                 .child(self.directory_list(&theme, locale, cx)))
@@ -266,13 +282,13 @@ impl Render for Picker {
                 .border_t_1().border_color(theme.border).bg(theme.app_bg)
                 .child(div().flex().items_center().gap(px(10.)).child(locale.app_text("dav.filename")).child(self.field.clone()))
                 .when_some(self.feedback.clone(), |footer, message| footer.child(div().text_size(px(12.)).text_color(theme.danger).child(message)))
-                .child(div().flex().items_center().justify_between()
-                    .child(button("dav-local", locale.app_text("dav.saveLocally"), Some(IconName::Monitor), ButtonKind::Ghost, &theme)
+                .child(div().flex().flex_wrap().gap(px(8.)).items_center().justify_between()
+                    .child(button("dav-local", format!("{} (Alt+L)", locale.app_text("dav.saveLocally")), Some(IconName::Monitor), ButtonKind::Ghost, &theme)
                         .when(!self.local_pending, |b| b.on_click(cx.listener(|view, _, window, cx| view.choose_local(window, cx)))))
                     .child(div().flex().gap(px(8.))
-                        .child(button("dav-cancel", locale.text("cancel"), None, ButtonKind::Secondary, &theme)
+                        .child(button("dav-cancel", format!("{} (Alt+C)", locale.text("cancel")), None, ButtonKind::Secondary, &theme)
                             .on_click(|_, window, _| window.remove_window()))
-                        .child(button("dav-confirm", locale.app_text("menu.save"), None,
+                        .child(button("dav-confirm", format!("{} (Alt+S)", locale.app_text("menu.save")), None,
                             if ready { ButtonKind::Primary } else { ButtonKind::Disabled }, &theme)
                             .when(ready, |b| b.on_click(cx.listener(|view, _, window, cx| view.choose(window, cx))))))))
     }

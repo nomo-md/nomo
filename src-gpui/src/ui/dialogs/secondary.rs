@@ -12,9 +12,25 @@ pub(crate) enum SecondaryKind {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Tone { Normal, Primary, Accent, TextAccent, Quiet, Warning, Danger, DangerSoft }
-pub(crate) struct SecondaryAction { pub label: UiMessage, pub icon: IconName, pub tone: Tone }
+pub(crate) struct SecondaryAction {
+    pub label: UiMessage,
+    pub icon: IconName,
+    pub tone: Tone,
+    pub(super) mnemonic: Option<char>,
+}
 impl SecondaryAction {
-    pub(crate) fn new(label: impl Into<UiMessage>, icon: IconName, tone: Tone) -> Self { Self { label: label.into(), icon, tone } }
+    pub(crate) fn new(label: impl Into<UiMessage>, icon: IconName, tone: Tone) -> Self {
+        Self { label: label.into(), icon, tone, mnemonic: None }
+    }
+
+    pub(crate) fn with_mnemonic(mut self, key: char) -> Self {
+        self.mnemonic = Some(key);
+        self
+    }
+
+    fn button_label(&self, locale: ToolbarLocale) -> SharedString {
+        mnemonic_label(self.label.render(locale), self.mnemonic)
+    }
 }
 pub(crate) struct SecondaryDialog {
     pub kind: SecondaryKind,
@@ -94,7 +110,7 @@ impl Confirmation {
             .text_color(foreground).text_size(px(if update {12.0}else if dialog.kind==SecondaryKind::Folder{13.0}else{12.5})).cursor_pointer()
             .opacity(if solid { 1.0 - 0.1 * hover } else { 1.0 })
             .on_hover(cx.listener(move |dialog, hovered, window, cx| { dialog.hover[index].set(*hovered, reduced_motion(cx), Duration::from_millis(140)); cx.notify(); window.refresh(); }))
-            .when(dialog.kind!=SecondaryKind::Folder,|el|el.child(icon(action.icon,15.0,foreground))).child(div().min_w_0().line_height(relative(1.35)).child(action.label.render(ToolbarLocale::current(cx))))
+            .when(dialog.kind!=SecondaryKind::Folder,|el|el.child(icon(action.icon,15.0,foreground))).child(div().min_w_0().line_height(relative(1.35)).child(action.button_label(ToolbarLocale::current(cx))))
             .on_click(cx.listener(move |dialog, _, _, cx| { dialog.respond(index, cx); cx.stop_propagation(); }));
         if self.keyboard_choice == Some(index) { button = button.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(6.0)).border_2().border_color(theme.accent)); }
         button
@@ -140,7 +156,7 @@ impl Confirmation {
         let columns = if dialog.kind == SecondaryKind::External { if viewport.width <= px(400.0) {1} else if viewport.width <= px(650.0) {2} else {4} }
             else if dialog.kind == SecondaryKind::Close && viewport.width <= px(460.0) {1} else {dialog.actions.len().max(1)};
         let available = f32::from(viewport.width).min(dialog.width()) - 72.0;
-        let widest = dialog.actions.iter().skip(dialog.leading.len()).map(|action| action.label.render(locale).chars()
+        let widest = dialog.actions.iter().skip(dialog.leading.len()).map(|action| action.button_label(locale).chars()
             .map(|ch| if ch.is_ascii() { 6.5 } else { 12.5 }).sum::<f32>() + 46.0).fold(1.0_f32, f32::max);
         let columns = columns.min(((available / widest).floor() as usize).max(1));
         let mut actions = div().flex().flex_col().flex_none().gap(px(10.0));
