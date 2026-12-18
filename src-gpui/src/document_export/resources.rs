@@ -34,6 +34,9 @@ impl Renderer<'_, '_> {
         base.join(&value.replace('\\', "/")).ok().filter(|url| url.scheme() == "file").map(String::from)
     }
     pub(super) fn image(&mut self, props: &ImageProperties) -> Result<(), String> {
+        self.sized_image(props, None)
+    }
+    pub(super) fn sized_image(&mut self, props: &ImageProperties, height: Option<f32>) -> Result<(), String> {
         self.output.check()?;
         self.resource_count += 1;
         if self.resource_count > 2048 { return Err("图片数量超过 HTML 导出预算。".into()); }
@@ -81,9 +84,14 @@ impl Renderer<'_, '_> {
         self.output.raw("\" alt=\"")?; self.output.attr(&props.alt)?; self.output.raw("\" title=\"")?; self.output.attr(&props.title)?;
         self.output.raw("\" style=\"")?;
         if let Some(width) = crate::image_import::normalize_width(&props.width) { self.output.raw("width:")?; self.output.raw(&width)?; self.output.raw(";")?; }
+        if let Some(height) = height.filter(|value| value.is_finite() && *value > 0.0) {
+            self.output.raw(&format!("height:{}px;", height.min(2400.0)))?;
+        }
         self.output.raw(match props.align.as_str() {
             "center" => "display:block;margin-left:auto;margin-right:auto", "left" => "display:block;margin-right:auto",
-            "right" => "display:block;margin-left:auto", _ => ""
+            "right" => "display:block;margin-left:auto",
+            "middle" | "absmiddle" => "vertical-align:middle", "top" => "vertical-align:top",
+            "bottom" => "vertical-align:bottom", "texttop" => "vertical-align:text-top", _ => ""
         })?;
         self.output.raw("\">")
     }

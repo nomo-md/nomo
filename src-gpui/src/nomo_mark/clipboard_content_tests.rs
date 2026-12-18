@@ -225,3 +225,49 @@ fn base64_only_allowed_in_valid_image_sources() {
     assert!(!sanitize_html(&format!("<a href=\"{url}\">a</a>")).contains("data:"));
     assert!(!sanitize_html("<img src=\"data:image/png;base64,SGVsbG8=\">").contains("data:"));
 }
+
+#[test]
+fn html_output_filters_raw_text_across_markdown_events_and_keeps_safe_children() {
+    let source = "<script>\n<img src=\"hidden.png\">\nsecret\n</script>\n\n<foo><kbd>Ctrl</kbd> <ins>留下</ins></foo>\n";
+    for rich in [html(source), sanitize_html(source)] {
+        for forbidden in ["<script", "hidden.png", "secret", "<foo"] {
+            assert!(!rich.contains(forbidden), "{rich}");
+        }
+        assert!(rich.contains("<kbd>Ctrl</kbd>") && rich.contains("<ins>留下</ins>"), "{rich}");
+    }
+    let unsafe_link = r#"<a href="jav&#97;script:noop()" onclick="run()">文字</a>"#;
+    assert_eq!(from_html(unsafe_link), "文字");
+    let markup = sanitize_html(r#"<svg><svg></svg><img src="hidden.png"></svg><img src="badge.svg" width="50000" height="26" align="absmiddle" loading="lazy" onerror="run()">"#);
+    for expected in ["badge.svg", "width=\"2400\"", "height=\"26\"", "align=\"absmiddle\""] {
+        assert!(markup.contains(expected), "{markup}");
+    }
+    assert!(!markup.contains("hidden.png") && !markup.contains("onerror") && !markup.contains("loading"));
+}
+
+#[test]
+fn html_external_paste_prunes_only_redundant_spans_and_keeps_internal_source() {
+    let source = r#"<span data-id="123"><span style="padding:1px">文字</span><span style="color:red"></span></span>"#;
+    assert_eq!(from_html(source), "文字");
+    let rich = super::super::clipboard_fragment::encode("文字", &html(source), source).unwrap();
+    assert_eq!(from_rich_clipboard("文字", &rich), source);
+    let nested = from_html(r#"<span><span style="color:red;font-weight:700">红</span>黑</span>"#);
+    assert_eq!(nested.matches("<span").count(), 1, "{nested}");
+    assert!(nested.contains("font-weight:bold") && nested.contains("color:#ff0000ff") && nested.ends_with("红</span>黑"));
+    let aligned = from_html(r#"<p align="center" class="Word"><a href="https://example.org/" style="text-decoration:none;" onclick="x">链接</a></p>"#);
+    assert!(aligned.contains("align=\"center\"") && aligned.contains("text-decoration:none") && !aligned.contains("onclick"));
+}
+
+#[test]
+fn html_partial_copy_orders_hidden_tags_and_markdown_by_source() {
+    for (source, expected) in [
+        ("**<span style='color:red'><kbd>ABC</kbd></span>**", "**<span style='color:red'><kbd>B</kbd></span>**"),
+        ("<span style='color:red'>**ABC**</span>", "<span style='color:red'>**B**</span>"),
+        ("<code>ABC</code>", "<code>B</code>"),
+    ] {
+        let parsed = parse(source);
+        let start = source.find('B').unwrap();
+        let copied = selected(&parsed, start..start + 1, CopyFormat::Readable).unwrap();
+        assert_eq!(copied.text, "B");
+        assert_eq!(copied.source, expected);
+    }
+}

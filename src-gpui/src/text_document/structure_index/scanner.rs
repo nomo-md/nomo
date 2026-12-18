@@ -583,6 +583,28 @@ mod tests {
         result
     }
     #[test]
+    fn html_external_table_keeps_window_budget_and_row_boundaries() {
+        for (header, footer) in [("<table>", "</table>"), ("<table class=grid><tbody>", "</tbody></table>")] {
+            let source = format!("{header}\n{}{footer}\n\n# End\n", "<tr><td>中文</td><td>content</td></tr>\n".repeat(3000));
+            let blocks = scan(&source, 4096, MAX_SEMANTIC_BYTES);
+            let mut rows = 0;
+            let mut count = 0;
+            for block in &blocks {
+                let Some(slice) = &block.table_slice else { continue; };
+                assert!(slice.html);
+                assert_eq!(slice.first_body_row, rows);
+                let part = &source[block.from_byte as usize..block.to_byte as usize];
+                assert!(part.len() <= MAX_SEMANTIC_BYTES);
+                assert_eq!(part.matches("<tr>").count(), part.matches("</tr>").count());
+                rows += part.matches("<tr>").count() as u64;
+                count += 1;
+            }
+            assert_eq!(rows, 3000);
+            assert!(count > 1);
+            assert!(blocks.iter().any(|block| !block.headings.is_empty()));
+        }
+    }
+    #[test]
     fn base64_stream_keeps_small_index_and_following_heading() {
         let url = format!("data:image/png;base64,{}", "Abcd".repeat(34000));
         let source = format!("标题前\r\n\r\n![图]({url}){{width=50%}}\r\n\r\n[id]: <{url}> \"title\"\r\n\r\n# 跟随🙂\r\n");

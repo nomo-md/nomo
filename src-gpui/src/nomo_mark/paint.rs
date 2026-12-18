@@ -56,11 +56,13 @@ fn link_spans(parsed: &super::parse::ParsedWindow) -> Vec<LinkSpan<'_>> {
     }
     for span in parsed.inline.iter().filter(|span| span.format == super::parse::InlineFormat::Link) {
         if let Some(href) = super::nomo_syntax::html_tag(&parsed.source, span.open.start).and_then(|mut tag| tag.attrs.remove("href")) {
-            links.push(LinkSpan { source: span.range(), target: Cow::Owned(html_escape::decode_html_entities(&href).into_owned()) });
+            if super::html_table::safe_target(&href, false) {
+                links.push(LinkSpan { source: span.range(), target: Cow::Owned(href) });
+            }
         }
     }
     for run in parsed.html_cells().flat_map(|cell| &cell.runs) {
-        let target = if let Some(url) = &run.link { Cow::Borrowed(url.as_str()) }
+        let target = if let Some(url) = &run.link { Cow::Borrowed(url.as_ref()) }
             else if let Some(InlineAtom::Footnote(id)) = &run.atom { Cow::Owned(footnote_target(id)) }
             else { continue; };
         links.push(LinkSpan { source: run.source.clone(), target });

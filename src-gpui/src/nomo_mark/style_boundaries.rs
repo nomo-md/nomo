@@ -1,4 +1,4 @@
-//! 易读模式中 span/font 的标签不占光标步数。只记录当前窗口内配对的源码位置，
+//! 易读模式中的纯样式标签不占光标步数。只记录当前窗口内配对的源码位置，
 //! 不加入会在选中时显露标记的 InlineFormat，也不保存属性或正文副本。
 use super::{nomo_syntax, protocol::DocumentSelection};
 use std::ops::Range;
@@ -23,10 +23,10 @@ pub(super) struct Builder {
 
 impl Builder {
     pub fn observe(&mut self, source: &str, range: &Range<usize>) {
-        let Some(name) = source[range.clone()].trim_start_matches("</").trim_start_matches('<').get(..4) else { return; };
-        let name = if name.eq_ignore_ascii_case("span") { "span" }
-            else if name.eq_ignore_ascii_case("font") { "font" }
-            else { return; };
+        let raw = source[range.clone()].trim_start_matches("</").trim_start_matches('<');
+        let word = raw.split(['>', ' ', '\n', '\r', '\t']).next().unwrap_or_default();
+        let Some(name) = ["span", "font", "kbd", "small", "big"].into_iter()
+            .find(|name| word.eq_ignore_ascii_case(name)) else { return; };
         let Some(tag) = nomo_syntax::html_tag(source, range.start)
             .filter(|tag| tag.end == range.end && tag.name == name && !tag.self_closing)
         else { return; };
@@ -64,7 +64,56 @@ impl Builder {
     pub fn finish(self) -> StyleBoundaries { self.tags }
 }
 
+// 仅新生成的右半段需要去除唯一锚点。已有标签保留原始属性顺序和引号。
+pub(super) fn continue_tag(raw: &str, output: &mut String) {
+    let Some(tag) = nomo_syntax::html_tag(raw, 0).filter(|tag| tag.attrs.contains_key("id")
+        || tag.attrs.contains_key("name") || tag.attrs.keys().any(|key| key.starts_with("on")))
+    else { output.push_str(raw); return; };
+    output.push('<');
+    output.push_str(&tag.name);
+    for (key, value) in tag.attrs {
+        if matches!(key.as_str(), "id" | "name") || key.starts_with("on") { continue; }
+        output.push(' ');
+        output.push_str(&key);
+        output.push_str("=\"");
+        output.push_str(&html_escape::encode_double_quoted_attribute(&value));
+        output.push('"');
+    }
+    output.push('>');
+}
+
 impl StyleBoundaries {
+    // HTML 容器内的样式与 Markdown 行内事件不同。只在分段、跨标签编辑及越过
+    // 隐藏标记删除时，按当前单元格建立临时边界；常规键入不重新扫描标签。
+    pub(super) fn for_cell(source: &str, content: Range<usize>) -> Option<Self> {
+        let mut tags = Self::default();
+        let mut stack = Vec::new();
+        let mut at = content.start;
+        while let Some(offset) = source[at..content.end].find('<') {
+            let start = at + offset;
+            if source[start..content.end].starts_with("<!--") {
+                at = start + 4 + source[start + 4..content.end].find("-->")? + 3;
+                continue;
+            }
+            let tag = nomo_syntax::html_tag(&source[..content.end], start)?;
+            at = tag.end;
+            if tag.self_closing || matches!(tag.name.as_str(), "br" | "wbr" | "img" | "source" | "input" | "p") { continue; }
+            let index = tags.markers.len();
+            let partner = if tag.closing {
+                let (name, opening): (String, usize) = stack.pop()?;
+                if name != tag.name { return None; }
+                tags.markers[opening].partner = index;
+                opening
+            } else {
+                if stack.len() >= 128 { return None; }
+                stack.push((tag.name, index));
+                index
+            };
+            tags.markers.push(Marker { range: start..at, partner });
+        }
+        stack.is_empty().then_some(tags)
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         self.markers.capacity() * std::mem::size_of::<Marker>()
     }
@@ -164,7 +213,13 @@ impl StyleBoundaries {
             let before_opening = text.len();
             for marker in &self.markers[..end] {
                 if marker.partner >= end {
-                    text.push_str(&source[marker.range.clone()]);
+                    let raw = &source[marker.range.clone()];
+                    if marker.range.end <= cut.start {
+                        continue_tag(raw, text);
+                    } else {
+                        // 开标签本身被选区覆盖时只移动一次，原锚点随右侧文字保留。
+                        text.push_str(raw);
+                    }
                 }
             }
             return closing.len() + text.len() - before_opening;

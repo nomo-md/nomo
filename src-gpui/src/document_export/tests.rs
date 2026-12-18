@@ -467,3 +467,48 @@ fn base64_html_pdf_and_word_preserve_real_images() {
     }
     port.close(true).unwrap();
 }
+
+#[test]
+fn html_output_nested_styles_and_suppressed_content_are_shared_by_exports() {
+    let request = WindowRequest::default();
+    let job = Job { request: &request, started: Instant::now() };
+    let mut report = ExportReport::default();
+    let source = r#"<script>
+secret
+<img src="hidden.png">
+</script>
+
+<!-- markdownlint-disable MD033 -->
+
+<h2 align="center"><span style="font-size:150%;font-weight:700"><span style="font-style:italic;text-decoration:underline">标题</span>外层</span>原文</h2>
+
+<foo><kbd>Ctrl</kbd> <ins>插入</ins></foo>
+
+<a href="jav&#97;script:noop()" onclick="run()">保留文字</a>
+"#;
+    let model = model::parse(source, &job, &mut report).unwrap();
+    let paragraphs = model.blocks.iter().filter_map(|b| if let Block::Paragraph(p) = b { Some(p) } else { None }).collect::<Vec<_>>();
+    let heading = paragraphs.iter().find(|p| p.heading == 2).unwrap();
+    assert_eq!(heading.align, pulldown_cmark::Alignment::Center);
+    let find = |label: &str| heading.runs.iter().find(|r| r.label() == label).unwrap().style.clone();
+    let style = find("标题");
+    assert!(style.bold && style.italic && style.underline && style.font_scale == 1500);
+    let outer = find("外层");
+    assert!(outer.bold && !outer.italic && !outer.underline && outer.font_scale == 1500);
+    assert!(!find("原文").bold);
+    let text = paragraphs.iter().flat_map(|p| &p.runs).map(model::Run::label).collect::<String>();
+    assert!(text.contains("Ctrl") && text.contains("保留文字") && !text.contains("secret") && !text.contains("markdownlint"), "{text}");
+
+    let folder = Folder::new();
+    let port = NativeWindowPort::open(folder.0.join("session"), "html-output".into(), None, Some(source.to_owned())).unwrap();
+    let path = folder.0.join("output.html");
+    export(Format::Html, Snapshot::capture(port.clone(), 0, None).unwrap(), &path, "测试", appearance(), WindowRequest::default()).unwrap();
+    let markup = std::fs::read_to_string(path).unwrap();
+    for expected in ["<kbd>Ctrl</kbd>", "<ins>插入</ins>", "font-weight:bold", "font-style:italic", "保留文字"] {
+        assert!(markup.contains(expected), "missing {expected}");
+    }
+    for forbidden in ["<foo", "markdownlint", "secret", "hidden.png", "onclick", "javascript:", "<script"] {
+        assert!(!markup.contains(forbidden), "found {forbidden}");
+    }
+    port.close(true).unwrap();
+}

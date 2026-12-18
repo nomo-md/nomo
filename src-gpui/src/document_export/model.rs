@@ -1,5 +1,6 @@
 //! PDF/Word 共用的临时语义模型；只在固定快照的后台导出任务中存在。
 use super::{Job, ExportReport};
+use crate::nomo_mark::clipboard_content::HiddenHtml;
 use crate::{markdown_templates::InlineFormat, nomo_mark::{html_table::{self, InlineAtom, HtmlTable, HtmlFragment}, image_properties::ImageProperties, nomo_syntax}};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, sync::Arc};
@@ -17,8 +18,14 @@ impl Style {
     fn html(&mut self, html: crate::nomo_mark::html_style::HtmlStyle) {
         self.foreground = html.foreground.or(self.foreground);
         self.background = html.background.or(self.background);
+        self.font_scale = html.resolved_scale(self.font_scale);
         if html.font_family.is_some() { self.font_family = html.font_family; }
-        if html.font_scale > 0 { self.font_scale = html.font_scale; }
+        self.bold = html.bold.unwrap_or(self.bold);
+        self.italic = html.italic.unwrap_or(self.italic);
+        self.underline = html.underline.unwrap_or(self.underline);
+        self.strike = html.strike.unwrap_or(self.strike);
+        self.shift = html.shift.unwrap_or(self.shift);
+        self.mono |= html.mono;
     }
     pub fn background_rgb(&self, theme: &crate::theme::Theme) -> Option<[u8; 3]> {
         self.background.map(|color| composite(match color {
@@ -78,6 +85,9 @@ pub(super) struct Model {
     pub blocks: Vec<Block>, pub footnotes: BTreeMap<String, Vec<Block>>,
     pub lists: Vec<Option<u64>>,
 }
+fn alignment(value: Option<&str>) -> Alignment {
+    match value { Some("center") => Alignment::Center, Some("right") => Alignment::Right, Some("left") => Alignment::Left, _ => Alignment::None }
+}
 fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH | Options::ENABLE_GFM | Options::ENABLE_SUPERSCRIPT | Options::ENABLE_SUBSCRIPT
@@ -87,7 +97,7 @@ pub(super) fn parse(source: &str, job: &Job, report: &mut ExportReport) -> Resul
     let source = &source[base..];
     let mut builder = Builder { model: Model::default(), paragraph: Paragraph::default(), styles: Vec::new(),
         lists: Vec::new(), quote: 0, pending: None, note: None, slugs: BTreeSet::new(), suffixes: BTreeMap::new(),
-        references: Arc::new(BTreeMap::new()), nodes: 0, bytes: 0, events: 0, job, report };
+        references: Arc::new(BTreeMap::new()), hidden: HiddenHtml::default(), nodes: 0, bytes: 0, events: 0, job, report };
     let projected = nomo_syntax::project_comment_paragraphs(source, options());
     let parser = Parser::new_ext(&projected, options());
     let mut reference_bytes = 0;
@@ -109,6 +119,7 @@ struct Builder<'a> {
     model: Model, paragraph: Paragraph, styles: Vec<(String, Style)>, lists: Vec<ListItem>,
     quote: usize, pending: Option<ListItem>, note: Option<String>, slugs: BTreeSet<String>,
     suffixes: BTreeMap<String, usize>, references: Arc<BTreeMap<String, (String, String)>>,
+    hidden: HiddenHtml,
     nodes: usize, bytes: usize, events: usize, job: &'a Job<'a>, report: &'a mut ExportReport,
 }
 impl Builder<'_> {
@@ -188,6 +199,10 @@ impl Builder<'_> {
                 if matches!(event, Event::Text(_)) { range.start = skip.end; event = Event::Text(source[range.clone()].into()); } else { continue; }
             }
             let origin = base + range.start..base + range.end;
+            if self.hidden.active() {
+                if let Event::Html(value) | Event::InlineHtml(value) = event { self.raw_html(&value, base + range.start)?; }
+                continue;
+            }
             match event {
                 Event::Start(Tag::Paragraph) => { if table.is_none() { self.flush()?; } },
                 Event::End(TagEnd::Paragraph) => { if table.is_none() { self.flush()?; } },
@@ -340,11 +355,31 @@ impl Builder<'_> {
         let mut cursor = fragment.source.start;
         let end = fragment.source.end;
         let mut tables = fragment.tables.into_iter().peekable();
-        for cell in fragment.cells {
+        let mut lists: [Option<ListItem>; 9] = [None; 9];
+        for (cell, block) in fragment.cells.into_iter().zip(fragment.blocks) {
             while tables.peek().is_some_and(|table| table.source.start < cell.source.start) {
                 self.html_table(source, tables.next().unwrap(), &mut cursor, base)?;
             }
+            if block.rule { self.block(Block::Rule)?; continue; }
             for run in cell.runs { self.html_styles_until(source, &mut cursor, run.source.start)?; self.html_run(run, base)?; }
+            if !self.paragraph.runs.is_empty() {
+                self.paragraph.heading = block.heading.unwrap_or(0);
+                self.paragraph.align = alignment(cell.align.as_deref());
+                self.paragraph.quote |= block.quote;
+                let level = block.depth.saturating_sub(usize::from(block.list.is_some())).min(8);
+                self.paragraph.indent = self.paragraph.indent.max(level);
+                if let Some(number) = block.list {
+                    let previous = lists[level].filter(|item| item.number.map(|n| n.saturating_add(1)) == number);
+                    let id = previous.map_or_else(|| { self.model.lists.push(number); self.model.lists.len() }, |item| item.id);
+                    lists[level] = Some(ListItem { id, level, number });
+                    lists[level + 1..].fill(None);
+                    self.paragraph.list = lists[level];
+                } else { lists.fill(None); }
+                for run in &mut self.paragraph.runs {
+                    run.style.mono |= block.pre;
+                    run.style.bold |= block.definition;
+                }
+            }
             self.flush()?;
         }
         for table in tables { self.html_table(source, table, &mut cursor, base)?; }
@@ -352,20 +387,29 @@ impl Builder<'_> {
         Ok(())
     }
     fn html_run(&mut self, run: html_table::InlineRun, base: usize) -> Result<(), String> {
-        let mut style = self.style(); for format in run.formats { style.format(format); } style.link = run.link.or(style.link);
+        // html_styles_until 已按源码顺序计算嵌套和样式重置，不能在末尾重新套用外层粗斜体。
+        let mut style = self.style();
+        style.highlight |= run.formats.contains(&InlineFormat::Highlight);
+        style.link = run.link.map(|url| url.to_string()).or(style.link);
         let content = match run.atom {
             Some(InlineAtom::Image { src, alt, width, align, .. }) => Content::Image(ImageProperties { src, alt, title: String::new(), width: width.map(|w| match w {
                 crate::nomo_mark::image_properties::ImageWidth::Pixels(v) => format!("{v}px"),
                 crate::nomo_mark::image_properties::ImageWidth::Percent(v) => format!("{v}%"),
             }).unwrap_or_default(), align: align.unwrap_or_default() }),
             Some(InlineAtom::Math(tex)) => Content::Math(tex, false),
-            Some(InlineAtom::Comment(text)) => { style.color = Some([55, 120, 65]); Content::Text(text) },
+            Some(InlineAtom::Comment(text)) => {
+                if matches!(text.trim(), "toc" | "/toc") || crate::text_document::markdown_lint::is_directive(&text) { return Ok(()); }
+                style.color = Some([55, 120, 65]); Content::Text(text) },
             Some(InlineAtom::Footnote(label)) => Content::Footnote(label), None => Content::Text(run.text),
         };
         self.push_run(Run { content, style, source: Some(base + run.source.start..base + run.source.end) })
     }
     fn html_table(&mut self, source: &str, t: HtmlTable, cursor: &mut usize, base: usize) -> Result<(), String> {
         if t.columns > 64 || t.rows > 2048 { return Err("表格超过导出预算（2048 行／64 列）。".into()); }
+        if let Some(range) = &t.caption {
+            self.raw_html(&source[range.clone()], base + range.start)?;
+            self.flush()?;
+        }
         let mut table = Table { rows: t.rows, columns: t.columns, cells: Vec::new(), widths: vec![0.0; t.columns] };
         for c in t.cells {
             for (offset, width) in c.widths.iter().enumerate() { if let Some(w) = table.widths.get_mut(c.column + offset) { *w = (*width as f32).max(*w); } }
@@ -378,7 +422,10 @@ impl Builder<'_> {
         self.block(Block::Table(table))
     }
     fn html_style_tag(&mut self, tag: &nomo_syntax::HtmlTag) -> Result<(), String> {
-        if !matches!(tag.name.as_str(), "font" | "span") || tag.self_closing { return Ok(()); }
+        if !matches!(tag.name.as_str(), "font" | "span" | "kbd" | "small" | "big" | "p" | "div" | "section" | "td" | "th"
+            | "article" | "center" | "header" | "footer" | "figure" | "figcaption" | "li" | "ul" | "ol" | "dt" | "dd" | "blockquote" | "pre"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "strong" | "b" | "i" | "em" | "u" | "ins" | "mark"
+            | "s" | "del" | "strike" | "sup" | "sub" | "code") || tag.self_closing { return Ok(()); }
         if tag.closing { self.end_style(&tag.name); }
         else {
             self.start_style(&tag.name, None, None)?;
@@ -403,10 +450,19 @@ impl Builder<'_> {
         let mut at = 0;
         while at < source.len() {
             self.tick()?;
+            if self.hidden.active() {
+                if let Some(tag) = nomo_syntax::html_tag(source, at) {
+                    self.hidden.consume(&tag); at = tag.end;
+                } else {
+                    at += source[at..].chars().next().unwrap().len_utf8();
+                    at += source[at..].find('<').unwrap_or(source.len() - at);
+                }
+                continue;
+            }
             if source[at..].starts_with("<!--") {
                 if let Some(end) = source[at+4..].find("-->") {
                     let text = source[at+4..at+4+end].trim();
-                    if !matches!(text, "toc" | "/toc") { let mut r = Run::text(text); r.source = Some(base + at..base + at + end + 7); r.style.color = Some([55,120,65]); self.push_run(r)?; }
+                    if !matches!(text, "toc" | "/toc") && !crate::text_document::markdown_lint::is_directive(text) { let mut r = Run::text(text); r.source = Some(base + at..base + at + end + 7); r.style.color = Some([55,120,65]); self.push_run(r)?; }
                     at += end+7; continue;
                 }
             }
@@ -414,17 +470,32 @@ impl Builder<'_> {
             if let Some(tag) = nomo_syntax::html_tag(source, at) {
                 let origin = base + at..base + tag.end;
                 at = tag.end;
-                if matches!(tag.name.as_str(), "font" | "span") { self.html_style_tag(&tag)?; continue; }
+                if self.hidden.consume(&tag) { continue; }
+                if matches!(tag.name.as_str(), "font" | "span" | "small" | "big" | "kbd") { self.html_style_tag(&tag)?; continue; }
                 let format = match tag.name.as_str() { "b" | "strong" => Some(InlineFormat::Strong), "i" | "em" => Some(InlineFormat::Emphasis),
-                    "u" => Some(InlineFormat::Underline), "mark" => Some(InlineFormat::Highlight), "code" => Some(InlineFormat::Code),
+                    "u" | "ins" => Some(InlineFormat::Underline), "mark" => Some(InlineFormat::Highlight), "code" => Some(InlineFormat::Code),
                     "s" | "strike" | "del" => Some(InlineFormat::Strike), "sup" => Some(InlineFormat::Superscript), "sub" => Some(InlineFormat::Subscript), _ => None };
                 if format.is_some() || tag.name == "a" {
-                    if tag.closing { self.end_style(&tag.name); } else { self.start_style(&tag.name, format, tag.attrs.get("href").cloned())?; }
+                    if tag.closing { self.end_style(&tag.name); }
+                    else if !tag.self_closing {
+                        let link = tag.attrs.get("href").filter(|url| tag.name == "a" && html_table::safe_target(url, false)).cloned();
+                        self.start_style(&tag.name, format, link)?;
+                        self.styles.last_mut().unwrap().1.html(crate::nomo_mark::html_style::HtmlStyle::parse(&tag));
+                    }
                 } else { match tag.name.as_str() {
                     "br" => self.run(Content::Break, origin)?, "hr" => { self.flush()?; self.block(Block::Rule)?; },
-                    "p" | "div" | "section" | "details" | "summary" => self.flush()?,
-                    "span" => {},
-                    _ => { self.report.warn("未支持的 HTML 已保留为源码文本"); self.run(Content::Text(source[..at].rsplit_once('<').map(|(_, t)| format!("<{t}")).unwrap_or_default()), origin)?; }
+                    "p" | "div" | "section" | "details" | "summary" | "center" | "article" | "header" | "footer" | "figure" | "figcaption" | "li" | "dt" | "dd" => {
+                        self.flush()?;
+                        self.html_style_tag(&tag)?;
+                        if !tag.closing {
+                            self.paragraph.align = if tag.name == "center" { Alignment::Center }
+                                else { alignment(tag.attrs.get("align").map(String::as_str)) };
+                        }
+                    }
+                    "input" if tag.attrs.get("type").is_some_and(|v| v.eq_ignore_ascii_case("checkbox")) => {
+                        self.run(Content::Text(if tag.attrs.contains_key("checked") { "☑ " } else { "☐ " }.into()), origin)?;
+                    }
+                    _ => {},
                 } }
                 continue;
             }

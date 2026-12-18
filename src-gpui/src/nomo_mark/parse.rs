@@ -319,28 +319,36 @@ impl ParsedWindow {
         }
         let mut html_tables = Vec::new();
         let mut html_fragments = Vec::new();
+        let mut parsed_through = 0;
         for (event, range) in &events {
+            if !matches!(event, Event::Start(Tag::HtmlBlock) | Event::Html(_)) || range.end <= parsed_through {
+                continue;
+            }
             if matches!(event, Event::Start(Tag::HtmlBlock)) {
+                if super::html_table::raw_block(&source[range.clone()]) {
+                    parsed_through = range.end;
+                    continue;
+                }
                 let table = if let Some(slice) = context.table_slice.as_ref().filter(|s| s.html) {
                     super::html_table::HtmlTable::parse_page(&source, &context.table_header, slice)
                 } else { super::html_table::HtmlTable::parse(&source, range.clone()) };
                 if let Some(table) = table {
                     inline.extend(table.cells.iter().flat_map(|cell| cell.spans.clone()));
                     html_tables.push(table);
+                    parsed_through = range.end;
+                    continue;
                 }
             }
-            if matches!(event, Event::Start(Tag::HtmlBlock) | Event::Html(_)) {
-                if let Some(fragments) = super::html_table::HtmlFragment::parse_all(&source, range.clone()) {
-                    for mut fragment in fragments {
-                        if !html_fragments.iter().any(|other: &super::html_table::HtmlFragment| other.source.start <= fragment.source.start && fragment.source.end <= other.source.end) {
-                            inline.extend(fragment.cells.iter().flat_map(|cell| cell.spans.clone()));
-                            for table in std::mem::take(&mut fragment.tables) {
-                                inline.extend(table.cells.iter().flat_map(|cell| cell.spans.clone()));
-                                html_tables.push(table);
-                            }
-                            html_fragments.push(fragment);
-                        }
+            // 成功时跳过重复的逐行事件，整块无法投影时仍能单独恢复完整行。
+            if let Some(fragments) = super::html_table::HtmlFragment::parse_all(&source, range.clone()) {
+                parsed_through = range.end;
+                for mut fragment in fragments {
+                    inline.extend(fragment.cells.iter().flat_map(|cell| cell.spans.clone()));
+                    for table in std::mem::take(&mut fragment.tables) {
+                        inline.extend(table.cells.iter().flat_map(|cell| cell.spans.clone()));
+                        html_tables.push(table);
                     }
+                    html_fragments.push(fragment);
                 }
             }
         }
@@ -453,34 +461,7 @@ impl ParsedWindow {
                     _ => 0,
                 })
                 .sum::<usize>()
-            + self
-                .html_tables
-                .iter()
-                .map(|table| {
-                    std::mem::size_of::<super::html_table::HtmlTable>()
-                        + table
-                            .cells
-                            .iter()
-                            .map(|cell| {
-                                std::mem::size_of::<super::html_table::Cell>()
-                                    + cell.widths.len() * 4
-                                    + cell.spans.len() * std::mem::size_of::<InlineSpan>()
-                                    + cell
-                                        .runs
-                                        .iter()
-                                        .map(|run| {
-                                            std::mem::size_of::<super::html_table::InlineRun>()
-                                                + run.text.len()
-                                                + run.formats.len()
-                                                    * std::mem::size_of::<InlineFormat>()
-                                                + run.link.as_ref().map_or(0, String::len)
-                                                + run.atom.as_ref().map_or(0, super::html_table::InlineAtom::estimated_bytes)
-                                        })
-                                        .sum::<usize>()
-                            })
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
+            + self.html_tables.iter().map(super::html_table::HtmlTable::estimated_bytes).sum::<usize>()
     }
 
     pub fn markers_for(&self, selection: &Range<usize>) -> Vec<Range<usize>> {
@@ -907,7 +888,7 @@ fn html_format(html: &str) -> Option<(InlineFormat, bool)> {
         "strong" | "b" => InlineFormat::Strong,
         "em" | "i" => InlineFormat::Emphasis,
         "code" => InlineFormat::Code,
-        "u" => InlineFormat::Underline,
+        "u" | "ins" => InlineFormat::Underline,
         "mark" => InlineFormat::Highlight,
         "sup" => InlineFormat::Superscript,
         "sub" => InlineFormat::Subscript,

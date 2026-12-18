@@ -20,11 +20,16 @@ impl LongTable {
         let offset = source.len() - source.trim_start().len();
         if html {
             let tag = parser::syntax::html_tag(source, offset)?;
-            if tag.name != "table" || tag.closing || tag.attrs.get("data-nomo-table").map(String::as_str) != Some("semantic") { return None; }
+            if tag.name != "table" || tag.closing { return None; }
             let after = tag.end + source[tag.end..].len() - source[tag.end..].trim_start().len();
             let body = parser::syntax::html_tag(source, after)?;
-            if body.name != "tbody" || body.closing { return None; }
-            let header = source[..body.end].to_string();
+            if body.closing { return None; }
+            let header_end = match body.name.as_str() {
+                "tbody" => body.end,
+                "tr" => tag.end,
+                _ => return None,
+            };
+            let header = source[..header_end].to_string();
             return Some(Self { start, html: true, nested: false, header_hash: parser::source_hash(&header), sample_hash: parser::source_hash(&source[..prefix(source, header.len() + 4096)]), header_bytes: header.len(), header, first_body_row: 0, column_offset: None });
         }
         let first = source[..offset].rfind(['\r','\n']).map_or(0, |at| at + 1);

@@ -31,6 +31,37 @@ pub fn html_pair(format: InlineFormat) -> (String, String) {
     (format!("<{tag}>"), format!("</{tag}>"))
 }
 
+// 解除加粗等语义时，原标签的独立属性仍属于这段文字。只替换标签名，
+// 不重排 style、data-*、锚点或引号，避免把额外样式一起抹掉。
+fn attributed_mark(parsed: &ParsedWindow, span: &InlineSpan, name: &str) -> Option<(String, String)> {
+    let raw = parsed.source.get(span.open.clone())?;
+    if span.format == InlineFormat::Link || !raw.starts_with('<') { return None; }
+    let attrs = &raw[raw.find(char::is_whitespace)?..];
+    if attrs.trim() == ">" { return None; }
+    Some((format!("<{name}{attrs}"), format!("</{name}>")))
+}
+
+pub(super) fn release_mark(parsed: &ParsedWindow, span: &InlineSpan) -> Vec<SourceEdit> {
+    let base = parsed.identity.from_byte;
+    let (open, close) = attributed_mark(parsed, span, "span").unwrap_or_default();
+    [(span.open.clone(), open), (span.close.clone(), close)].into_iter()
+        .map(|(range, inserted_text)| SourceEdit {
+            from_byte: base + range.start as u64, to_byte: base + range.end as u64, inserted_text,
+        }).collect()
+}
+
+pub(super) fn script_pair(parsed: &ParsedWindow, span: &InlineSpan, format: InlineFormat) -> (String, String) {
+    if parsed.source[span.open.clone()].starts_with('<') {
+        let tag = if format == InlineFormat::Superscript { "sup" } else { "sub" };
+        attributed_mark(parsed, span, tag).unwrap_or_else(|| html_pair(format))
+    } else if parsed.source[span.content.clone()].chars().any(char::is_whitespace) {
+        html_pair(format)
+    } else {
+        let (a, b) = format.markers();
+        (a.to_owned(), b.to_owned())
+    }
+}
+
 pub(super) fn code_markers(text: &str) -> (String, String) {
     let fence = "`".repeat(text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0) + 1);
     let padding = if text.starts_with('`') || text.ends_with('`')
@@ -173,6 +204,16 @@ pub(super) struct Changes {
 impl Changes {
     pub(super) fn insert(&mut self, at: usize, order: i64, text: String) {
         self.insertions.entry(at).or_default().push((order, text));
+    }
+    fn preserve_attributes(&mut self, parsed: &ParsedWindow, span: &InlineSpan) {
+        if let Some((open, close)) = attributed_mark(parsed, span, "span") {
+            // 一个格式范围可被链接切分为多块，属性只还原一次。
+            if self.insertions.get(&span.open.end).is_some_and(|v| v.iter().any(|(order, _)| *order == i64::MIN)) {
+                return;
+            }
+            self.insert(span.open.end, i64::MIN, open);
+            self.insert(span.close.start, i64::MAX, close);
+        }
     }
     fn remove(&mut self, span: &InlineSpan) {
         self.deletions
@@ -411,6 +452,7 @@ pub(crate) fn selected_with_toggle(parsed: &ParsedWindow, selection: DocumentSel
                     changes.literal_edits.extend(release_code(parsed, span));
                     continue;
                 }
+                changes.preserve_attributes(parsed, span);
                 remove_selected(&mut changes, span, &range, &markers);
             }
         } else if let Some(format) = format {
@@ -420,6 +462,7 @@ pub(crate) fn selected_with_toggle(parsed: &ParsedWindow, selection: DocumentSel
                     .iter()
                     .filter(|s| s.format == other && s.intersects(&range))
                 {
+                    changes.preserve_attributes(parsed, span);
                     remove_selected(&mut changes, span, &range, &markers);
                 }
             }
@@ -432,6 +475,7 @@ pub(crate) fn selected_with_toggle(parsed: &ParsedWindow, selection: DocumentSel
                 let Some((index, span)) = next else {
                     break;
                 };
+                changes.preserve_attributes(parsed, span);
                 changes.remove(span);
                 merged.push(index);
                 range = range.start.min(span.open.start)..range.end.max(span.close.end);
@@ -481,16 +525,8 @@ pub(crate) fn selected_with_toggle(parsed: &ParsedWindow, selection: DocumentSel
 
 pub fn release_code(parsed: &ParsedWindow, span: &InlineSpan) -> Vec<SourceEdit> {
     let base = parsed.identity.from_byte;
-    if parsed.html_cell_at(span.open.start).is_some()
-    {
-        return [span.open.clone(), span.close.clone()]
-            .into_iter()
-            .map(|range| SourceEdit {
-                from_byte: base + range.start as u64,
-                to_byte: base + range.end as u64,
-                inserted_text: String::new(),
-            })
-            .collect();
+    if parsed.html_cell_at(span.open.start).is_some() || parsed.source[span.open.clone()].starts_with('<') {
+        return release_mark(parsed, span);
     }
     let body = &parsed.source[span.content.clone()];
     let padded = body.starts_with(' ')

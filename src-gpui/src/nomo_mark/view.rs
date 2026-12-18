@@ -2947,11 +2947,7 @@ impl NomoMark {
             None
         };
         let html_input = self.effective_mode() == ViewMode::Semantic
-            && self.host.parsed.html_tables.iter().any(|table| {
-                table
-                    .cell_at(range.start)
-                    .is_some_and(|cell| range.end <= cell.content.end)
-            });
+            && super::table_inline::html_cell(&self.host.parsed, &range).is_some();
         let markdown_cell_input = self.effective_mode() == ViewMode::Semantic
             && super::table_inline::markdown_cell(&self.host.parsed, &range);
         let code_prefix = if self.effective_mode() == ViewMode::Semantic { super::code_blocks::input_prefix(&self.host.parsed, &range) } else { "" };

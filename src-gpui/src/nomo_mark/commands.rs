@@ -194,52 +194,47 @@ fn semantic_command(
             let (text, caret) = html_replacement(parsed, range.clone(), &text)?;
             Ok(result(range, text, caret))
         }
-        EditIntent::SoftBreak | EditIntent::Newline => {
-            Ok(result(range.clone(), "<br>".into(), range.start + 4))
-        }
-        EditIntent::ParagraphBreak => {
-            if parsed.html_fragments.iter().any(|fragment| fragment.source.start <= range.start && range.end <= fragment.source.end) {
-                return Ok(result(range.clone(), "<br>".into(), range.start + 4));
-            }
-            let active: Vec<_> = cell
-                .spans
-                .iter()
-                .filter(|span| span.content.start <= range.start && range.start <= span.content.end)
-                .collect();
-            let mut text = String::new();
-            for span in active.iter().rev() {
-                text.push_str(&parsed.source[span.close.clone()]);
-            }
-            text.push_str("</p><p>");
-            for span in active {
-                text.push_str(&parsed.source[span.open.clone()]);
-            }
-            let caret = range.start + text.len();
-            Ok(result(range, text, caret))
+        EditIntent::SoftBreak | EditIntent::Newline | EditIntent::ParagraphBreak => {
+            let (cut, text, caret) = html_break(parsed, cell, range, matches!(intent, EditIntent::ParagraphBreak))?;
+            Ok(result(cut, text, caret))
         }
         EditIntent::Backspace | EditIntent::Delete if range.is_empty() => {
             let backwards = matches!(intent, EditIntent::Backspace);
-            let run = if backwards {
-                cell.runs
-                    .iter()
-                    .rev()
-                    .find(|run| run.source.start < range.start && range.start <= run.source.end)
-            } else {
-                cell.runs
-                    .iter()
-                    .find(|run| run.source.start <= range.start && range.start < run.source.end)
+            let adjacent = |at| {
+                if backwards {
+                    cell.runs.iter().rev().find(|run| run.source.start < at && at <= run.source.end)
+                } else {
+                    cell.runs.iter().find(|run| run.source.start <= at && at < run.source.end)
+                }
             };
+            let mut at = range.start;
+            let mut run = adjacent(at);
+            if run.is_none() && let Some(tags) = super::style_boundaries::StyleBoundaries::for_cell(
+                &parsed.source, cell.content.clone(),
+            ) {
+                at = tags.skip(at, !backwards);
+                run = adjacent(at);
+            }
+            // 只合并紧邻且没有独立段落属性的同级 p。保留有 id、对齐等信息的边界。
+            if let Some(cut) = adjacent_html_paragraphs(parsed, cell, at, backwards) {
+                return Ok(result(cut.clone(), String::new(), cut.start));
+            }
             let Some(run) = run else {
-                return Ok(EditResult {
-                    template_update: None,
-                    edits: Vec::new(),
-                    selection,
-                });
+                return Ok(EditResult { template_update: None, edits: Vec::new(), selection });
             };
             if parsed.source.get(run.source.clone()) != Some(run.text.as_str()) {
-                return Ok(result(run.source.clone(), String::new(), run.source.start));
+                Ok(result(run.source.clone(), String::new(), run.source.start))
+            } else {
+                // 仅在当前文字内找字素边界，避免开头的组合字符把标签的 > 一起删掉。
+                let offset = at - run.source.start;
+                let cut = if backwards {
+                    let previous = run.text[..offset].grapheme_indices(true).next_back().unwrap().0;
+                    run.source.start + previous..at
+                } else {
+                    at..at + run.text[offset..].graphemes(true).next().unwrap().len()
+                };
+                Ok(result(cut.clone(), String::new(), cut.start))
             }
-            apply(parsed, selection, intent)
         }
         EditIntent::Backspace | EditIntent::Delete => {
             let (text, caret) = html_replacement(parsed, range.clone(), "")?;
@@ -322,6 +317,76 @@ pub(crate) fn html_text_boundary(parsed: &ParsedWindow, cell: &super::html_table
         })
 }
 
+fn adjacent_html_paragraphs(
+    parsed: &ParsedWindow, cell: &super::html_table::Cell, at: usize, backwards: bool,
+) -> Option<Range<usize>> {
+    let boundary = "</p><p>";
+    let start = if backwards { at.checked_sub(boundary.len())? } else { at };
+    let end = start + boundary.len();
+    let source = &parsed.source;
+    if !source.get(start..end)?.eq_ignore_ascii_case(boundary) { return None; }
+    if cell.content.start <= start && end <= cell.content.end {
+        // 同一表格单元格内的下一段由换行 run 标识。
+        return cell.runs.iter().any(|run| run.text == "\n" && run.source == (start + 4..end))
+            .then_some(start..end);
+    }
+    let left = parsed.html_cell_at(start)?;
+    let right = parsed.html_cell_at(end)?;
+    (left.content.end == start && right.content.start == end && left.source.end == right.source.start
+        && left.source.start + 3 == left.content.start && right.source.start + 3 == right.content.start
+        && source[left.source.start..left.content.start].eq_ignore_ascii_case("<p>"))
+        .then_some(start..end)
+}
+
+// 普通 p 和列表项可原位分为同级节点。标题、summary、无段落包装的单元格等
+// 仍用 <br>，不凭空结束外层容器；跨格式选区复用替换时的配平规则。
+fn html_break(
+    parsed: &ParsedWindow, cell: &super::html_table::Cell, range: Range<usize>, paragraph: bool,
+) -> Result<(Range<usize>, String, usize), ControlError> {
+    let source = &parsed.source;
+    let invalid = || ControlError::Unsupported("换行不能截断 HTML 标记或实体；原文已保留".into());
+    if !html_text_boundary(parsed, cell, range.start) || !html_text_boundary(parsed, cell, range.end) {
+        return Err(invalid());
+    }
+    let mut split = String::new();
+    if paragraph {
+        if let Some(parent) = super::nomo_syntax::html_tag(source, cell.source.start)
+            .filter(|tag| tag.end == cell.content.start && matches!(tag.name.as_str(), "p" | "li")) {
+            split.push_str(&source[cell.content.end..cell.source.end]);
+            super::style_boundaries::continue_tag(&source[cell.source.start..parent.end], &mut split);
+        } else if parsed.html_tables.iter().any(|table| table.source.contains(&range.start)) {
+            // 表格的 content 是整个单元格内部。只在当前段落内拆分，继承该段属性。
+            let mut start = cell.content.start;
+            while let Some(offset) = source[start..range.start].find('<') {
+                start += offset;
+                if source[start..].starts_with("<!--") {
+                    start = start + 4 + source[start + 4..cell.content.end].find("-->").ok_or_else(invalid)? + 3;
+                    continue;
+                }
+                let tag = super::nomo_syntax::html_tag(&source[..cell.content.end], start).ok_or_else(invalid)?;
+                if tag.name == "p" {
+                    split.clear();
+                    if !tag.closing {
+                        split.push_str("</p>");
+                        super::style_boundaries::continue_tag(&source[start..tag.end], &mut split);
+                    }
+                }
+                start = tag.end;
+            }
+        }
+    }
+    if split.is_empty() {
+        let (suffix, _) = html_replacement(parsed, range.clone(), "")?;
+        let at = range.start + 4;
+        return Ok((range, format!("<br>{suffix}"), at));
+    }
+    let tags = super::style_boundaries::StyleBoundaries::for_cell(source, cell.content.clone()).ok_or_else(invalid)?;
+    let cut = tags.break_at(range.start)..tags.break_at(range.end);
+    tags.balance(source, cut.clone(), &mut split, true);
+    let at = cut.start + split.len();
+    Ok((cut, split, at))
+}
+
 pub fn html_replacement(
     parsed: &ParsedWindow,
     range: Range<usize>,
@@ -339,23 +404,11 @@ pub fn html_replacement(
     }
     // 大文本已经转义，只用占位文字验证标签结构，避免临时拼出并解析扩张后的整张表。
     let mut probe = large_text.then(|| "x".to_string());
-    let left: Vec<_> = cell
-        .spans
-        .iter()
-        .filter(|span| span.content.start <= range.start && range.start <= span.content.end)
-        .collect();
-    let right: Vec<_> = cell
-        .spans
-        .iter()
-        .filter(|span| span.content.start <= range.end && range.end <= span.content.end)
-        .collect();
-    for span in left.iter().rev().filter(|span| !right.contains(span)) {
-        inserted.push_str(&parsed.source[span.close.clone()]);
-        if let Some(probe) = &mut probe { probe.push_str(&parsed.source[span.close.clone()]); }
-    }
-    for span in right.iter().filter(|span| !left.contains(span)) {
-        inserted.push_str(&parsed.source[span.open.clone()]);
-        if let Some(probe) = &mut probe { probe.push_str(&parsed.source[span.open.clone()]); }
+    if !range.is_empty() && parsed.source[range.clone()].contains('<') {
+        let tags = super::style_boundaries::StyleBoundaries::for_cell(&parsed.source, cell.content.clone())
+            .ok_or_else(|| ControlError::Unsupported("替换不能截断 HTML 标记；原文已保留".into()))?;
+        tags.balance(&parsed.source, range.clone(), &mut inserted, false);
+        if let Some(probe) = &mut probe { probe.push_str(&inserted[caret - range.start..]); }
     }
     if let Some(probe) = probe {
         validate_html_edits(parsed, &[SourceEdit {
@@ -371,6 +424,19 @@ pub fn validate_html_edits(
     edits: &[SourceEdit],
 ) -> Result<(), ControlError> {
     let base = parsed.identity.from_byte;
+    // 仅改同一普通文字 run 内的转义文本没有触及标签，不必在宿主重解析前
+    // 再复制并解析整个 HTML 容器。对象、实体、跨节点和结构补丁仍完整校验。
+    if (!parsed.html_fragments.is_empty() || !parsed.html_tables.is_empty())
+        && let [edit] = edits
+        && !edit.inserted_text.contains('<')
+        && let Ok(cut) = local_range(&parsed.source, base, edit.from_byte..edit.to_byte)
+        && let Some(cell) = super::table_inline::html_cell(parsed, &cut)
+        && cell.runs.iter().any(|run| run.atom.is_none()
+            && run.source.start <= cut.start && cut.end <= run.source.end
+            && parsed.source.get(run.source.clone()) == Some(run.text.as_str()))
+    {
+        return Ok(());
+    }
     for fragment in &parsed.html_fragments {
         let whole = base + fragment.source.start as u64..base + fragment.source.end as u64;
         let touched: Vec<_> = edits.iter().filter(|edit| edit.from_byte < whole.end && whole.start < edit.to_byte
@@ -383,7 +449,8 @@ pub fn validate_html_edits(
         for edit in touched.into_iter().rev() {
             text.replace_range((edit.from_byte - whole.start) as usize..(edit.to_byte - whole.start) as usize, &edit.inserted_text);
         }
-        if super::html_table::HtmlFragment::parse(&text, 0..text.len()).is_none() {
+        // 根段落按 Enter 拆分后，原范围内有两个完整的同级段落。
+        if super::html_table::HtmlFragment::parse_all(&text, 0..text.len()).is_none() {
             return Err(ControlError::Unsupported("此操作会破坏 HTML 标签或实体；原文已保留".into()));
         }
     }
@@ -468,15 +535,7 @@ pub fn apply(
                         .iter()
                         .find(|span| span.format == other && span.intersects(&range))
                     {
-                        let (open, close) = if parsed.source[span.content.clone()]
-                            .chars()
-                            .any(char::is_whitespace)
-                        {
-                            super::inline_commands::html_pair(format)
-                        } else {
-                            let (a, b) = format.markers();
-                            (a.to_string(), b.to_string())
-                        };
+                        let (open, close) = super::inline_commands::script_pair(parsed, span, format);
                         let edits = vec![
                             SourceEdit {
                                 from_byte: base + span.open.start as u64,
@@ -520,18 +579,7 @@ pub fn apply(
                         edits,
                     });
                 }
-                let edits = vec![
-                    SourceEdit {
-                        from_byte: base + span.open.start as u64,
-                        to_byte: base + span.open.end as u64,
-                        inserted_text: String::new(),
-                    },
-                    SourceEdit {
-                        from_byte: base + span.close.start as u64,
-                        to_byte: base + span.close.end as u64,
-                        inserted_text: String::new(),
-                    },
-                ];
+                let edits = super::inline_commands::release_mark(parsed, span);
                 return Ok(EditResult {
                     template_update: None,
                     selection: map_selection(selection, &edits),
@@ -605,14 +653,7 @@ pub fn apply(
                     if span.format == InlineFormat::Code {
                         super::inline_commands::release_code(parsed, span)
                     } else {
-                        [span.open.clone(), span.close.clone()]
-                            .into_iter()
-                            .map(|r| SourceEdit {
-                                from_byte: base + r.start as u64,
-                                to_byte: base + r.end as u64,
-                                inserted_text: String::new(),
-                            })
-                            .collect()
+                        super::inline_commands::release_mark(parsed, span)
                     }
                 })
                 .collect();
@@ -1665,6 +1706,59 @@ mod tests {
         .unwrap();
         assert_eq!(edited(&parsed, &result.edits), "```text\n- [x] \n\n```\n");
     }
+    #[test]
+    fn html_paragraph_break_preserves_styles_without_copying_anchors() {
+        use EditIntent::{ParagraphBreak as Enter, SoftBreak, Replace, Backspace, Delete};
+        assert_eq!(semantic_keys("<p>A|B</p>", vec![Enter, Backspace]), "<p>A|B</p>");
+        assert_eq!(semantic_keys("<p>A|</p><p>B</p>", vec![Delete]), "<p>A|B</p>");
+        assert_eq!(semantic_keys("<p>A</p><p id='keep'>|B</p>", vec![Backspace]), "<p>A</p><p id='keep'>|B</p>");
+        assert_eq!(
+            semantic_keys("<p id='intro' align='center'><span style='color:red'>A|B</span></p>", vec![Enter, Replace("<&".into())]),
+            "<p id='intro' align='center'><span style='color:red'>A</span></p><p align=\"center\"><span style='color:red'>&lt;&amp;|B</span></p>"
+        );
+        assert_eq!(semantic_keys("<p><span>A|</span>B</p>", vec![Enter]), "<p><span>A</span></p><p>|B</p>");
+        assert_eq!(semantic_keys("<p>A|B</p>", vec![SoftBreak]), "<p>A<br>|B</p>");
+        assert_eq!(semantic_keys("<div><p>A|B</p></div>", vec![Enter]), "<div><p>A</p><p>|B</p></div>");
+        assert_eq!(semantic_keys("A<kbd id='key'><small>X|Y</small></kbd>", vec![Enter]),
+            "A<kbd id='key'><small>X</small></kbd>\n\n<kbd><small>|Y</small></kbd>");
+    }
+
+    #[test]
+    fn html_format_toggle_keeps_independent_attributes_and_original_spelling() {
+        use EditIntent::ToggleInline;
+        let source = "Prefix <b data-id='abc' STYLE = \"color:red; padding:4px\">ABC</b> end";
+        let parsed = fixture(source);
+        let start = 100 + source.find("ABC").unwrap() as u64;
+        let full = DocumentSelection { anchor_byte: start, head_byte: start + 3 };
+        for selection in [full, DocumentSelection::caret(start + 1)] {
+            let out = apply_semantic(&parsed, selection, ToggleInline(InlineFormat::Strong)).unwrap();
+            assert_eq!(edited(&parsed, &out.edits), "Prefix <span data-id='abc' STYLE = \"color:red; padding:4px\">ABC</span> end");
+        }
+        assert_eq!(semantic_keys("A<sub id='note'>X|Y</sub>", vec![ToggleInline(InlineFormat::Superscript)]),
+            "A<sup id='note'>X|Y</sup>");
+    }
+
+    #[test]
+    fn html_semantic_edits_cross_style_tags_and_delete_whole_entities() {
+        use EditIntent::{Backspace, Delete, Replace};
+        for entity in ["&amp;", "&#160;", "&#x4E2D;"] {
+            assert_eq!(semantic_keys(&format!("A{entity}|B"), vec![Backspace]), "A|B");
+            assert_eq!(semantic_keys(&format!("A|{entity}B"), vec![Delete]), "A|B");
+            assert_eq!(semantic_keys(&format!("<p>A<span>{entity}</span>|B</p>"), vec![Backspace]), "<p>A<span>|</span>B</p>");
+        }
+        assert_eq!(semantic_keys("A `&amp;|`", vec![Backspace]), "A `&amp|`");
+        assert_eq!(semantic_keys("<p>A|<span>BC</span></p>", vec![Delete]), "<p>A<span>|C</span></p>");
+        let source = "<p><span style='color:red'><b>AB</b></span><font color='green'>CD</font></p>";
+        let parsed = fixture(source);
+        let selection = DocumentSelection {
+            anchor_byte: 100 + source.find("B<").unwrap() as u64,
+            head_byte: 100 + source.find("D<").unwrap() as u64,
+        };
+        let out = apply_semantic(&parsed, selection, Replace("X&".into())).unwrap();
+        assert_eq!(edited(&parsed, &out.edits),
+            "<p><span style='color:red'><b>AX&amp;</b></span><font color='green'>D</font></p>");
+    }
+
     #[test]
     fn semantic_paragraph_and_html_text_edits_keep_valid_source() {
         let parsed = fixture("中文\r\n");

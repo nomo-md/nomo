@@ -57,19 +57,32 @@ pub(super) fn selected(parsed: &ParsedWindow, mut range: Range<usize>, format: C
         range.end = span.open.start;
     }
     let raw = parsed.source.get(range.clone()).ok_or(ControlError::InvalidRange)?;
-    let mut before = html_scopes(parsed, range.start).iter().map(|(_, range)| parsed.source[range.clone()].to_string()).collect::<String>();
-    let mut after = html_scopes(parsed, range.end).iter().rev().map(|(name, _)| format!("</{name}>")).collect::<String>();
-    let mut spans: Vec<_> = parsed.inline.iter().filter(|s| s.content.start < range.end && range.start < s.content.end).collect();
-    spans.sort_by_key(|s| (s.open.start, std::cmp::Reverse(s.close.end)));
-    let code_selection = spans.iter().find(|s| s.format == super::parse::InlineFormat::Code
-        && s.content.start <= range.start && range.end <= s.content.end).copied();
-    let code_fragment = code_selection.map(|span| inline_code(&selected_code_text(&parsed.source, span.content.clone(), &range)));
-    for span in spans {
-        if code_selection.is_some_and(|code| code.open == span.open) { continue; }
-        if span.open.start < range.start && range.start <= span.content.end { before.push_str(&parsed.source[span.open.clone()]); }
-        if span.content.start <= range.end && range.end < span.close.end { after.insert_str(0, &parsed.source[span.close.clone()]); }
+    // HTML 样式与 Markdown 分隔符共用源码嵌套顺序，避免局部复制时调换内外层。
+    let mut before = std::collections::BTreeMap::new();
+    let mut after = std::collections::BTreeMap::new();
+    for (_, open) in html_scopes(parsed, range.start) {
+        before.insert(open.start, &parsed.source[open]);
     }
-    let mut fragment = format!("{before}{}{after}", code_fragment.as_deref().unwrap_or(raw));
+    for (name, open) in html_scopes(parsed, range.end) {
+        after.insert(open.start, format!("</{name}>"));
+    }
+    let mut code_fragment = None;
+    for span in parsed.inline.iter().filter(|s| s.content.start < range.end && range.start < s.content.end) {
+        if span.format == super::parse::InlineFormat::Code && span.content.start <= range.start && range.end <= span.content.end
+            && parsed.source[span.open.clone()].starts_with('`') {
+            code_fragment = Some(inline_code(&selected_code_text(&parsed.source, span.content.clone(), &range)));
+            continue;
+        }
+        if span.open.start < range.start && range.start <= span.content.end {
+            before.insert(span.open.start, &parsed.source[span.open.clone()]);
+        }
+        if span.content.start <= range.end && range.end < span.close.end {
+            after.insert(span.open.start, parsed.source[span.close.clone()].to_owned());
+        }
+    }
+    let mut fragment: String = before.into_values().collect();
+    fragment.push_str(code_fragment.as_deref().unwrap_or(raw));
+    fragment.extend(after.into_values().rev());
     // 代码正文里的星号、反斜线等都是内容，不能重新按普通 Markdown 解释。
     if let Some(node) = parsed.nodes.iter().find(|n| n.kind == "code"
         && n.source.start <= range.start && range.end <= n.source.end) {
@@ -104,7 +117,7 @@ fn html_scopes(parsed: &ParsedWindow, to: usize) -> Vec<(String, Range<usize>)> 
             }
             let Some(tag) = super::nomo_syntax::html_tag(&parsed.source, at).filter(|tag| tag.end <= end) else { cursor = at + 1; continue; };
             cursor = tag.end;
-            if !matches!(tag.name.as_str(), "font" | "span") || tag.self_closing { continue; }
+            if !matches!(tag.name.as_str(), "font" | "span" | "kbd" | "small" | "big" | "ins") || tag.self_closing { continue; }
             if tag.closing {
                 if overflow > 0 { overflow -= 1; }
                 else if let Some(index) = scopes.iter().rposition(|(name, _)| name == &tag.name) { scopes.truncate(index); }
@@ -234,24 +247,80 @@ fn inline_code(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
+/// 外部富文本与文档导出共用的输出边界。未知包装只保留文字，不能借此激活链接或媒体。
+pub(crate) fn output_tag(name: &str) -> bool {
+    matches!(name,
+        "p" | "div" | "section" | "article" | "center" | "header" | "footer" | "figure" | "figcaption"
+        | "span" | "font" | "br" | "wbr" | "strong" | "b" | "em" | "i" | "u" | "ins" | "s" | "strike"
+        | "del" | "mark" | "sub" | "sup" | "small" | "big" | "kbd" | "pre" | "code" | "blockquote"
+        | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        | "a" | "img" | "table" | "caption" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "hr"
+        | "details" | "summary" | "colgroup" | "col")
+}
+
+/// Markdown 会将原始 HTML 拆成多条事件。抑制状态只持有标签名和深度，不能跨事件泄漏内容。
+#[derive(Default)]
+pub(crate) struct HiddenHtml {
+    scope: Option<(String, usize)>,
+}
+
+impl HiddenHtml {
+    pub(crate) fn active(&self) -> bool { self.scope.is_some() }
+
+    pub(crate) fn consume(&mut self, tag: &super::nomo_syntax::HtmlTag) -> bool {
+        if let Some((name, depth)) = &mut self.scope {
+            if tag.name == *name {
+                if tag.closing {
+                    *depth -= 1;
+                    if *depth == 0 { self.scope = None; }
+                } else if !tag.self_closing && matches!(name.as_str(), "object" | "svg" | "template") {
+                    *depth += 1;
+                }
+            }
+            return true;
+        }
+        if matches!(tag.name.as_str(), "script" | "style" | "iframe" | "object" | "textarea" | "xmp" | "svg" | "template") {
+            if !tag.closing && !tag.self_closing { self.scope = Some((tag.name.clone(), 1)); }
+            return true;
+        }
+        false
+    }
+}
+
+pub(crate) fn image_dimension(value: &str) -> Option<String> {
+    let value = crate::image_import::normalize_width(value).filter(|value| !value.is_empty())?;
+    Some(value.strip_suffix("px").unwrap_or(&value).to_owned())
+}
+
+pub(crate) fn image_align(value: &str) -> bool {
+    matches!(value, "left" | "center" | "right" | "middle" | "absmiddle" | "top" | "bottom" | "baseline" | "texttop")
+}
+
 fn safe_image(value: &str) -> bool {
     if crate::embedded_images::is_data(value.trim()) { return crate::embedded_images::original(value.trim()).is_ok(); }
-    safe_url(value)
+    !value.trim().get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        && super::html_table::safe_target(value, true)
 }
 
 fn safe_url(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.chars().any(|c| c.is_control()) && !trimmed.split_once(':').is_some_and(|(scheme, _)| !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "mailto" | "file"))
+    super::html_table::safe_target(value, false)
 }
 
 pub(super) fn html(markdown: &str) -> String {
     let mut output = String::new();
     let mut image: Option<(String, String, String)> = None;
     let options = CLIPBOARD_MARKDOWN;
+    let mut hidden = HiddenHtml::default();
     let projected = super::nomo_syntax::project_comment_paragraphs(markdown, options);
     let math = super::nomo_syntax::project_math(&projected, options);
     for (event, range) in Parser::new_ext(math.as_ref(), options).into_offset_iter() {
         let event = super::nomo_syntax::restore_inline_comment(markdown, math.restore(event), &range);
+        if hidden.active() {
+            if let Event::Html(value) | Event::InlineHtml(value) = event {
+                append_html(&mut output, &value, &mut hidden);
+            }
+            continue;
+        }
         match &event {
             Event::Start(Tag::Image { dest_url, title, .. }) => { image = Some((dest_url.to_string(), title.to_string(), String::new())); continue; }
             Event::Text(text) | Event::Code(text) if image.is_some() => { image.as_mut().unwrap().2.push_str(text); continue; }
@@ -298,7 +367,7 @@ pub(super) fn html(markdown: &str) -> String {
             Event::SoftBreak | Event::HardBreak => output.push_str("<br>"),
             Event::Rule => output.push_str("<hr>"),
             Event::TaskListMarker(done) => output.push_str(if done { "☑ " } else { "☐ " }),
-            Event::Html(value) | Event::InlineHtml(value) => output.push_str(&sanitize_html(&value)),
+            Event::Html(value) | Event::InlineHtml(value) => append_html(&mut output, &value, &mut hidden),
             _ => {}
         }
     }
@@ -307,18 +376,25 @@ pub(super) fn html(markdown: &str) -> String {
 
 /// 不执行外部 HTML；仅保留编辑器支持的文本、结构与安全链接。
 pub(super) fn sanitize_html(input: &str) -> String {
-    let mut output = String::new(); let mut at = 0; let mut suppressed: Option<String> = None;
+    let mut output = String::new();
+    append_html(&mut output, input, &mut HiddenHtml::default());
+    output
+}
+
+fn append_html(output: &mut String, input: &str, hidden: &mut HiddenHtml) {
+    let mut at = 0;
     while at < input.len() {
         if input[at..].starts_with("<!--") {
             at = input[at..].find("-->").map_or(input.len(), |n| at + n + 3); continue;
         }
         if let Some(tag) = super::nomo_syntax::html_tag(input, at) {
             at = tag.end;
-            if let Some(name) = &suppressed { if tag.closing && &tag.name == name { suppressed = None; } continue; }
-            if matches!(tag.name.as_str(), "script" | "style" | "iframe" | "object") {
-                if !tag.closing { suppressed = Some(tag.name); } continue;
+            if hidden.consume(&tag) { continue; }
+            if tag.name == "input" && tag.attrs.get("type").is_some_and(|v| v.eq_ignore_ascii_case("checkbox")) {
+                output.push_str(if tag.attrs.contains_key("checked") { "☑ " } else { "☐ " });
+                continue;
             }
-            if !matches!(tag.name.as_str(), "p" | "div" | "span" | "font" | "br" | "strong" | "b" | "em" | "i" | "u" | "s" | "del" | "mark" | "sub" | "sup" | "pre" | "code" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "img" | "table" | "tbody" | "thead" | "tr" | "td" | "th" | "hr") { continue; }
+            if !output_tag(&tag.name) { continue; }
             if tag.closing { output.push_str(&format!("</{}>", tag.name)); continue; }
             output.push('<'); output.push_str(&tag.name);
             if tag.name == "table" { output.push_str(" data-nomo-table=\"semantic\""); }
@@ -326,30 +402,42 @@ pub(super) fn sanitize_html(input: &str) -> String {
             if !css.is_empty() { output.push_str(&format!(" style=\"{}\"", html_escape::encode_double_quoted_attribute(&css))); }
             for (key, value) in &tag.attrs {
                 if key == "style" { continue; }
+                if matches!(key.as_str(), "width" | "height") && matches!(tag.name.as_str(), "img" | "table" | "col" | "th" | "td") {
+                    if let Some(value) = image_dimension(value) { output.push_str(&format!(" {key}=\"{value}\"")); }
+                    continue;
+                }
                 if let Some(value) = super::html_style::safe_attribute(&tag.name, key, value) {
                     output.push_str(&format!(" {key}=\"{}\"", html_escape::encode_double_quoted_attribute(&value)));
                     continue;
                 }
-                if (matches!(key.as_str(), "rowspan" | "colspan" | "start") && value.parse::<u16>().is_ok())
+                if (matches!(key.as_str(), "rowspan" | "colspan" | "start" | "span") && value.parse::<u16>().is_ok())
                     || (key == "href" && tag.name == "a" && safe_url(value))
                     || (tag.name == "img" && ((key == "src" && safe_image(value)) || matches!(key.as_str(), "alt" | "title")))
+                    || (key == "data-colwidth" && value.len() <= 512 && value.split(',').all(|n| n.parse::<u16>().is_ok()))
+                    || (key == "valign" && matches!(value.as_str(), "top" | "middle" | "bottom" | "baseline"))
                     || (key == "class" && matches!(value.as_str(), "math-inline" | "math-block"))
                     || (matches!(key.as_str(), "data-tex" | "data-nomo-math-source")
                         && matches!(tag.attrs.get("class").map(String::as_str), Some("math-inline" | "math-block")))
-                    || (matches!(key.as_str(), "align" | "data-align") && matches!(value.as_str(), "left" | "center" | "right")) {
-                    let key = if key == "align" { "data-align" } else { key.as_str() };
+                    || (matches!(key.as_str(), "align" | "data-align") && (matches!(value.as_str(), "left" | "center" | "right") || tag.name == "img" && image_align(value))) {
+                    let key = match (tag.name.as_str(), key.as_str()) {
+                        ("th" | "td", "align") => "data-align",
+                        ("img" | "p" | "div", "data-align") => "align",
+                        _ => key.as_str(),
+                    };
                     output.push_str(&format!(" {key}=\"{}\"", html_escape::encode_double_quoted_attribute(value)));
                 }
             }
             output.push('>');
+            if tag.self_closing && !matches!(tag.name.as_str(), "img" | "br" | "hr" | "wbr" | "col") {
+                output.push_str(&format!("</{}>", tag.name));
+            }
         } else {
             let step = input[at..].chars().next().unwrap().len_utf8();
             let end = input[at + step..].find('<').map_or(input.len(), |n| at + step + n);
-            if suppressed.is_none() { output.push_str(&html_escape::encode_text(&html_escape::decode_html_entities(&input[at..end]))); }
+            if !hidden.active() { output.push_str(&html_escape::encode_text(&html_escape::decode_html_entities(&input[at..end]))); }
             at = end;
         }
     }
-    output
 }
 
 pub(super) fn literal(text: &str) -> String {
@@ -384,9 +472,26 @@ pub(super) fn literal_paragraphs(text: &str) -> String {
 pub(super) fn from_html(input: &str) -> String {
     let input = sanitize_html(input);
     let mut output = String::new(); let mut at = 0; let mut links = Vec::new();
+    // 仅在外部粘贴时消除无样式和空的行内包装，内部片段先由 from_rich_clipboard 原样恢复。
+    let mut wrappers: Vec<(String, usize, usize)> = Vec::new();
+    let mut preserved: Option<(String, usize, bool)> = None;
+    let mut overflow = 0usize;
     while at < input.len() {
         if let Some(tag) = super::nomo_syntax::html_tag(&input, at) {
             let start = at; at = tag.end;
+            // 对齐和样式不能用 Markdown 无损表达时保留这段已清洗的 HTML。
+            // 单向计数同名嵌套，避免查找闭标签时反复扫描粘贴内容。
+            if let Some((name, depth, block)) = &mut preserved {
+                output.push_str(&input[start..at]);
+                if tag.name == *name {
+                    if tag.closing { *depth -= 1; } else { *depth += 1; }
+                    if *depth == 0 {
+                        if *block { output.push_str("\n\n"); }
+                        preserved = None;
+                    }
+                }
+                continue;
+            }
             if !tag.closing && matches!(tag.attrs.get("class").map(String::as_str), Some("math-inline" | "math-block")) {
                 if let Some(tex) = tag.attrs.get("data-tex") {
                     if let Some(length) = input[at..].find(&format!("</{}>", tag.name)) {
@@ -419,11 +524,36 @@ pub(super) fn from_html(input: &str) -> String {
                         output.push_str("\n\n"); output.push_str(&normalize_table(&input[start..end])); output.push_str("\n\n"); at = end;
                     }
                 }
-                "p" | "div" | "blockquote" => { if !output.ends_with("\n\n") && !output.is_empty() { output.push_str("\n\n"); } if tag.name == "blockquote" && !tag.closing { output.push_str("> "); } }
+                "p" | "div" | "center" | "details" | "figure" if !tag.closing
+                    && (matches!(tag.name.as_str(), "center" | "details" | "figure") || tag.attrs.contains_key("style") || tag.attrs.contains_key("align")) => {
+                    if !output.is_empty() && !output.ends_with("\n\n") { output.push_str("\n\n"); }
+                    output.push_str(&input[start..at]);
+                    preserved = Some((tag.name, 1, true));
+                }
+                "a" | "b" | "strong" | "em" | "i" | "s" | "strike" | "del" if !tag.closing && tag.attrs.contains_key("style") => {
+                    output.push_str(&input[start..at]);
+                    preserved = Some((tag.name, 1, false));
+                }
+                "p" | "div" | "section" | "article" | "header" | "footer" | "blockquote" | "dt" | "dd" => { if !output.ends_with("\n\n") && !output.is_empty() { output.push_str("\n\n"); } if tag.name == "blockquote" && !tag.closing { output.push_str("> "); } }
                 "br" => output.push_str("<br>"),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { if tag.closing { output.push_str("\n\n"); } else { output.push_str(&format!("\n\n{} ", "#".repeat(tag.name.as_bytes()[1] as usize - b'0' as usize))); } }
-                "strong" | "b" => output.push_str("**"), "em" | "i" => output.push('*'), "s" | "del" => output.push_str("~~"),
-                "u" | "mark" | "sub" | "sup" | "font" | "span" => output.push_str(&input[start..at]),
+                "strong" | "b" => output.push_str("**"), "em" | "i" => output.push('*'), "s" | "strike" | "del" => output.push_str("~~"),
+                "u" | "ins" | "mark" | "sub" | "sup" | "kbd" | "small" | "big" | "wbr" => output.push_str(&input[start..at]),
+                "font" | "span" => {
+                    if tag.closing {
+                        if overflow > 0 { overflow -= 1; }
+                        else if wrappers.last().is_some_and(|(name, _, _)| name == &tag.name) {
+                            let (_, before, content) = wrappers.pop().unwrap();
+                            if output.len() == content { output.truncate(before); }
+                            else if before < content { output.push_str(&input[start..at]); }
+                        }
+                    } else if wrappers.len() >= 64 || overflow > 0 { overflow += 1; }
+                    else {
+                        let before = output.len();
+                        if !tag.attrs.is_empty() { output.push_str(&input[start..at]); }
+                        wrappers.push((tag.name, before, output.len()));
+                    }
+                }
                 "pre" if !tag.closing => {
                     if let Some(length) = input[at..].find("</pre>") {
                         let raw = &input[at..at + length];
@@ -444,16 +574,21 @@ pub(super) fn from_html(input: &str) -> String {
                 }
                 "img" if !tag.closing => output.push_str(&input[start..at]),
                 "li" => output.push_str(if tag.closing { "\n" } else { "- " }),
-                "a" if !tag.closing => { output.push('['); links.push(tag.attrs.get("href").cloned().unwrap_or_default()); }
-                "a" => if let Some(url) = links.pop() { output.push_str(&format!("]({})", url.replace('(', "%28").replace(')', "%29"))); },
+                "a" if !tag.closing => {
+                    let url = tag.attrs.get("href").filter(|url| !url.is_empty());
+                    if url.is_some() { output.push('['); }
+                    links.push(url.cloned());
+                }
+                "a" => if let Some(Some(url)) = links.pop() { output.push_str(&format!("]({})", url.replace('(', "%28").replace(')', "%29"))); },
                 "hr" => output.push_str("\n\n---\n\n"),
                 _ => {}
             }
         } else {
             let end = input[at..].find('<').map_or(input.len(), |n| at + n);
             if end == at { at += 1; continue; }
-            let text = html_escape::decode_html_entities(&input[at..end]);
-            output.push_str(&literal(&text)); at = end;
+            if preserved.is_some() { output.push_str(&input[at..end]); }
+            else { output.push_str(&literal(&html_escape::decode_html_entities(&input[at..end]))); }
+            at = end;
         }
     }
     output.trim_matches('\n').to_string()
@@ -487,6 +622,8 @@ pub(super) fn from_rich_clipboard(text: &str, html: &str) -> String {
 }
 
 fn normalize_table(input: &str) -> String {
+    // 含列组、标题或分区的表格不能挪入 tbody，否则标题与宽度会丢失。
+    if input.contains("<caption") || input.contains("<col") || input.contains("<tfoot") { return input.to_owned(); }
     let mut output = String::from("<table data-nomo-table=\"semantic\"><tbody>");
     let mut at = 0;
     while at < input.len() {
@@ -499,7 +636,7 @@ fn normalize_table(input: &str) -> String {
                     let close = format!("</{}>", tag.name);
                     if let Some(length) = input[at..].find(&close) {
                         let content = input[at..at + length].trim();
-                        if content.starts_with("<p>") { output.push_str(content); }
+                        if content.starts_with("<p>") || content.starts_with("<p ") { output.push_str(content); }
                         else { output.push_str("<p>"); output.push_str(content); output.push_str("</p>"); }
                         output.push_str(&close); at += length + close.len();
                     }

@@ -768,16 +768,13 @@ impl ParaBuilder {
 #[derive(Clone, Default)]
 struct InlineState {
     bold: u8,
-    code: u8,
     italic: u8,
     strike: u8,
     link: u8,
-    underline: u8,
-    mark: u8,
     sup: u8,
     sub: u8,
     /// 只保留当前窗口最多 64 层的行内 HTML 样式，随段落释放。
-    html: Vec<HtmlStyle>,
+    html: Vec<(String, HtmlStyle)>,
     html_overflow: usize,
     language: HyphenationLanguage,
 }
@@ -788,32 +785,33 @@ impl InlineState {
         style.bold |= self.bold > 0;
         style.italic |= self.italic > 0;
         style.strike |= self.strike > 0;
-        style.underline |= self.underline > 0;
-        style.no_hyphenation |= self.code > 0 || self.link > 0 || self.language.excluded();
-        if self.code > 0 { style.mono = true; style.code_bg = true; style.color = ColorRole::InlineCode; }
-        if self.mark > 0 {
-            style.bg = 1;
-        }
-        for html in &self.html {
-            if let Some(color) = html.foreground { style.color = color; }
-            match html.background {
-                Some(ColorRole::Palette(index)) => { style.bg = index + 2; style.bg_color = None; }
-                Some(ColorRole::Rgba(value)) => { style.bg = 0; style.bg_color = Some(value); }
-                _ => {}
-            }
-            if let Some(family) = &html.font_family { style.font_family = Some(family.clone()); }
-            if html.font_scale != 0 { style.font_scale = html.font_scale; }
-        }
-        if self.sup > 0 {
-            style.shift = 1;
-        } else if self.sub > 0 {
-            style.shift = -1;
-        }
+        style.no_hyphenation |= self.link > 0 || self.language.excluded();
+        if self.sup > 0 { style.shift = 1; }
+        else if self.sub > 0 { style.shift = -1; }
         if self.link > 0 {
             style.color = ColorRole::Link;
             style.underline = true;
         }
+        for (_, html) in &self.html { html.apply_to(&mut style); }
         style
+    }
+
+    /// 同一段 HTML 的结构标记先提供默认格式，随后行内 CSS 可明确取消链接下划线等。
+    fn run_style(&self, base: &InlineStyle, formats: &[crate::nomo_mark::parse::InlineFormat]) -> InlineStyle {
+        use crate::nomo_mark::parse::InlineFormat;
+        if formats.is_empty() { return self.style(base); }
+        let mut style = base.clone();
+        for format in formats {
+            match format {
+                InlineFormat::Strong => style.bold = true, InlineFormat::Emphasis => style.italic = true,
+                InlineFormat::Strike => style.strike = true, InlineFormat::Underline => style.underline = true,
+                InlineFormat::Highlight => style.bg = 1, InlineFormat::Superscript => style.shift = 1,
+                InlineFormat::Subscript => style.shift = -1,
+                InlineFormat::Code => { style.mono = true; style.code_bg = true; style.no_hyphenation = true; style.color = ColorRole::InlineCode; }
+                InlineFormat::Link => { style.underline = true; style.no_hyphenation = true; style.color = ColorRole::Link; }
+            }
+        }
+        self.style(&style)
     }
 
     /// 容器和 HTML 表格复用同一套样式；只顺序扫描当前片段，不构建第二棵 HTML 树。
@@ -821,59 +819,63 @@ impl InlineState {
         while *cursor < to {
             let Some(relative) = source[*cursor..to].find('<') else { *cursor = to; break; };
             let at = *cursor + relative;
-            if source[at..].starts_with("<!--") {
+            if source[at..to].starts_with("<!--") {
                 *cursor = source[at..to].find("-->").map_or(to, |end| at + end + 3);
-            } else if let Some(tag) = crate::nomo_mark::nomo_syntax::html_tag(source, at).filter(|tag| tag.end <= to) {
-                self.apply_html(&source[at..tag.end]);
+            } else if let Some(tag) = crate::nomo_mark::nomo_syntax::html_tag(&source[..to], at) {
                 *cursor = tag.end;
+                self.apply_tag(tag, true);
             } else { *cursor = at + 1; }
         }
     }
 
-    /// 识别常见行内 HTML 标签并调整样式计数；返回 true 表示已消费该标签，不再原样显示。
-    fn apply_html(&mut self, html: &str) -> Option<bool> {
-        self.language.observe(html);
-        let tag = html.trim().trim_start_matches('<').trim_end_matches('>').trim_end_matches('/').trim().to_ascii_lowercase();
-        let (closing, name) = match tag.strip_prefix('/') {
-            Some(name) => (true, name.trim().to_string()),
-            None => (false, tag.split_whitespace().next().unwrap_or("").to_string()),
-        };
-        match name.as_str() {
-            "span" | "font" if closing => {
-                if self.html_overflow > 0 { self.html_overflow -= 1; }
-                else if let Some(index) = self.html.iter().rposition(|style| style.tag == name) { self.html.truncate(index); }
-                return Some(true);
-            }
-            "span" | "font" => {
-                if html.trim_end().ends_with("/>") { return Some(true); }
-                if self.html.len() >= 64 || self.html_overflow > 0 {
-                    self.html_overflow = self.html_overflow.saturating_add(1);
-                    return Some(true);
-                }
-                if let Some(tag) = crate::nomo_mark::nomo_syntax::html_tag(html.trim(), 0) {
-                    self.html.push(HtmlStyle::parse(&tag));
-                }
-                return Some(true);
-            }
-            _ => {}
+    fn end_html(&mut self) {
+        // 不完整的样式不能泄露到下一段。保留当前窗口栈的容量供下个段落复用。
+        if !self.html.is_empty() {
+            self.html.clear();
+            self.html_overflow = 0;
         }
-        let counter = match name.as_str() {
-            "a" => &mut self.link,
-            "code" => &mut self.code,
-            "b" | "strong" => &mut self.bold,
-            "i" | "em" => &mut self.italic,
-            "s" | "del" | "strike" => &mut self.strike,
-            "u" | "ins" => &mut self.underline,
-            "mark" => &mut self.mark,
-            "sup" => &mut self.sup,
-            "sub" => &mut self.sub,
+        if !self.language.scopes.is_empty() {
+            self.language.scopes.clear();
+            self.language.overflow = 0;
+        }
+    }
+
+    fn apply_html(&mut self, html: &str) -> Option<bool> {
+        let html = html.trim();
+        let tag = crate::nomo_mark::nomo_syntax::html_tag(html, 0)?;
+        if tag.end != html.len() { return None; }
+        self.apply_tag(tag, false)
+    }
+
+    fn apply_tag(&mut self, tag: crate::nomo_mark::nomo_syntax::HtmlTag, in_container: bool) -> Option<bool> {
+        self.language.tag(&tag);
+        match tag.name.as_str() {
             "br" => return Some(false),
+            "wbr" => return Some(true),
+            "a" | "code" | "kbd" | "b" | "strong" | "i" | "em" | "s" | "del" | "strike"
+            | "u" | "ins" | "mark" | "sup" | "sub" | "small" | "big" | "span" | "font" => {}
+            "p" | "div" | "center" | "section" | "summary" | "article" | "header" | "footer"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "figure" | "figcaption" | "blockquote"
+            | "ul" | "ol" | "li" | "dl" | "dd" | "dt" | "pre" | "table" | "thead" | "tbody"
+            | "tfoot" | "tr" | "th" | "td" if in_container => {}
             _ => return None,
-        };
-        *counter = if closing { counter.saturating_sub(1) } else { counter.saturating_add(1) };
+        }
+        if tag.self_closing { return Some(true); }
+        if tag.closing {
+            if self.html_overflow > 0 { self.html_overflow -= 1; }
+            else if let Some(index) = self.html.iter().rposition(|(name, _)| name == &tag.name) {
+                self.html.truncate(index);
+            }
+        } else if self.html.len() >= 64 {
+            self.html_overflow += 1;
+        } else {
+            let style = HtmlStyle::parse(&tag);
+            self.html.push((tag.name, style));
+        }
         Some(true)
     }
 }
+
 
 /// 原版按最近的 p/li/td/th/span/a[lang] 决定英文断词；只保留最多 64 层的小型语言状态。
 #[derive(Clone, Default)]
@@ -884,13 +886,6 @@ struct HyphenationLanguage {
 impl HyphenationLanguage {
     fn excluded(&self) -> bool {
         self.overflow > 0 || self.scopes.last().is_some_and(|(_, excluded)| *excluded)
-    }
-    fn observe(&mut self, html: &str) {
-        if self.scopes.is_empty() && self.overflow == 0
-            && !html.as_bytes().windows(4).any(|word| word.eq_ignore_ascii_case(b"lang")) { return; }
-        let start = html.len() - html.trim_start().len();
-        let Some(tag) = crate::nomo_mark::nomo_syntax::html_tag(html, start) else { return; };
-        self.tag(&tag);
     }
     fn tag(&mut self, tag: &crate::nomo_mark::nomo_syntax::HtmlTag) {
         if !matches!(tag.name.as_str(), "p" | "li" | "td" | "th" | "span" | "a") || tag.self_closing { return; }
@@ -986,16 +981,65 @@ struct PendingImage {
     source:Range<usize>,
 }
 
+/// 只处理同一语义窗口内由独立 HTML 块包围的 Markdown。遇到其它 HTML 块即放弃
+/// 当前候选，完整 HTML 片段仍交给 HtmlFragment。只在布局遇到候选标签后才推进迭代器。
+fn markdown_alignments(parsed: &ParsedWindow) -> impl Iterator<Item = (usize, usize, &'static str)> + '_ {
+    let mut depth = 0usize;
+    let mut opening: Option<(usize, String, &'static str)> = None;
+    parsed.events.iter().filter_map(move |(event, range)| {
+        match event {
+            Event::Start(tag) => {
+                depth += 1;
+                if !matches!(tag, Tag::HtmlBlock) { return None; }
+            }
+            Event::End(_) => { depth = depth.saturating_sub(1); return None; }
+            _ => return None,
+        }
+        let previous = opening.take();
+        if depth != 1 { return None; }
+        let raw = parsed.source[range.clone()].trim();
+        if !alignment_marker(raw) || raw.contains(['\n', '\r']) { return None; }
+        let tag = crate::nomo_mark::nomo_syntax::html_tag(raw, 0)?;
+        if tag.end != raw.len() || tag.self_closing || !matches!(tag.name.as_str(), "div" | "center") {
+            return None;
+        }
+        if tag.closing {
+            let (start, name, align) = previous?;
+            return (name == tag.name && tag.attrs.is_empty()).then_some((start, range.start, align));
+        }
+        let align = tag.attrs.get("style").and_then(|css| css.split(';').rev().find_map(|entry| {
+            let (name, value) = entry.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("text-align").then_some(value.trim())
+        })).or_else(|| tag.attrs.get("align").map(|value| value.trim()))
+            .or_else(|| (tag.name == "center").then_some("center"))?;
+        let align = ["left", "center", "right"].into_iter().find(|key| key.eq_ignore_ascii_case(align))?;
+        opening = Some((range.start, tag.name, align));
+        None
+    })
+}
+
+fn alignment_marker(raw: &str) -> bool {
+    let Some(name) = raw.strip_prefix('<') else { return false; };
+    let name = name.strip_prefix('/').unwrap_or(name);
+    name.get(..3).is_some_and(|head| head.eq_ignore_ascii_case("div"))
+        || name.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("center"))
+}
+
+
 /// 控件入口：解析已在适配层完成，此处不创建解析器或读取正文。
 pub fn layout_parsed(parsed: &ParsedWindow, revealed: &[Range<usize>], details_open:&std::collections::BTreeMap<u64,bool>,width: f32, env: &RenderEnv, window: &Window) -> BlockLayout {
     let closed:Vec<_>=parsed.details.iter().filter(|block|!details_open.get(&(parsed.identity.from_byte+block.source.start as u64)).copied().unwrap_or(block.default_open)).collect();
     let starts:Vec<_>=closed.iter().map(|block|block.source.start).collect();
     let events=parsed.with_blank_paragraphs(parsed.display_events(revealed)).into_iter().filter(|(_,range)|!closed.iter().any(|block|block.body.start<=range.start&&range.end<=block.body.end));
-    layout_events(&parsed.source, width, env, window, events, revealed,Some(&parsed.context),&starts,&parsed.html_tables,&parsed.html_fragments)
+    layout_events(parsed, width, env, window, events, revealed, Some(&parsed.context), &starts)
 }
 
-fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
-    events: impl Iterator<Item=(Event<'a>, Range<usize>)>, revealed: &[Range<usize>],context:Option<&crate::nomo_mark::protocol::ParseContext>,closed_details:&[usize],html_tables:&[crate::nomo_mark::html_table::HtmlTable],html_fragments:&[crate::nomo_mark::html_table::HtmlFragment]) -> BlockLayout {
+fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window: &Window,
+    events: impl Iterator<Item=(Event<'a>, Range<usize>)>, revealed: &[Range<usize>],context:Option<&crate::nomo_mark::protocol::ParseContext>,closed_details:&[usize]) -> BlockLayout {
+    let source = parsed.source.as_ref();
+    let html_tables = parsed.html_tables.as_slice();
+    let html_fragments = parsed.html_fragments.as_slice();
+    let mut alignments = markdown_alignments(parsed).peekable();
     let metrics = env.metrics;
     let mut builder = Builder {
         html_page: context.filter(|ctx| ctx.table_slice.as_ref().is_some_and(|s| s.html)),
@@ -1210,7 +1254,7 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                         builder.images.push(PendingImage {
                             url: image.src,
                             alt: image.alt,
-                            align: (!image.align.is_empty()).then_some(image.align),
+                            align: (!image.align.is_empty()).then_some(image.align).or_else(|| builder.html_align.clone()),
                             width: ImageWidth::parse(&image.width),
                             source: image_source,
                         });
@@ -1218,13 +1262,45 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                 }
                 Tag::HtmlBlock => {
                     let raw = &source[range.clone()];
+                    if crate::nomo_mark::html_table::raw_block(raw) {
+                        builder.flush_paragraph();
+                        for (event, line) in events.by_ref() {
+                            match event {
+                                Event::End(TagEnd::HtmlBlock) => break,
+                                Event::Html(_) => {
+                                    let text = source[line.clone()].trim_end_matches(['\r', '\n']);
+                                    let style = InlineStyle { mono: true, color: ColorRole::Muted, ..Default::default() };
+                                    builder.para.push(text, style, Some((line.start, true)));
+                                    builder.flush_paragraph_continued();
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if alignment_marker(raw.trim_start()) {
+                        while alignments.peek().is_some_and(|&(_, end, _)| end < range.start) { alignments.next(); }
+                        if let Some(&(start, end, align)) = alignments.peek()
+                            && (start == range.start || end == range.start) {
+                            builder.flush_paragraph();
+                            if start == range.start { builder.html_align = Some(align.to_owned()); }
+                            else { builder.html_align = None; alignments.next(); }
+                            while let Some((event, _)) = events.next() {
+                                if matches!(event, Event::End(TagEnd::HtmlBlock)) { break; }
+                            }
+                            continue;
+                        }
+                    }
+
                     if builder.controlled && ((range.start == 0 && env.source_base == 0 && crate::nomo_mark::nomo_syntax::front_matter_end(raw).is_some())
                         || (raw.trim().starts_with("<!--") && raw.trim().ends_with("-->") && raw.contains('\n') && !raw.trim_start().starts_with("<!-- toc -->"))) {
                         builder.html_line(raw, range.clone(), None);
                         while let Some((event, _)) = events.next() { if matches!(event, Event::End(TagEnd::HtmlBlock)) { break; } }
                         continue;
                     }
-                    let fragments: Vec<_> = html_fragments.iter().filter(|fragment| range.start <= fragment.source.start && fragment.source.end <= range.end).collect();
+                    let first = html_fragments.partition_point(|f| f.source.start < range.start);
+                    let tail = &html_fragments[first..];
+                    let fragments = &tail[..tail.partition_point(|f| f.source.end <= range.end)];
                     let mut previous = range.start;
                     let complete = !fragments.is_empty() && fragments.iter().all(|fragment| {
                         let adjacent = previous <= fragment.source.start && source[previous..fragment.source.start].trim().is_empty();
@@ -1246,8 +1322,8 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                 _ => {}
             },
             Event::End(tag) => match tag {
-                TagEnd::Heading(level) => builder.end_heading(level as u8),
-                TagEnd::Paragraph => builder.end_paragraph(),
+                TagEnd::Heading(level) => { builder.end_heading(level as u8); builder.inline.end_html(); },
+                TagEnd::Paragraph => { builder.end_paragraph(); builder.inline.end_html(); },
                 TagEnd::BlockQuote(_) => builder.end_quote(),
                 TagEnd::List(_) => {
                     builder.flush_paragraph();
@@ -1258,6 +1334,7 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                 }
                 TagEnd::Item => {
                     builder.flush_paragraph();
+                    builder.inline.end_html();
                     builder.containers.pop();
                     builder.indent -= metrics.list_indent();
                     builder.y += 4.0 * metrics.zoom;
@@ -1350,7 +1427,8 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
             },
             Event::Html(html) => {
                 let start = range.end - source[range.clone()].trim_start().len();
-                let fragment = html_fragments.iter().find(|fragment| fragment.source.start == start);
+                let fragment = html_fragments.binary_search_by_key(&start, |fragment| fragment.source.start)
+                    .ok().map(|index| &html_fragments[index]);
                 if let Some(fragment) = fragment.filter(|fragment| !fragment.label.starts_with("<summary>")
                     && fragment.source.end <= range.end && source[fragment.source.end..range.end].trim().is_empty()) {
                     builder.html_fragment(fragment, html_tables, revealed);
@@ -1449,7 +1527,7 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
                 Some(InlineObject { at: 0, width: info.width * scale, width_percent:None, ascent: (info.height - info.depth) * scale, descent: info.depth * scale, key: InlineAsset::Embed(key) })
             } else { style.color = ColorRole::Accent; None }
         }
-        InlineAtom::Image { src, width, height, .. } => {
+        InlineAtom::Image { src, width, height, align, .. } => {
             let path = display_image_path(src, env.base_dir);
             path.and_then(|path| {
                 let size = (env.image_size)(&path);
@@ -1461,7 +1539,15 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
             }).filter(|(_, w, h)| *w > 0 && *h > 0).map(|(path, w, h)| {
                 // 百分比在最终单元格宽度确定后解析；先保留非零的固有比例。
                 let (display_w, display_h, width_percent) = inline_image_dimensions(w, h, *width, *height, env.metrics.zoom);
-                InlineObject { at: 0, width: display_w, width_percent, ascent: display_h, descent: 0.0, key: InlineAsset::Image(path) }
+                // 对齐进入测量几何，绘制、命中和光标共用同一基线。
+                let em = env.metrics.body_size();
+                let descent = match align.as_deref() {
+                    Some("middle" | "absmiddle") => (display_h * 0.5 - em * 0.3).max(0.0),
+                    Some("top" | "texttop") => (display_h - em).max(0.0),
+                    Some("bottom") => (em * 0.2).min(display_h),
+                    _ => 0.0,
+                };
+                InlineObject { at: 0, width: display_w, width_percent, ascent: display_h - descent, descent, key: InlineAsset::Image(path) }
             })
         }
         InlineAtom::Comment(_) => { style.color = ColorRole::Muted; style.bg = 1; None }
@@ -2179,8 +2265,9 @@ impl Builder<'_> {
         }
         if let Some((image, tag)) = image_properties::html_image_tag(self.source, source_range) {
             self.flush_paragraph();
-            let attr = |name: &str| tag.attrs.get(name).map(|value| html_escape::decode_html_entities(value));
+            let attr = |name: &str| tag.attrs.get(name).map(String::as_str);
             let src = attr("src").unwrap_or_default();
+            if !crate::nomo_mark::html_table::safe_target(&src, true) { return; }
             let alt = attr("alt").unwrap_or_default();
             let width = attr("width").and_then(|value| ImageWidth::parse(&value));
             let align = html_attr(trimmed, "align").or_else(|| self.html_align.clone());
@@ -2243,8 +2330,9 @@ impl Builder<'_> {
         let mut at=0;let mut inline=InlineState::default();
         while at<html.len(){
             if let Some(tag)=crate::nomo_mark::nomo_syntax::html_tag(html,at){
-                if inline.apply_html(&html[at..tag.end]) == Some(false) { self.line_break(source + at..source + tag.end); }
-                at=tag.end;continue;
+                let end = tag.end;
+                if inline.apply_tag(tag, true) == Some(false) { self.line_break(source + at..source + end); }
+                at=end;continue;
             }
             let end=html[at..].find('<').filter(|p|*p>0).map_or_else(||html.len(),|p|at+p);
             let text=html_escape::decode_html_entities(&html[at..end]);
@@ -2256,11 +2344,9 @@ impl Builder<'_> {
 
     fn html_fragment(&mut self, fragment: &crate::nomo_mark::html_table::HtmlFragment,
         tables: &[crate::nomo_mark::html_table::HtmlTable], revealed: &[Range<usize>]) {
-        use crate::nomo_mark::parse::InlineFormat;
         let mut inline = InlineState::default();
         let mut inline_cursor = fragment.source.start;
         self.flush_paragraph();
-        if let Some(level) = fragment.heading_level { self.begin_heading(level); }
         self.apply_gap();
         let top = self.y;
         let index = self.items.len();
@@ -2276,9 +2362,17 @@ impl Builder<'_> {
         }
         let mut tables = tables.iter().filter(|table| fragment.source.start <= table.source.start
             && table.source.end <= fragment.source.end).peekable();
-        for cell in &fragment.cells {
+        for (cell, block) in fragment.cells.iter().zip(&fragment.blocks) {
             while tables.peek().is_some_and(|table| table.source.start < cell.source.start) {
                 self.html_table(tables.next().unwrap(), revealed);
+            }
+            if block.rule { self.rule(cell.source.clone()); continue; }
+            if block.quote { self.begin_quote(None, cell.source.start); }
+            if let Some(level) = block.heading { self.begin_heading(level); }
+            let indent = self.indent;
+            self.indent += (block.depth as f32 * self.env.metrics.list_indent()).min((self.width - indent).max(0.0) * 0.6);
+            if let Some(number) = block.list {
+                self.containers.push(Container::Item { marker_pending: true, number, depth: block.depth.saturating_sub(1), task: None });
             }
             self.html_align = cell.align.clone();
             if cell.runs.iter().filter(|run| !run.text.trim().is_empty()).count() == 1 {
@@ -2295,17 +2389,20 @@ impl Builder<'_> {
                     continue;
                 }
                 inline.advance(self.source, &mut inline_cursor, run.source.start);
-                let mut style = inline.style(&self.base);
+                inline_cursor = run.source.end;
+                let mut style = inline.run_style(&self.base, &run.formats);
                 style.no_hyphenation |= run.link.is_some();
-                for format in &run.formats {
-                    match format {
-                        InlineFormat::Strong => style.bold = true, InlineFormat::Emphasis => style.italic = true,
-                        InlineFormat::Strike => style.strike = true, InlineFormat::Underline => style.underline = true,
-                        InlineFormat::Highlight => style.bg = 1, InlineFormat::Superscript => style.shift = 1,
-                        InlineFormat::Subscript => style.shift = -1,
-                        InlineFormat::Code => { style.mono = true; style.code_bg = true; style.no_hyphenation = true; style.color = ColorRole::InlineCode; }
-                        InlineFormat::Link => { style.underline = true; style.no_hyphenation = true; style.color = ColorRole::Link; }
+                style.bold |= block.definition;
+                if block.pre && exact {
+                    style.mono = true;
+                    let mut at = run.source.start;
+                    for line in run.text.split_inclusive('\n') {
+                        let body = line.trim_end_matches(['\r', '\n']);
+                        self.para.push(body, style.clone(), Some((at, true)));
+                        if line.len() != body.len() { self.line_break(at+body.len()..at+line.len()); }
+                        at += line.len();
                     }
+                    continue;
                 }
                 if let Some(atom) = &run.atom {
                     self.para.flush_html_space(&mut space);
@@ -2319,13 +2416,16 @@ impl Builder<'_> {
                 }
             }
             if self.para.is_empty() { self.empty_anchor(cell.content.start); }
-            if let Some(level) = fragment.heading_level {
+            if let Some(level) = block.heading {
                 self.end_heading(level);
             } else {
                 self.flush_paragraph();
                 self.gap(self.env.metrics.paragraph_gap());
             }
             self.html_align = None;
+            if block.list.is_some() { self.containers.pop(); }
+            self.indent = indent;
+            if block.quote { self.end_quote(); }
         }
         for table in tables { self.html_table(table, revealed); }
         if fragment.card {
@@ -2494,10 +2594,13 @@ impl Builder<'_> {
     }
 
     fn html_table(&mut self,table:&crate::nomo_mark::html_table::HtmlTable,revealed:&[Range<usize>]) {
-        use crate::nomo_mark::parse::InlineFormat;
         use std::hash::{Hash, Hasher};
         self.flush_paragraph();
         if self.html_page.is_none_or(|ctx| ctx.table_slice.as_ref().unwrap().preceding_bytes == 0) { self.apply_table_gap(); }
+        if let Some(caption) = &table.caption {
+            self.html_inline(&self.source[caption.clone()], caption.start, self.base_for_container());
+            self.flush_paragraph();
+        }
         let first_item=self.items.len();let top=self.y;
         let zoom=self.env.metrics.zoom;let em=self.env.metrics.source_size();let line_height=em*1.55;let pad_x=11.0*zoom;let pad_y=9.0*zoom;
         let border = zoom;
@@ -2539,8 +2642,8 @@ impl Builder<'_> {
                     continue;
                 }
                 inline.advance(self.source, &mut inline_cursor, range.start);
-                let mut style=inline.style(&base);
-                for format in formats{match format{InlineFormat::Strong=>style.bold=true,InlineFormat::Emphasis=>style.italic=true,InlineFormat::Code=>{style.mono=true;style.code_bg=true;style.no_hyphenation=true;style.color=ColorRole::InlineCode;},InlineFormat::Strike=>style.strike=true,InlineFormat::Underline=>style.underline=true,InlineFormat::Highlight=>style.bg=1,InlineFormat::Superscript=>style.shift=1,InlineFormat::Subscript=>style.shift=-1,InlineFormat::Link=>{style.underline=true;style.no_hyphenation=true;style.color=ColorRole::Link;}}}
+                if !is_revealed(revealed, range.clone()) { inline_cursor = range.end; }
+                let mut style=inline.run_style(&base, formats);
                 if is_revealed(revealed, range.clone()) { style.color = ColorRole::Muted; }
                 if let Some(atom) = atom {
                     push_table_atom(&mut para, atom, range, style, self.env, self.window);
@@ -2601,12 +2704,14 @@ impl Builder<'_> {
         self.items.push(DisplayItem::Rect { x:self.indent, y:top, w:table_width, h:ys.last().unwrap()-top,
             paint:Paint::Surface, radius:0.0, border:Some(Paint::TableBorder) });
         let mut texts=Vec::new();
-        for (cell,(_,content)) in table.cells.iter().zip(laid){
+        for (cell,(used,content)) in table.cells.iter().zip(laid){
             let x=xs[cell.column];let y=ys[cell.row];let width=xs[cell.column+cell.colspan]-x;let height=ys[cell.row+cell.rowspan]-y;
             self.items.push(DisplayItem::Rect{x,y,w:width,h:height,paint:if cell.header{Paint::TableHeader}else{Paint::Surface},radius:0.0,border:Some(Paint::TableBorder)});
             self.items.push(DisplayItem::TableCell { x, y, w: width, h: height, table: table.source.start,
                 row: cell.row, column: cell.column, rowspan: cell.rowspan, colspan: cell.colspan, source: cell.content.clone() });
-            for (dy,dx,layout,map) in content{texts.push(DisplayItem::Text{x:x+pad_x+dx,y:y+pad_y+dy,layout,map});}
+            let free = (height - used - 2.0 * pad_y).max(0.0);
+            let dy0 = match cell.valign { 1 => free * 0.5, 2 => free, _ => 0.0 };
+            for (dy,dx,layout,map) in content{texts.push(DisplayItem::Text{x:x+pad_x+dx,y:y+pad_y+dy+dy0,layout,map});}
         }
         self.items.extend(texts);self.y=*ys.last().unwrap();
         self.wrap_horizontal(first_item,table.source.clone(),top,viewport_width,table_width);
@@ -2805,6 +2910,65 @@ pub(crate) fn percent_decode(url: &str) -> String {
 mod tests {
     use super::{Container, ParaBuilder, map_to_source, paragraph_end_gap};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    #[test]
+    fn html_alignment_requires_complete_markdown_wrapper_in_window() {
+        use crate::nomo_mark::parse::fixture;
+        for eol in ["\n", "\r\n"] {
+            let input = ["<DIV align='CENTER'>", "", "**text**", "", "</div>", "",
+                "<center style='text-align:right'>", "", "next", "", "</center>", ""].join(eol);
+            let parsed = fixture(&input);
+            assert_eq!(super::markdown_alignments(&parsed).collect::<Vec<_>>(), [
+                (0, input.find("</div>").unwrap(), "center"),
+                (input.find("<center").unwrap(), input.find("</center>").unwrap(), "right"),
+            ]);
+        }
+        for input in ["<div align=center>text</div>", "<div align=center>\n\ntext",
+            "<div align=center>\n\ntext\n\n</center>", "<div align=center>\n\n```\n</div>\n```",
+            "    <center>\n\ntext\n\n</center>"] {
+            assert_eq!(super::markdown_alignments(&fixture(input)).next(), None, "{input}");
+        }
+    }
+
+
+    #[test]
+    fn html_inline_styles_apply_to_links_containers_and_table_runs() {
+        use crate::nomo_mark::parse::InlineFormat;
+        use crate::layout::{ColorRole, InlineStyle};
+        let source = r#"<p style="color:blue"><a href="link" style="text-decoration:none;color:red"><kbd>key</kbd>link</a>after</p>"#;
+        let mut inline = super::InlineState::default();
+        let mut cursor = 0;
+        let base = InlineStyle::default();
+        inline.advance(source, &mut cursor, source.find("key").unwrap());
+        let key = inline.run_style(&base, &[InlineFormat::Link, InlineFormat::Code]);
+        assert!(key.code_bg && key.mono && !key.underline);
+        inline.advance(source, &mut cursor, source.find("link</a>").unwrap());
+        let link = inline.run_style(&base, &[InlineFormat::Link]);
+        assert_eq!(link.color, ColorRole::Rgba(0xff0000ff));
+        assert!(!link.mono && !link.underline);
+        inline.advance(source, &mut cursor, source.find("after").unwrap());
+        assert_eq!(inline.style(&base).color, ColorRole::Rgba(0x0000ffff));
+        inline.advance(source, &mut cursor, source.len());
+        assert_eq!(inline.style(&base), base);
+    }
+
+    #[test]
+    fn html_inline_styles_bound_nesting_and_restore_parent() {
+        let mut inline = super::InlineState::default();
+        let base = crate::layout::InlineStyle::default();
+        for _ in 0..80 { assert_eq!(inline.apply_html("<BIG>"), Some(true)); }
+        assert_eq!(inline.html.len(), 64);
+        assert_eq!(inline.style(&base).font_scale, 3000);
+        for _ in 0..80 { inline.apply_html("</big>"); }
+        assert_eq!(inline.style(&base), base);
+        assert_eq!(inline.apply_html("<wbr>"), Some(true));
+        assert_eq!(inline.apply_html("<br />"), Some(false));
+        assert_eq!(inline.apply_html("<script>"), None);
+        inline.apply_html(r#"<span lang="de" style="font-weight:bold">"#);
+        inline.end_html();
+        assert_eq!(inline.style(&base), base);
+    }
+
 
     #[test]
     fn issue_215_empty_paragraph_is_available_in_mixed_html_block() {

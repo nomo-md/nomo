@@ -60,6 +60,11 @@ pub(crate) fn atomic_range_at(parsed: &ParsedWindow, at: usize) -> Option<Range<
     for (event, range) in &parsed.events {
         if range.start > at { continue; }
         match event {
+            // 实体在事件流中是解码后的独立文字。按字节删掉 & 或 ; 会暴露半截源码。
+            Event::Text(text) if range.contains(&at)
+                && parsed.source.as_bytes().get(range.start) == Some(&b'&')
+                && parsed.source[range.clone()].ends_with(';')
+                && parsed.source.get(range.clone()) != Some(text.as_ref()) => return Some(range.clone()),
             Event::InlineMath(_) if range.contains(&at) => return Some(range.clone()),
             Event::HardBreak if range.contains(&at) => return Some(range.clone()),
             Event::InlineHtml(_) if range.contains(&at)

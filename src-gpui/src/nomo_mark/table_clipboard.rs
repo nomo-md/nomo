@@ -60,7 +60,7 @@ fn paste_spans(parsed: &ParsedWindow, original: &Grid, row: usize, column: usize
     let mut cells = Vec::new();
     let metadata = |cell: &crate::nomo_mark::html_table::Cell| crate::nomo_mark::html_table::Cell {
         source: 0..0, content: cell.content.clone(), row: cell.row, column: cell.column,
-        rowspan: cell.rowspan, colspan: cell.colspan, header: cell.header,
+        rowspan: cell.rowspan, colspan: cell.colspan, header: cell.header, valign: cell.valign,
         widths: cell.widths.clone(), align: cell.align.clone(), runs: Vec::new(), spans: Vec::new(),
     };
     let budget = crate::nomo_mark::session_window::policy().group_bytes as usize;

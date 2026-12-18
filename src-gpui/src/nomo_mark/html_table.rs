@@ -1,11 +1,11 @@
-//! 原版 data-nomo-table 表格的源码模型。保留合并关系和属性，未知 HTML 回到源码显示。
+//! 当前窗口内的 HTML 片段与表格。只投影受支持的语义，未使用的属性留在原文。
 use super::{
     commands::EditResult,
     nomo_syntax::html_tag,
     parse::{InlineFormat, InlineSpan},
     protocol::*,
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 // README.md@d65d64f，截图中使用的原始行。
 #[cfg(test)]
@@ -17,7 +17,7 @@ pub struct InlineRun {
     pub text: String,
     pub source: Range<usize>,
     pub formats: Vec<InlineFormat>,
-    pub link: Option<String>,
+    pub link: Option<Arc<str>>,
 }
 #[derive(Clone, Debug)]
 pub enum InlineAtom {
@@ -79,6 +79,7 @@ pub struct Cell {
     pub rowspan: usize,
     pub colspan: usize,
     pub header: bool,
+    pub(crate) valign: u8,
     pub widths: Vec<u32>,
     pub align: Option<String>,
     pub runs: Vec<InlineRun>,
@@ -86,6 +87,9 @@ pub struct Cell {
 }
 #[derive(Clone, Debug)]
 pub struct HtmlTable {
+    /// 仅原生表格格式可由网格编辑器重新序列化。
+    pub(crate) editable_grid: bool,
+    pub(crate) caption: Option<Range<usize>>,
     pub source: Range<usize>,
     pub rows: usize,
     pub columns: usize,
@@ -95,6 +99,7 @@ pub struct HtmlTable {
 /// 安全 HTML 容器复用表格的文本节点和实体映射；仅存当前窗口的局部结构。
 #[derive(Clone, Debug)]
 pub struct HtmlFragment {
+    pub(crate) blocks: Vec<BlockStyle>,
     pub source: Range<usize>,
     pub label: String,
     pub card: bool,
@@ -103,8 +108,20 @@ pub struct HtmlFragment {
     /// 解析后移交 ParsedWindow 的共享表格集合，不保留第二份单元格模型。
     pub tables: Vec<HtmlTable>,
 }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlockStyle {
+    pub heading: Option<u8>,
+    pub pre: bool,
+    pub quote: bool,
+    pub list: Option<Option<u64>>,
+    pub depth: usize,
+    pub definition: bool,
+    pub rule: bool,
+}
+
 impl HtmlFragment {
     pub fn parse_all(source: &str, range: Range<usize>) -> Option<Vec<Self>> {
+        let source = source.get(..range.end)?;
         let mut at = range.start;
         let mut fragments = Vec::new();
         while at < range.end {
@@ -117,24 +134,23 @@ impl HtmlFragment {
         (!fragments.is_empty()).then_some(fragments)
     }
     pub fn parse(source: &str, range: Range<usize>) -> Option<Self> {
+        let source = source.get(..range.end)?;
         let mut at = range.start + source.get(range.clone())?.len() - source[range.clone()].trim_start().len();
         let root = element(source, &mut at, 0)?;
         if at > range.end || !source[at..range.end].trim().is_empty() { return None; }
         Self::from_element(source, root)
     }
 
-    fn from_element(source: &str, mut root: Element) -> Option<Self> {
+    fn from_element(source: &str, root: Element) -> Option<Self> {
         let heading_level = match root.name.as_bytes() {
             [b'h', level @ b'1'..=b'6'] => Some(*level - b'0'),
-            _ if matches!(root.name.as_str(), "p" | "div" | "section" | "summary") => None,
+            _ if is_block(&root.name) || root.name.contains('-') => None,
             _ => return None,
         };
-        if heading_level.is_some() && let Some(align) = root.attrs.get_mut("align") {
-            align.make_ascii_lowercase();
-        }
-        let mut cells = Vec::new();
+        let mut cells = Vec::with_capacity(1);
         let mut tables = Vec::new();
-        fragment_cells(source, &root, &mut cells, &mut tables)?;
+        let mut blocks = Vec::with_capacity(1);
+        fragment_cells(source, &root, &mut cells, &mut tables, &mut blocks, BlockStyle::default())?;
         let mut label = format!("<{}>", root.name);
         for (key, prefix) in [("class", "."), ("id", "#")] {
             if let Some(value) = root.attrs.get(key).filter(|value| !value.is_empty()) {
@@ -143,59 +159,108 @@ impl HtmlFragment {
         }
         // div 仅组织内部内容的布局，语义区无需为它绘制标签或卡片。
         let card = root.name == "section";
-        Some(Self { source: root.source, label, card, heading_level, cells, tables })
+        Some(Self { blocks, source: root.source, label, card, heading_level, cells, tables })
     }
 
     pub fn estimated_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.label.capacity() + self.cells.iter().map(|cell|
-            std::mem::size_of::<Cell>() + cell.spans.capacity() * std::mem::size_of::<InlineSpan>()
-                + cell.align.as_ref().map_or(0, String::capacity)
-                + cell.runs.iter().map(|run| std::mem::size_of::<InlineRun>() + run.text.capacity()
-                    + run.formats.capacity() * std::mem::size_of::<InlineFormat>()
-                    + run.link.as_ref().map_or(0, String::capacity)
-                    + run.atom.as_ref().map_or(0, InlineAtom::estimated_bytes)).sum::<usize>()
-        ).sum::<usize>()
+        std::mem::size_of::<Self>() + self.blocks.capacity() * std::mem::size_of::<BlockStyle>()
+            + self.label.capacity() + cells_bytes(&self.cells)
     }
 }
 
-fn fragment_cells(source: &str, node: &Element, cells: &mut Vec<Cell>, tables: &mut Vec<HtmlTable>) -> Option<()> {
-    if !only_attrs(node, &["class", "id", "align", "title"]) { return None; }
-    if matches!(node.name.as_str(), "p" | "div" | "section" | "summary")
-        && node.children.iter().any(|child| matches!(child.name.as_str(), "p" | "div" | "section" | "table")) {
+fn cells_bytes(cells: &Vec<Cell>) -> usize {
+    // 相邻文字、实体和图片共享同一个 href，避免在密集实体中按文字片段复制长链接。
+    cells.capacity() * std::mem::size_of::<Cell>() + cells.iter().map(|cell| {
+        let mut last = None;
+        cell.widths.capacity() * std::mem::size_of::<u32>()
+            + cell.spans.capacity() * std::mem::size_of::<InlineSpan>()
+            + cell.align.as_ref().map_or(0, String::capacity)
+            + cell.runs.capacity() * std::mem::size_of::<InlineRun>()
+            + cell.runs.iter().map(|run| {
+                let link = run.link.as_ref().filter(|url| !last.is_some_and(|old| Arc::ptr_eq(old, url)));
+                last = run.link.as_ref();
+                run.text.capacity() + run.formats.capacity() * std::mem::size_of::<InlineFormat>()
+                    + link.map_or(0, |url| url.len() + 2 * std::mem::size_of::<usize>())
+                    + run.atom.as_ref().map_or(0, InlineAtom::estimated_bytes)
+            }).sum::<usize>()
+    }).sum::<usize>()
+}
+
+fn is_block(name: &str) -> bool {
+    matches!(name, "p" | "div" | "section" | "summary" | "center" | "article" | "header" | "footer"
+        | "figure" | "figcaption" | "blockquote" | "pre" | "hr" | "ul" | "ol" | "li" | "dl" | "dt"
+        | "dd" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+fn css<'a>(node: &'a Element, property: &str) -> Option<&'a str> {
+    node.attrs.get("style")?.split(';').rev().find_map(|part| {
+        let (key, value) = part.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(property).then(|| value.trim().trim_end_matches("!important").trim())
+    })
+}
+
+fn alignment(node: &Element) -> Option<String> {
+    [css(node, "text-align"), node.attrs.get("data-align").map(String::as_str),
+        node.attrs.get("align").map(String::as_str), (node.name == "center").then_some("center")]
+        .into_iter().flatten().find_map(|value| ["left", "center", "right"].into_iter()
+            .find(|key| value.trim().eq_ignore_ascii_case(key)).map(str::to_owned))
+}
+
+fn fragment_cells(source: &str, node: &Element, cells: &mut Vec<Cell>, tables: &mut Vec<HtmlTable>,
+    blocks: &mut Vec<BlockStyle>, mut style: BlockStyle) -> Option<()> {
+    let name = node.name.as_str();
+    let align = alignment(node);
+    style.quote |= name == "blockquote";
+    style.pre |= name == "pre" || matches!(css(node, "white-space"), Some("pre" | "pre-wrap"));
+    style.definition = name == "dt";
+    style.rule = name == "hr";
+    if let [b'h', n @ b'1'..=b'6'] = name.as_bytes() { style.heading = Some(*n - b'0'); }
+    let list = matches!(name, "ul" | "ol");
+    let mut number = node.attrs.get("start").and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+    if node.children.iter().any(|child| is_block(&child.name) || child.name == "table") {
         if matches!(node.name.as_str(), "p" | "summary") && node.children.iter().any(|child| child.name == "table") { return None; }
         let mut pending: Vec<&Element> = Vec::new();
-        let flush = |pending: &mut Vec<&Element>, cells: &mut Vec<Cell>| -> Option<()> {
+        let flush = |pending: &mut Vec<&Element>, cells: &mut Vec<Cell>, blocks: &mut Vec<BlockStyle>| -> Option<()> {
             let (first, last) = (pending.first()?, pending.last()?);
             let content = first.source.start..last.source.end;
             if source[content.clone()].bytes().any(|byte| !byte.is_ascii_whitespace()) {
                 let mut runs = Vec::new(); let mut spans = Vec::new();
                 for child in pending.iter() { inline(source, child, &[], None, &mut runs, &mut spans)?; }
                 trim_image_padding(source, &mut runs);
+                blocks.push(style.clone());
                 cells.push(Cell { source: content.clone(), content, row: cells.len(), column: 0, rowspan: 1, colspan: 1,
-                    header: false, widths: Vec::new(), align: node.attrs.get("align").cloned(), runs, spans });
+                    header: false, valign: 0, widths: Vec::new(), align: align.clone(), runs, spans });
             }
             pending.clear(); Some(())
         };
         for child in &node.children {
-            if matches!(child.name.as_str(), "p" | "div" | "section" | "table") {
-                if !pending.is_empty() { flush(&mut pending, cells)?; }
+            if is_block(&child.name) || child.name == "table" {
+                if !pending.is_empty() { flush(&mut pending, cells, blocks)?; }
                 if child.name == "table" {
                     tables.push(HtmlTable::parse(source, child.source.clone())?);
                     continue;
                 }
-                let from = cells.len(); fragment_cells(source, child, cells, tables)?;
-                for cell in &mut cells[from..] { if cell.align.is_none() { cell.align = node.attrs.get("align").cloned(); } }
+                let from = cells.len();
+                let mut nested = style.clone();
+                if list && child.name == "li" {
+                    nested.list = Some((name == "ol").then_some(number));
+                    nested.depth += 1;
+                    number = number.saturating_add(1);
+                } else if child.name == "dd" { nested.depth += 1; }
+                fragment_cells(source, child, cells, tables, blocks, nested)?;
+                for cell in &mut cells[from..] { if cell.align.is_none() { cell.align = align.clone(); } }
             } else { pending.push(child); }
         }
-        if !pending.is_empty() { flush(&mut pending, cells)?; }
+        if !pending.is_empty() { flush(&mut pending, cells, blocks)?; }
         return Some(());
     }
-    let mut runs = Vec::new();
+    let mut runs = Vec::with_capacity(node.children.len().min(8));
     let mut spans = Vec::new();
     for child in &node.children { inline(source, child, &[], None, &mut runs, &mut spans)?; }
     trim_image_padding(source, &mut runs);
+    blocks.push(style);
     cells.push(Cell { source: node.source.clone(), content: node.content.clone(), row: cells.len(), column: 0,
-        rowspan: 1, colspan: 1, header: false, widths: Vec::new(), align: node.attrs.get("align").cloned(), runs, spans });
+        rowspan: 1, colspan: 1, header: false, valign: 0, widths: Vec::new(), align, runs, spans });
     Some(())
 }
 
@@ -308,7 +373,7 @@ fn element(source: &str, at: &mut usize, depth: usize) -> Option<Element> {
     }
     *at = opening.end;
     let mut children = Vec::new();
-    if opening.name == "br" || opening.name == "img" {
+    if matches!(opening.name.as_str(), "br" | "img" | "hr" | "wbr" | "input" | "source" | "col") {
         return Some(Element {
             name: opening.name,
             attrs: opening.attrs,
@@ -371,7 +436,7 @@ fn elements<'a>(element: &'a Element, source: &str) -> Option<Vec<&'a Element>> 
         element
             .children
             .iter()
-            .filter(|child| !child.name.is_empty())
+            .filter(|child| !child.name.is_empty() && child.name != "#comment")
             .collect(),
     )
 }
@@ -381,7 +446,7 @@ fn format(name: &str) -> Option<InlineFormat> {
         "em" | "i" => InlineFormat::Emphasis,
         "code" => InlineFormat::Code,
         "s" | "del" | "strike" => InlineFormat::Strike,
-        "u" => InlineFormat::Underline,
+        "u" | "ins" => InlineFormat::Underline,
         "mark" => InlineFormat::Highlight,
         "sup" => InlineFormat::Superscript,
         "sub" => InlineFormat::Subscript,
@@ -392,13 +457,16 @@ fn text_runs(
     source: &str,
     range: Range<usize>,
     formats: &[InlineFormat],
-    link: Option<&str>,
+    link: Option<&Arc<str>>,
     runs: &mut Vec<InlineRun>,
 ) {
     let mut at = range.start;
     while at < range.end {
         if source.as_bytes()[at] == b'&' {
-            if let Some(end) = source[at..range.end].find(';').map(|end| at + end + 1) {
+            // 实体名长度有界，连续的裸 & 不反复扫描整段。
+            if let Some(end) = source.as_bytes()[at + 1..range.end.min(at + 40)].iter()
+                .position(|b| matches!(b, b';' | b'&')).map(|end| at + end + 2)
+                .filter(|end| source.as_bytes()[*end - 1] == b';') {
                 let decoded = html_escape::decode_html_entities(&source[at..end]);
                 if decoded.as_ref() != &source[at..end] {
                     runs.push(InlineRun {
@@ -406,7 +474,7 @@ fn text_runs(
                         text: decoded.into_owned(),
                         source: at..end,
                         formats: formats.into(),
-                        link: link.map(str::to_owned),
+                        link: link.cloned(),
                     });
                     at = end;
                     continue;
@@ -422,31 +490,53 @@ fn text_runs(
             text: source[at..end].into(),
             source: at..end,
             formats: formats.into(),
-            link: link.map(str::to_owned),
+            link: link.cloned(),
         });
         at = end;
     }
+}
+/// 这类块内部的标签只是原始内容。不能把其中的图片交给资源加载器。
+pub(crate) fn raw_block(source: &str) -> bool {
+    let Some(rest) = source.trim_start().strip_prefix('<') else { return false; };
+    let name = rest.split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/')).next().unwrap_or("");
+    ["script", "style", "textarea", "iframe", "object", "template", "svg", "xmp"]
+        .iter().any(|tag| tag.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn safe_target(value: &str, image: bool) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(char::is_control) { return false; }
+    let Some((prefix, rest)) = value.split_once(':') else { return true; };
+    if prefix.contains(['/', '?', '#', '\\']) || (prefix.len() == 1 && rest.starts_with(['/', '\\'])) { return true; }
+    matches!(prefix.to_ascii_lowercase().as_str(), "http" | "https" | "file")
+        || (!image && prefix.eq_ignore_ascii_case("mailto"))
+        || (image && prefix.eq_ignore_ascii_case("data") && rest.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("image/")))
 }
 fn inline(
     source: &str,
     element: &Element,
     formats: &[InlineFormat],
-    link: Option<&str>,
+    link: Option<&Arc<str>>,
     runs: &mut Vec<InlineRun>,
     spans: &mut Vec<InlineSpan>,
 ) -> Option<()> {
     if element.name == "#comment" {
         if super::comments::is_lint_directive(&source[element.source.clone()]) { return Some(()); }
         let atom = InlineAtom::Comment(source[element.content.clone()].trim().into());
-        runs.push(InlineRun { text: atom.display_text(), atom: Some(atom), source: element.source.clone(), formats: formats.into(), link: link.map(str::to_owned) });
+        runs.push(InlineRun { text: atom.display_text(), atom: Some(atom), source: element.source.clone(), formats: formats.into(), link: link.cloned() });
         return Some(());
     }
     if element.name.is_empty() {
         text_runs(source, element.source.clone(), formats, link, runs);
         return Some(());
     }
+    if element.name == "wbr" { return Some(()); }
+    if element.name == "input" && element.attrs.get("type").is_some_and(|v| v.eq_ignore_ascii_case("checkbox")) {
+        runs.push(InlineRun { atom: None, text: if element.attrs.contains_key("checked") { "☑" } else { "☐" }.into(),
+            source: element.source.clone(), formats: formats.into(), link: None });
+        return Some(());
+    }
     if element.name == "br"
-        && only_attrs(element, &["data-nomo-break"])
         && element
             .attrs
             .get("data-nomo-break")
@@ -457,42 +547,30 @@ fn inline(
             text: "\n".into(),
             source: element.source.clone(),
             formats: formats.into(),
-            link: link.map(str::to_owned),
+            link: link.cloned(),
         });
         return Some(());
     }
-    let attr = |name: &str| {
-        element
-            .attrs
-            .get(name)
-            .map(|value| html_escape::decode_html_entities(value).into_owned())
-    };
+    let attr = |name: &str| element.attrs.get(name).cloned();
     let atom = if element.name == "img"
-        && only_attrs(element, &["src", "alt", "title", "width", "height", "align"])
+        && !element.attrs.keys().any(|key| key.starts_with("on"))
     {
         let src = attr("src")?;
-        let lower = src.to_ascii_lowercase();
-        if src.chars().any(char::is_control)
-            || lower.starts_with("javascript:")
-            || lower.starts_with("vbscript:")
-            || element
-                .attrs
-                .get("align")
-                .is_some_and(|a| !matches!(a.as_str(), "left" | "center" | "right" | ""))
-        {
-            return None;
-        }
+        if !safe_target(&src, true) { return None; }
+        let size = |key: &str| css(element, key).or_else(|| element.attrs.get(key).map(String::as_str))
+            .and_then(super::image_properties::ImageWidth::parse);
         Some(InlineAtom::Image {
             src,
             alt: attr("alt").unwrap_or_default(),
-            width: attr("width")
-                .and_then(|s| super::image_properties::ImageWidth::parse(&s)),
-            height: attr("height")
-                .and_then(|s| match super::image_properties::ImageWidth::parse(&s)? {
-                    super::image_properties::ImageWidth::Pixels(height) => Some(height),
-                    super::image_properties::ImageWidth::Percent(_) => None,
-                }),
-            align: attr("align"),
+            width: size("width").or_else(|| size("max-width")),
+            height: size("height").and_then(|value| match value {
+                super::image_properties::ImageWidth::Pixels(height) => Some(height),
+                _ => None,
+            }),
+            align: css(element, "vertical-align").or_else(|| element.attrs.get("align").map(String::as_str))
+                .and_then(|v| ["middle", "absmiddle", "top", "texttop", "bottom", "baseline"]
+                    .into_iter().find(|key| key.eq_ignore_ascii_case(v)))
+                .map(str::to_owned).or_else(|| alignment(element)),
         })
     } else if element.name == "span"
         && attr("class").as_deref() == Some("math-inline")
@@ -522,30 +600,39 @@ fn inline(
             text,
             source: element.source.clone(),
             formats: formats.into(),
-            link: link.map(str::to_string),
+            link: link.cloned(),
         });
         return Some(());
     }
-    if matches!(element.name.as_str(), "font" | "span")
-        && only_attrs(element, &["style", "class", "color", "face", "size"]) {
+    if element.name == "source" && element.children.is_empty() { return Some(()); }
+    if matches!(element.name.as_str(), "script" | "style" | "iframe" | "object" | "svg" | "textarea") {
+        // 不把不可执行区域内的标记当作图片或链接；保留原文与覆盖范围。
+        runs.push(InlineRun { atom: None, text: source[element.source.clone()].into(),
+            source: element.source.clone(), formats: vec![InlineFormat::Code], link: None });
+        return Some(());
+    }
+    if matches!(element.name.as_str(), "font" | "span" | "kbd" | "small" | "big" | "picture"
+        | "abbr" | "cite" | "time" | "q" | "samp" | "var" | "bdi" | "bdo" | "label" | "ruby" | "rt" | "rp")
+        || element.name.contains('-') || (format(&element.name).is_none()
+            && !matches!(element.name.as_str(), "img" | "a" | "input" | "table" | "br")
+            && !element.children.is_empty() && element.children.iter().all(|child| child.name.is_empty())) {
         for child in &element.children { inline(source, child, formats, link, runs, spans)?; }
         return Some(());
     }
     let mut formats = formats.to_vec();
-    let mut link = link.map(str::to_owned);
+    let mut link = link.cloned();
     let mark = if element.name == "a" {
-        if !only_attrs(element, &["href", "title", "id", "name"]) {
-            return None;
+        link = attr("href").filter(|v| safe_target(v, false)).map(Arc::from);
+        if link.is_none() {
+            for child in &element.children { inline(source, child, &formats, None, runs, spans)?; }
+            return Some(());
         }
-        link = attr("href");
         InlineFormat::Link
     } else {
-        if !element.attrs.is_empty() {
-            return None;
-        }
         format(&element.name)?
     };
     formats.push(mark);
+    if spans.is_empty() { spans.reserve_exact(1); }
     spans.push(InlineSpan {
         format: mark,
         open: element.source.start..element.content.start,
@@ -553,7 +640,7 @@ fn inline(
         close: element.content.end..element.source.end,
     });
     for child in &element.children {
-        inline(source, child, &formats, link.as_deref(), runs, spans)?;
+        inline(source, child, &formats, link.as_ref(), runs, spans)?;
     }
     Some(())
 }
@@ -581,17 +668,25 @@ pub(crate) fn atom_at(source: &str, start: usize) -> Option<InlineRun> {
 }
 
 impl HtmlTable {
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + cells_bytes(&self.cells)
+    }
+
     /// 分页只补齐解析所需的外壳；单元格和行内编辑范围全部映射回真实窗口。
     pub(super) fn parse_page(source: &str, header: &str, slice: &crate::text_document::TableSlice) -> Option<Self> {
         let prefix = if slice.preceding_bytes == 0 { "" } else { header };
-        let suffix = if slice.continues { "</tbody></table>" } else { "" };
+        let suffix = if !slice.continues { "" } else if header.to_ascii_lowercase().contains("<tbody") {
+            "</tbody></table>"
+        } else { "</table>" };
         let projected = format!("{prefix}{source}{suffix}");
         let mut table = Self::parse(&projected, 0..projected.len())?;
         table.source = 0..source.len();
+        table.editable_grid = false;
         let local = |range: &mut Range<usize>| {
             range.start = range.start.saturating_sub(prefix.len()).min(source.len());
             range.end = range.end.saturating_sub(prefix.len()).min(source.len());
         };
+        if let Some(range) = &mut table.caption { local(range); }
         for cell in &mut table.cells {
             local(&mut cell.source);
             local(&mut cell.content);
@@ -604,20 +699,39 @@ impl HtmlTable {
     pub fn parse(source: &str, range: Range<usize>) -> Option<Self> {
         let text = source.get(range.clone())?;
         let start = range.start + text.len() - text.trim_start().len();
+        if !source.as_bytes().get(start..start+6)?.eq_ignore_ascii_case(b"<table") { return None; }
+        let source = &source[..range.end];
         let mut at = start;
         let table = element(source, &mut at, 0)?;
         if !source.get(at..range.end)?.trim().is_empty()
             || table.name != "table"
-            || table.attrs.get("data-nomo-table").map(String::as_str) != Some("semantic")
-            || !only_attrs(&table, &["data-nomo-table"])
-        {
-            return None;
-        }
+        { return None; }
         let bodies = elements(&table, source)?;
-        if bodies.len() != 1 || bodies[0].name != "tbody" || !bodies[0].attrs.is_empty() {
-            return None;
+        let mut editable_grid = table.attrs.get("data-nomo-table").is_some_and(|s| s == "semantic")
+            && only_attrs(&table, &["data-nomo-table"]) && bodies.len() == 1
+            && bodies[0].name == "tbody" && bodies[0].attrs.is_empty();
+        let mut rows = Vec::new();
+        let mut caption = None;
+        let mut columns_spec = Vec::new();
+        let col_width = |col: &Element| css(col, "width").or_else(|| col.attrs.get("width").map(String::as_str))
+            .and_then(|w| w.trim_end_matches("px").parse::<u32>().ok()).filter(|w| (1..=16384).contains(w));
+        for body in bodies {
+            match body.name.as_str() {
+                "thead" | "tbody" | "tfoot" => rows.extend(elements(body, source)?),
+                "tr" => rows.push(body),
+                "caption" if caption.is_none() => caption = Some(body.content.clone()),
+                "colgroup" | "col" => {
+                    let cols = if body.name == "col" { vec![body] } else { elements(body, source)? };
+                    for col in cols {
+                        if col.name != "col" { return None; }
+                        let count = col.attrs.get("span").map_or(Some(1), |v| v.parse::<usize>().ok())?;
+                        if count == 0 || count > 1024 || columns_spec.len() + count > 1024 { return None; }
+                        columns_spec.extend(std::iter::repeat_n(col_width(col), count));
+                    }
+                }
+                _ => return None,
+            }
         }
-        let rows = elements(bodies[0], source)?;
         if rows.is_empty() {
             return None;
         }
@@ -625,7 +739,8 @@ impl HtmlTable {
         let mut columns = 0;
         let mut active: Vec<(usize, usize, usize)> = Vec::new();
         for (row_index, row) in rows.iter().enumerate() {
-            if row.name != "tr" || !row.attrs.is_empty() {
+            editable_grid &= row.attrs.is_empty();
+            if row.name != "tr" {
                 return None;
             }
             active.retain(|(_, _, end_row)| *end_row > row_index);
@@ -637,8 +752,8 @@ impl HtmlTable {
                 {
                     column = *end;
                 }
+                editable_grid &= only_attrs(cell, &["rowspan", "colspan", "data-colwidth", "data-align"]);
                 if !matches!(cell.name.as_str(), "td" | "th")
-                    || !only_attrs(cell, &["rowspan", "colspan", "data-colwidth", "data-align"])
                 {
                     return None;
                 }
@@ -661,7 +776,7 @@ impl HtmlTable {
                 {
                     return None;
                 }
-                let widths = cell
+                let mut widths = cell
                     .attrs
                     .get("data-colwidth")
                     .map(|value| {
@@ -676,43 +791,41 @@ impl HtmlTable {
                 if !widths.is_empty() && widths.len() != colspan {
                     return None;
                 }
-                let align = cell.attrs.get("data-align").cloned();
-                if align
-                    .as_deref()
-                    .is_some_and(|align| !matches!(align, "left" | "center" | "right"))
-                {
-                    return None;
+                if widths.is_empty() && colspan == 1 {
+                    widths.extend(col_width(cell).or_else(|| columns_spec.get(column).copied().flatten()));
                 }
-                let paragraphs = elements(cell, source)?;
-                if paragraphs.is_empty() {
-                    return None;
-                }
+                let align = alignment(cell).or_else(|| alignment(row));
+                if cell.attrs.contains_key("data-align") && align.is_none() { editable_grid = false; }
                 let mut runs = Vec::new();
                 let mut spans = Vec::new();
-                for (index, paragraph) in paragraphs.into_iter().enumerate() {
-                    if paragraph.name != "p" || !paragraph.attrs.is_empty() {
-                        return None;
+                let paragraphs = elements(cell, source).filter(|items| !items.is_empty() && items.iter().all(|p| p.name == "p"));
+                if let Some(paragraphs) = paragraphs {
+                    for (index, paragraph) in paragraphs.into_iter().enumerate() {
+                        editable_grid &= paragraph.attrs.is_empty();
+                        if index > 0 {
+                            runs.push(InlineRun { atom: None, text: "\n".into(),
+                                source: paragraph.source.start..paragraph.content.start, formats: Vec::new(), link: None });
+                        }
+                        if paragraph.children.is_empty() {
+                            runs.push(InlineRun { atom: None, text: String::new(),
+                                source: paragraph.content.clone(), formats: Vec::new(), link: None });
+                        }
+                        for child in &paragraph.children { inline(source, child, &[], None, &mut runs, &mut spans)?; }
                     }
-                    if index > 0 {
-                        runs.push(InlineRun {
-                            atom: None,
-                            text: "\n".into(),
-                            source: paragraph.source.start..paragraph.content.start,
-                            formats: Vec::new(),
-                            link: None,
-                        });
+                } else {
+                    editable_grid = false;
+                    for child in &cell.children {
+                        if matches!(child.name.as_str(), "div" | "p") {
+                            if !runs.is_empty() {
+                                runs.push(InlineRun { atom: None, text: "\n".into(), source: child.source.start..child.content.start,
+                                    formats: Vec::new(), link: None });
+                            }
+                            for item in &child.children { inline(source, item, &[], None, &mut runs, &mut spans)?; }
+                        } else { inline(source, child, &[], None, &mut runs, &mut spans)?; }
                     }
-                    if paragraph.children.is_empty() {
-                        runs.push(InlineRun {
-                            atom: None,
-                            text: String::new(),
-                            source: paragraph.content.clone(),
-                            formats: Vec::new(),
-                            link: None,
-                        });
-                    }
-                    for child in &paragraph.children {
-                        inline(source, child, &[], None, &mut runs, &mut spans)?;
+                    if runs.is_empty() {
+                        runs.push(InlineRun { atom: None, text: String::new(), source: cell.content.start..cell.content.start,
+                            formats: Vec::new(), link: None });
                     }
                 }
                 cells.push(Cell {
@@ -723,6 +836,9 @@ impl HtmlTable {
                     rowspan,
                     colspan,
                     header: cell.name == "th",
+                    valign: match css(cell, "vertical-align").or_else(|| cell.attrs.get("valign").map(String::as_str)) {
+                        Some("middle" | "center") => 1, Some("bottom") => 2, _ => 0,
+                    },
                     widths,
                     align,
                     runs,
@@ -761,6 +877,7 @@ impl HtmlTable {
             }
         }
         Some(Self {
+            editable_grid, caption,
             source: table.source.clone(),
             rows: rows.len(),
             columns,
@@ -794,6 +911,9 @@ impl HtmlTable {
         base: u64,
         intent: HtmlTableIntent,
     ) -> Result<EditResult, ControlError> {
+        if !self.editable_grid {
+            return Err(ControlError::Unsupported("此表格包含分页或外部 HTML 结构，请在源码模式调整行列。".into()));
+        }
         let mut rows = self.rows;
         let mut columns = self.columns;
         let mut cells: Vec<_> = self
@@ -811,6 +931,7 @@ impl HtmlTable {
                     rowspan: 1,
                     colspan: 1,
                     header,
+                    valign: 0,
                     widths: Vec::new(),
                     align: None,
                     runs: Vec::new(),
@@ -1051,6 +1172,81 @@ pub enum HtmlTableIntent {
 mod tests {
     use super::*;
     const SAMPLE: &str = "<table data-nomo-table=\"semantic\"><tbody><tr><th rowspan=\"2\" data-colwidth=\"80\"><p>中&amp;😀</p></th><th colspan=\"2\"><p><strong>BC</strong></p></th></tr><tr><td><p>b</p></td><td><p>c</p></td></tr></tbody></table>";
+    #[test]
+    fn html_readme_mixed_attributes_keep_content_and_source_ranges() {
+        let source = r#"<div style="text-align:center" data-name="title"><h1><img loading="lazy" align="absmiddle" height="24" src="icon.png"> Nomo</h1><p><a href="doc?a=1&amp;amp;b=2" style="text-decoration:none"><kbd>Ctrl</kbd> &amp; S</a></p></div>"#;
+        let fragment = HtmlFragment::parse(source, 0..source.len()).unwrap();
+        assert_eq!(fragment.cells.len(), 2);
+        assert_eq!(fragment.blocks[0].heading, Some(1));
+        assert!(fragment.cells.iter().all(|c| c.align.as_deref() == Some("center")));
+        assert!(matches!(fragment.cells[0].runs[0].atom, Some(InlineAtom::Image { height: Some(24.0), .. })));
+        let runs = &fragment.cells[1].runs;
+        assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<String>(), "Ctrl & S");
+        assert!(runs.iter().all(|run| run.link.as_deref() == Some("doc?a=1&amp;b=2")));
+        assert!(Arc::ptr_eq(runs[0].link.as_ref().unwrap(), runs[2].link.as_ref().unwrap()));
+        assert_eq!(&source[runs[2].source.clone()], "&amp;");
+        assert!(HtmlFragment::parse_all(source, 0..source.len() - 1).is_none());
+    }
+
+    #[test]
+    fn html_block_lists_pre_and_code_keep_per_paragraph_semantics() {
+        let source = "<article><ol start=3><li>a</li><li>b<ul><li>c</li></ul></li></ol><pre>  x\r\n  y</pre><hr></article>";
+        let fragment = HtmlFragment::parse(source, 0..source.len()).unwrap();
+        assert_eq!(fragment.blocks.len(), fragment.cells.len());
+        assert_eq!(fragment.blocks[0].list, Some(Some(3)));
+        assert_eq!(fragment.blocks[1].list, Some(Some(4)));
+        assert_eq!(fragment.blocks[2].list, Some(None));
+        assert_eq!(fragment.blocks[2].depth, 2);
+        assert!(fragment.blocks[3].pre);
+        assert_eq!(fragment.cells[3].runs[0].text, "  x\r\n  y");
+        assert!(fragment.blocks[4].rule);
+    }
+
+    #[test]
+    fn html_foreign_table_preserves_grid_without_rewriting_external_metadata() {
+        let source = r#"<table class="data"><caption>Example</caption><colgroup><col width="90"><col></colgroup><thead><tr><th>One</th><th>Two</th></tr></thead><tbody><tr><td rowspan="2" valign="middle">A<br>B</td><td style="text-align:right">C</td></tr><tr><td></td></tr></tbody></table>"#;
+        let table = HtmlTable::parse(source, 0..source.len()).unwrap();
+        assert_eq!((table.rows, table.columns), (3, 2));
+        assert_eq!(&source[table.caption.clone().unwrap()], "Example");
+        assert_eq!(table.cells[0].widths, vec![90]);
+        assert_eq!(table.cells[2].valign, 1);
+        assert_eq!(table.cells[3].align.as_deref(), Some("right"));
+        assert_eq!(table.cells[2].runs[1].text, "\n");
+        assert!(table.edit(source, 0, HtmlTableIntent::DeleteRow { row: 1 }).is_err());
+        let styled = SAMPLE.replace("data-colwidth=\"80\"", "style=\"color:red\"");
+        let table = HtmlTable::parse(&styled, 0..styled.len()).unwrap();
+        assert!(!table.editable_grid);
+        assert!(table.edit(&styled, 0, HtmlTableIntent::InsertColumn { at: 1 }).is_err());
+    }
+
+    #[test]
+    fn html_plain_table_pages_map_only_real_rows() {
+        for header in ["<table>", "<table class='sheet'><tbody>"] {
+            let source = "<tr><td>中文&amp;A</td></tr>";
+            let slice = crate::text_document::TableSlice { html: true, nested: false, header_bytes: header.len(),
+                preceding_bytes: 32768, first_body_row: 42, continues: true, column_offset: None,
+                header_hash: 0, sample_hash: 0 };
+            let page = HtmlTable::parse_page(source, header, &slice).unwrap();
+            assert_eq!(page.source, 0..source.len());
+            assert_eq!(&source[page.cells[0].runs[1].source.clone()], "&amp;");
+            assert!(!page.editable_grid);
+        }
+    }
+
+    #[test]
+    fn html_disallowed_actions_do_not_become_links_or_images() {
+        let source = r#"<p><a href="java&#x73;cript:bad()">文字</a><script><img src="bad.png"></script> tail</p>"#;
+        let fragment = HtmlFragment::parse(source, 0..source.len()).unwrap();
+        assert!(fragment.cells[0].runs.iter().all(|r| r.link.is_none() && r.atom.is_none()));
+        assert_eq!(fragment.cells[0].runs.last().unwrap().text, " tail");
+        let image = r#"<img loading="lazy" src=" jAvAsCrIpT:bad()">"#;
+        assert!(atom_at(image, 0).is_none());
+        assert!(raw_block("  <ScRiPt type='text/javascript'>\n<img src='x'>\n</script>"));
+        assert!(!raw_block("<script-example>"));
+        let raw = "<script>\n<p><img src='bad.png'></p>\n</script>";
+        assert!(super::super::parse::fixture(raw).html_fragments.is_empty());
+    }
+
     #[test]
     fn div_renders_without_container_card() {
         for align in ["left", "center", "right"] {

@@ -1,5 +1,6 @@
 //! 按事件输出 HTML；原始 HTML 只保留编辑器支持的标签和属性。
 use super::{Appearance, ExportReport, Output};
+use crate::nomo_mark::clipboard_content::{HiddenHtml, output_tag, image_dimension};
 use crate::nomo_mark::{nomo_syntax, html_table::{self, InlineAtom}, image_properties::{ImageProperties, ImageWidth}};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path, sync::Arc};
@@ -25,14 +26,14 @@ pub(super) struct Renderer<'a, 'file> {
     footnotes: BTreeMap<String, usize>,
     references: Arc<BTreeMap<String, (String, String)>>,
     events: usize,
-    suppressed: Option<String>,
+    hidden: HiddenHtml,
     comment: bool,
 }
 impl<'a, 'file> Renderer<'a, 'file> {
     pub(super) fn new(output: &'a mut Output<'file>, appearance: &'a Appearance, path: Option<&'a Path>, report: &'a mut ExportReport) -> Self {
         Self { output, appearance, path, report, resource_bytes: 0, resource_count: 0, embed_count: 0, remote: Default::default(),
             slugs: BTreeSet::new(), suffixes: BTreeMap::new(), headings: 0, footnotes: BTreeMap::new(),
-            references: Arc::new(BTreeMap::new()), events: 0, suppressed: None, comment: false }
+            references: Arc::new(BTreeMap::new()), events: 0, hidden: HiddenHtml::default(), comment: false }
     }
     pub(super) fn document(&mut self, source: &str, title: &str) -> Result<(), String> {
         self.output.raw("<!doctype html>\n<html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: https: http:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><title>")?;
@@ -84,7 +85,7 @@ impl<'a, 'file> Renderer<'a, 'file> {
                 // 图片尾随属性可能与同一文本事件合并，只跳过属性本身。
                 if matches!(event, Event::Text(_)) { event = Event::Text(source[skip.end..range.end].into()); } else { continue; }
             }
-            if self.suppressed.is_some() || self.comment {
+            if self.hidden.active() || self.comment {
                 if let Event::Html(value) | Event::InlineHtml(value) = event { self.raw_html(&value)?; }
                 continue;
             }
@@ -222,42 +223,48 @@ impl<'a, 'file> Renderer<'a, 'file> {
         match atom {
             InlineAtom::Math(source) => self.math(&source, false),
             InlineAtom::Comment(content) => {
-                if matches!(content.trim(), "toc" | "/toc") { return Ok(()); }
+                if matches!(content.trim(), "toc" | "/toc") || crate::text_document::markdown_lint::is_directive(&content) { return Ok(()); }
                 self.output.raw("<span class=\"comment\" title=\"注释\">")?;
                 self.output.text(if content.is_empty() { "注释" } else { &content })?;
                 self.output.raw("</span>")
             }
             InlineAtom::Footnote(label) => self.footnote_link(&label),
-            InlineAtom::Image { src, alt, width, align, .. } => self.image(&ImageProperties { src, alt, title: String::new(),
-                width: width.map(|width| match width { ImageWidth::Pixels(n) => format!("{n}px"), ImageWidth::Percent(n) => format!("{n}%") }).unwrap_or_default(), align: align.unwrap_or_default() }),
+            InlineAtom::Image { src, alt, width, align, height } => self.sized_image(&ImageProperties { src, alt, title: String::new(),
+                width: width.map(|width| match width { ImageWidth::Pixels(n) => format!("{n}px"), ImageWidth::Percent(n) => format!("{n}%") }).unwrap_or_default(), align: align.unwrap_or_default() }, height),
         }
     }
     fn raw_html(&mut self, input: &str) -> Result<(), String> {
         let mut at = 0;
         while at < input.len() {
             self.tick()?;
-            if !self.comment && self.suppressed.is_none() {
+            if !self.comment && !self.hidden.active() {
                 if let Some(run) = html_table::atom_at(input, at).filter(|run| run.atom.is_some()) {
                     self.atom(run.atom.unwrap())?; at = run.source.end; continue;
                 }
             }
-            if self.suppressed.is_none() && (self.comment || input[at..].starts_with("<!--")) {
+            if !self.hidden.active() && (self.comment || input[at..].starts_with("<!--")) {
                 let from = at + if self.comment { 0 } else { 4 };
                 if let Some(end) = input[from..].find("-->") { at = from + end + 3; self.comment = false; continue; }
                 self.comment = true; break;
             }
             if let Some(tag) = nomo_syntax::html_tag(input, at) {
                 at = tag.end;
-                if let Some(name) = &self.suppressed { if tag.closing && &tag.name == name { self.suppressed = None; } continue; }
-                if matches!(tag.name.as_str(), "script" | "style" | "iframe" | "object" | "textarea" | "xmp") {
-                    if !tag.closing { self.suppressed = Some(tag.name); } continue;
+                if self.hidden.consume(&tag) { continue; }
+                if tag.name == "input" && tag.attrs.get("type").is_some_and(|v| v.eq_ignore_ascii_case("checkbox")) {
+                    self.output.raw(if tag.attrs.contains_key("checked") { "<input type=\"checkbox\" disabled checked>" } else { "<input type=\"checkbox\" disabled>" })?;
+                    continue;
                 }
                 if tag.name == "img" && !tag.closing {
-                    let style_width = tag.attrs.get("style").and_then(|style| style.split(';').filter_map(|part| part.split_once(':')).find(|(key, _)| key.trim().eq_ignore_ascii_case("width")).map(|(_, value)| value.trim().to_owned()));
-                    let props = ImageProperties { src: tag.attrs.get("src").cloned().unwrap_or_default(), alt: tag.attrs.get("alt").cloned().unwrap_or_default(), title: tag.attrs.get("title").cloned().unwrap_or_default(), width: tag.attrs.get("width").cloned().or(style_width).unwrap_or_default(), align: tag.attrs.get("data-align").or_else(|| tag.attrs.get("align")).cloned().unwrap_or_default() };
-                    self.image(&props)?; continue;
+                    let size = |key: &str| tag.attrs.get("style").and_then(|style| style.split(';').rev().filter_map(|s| s.split_once(':'))
+                        .find_map(|(k, v)| k.trim().eq_ignore_ascii_case(key).then(|| image_dimension(v)).flatten()))
+                        .or_else(|| tag.attrs.get(key).and_then(|value| image_dimension(value)));
+                    let props = ImageProperties { src: tag.attrs.get("src").cloned().unwrap_or_default(), alt: tag.attrs.get("alt").cloned().unwrap_or_default(),
+                        title: tag.attrs.get("title").cloned().unwrap_or_default(), width: size("width").unwrap_or_default(),
+                        align: tag.attrs.get("data-align").or_else(|| tag.attrs.get("align")).cloned().unwrap_or_default() };
+                    let height = size("height").and_then(|value| value.parse::<f32>().ok());
+                    self.sized_image(&props, height)?; continue;
                 }
-                if !matches!(tag.name.as_str(), "p" | "div" | "span" | "font" | "br" | "strong" | "b" | "em" | "i" | "u" | "s" | "del" | "mark" | "sub" | "sup" | "pre" | "code" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "table" | "tbody" | "thead" | "tr" | "td" | "th" | "hr" | "details" | "summary" | "colgroup" | "col") { continue; }
+                if !output_tag(&tag.name) || tag.name == "img" { continue; }
                 if tag.closing { self.output.raw(&format!("</{}>", tag.name))?; continue; }
                 self.output.raw(&format!("<{}", tag.name))?;
                 let css = crate::nomo_mark::html_style::safe_tag_style(&tag, Some(&self.appearance.theme));
@@ -267,19 +274,27 @@ impl<'a, 'file> Renderer<'a, 'file> {
                     let value = match name.as_str() {
                         "href" if tag.name == "a" => self.link(value),
                         "title" => Some(value.clone()),
+                        "id" | "name" if (name == "id" || tag.name == "a") && value.len() <= 256
+                            && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace()) => Some(value.clone()),
+                        "width" if matches!(tag.name.as_str(), "table" | "col" | "th" | "td") => image_dimension(value),
+                        "valign" if matches!(value.as_str(), "top" | "middle" | "bottom" | "baseline") => Some(value.clone()),
                         "open" if tag.name == "details" => Some(String::new()),
                         "rowspan" | "colspan" | "span" | "start" if value.parse::<u16>().is_ok() => Some(value.clone()),
                         "style" | "color" | "face" | "size" | "class" => crate::nomo_mark::html_style::safe_attribute(&tag.name, name, value),
                         "data-align" | "align" if matches!(value.as_str(), "left" | "center" | "right") => Some(value.clone()),
                         _ => None,
                     };
+                    let name = if name == "data-align" { "align" } else { name.as_str() };
                     if let Some(value) = value { self.output.raw(&format!(" {name}=\""))?; self.output.attr(&value)?; self.output.raw("\"")?; }
                 }
                 self.output.raw(">")?;
+                if tag.self_closing && !matches!(tag.name.as_str(), "br" | "hr" | "wbr" | "col") {
+                    self.output.raw(&format!("</{}>", tag.name))?;
+                }
             } else {
                 let step = input[at..].chars().next().unwrap().len_utf8();
                 let end = input[at + step..].find('<').map_or(input.len(), |n| at + step + n);
-                if self.suppressed.is_none() { self.output.text(&html_escape::decode_html_entities(&input[at..end]))?; }
+                if !self.hidden.active() { self.output.text(&html_escape::decode_html_entities(&input[at..end]))?; }
                 at = end;
             }
         }
