@@ -10,18 +10,52 @@ pub struct SlugScan {
     cursor: u64,
     phase: u8,
     pub recalculated: u64,
+    pub unchanged_outline_from: Option<u64>,
 }
 impl SlugScan {
     pub fn new(previous: Identity, start: u64, old_end: u64, new_end: u64) -> Self {
-        Self { previous, start, old_end, new_end, cursor:start, phase:0, recalculated:0 }
+        Self { previous, start, old_end, new_end, cursor:start, phase:0, recalculated:0, unchanged_outline_from:None }
     }
 }
 impl Store {
     fn share_slugs(&self, generation:u64, old:u64, from:u64, to:u64, delta:i64) -> TextDocumentResult<()> {
         if from>=to { return Ok(()); }
-        self.db().execute("INSERT OR IGNORE INTO slug_reuse SELECT ?1,source_generation,MAX(source_from,?3-byte_delta),MIN(source_to,?4-byte_delta),byte_delta+?5 FROM slug_mappings WHERE generation=?2 AND source_from+byte_delta<?4 AND source_to+byte_delta>?3",params![generation,old,from,to,delta]).map_err(sql)?;
+        // 相邻的重算标题之间往往只有正文。空映射会让后续每次链接查询遍历大量无效区间。
+        self.db().execute(
+            "INSERT OR IGNORE INTO slug_reuse
+             SELECT ?1,m.source_generation,MAX(m.source_from,?3-m.byte_delta),
+                    MIN(m.source_to,?4-m.byte_delta),m.byte_delta+?5
+             FROM slug_mappings m WHERE m.generation=?2
+               AND m.source_from+m.byte_delta<?4 AND m.source_to+m.byte_delta>?3
+               AND EXISTS(SELECT 1 FROM heading_slugs s WHERE s.generation=m.source_generation
+                   AND s.byte>=MAX(m.source_from,?3-m.byte_delta)
+                   AND s.byte<MIN(m.source_to,?4-m.byte_delta))",
+            params![generation,old,from,to,delta],
+        ).map_err(sql)?;
         Ok(())
     }
+    /// 收敛块也在重扫区内。若其中的标题只是随正文整体平移，同名后缀的编号和大纲身份均不变。
+    /// 只比较一批，超出上限或位移不一致时仍走逐批校准。查询用原始字节索引限定范围。
+    fn headings_only_shifted(&self, generation: u64, scan: &SlugScan, delta: i64) -> TextDocumentResult<bool> {
+        let mut statement = self.db().prepare(
+            "SELECT h.byte+m.byte_delta,h.block_id,h.heading_index,h.level,h.title,h.base
+             FROM mappings m JOIN headings h ON h.generation=m.source_generation
+             WHERE m.generation=?1 AND h.byte>=MAX(m.source_from,?2-m.byte_delta)
+               AND h.byte<MIN(m.source_to,?3-m.byte_delta)
+             ORDER BY 1 LIMIT 65"
+        ).map_err(sql)?;
+        let mut page = |id: u64, end: u64| {
+            statement.query_map(params![id,scan.start,end], |r| Ok((
+                r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,u64>(2)?,
+                r.get::<_,u8>(3)?, r.get::<_,String>(4)?, r.get::<_,String>(5)?,
+            )))?.collect::<rusqlite::Result<Vec<_>>>()
+        };
+        let mut old = page(scan.previous.index_generation, scan.old_end).map_err(sql)?;
+        if old.len() > 64 { return Ok(false); }
+        for row in &mut old { row.0 += delta; }
+        Ok(old == page(generation, scan.new_end).map_err(sql)?)
+    }
+
     fn dirty_slug(&self, generation:u64, previous:u64, base:&str) -> TextDocumentResult<()> {
         self.db().execute("INSERT OR IGNORE INTO slug_dirty VALUES(?1,?2)",params![generation,base]).map_err(sql)?;
         // 新增 a-2 也可能占用后续重复 a 原来的输出，反向传播到该输出的 base。
@@ -55,6 +89,22 @@ impl Store {
         let old=scan.previous.index_generation;
         // 单批事务只包含最多 64 个标题；取消时整批回滚，旧发布代保持可读。
         let tx=db.unchecked_transaction().map_err(sql)?;
+        if scan.phase == 0 && scan.cursor == scan.start {
+            let delta = scan.new_end as i64 - scan.old_end as i64;
+            if self.headings_only_shifted(generation, scan, delta)? {
+                let total: u64 = db.query_row("SELECT total FROM generations WHERE generation=?1",
+                    [old], |r| r.get(0)).map_err(sql)?;
+                if delta == 0 {
+                    self.share_slugs(generation, old, 0, total + 1, 0)?;
+                } else {
+                    self.share_slugs(generation, old, 0, scan.start, 0)?;
+                    self.share_slugs(generation, old, scan.start, total + 1, delta)?;
+                }
+                tx.commit().map_err(sql)?;
+                scan.unchanged_outline_from = Some(old);
+                return Ok(true);
+            }
+        }
         match scan.phase {
             0 | 1 => {
                 let (source,end)=if scan.phase==0 {(old,scan.old_end)} else {(generation,scan.new_end)};

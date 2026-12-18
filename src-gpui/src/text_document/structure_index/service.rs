@@ -719,7 +719,8 @@ fn worker(weak: std::sync::Weak<Inner>) {
                 } else {store.calibrate(&job.identity, cursor)?};
                 scan.calibration = next;
                 if next.is_none() {
-                    scan.changes = Some(ChangeScan::default());
+                    let unchanged = scan.slugs.as_ref().and_then(|slugs| slugs.unchanged_outline_from);
+                    scan.changes = Some(ChangeScan::new(unchanged));
                 }
                 Ok(false)
             }

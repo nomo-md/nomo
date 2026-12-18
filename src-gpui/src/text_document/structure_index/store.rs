@@ -1009,6 +1009,56 @@ mod tests {
         }
     }
     #[test]
+    fn body_edits_reuse_shifted_duplicate_headings_without_empty_mappings() {
+        let mut store = store();
+        let tail = "## Markdown\n\n".repeat(256);
+        let initial = "Nomo\n\n## Markdown\n\n";
+        let text = format!("{initial}{tail}");
+        let mut old = Identity::new("doc".into(), 0, 1);
+        let blocks = parse_fragment(&text, 0, true).unwrap();
+        let id = blocks.iter().find(|b| !b.headings.is_empty()).unwrap().id.clone();
+        store.create(&old, text.len() as u64).unwrap();
+        store.publish(&old, &blocks, text.len() as u64, true).unwrap();
+        let mut at = 0;
+        while let Some(next) = store.calibrate(&old, at).unwrap() { at = next; }
+
+        // 首段插入、等长替换、删除。收敛块仍为原来的首个标题。
+        let mut old_end = initial.len() as u64;
+        for (revision, body) in [(1, "No12mo"), (2, "No34mo"), (3, "Nomo")] {
+            let prefix = format!("{body}\n\n## Markdown\n\n");
+            let end = prefix.len() as u64;
+            let total = end + tail.len() as u64;
+            let new = Identity::new("doc".into(), revision, revision + 1);
+            let mut blocks = parse_fragment(&prefix, revision, true).unwrap();
+            blocks.iter_mut().find(|b| !b.headings.is_empty()).unwrap().id = id.clone();
+            store.create(&new, total).unwrap();
+            store.publish(&new, &blocks, end, false).unwrap();
+            store.reuse_range(&new, &old, old_end, old_end + tail.len() as u64,
+                end as i64 - old_end as i64, 0).unwrap();
+            let mut scan = SlugScan::new(old.clone(), 0, old_end, end);
+            assert!(store.calibrate_incremental(&new, &mut scan).unwrap());
+            assert_eq!(scan.recalculated, 0);
+            assert_eq!(scan.unchanged_outline_from, Some(old.index_generation));
+            let mut changes = ChangeScan::new(scan.unchanged_outline_from);
+            while !store.record_changes_step(&new, Some(&old), &mut changes).unwrap() {}
+            let diff = store.changes(new.index_generation, old.index_generation).unwrap();
+            assert_eq!(diff["outlineChanged"], false);
+            assert!(!diff["ranges"].as_array().unwrap().is_empty());
+            store.publish(&new, &[], total, true).unwrap();
+            store.remove(old.index_generation).unwrap();
+            let facts: (u64, u64, String) = store.db().query_row(
+                "SELECT COUNT(*),MAX(byte),slug FROM projected_slugs WHERE generation=?1",
+                [new.index_generation], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(facts, (257, total - 13, "markdown-257".into()));
+            assert_eq!(store.db().query_row("SELECT COUNT(*) FROM slug_reuse WHERE generation=?1",
+                [new.index_generation], |row| row.get::<_,u64>(0)).unwrap(), 1);
+            old = new;
+            old_end = end;
+        }
+    }
+
+    #[test]
     fn incremental_slugs_converge_without_recalculating_unrelated_suffix() {
         let mut store=store();
         let tail=(0..1000).map(|i|format!("## unique {i}\n\n")).collect::<String>();

@@ -12,10 +12,14 @@ pub struct ChangeScan {
     keys: Vec<Value>,
     full: bool,
     outline_changed: bool,
+    unchanged_outline_from: Option<u64>,
     references_changed: bool,
 }
 const CHANGE_BATCH: usize = 64;
 impl ChangeScan {
+    pub fn new(unchanged_outline_from: Option<u64>) -> Self {
+        Self { unchanged_outline_from, ..Self::default() }
+    }
     fn advance(&mut self) { self.phase += 1; self.byte = 0; self.key = None; }
     fn bound(&mut self) {
         if self.full || self.ranges.len() > PAGE_ITEMS || self.mappings.len() > PAGE_ITEMS
@@ -68,6 +72,8 @@ impl Store {
                 }
                 if rows.len()<CHANGE_BATCH || (scan.full && scan.references_changed) { scan.advance(); }
             }
+            // 已核验重扫区的标题身份及平移量，前后区间直接共享旧块。引用变化仍需独立处理。
+            4 if scan.unchanged_outline_from == Some(old) => { scan.phase = 6; }
             4 | 5 => {
                 let (source,other) = if scan.phase==4 {(generation,old)} else {(old,generation)};
                 let mut statement = db.prepare("SELECT byte,block_id,heading_index,level,title,slug FROM projected_headings WHERE generation=?1 AND byte>=?2 ORDER BY byte LIMIT 64").map_err(sql)?;
