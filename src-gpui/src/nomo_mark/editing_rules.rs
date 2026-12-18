@@ -486,28 +486,101 @@ pub(super) fn toggle_rule(parsed: &ParsedWindow, selection: DocumentSelection) -
     commands::apply(parsed, selection, EditIntent::InsertBlock("---".into()))
 }
 
-pub(super) fn triple_selection(parsed: &ParsedWindow, at: usize) -> Range<usize> {
-    if let Some(node) = parsed.nodes.iter().filter(|n| n.source.start <= at && at < n.source.end
-        && matches!(n.kind, "paragraph" | "heading" | "code" | "table" | "image" | "html")).min_by_key(|n| n.source.len()) {
-        if matches!(node.kind, "paragraph" | "heading") {
-            return text_block_selection(parsed, &node.source, false);
-        }
-        return node.source.clone();
+pub(super) fn triple_selection(parsed: &ParsedWindow, range: Range<usize>, source_mode: bool) -> Range<usize> {
+    if source_mode {
+        // 每个源码文本项是一条逻辑行；其末尾的真实换行也属于选区。
+        let tail = &parsed.source[range.end..];
+        let ending = if tail.starts_with("\r\n") { 2 } else { usize::from(tail.starts_with('\n')) };
+        return range.start..range.end + ending;
     }
-    commands::line_start(&parsed.source, at)..parsed.source[at..].find(['\r', '\n']).map_or(parsed.source.len(), |p| at + p)
+    if range.is_empty() { return range; }
+    // 正文可能因硬换行或行内对象拆成多个排版项，按最内层文本块扩选。
+    let node = parsed.nodes.iter().filter(|node| {
+        matches!(node.kind, "paragraph" | "heading")
+            && node.source.start <= range.start && range.end <= node.source.end
+    }).min_by_key(|node| node.source.len());
+    // 代码块每项是一条逻辑行，表格单元格也有自己的正文范围。
+    node.map_or(range, |node| text_block_selection(parsed, &node.source))
 }
 
-pub(super) fn text_block_selection(
-    parsed: &ParsedWindow, source: &Range<usize>, include_inline_objects: bool,
-) -> Range<usize> {
+/// 超长逻辑行可能被宿主拆成若干有界窗口，只在当前选区触及截断端时查询其余部分。
+pub(super) fn logical_line_continuations(parsed: &ParsedWindow, range: &Range<usize>, source_mode: bool) -> (bool, bool) {
+    if source_mode {
+        return (parsed.context.starts_mid_line && range.start == 0,
+            parsed.context.has_following_block && range.end == parsed.source.len() && !parsed.source.ends_with('\n'));
+    }
+    if let Some(slice) = &parsed.context.code_slice {
+        return (slice.starts_mid_line && range.start == slice.body_start,
+            slice.continues && range.end == slice.body_end && !parsed.source[..slice.body_end].ends_with('\n'));
+    }
+    (false, false)
+}
+
+pub(super) fn text_block_selection(parsed: &ParsedWindow, source: &Range<usize>) -> Range<usize> {
     use pulldown_cmark::{Event, Tag};
     let mut spans = parsed.events.iter().filter_map(|(event, range)| {
         if range.start < source.start || range.end > source.end { return None; }
-        let text = matches!(event, Event::Text(_) | Event::Code(_) | Event::InlineMath(_));
-        let object = include_inline_objects && matches!(event,
-            Event::Start(Tag::Image { .. }) | Event::FootnoteReference(_) | Event::InlineHtml(_));
-        (text || object).then_some(range)
+        matches!(event, Event::Text(_) | Event::Code(_) | Event::InlineMath(_)
+            | Event::Start(Tag::Image { .. }) | Event::FootnoteReference(_) | Event::InlineHtml(_)).then_some(range)
     });
     let Some(first) = spans.next() else { return source.clone(); };
     first.start..spans.fold(first.end, |end, range| end.max(range.end))
+}
+
+#[cfg(test)]
+mod multi_click_tests {
+    use super::*;
+
+    #[test]
+    fn triple_click_expands_text_to_its_paragraph_and_not_the_next_paragraph() {
+        let paragraph = "hello **world**  \r\nsecond line";
+        let source = format!("{paragraph}\r\n\r\nnext paragraph");
+        let parsed = super::super::parse::fixture(&source);
+        let hard_break = source.find("second line").unwrap();
+        assert_eq!(triple_selection(&parsed, 0..11, false), 0..paragraph.len());
+        assert_eq!(triple_selection(&parsed, hard_break..paragraph.len(), false), 0..paragraph.len());
+        let next = source.find("next paragraph").unwrap();
+        assert_eq!(triple_selection(&parsed, next..source.len(), false), next..source.len());
+    }
+
+    #[test]
+    fn triple_click_source_keeps_logical_lines_and_complete_line_endings() {
+        let source = "# heading\r\nhello_world\n\r\nlast";
+        let parsed = super::super::parse::fixture(source);
+        let second = source.find("hello_world").unwrap();
+        let empty = second + "hello_world\n".len();
+        let last = source.find("last").unwrap();
+        assert_eq!(triple_selection(&parsed, 0..second - 2, true), 0..second);
+        assert_eq!(triple_selection(&parsed, second..empty - 1, true), second..empty);
+        assert_eq!(triple_selection(&parsed, empty..empty, true), empty..last);
+        assert_eq!(triple_selection(&parsed, last..source.len(), true), last..source.len());
+    }
+
+    #[test]
+    fn triple_click_semantic_code_range_does_not_expand_to_the_fence() {
+        let source = "```\r\nhello_world\r\nsecond\r\n```";
+        let parsed = super::super::parse::fixture(source);
+        let start = source.find("hello_world").unwrap();
+        let second = source.find("second").unwrap();
+        let end = second + "second".len();
+        assert_eq!(triple_selection(&parsed, start..second, false), start..second);
+        assert_eq!(triple_selection(&parsed, second..end, false), second..end);
+    }
+
+    #[test]
+    fn triple_click_extends_only_logical_lines_cut_by_window_boundaries() {
+        let mut parsed = super::super::parse::fixture("fragment");
+        parsed.context.starts_mid_line = true;
+        parsed.context.has_following_block = true;
+        assert_eq!(logical_line_continuations(&parsed, &(0..8), true), (true, true));
+        assert_eq!(logical_line_continuations(&parsed, &(1..7), true), (false, false));
+        assert_eq!(logical_line_continuations(&parsed, &(0..8), false), (false, false));
+
+        parsed.context.code_slice = Some(crate::text_document::CodeSlice {
+            preceding_bytes: 32_768, line_offset: 1, marker: b'`', marker_count: 3,
+            language: "text".into(), body_start: 0, body_end: 8, starts_mid_line: true, continues: true,
+        });
+        assert_eq!(logical_line_continuations(&parsed, &(0..8), false), (true, true));
+        assert_eq!(logical_line_continuations(&parsed, &(0..7), false), (true, false));
+    }
 }

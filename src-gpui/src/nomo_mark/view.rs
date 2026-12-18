@@ -28,7 +28,6 @@ use gpui::{
     relative, size,
 };
 use std::{cell::RefCell, ops::Range, path::PathBuf, rc::Rc};
-use unicode_segmentation::UnicodeSegmentation;
 #[path = "gutter_selection.rs"]
 mod gutter_selection;
 pub(crate) use gutter_selection::GUTTER_CURSOR;
@@ -113,6 +112,7 @@ pub struct NomoMark {
     cell_selection: Option<table_clipboard::CellSelection>,
     table_drag_anchor: Option<(usize, usize, usize)>,
     last_drag_position: Option<Point<Pixels>>,
+    multi_click_drag_pending: bool,
     gutter_drag: Option<gutter_selection::GutterDrag>,
     implicit_cell: Option<(WindowIdentity, ImplicitCell)>,
     pub(super) search_hit: Option<DocumentSelection>,
@@ -210,6 +210,7 @@ impl NomoMark {
             cell_selection: None,
             table_drag_anchor: None,
             last_drag_position: None,
+            multi_click_drag_pending: false,
             gutter_drag: None,
             implicit_cell: None,
             host,
@@ -1689,46 +1690,55 @@ impl NomoMark {
                 }
             }
         }
-        if event.click_count == 2 {
-            let source = &self.host.parsed.source;
-            if let Some((start, word)) = source
-                .split_word_bound_indices()
-                .find(|(start, word)| *start <= at && at < start + word.len())
-            {
-                let base = self.host.parsed.identity.from_byte;
-                self.select(
-                    DocumentSelection {
-                        anchor_byte: base + start as u64,
-                        head_byte: base + (start + word.len()) as u64,
-                    },
-                    cx,
-                );
-            }
-        } else if event.click_count >= 3 {
-            let source = &self.host.parsed.source;
-            let selected = if self.effective_mode() == ViewMode::Semantic { super::editing_rules::triple_selection(&self.host.parsed, at) }
-                else { commands::line_start(source, at)..source[at..].find('\n').map_or(source.len(), |p| at + p + 1) };
-            let (start, end) = (selected.start, selected.end);
+        if event.click_count >= 2 {
+            let selected = self.content_bounds().and_then(|bounds| {
+                let local = event.position - bounds.origin;
+                self.layout.as_ref()?.pointer_selection_at(
+                    f32::from(local.x), f32::from(local.y), event.click_count >= 3,
+                )
+            }).unwrap_or(at..at);
+            let selected = self.snap_edit_boundary(selected.start)..self.snap_edit_boundary(selected.end);
+            let source_mode = self.effective_mode() == ViewMode::Source;
+            let selected = if event.click_count >= 3 {
+                super::editing_rules::triple_selection(&self.host.parsed, selected, source_mode)
+            } else { selected };
+            let (before, after) = if event.click_count >= 3 && self.windowed_navigation {
+                super::editing_rules::logical_line_continuations(&self.host.parsed, &selected, source_mode)
+            } else { (false, false) };
             let base = self.host.parsed.identity.from_byte;
-            self.select(
-                DocumentSelection {
-                    anchor_byte: base + start as u64,
-                    head_byte: base + end as u64,
-                },
+            let selection = DocumentSelection {
+                anchor_byte: base + self.snap_edit_boundary(selected.start) as u64,
+                head_byte: base + self.snap_edit_boundary(selected.end) as u64,
+            };
+            self.select_with_reveal(
+                selection,
+                false,
+                None,
                 cx,
             );
+            if before || after {
+                self.end_drag();
+                self.preferred_x = None;
+                cx.emit(ControlEvent::CompleteLogicalLine {
+                    identity: self.host.parsed.identity.clone(), selection, before, after, include_ending: source_mode,
+                });
+                return;
+            }
         } else {
             if let Some(bounds) = self.bounds { self.move_to_row(at, f32::from(event.position.y - bounds.top()), event.modifiers.shift, cx); }
         }
         self.cell_selection = None;
         self.begin_selection_drag(event.position, Some(at));
+        self.multi_click_drag_pending = event.click_count >= 2;
         self.preferred_x = None;
     }
     fn begin_selection_drag(&mut self, position: Point<Pixels>, at: Option<usize>) {
         self.table_drag_anchor = at.filter(|_| self.effective_mode() == ViewMode::Semantic)
             .and_then(|at| self.table_cell_at(at));
+        self.host.interaction.table_drag = None;
         self.gutter_drag = None;
         self.last_drag_position = Some(position);
+        self.multi_click_drag_pending = false;
         self.host.interaction.dragging = true;
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1755,15 +1765,23 @@ impl NomoMark {
     }
     fn extend_drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.dragging_selection() || self.last_drag_position == Some(position) { return; }
+        if self.multi_click_drag_pending && let Some(origin) = self.last_drag_position {
+            let delta = position - origin;
+            if delta.x.abs().max(delta.y.abs()) < px(4.0) { return; }
+            self.multi_click_drag_pending = false;
+        }
         self.last_drag_position = Some(position);
         if self.gutter_drag.is_some() {
             self.extend_gutter_selection(position, cx);
             return;
         }
-        if let Some(cell) = self.active_implicit_cell() {
-            if self.implicit_cell_at(position) == Some(cell) { return; }
-        }
+        let implicit = self.active_implicit_cell();
+        if implicit.is_some() && implicit == self.implicit_cell_at(position) { return; }
         let (Some(at), Some(bounds)) = (self.hit(position), self.bounds) else { return; };
+        if let Some(table_at) = self.table_drag_anchor.map(|(table, ..)| table)
+            .or_else(|| implicit.map(|cell| cell.anchor(&self.host.parsed.source))) {
+            self.host.interaction.begin_table_drag(&self.host.parsed, table_at);
+        }
         self.move_to_row(at, f32::from(position.y - bounds.top()), true, cx);
         if let (Some((table, row, column)), Some((target, r, c))) = (self.table_drag_anchor, self.table_cell_at(at)) {
             if table == target && (row, column) != (r, c) {
@@ -1803,7 +1821,9 @@ impl NomoMark {
         self.image_link_press = None;
         self.gutter_drag = None;
         self.last_drag_position = None;
+        self.multi_click_drag_pending = false;
         self.table_drag_anchor = None;
+        self.host.interaction.table_drag = None;
         self.horizontal_drag = None;
         self.code_scroll_drag = None;
         self.host.interaction.dragging = false;
@@ -1948,11 +1968,15 @@ impl NomoMark {
         } else {
             layout.pointer_source_at(f32::from(position.x - bounds.origin.x), y)
         }?;
+        Some(self.snap_edit_boundary(at))
+    }
+
+    fn snap_edit_boundary(&self, at: usize) -> usize {
         let mut at = at.min(self.host.parsed.source.len());
         while !super::mapping::edit_boundary(&self.host.parsed.source, at) {
             at -= 1;
         }
-        Some(at)
+        at
     }
     pub(crate) fn content_bounds(&self) -> Option<Bounds<Pixels>> {
         (self.layout_key.as_ref()?.0.identity == self.host.parsed.identity).then_some(self.bounds).flatten()

@@ -32,6 +32,7 @@ impl NomoMark {
     pub(crate) fn select_navigation_target(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) {
         self.cell_selection = None;
         self.table_drag_anchor = None;
+        self.host.interaction.table_drag = None;
         self.search_hit = (!selection.range().is_empty()).then_some(selection);
         self.restore_session_selection(selection, cx);
     }

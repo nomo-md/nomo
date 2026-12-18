@@ -419,8 +419,32 @@ impl TextLayout {
 
     /// 段内坐标命中到最近的字形边界。
     pub fn offset_at(&self, x: f32, y: f32) -> usize {
-        let line_index = ((y / self.line_height).floor().max(0.0) as usize).min(self.lines.len() - 1);
-        let line = &self.lines[line_index];
+        self.offset_in_line(x, self.line_at_y(y))
+    }
+
+    fn line_at_y(&self, y: f32) -> &VisualLine {
+        let row = ((y / self.line_height).floor().max(0.0) as usize).min(self.lines.len() - 1);
+        &self.lines[row]
+    }
+
+    pub(crate) fn word_at(&self, x: f32, y: f32) -> Range<usize> {
+        let line = self.line_at_y(y);
+        let offset = self.offset_in_line(x, line);
+        // 点击字符右半边时，最近的插入点可能在下一个词或行首。
+        let at = if offset == line.end || x < self.x_in_line(line, offset) {
+            self.text[line.start..offset].char_indices().next_back()
+                .map_or(offset, |(previous, _)| line.start + previous)
+        } else {
+            offset
+        };
+        if at == line.end { return at..at; }
+        self.text.split_word_bound_indices()
+            .map(|(start, word)| start..start + word.len())
+            .find(|word| word.contains(&at))
+            .unwrap_or(at..at)
+    }
+
+    fn offset_in_line(&self, x: f32, line: &VisualLine) -> usize {
         if let Some(hyphen) = line.hyphen {
             // 整个虚拟字形都命中原来的断词边界，不制造一个可移动到的新字符。
             let right = self.x_in_line(line, line.end);
@@ -1087,9 +1111,107 @@ pub fn paint_box(bounds: Bounds<Pixels>, background: Hsla, radius: f32, border: 
 }
 
 #[cfg(test)]
-mod table_hit_tests {
+mod pointer_hit_tests {
     use super::*;
     use crate::markdown::render::{BlockLayout, DisplayItem, MapSeg};
+
+    fn text_fixture(text: &str, rows: &[Range<usize>], map: Vec<MapSeg>) -> BlockLayout {
+        // 让每个字符占 10 px，测试指针几何而不依赖平台字体。
+        let glyphs: Vec<_> = text.char_indices().enumerate().map(|(column, (index, _))| Glyph {
+            index, x: column as f32 * 10.0, ink_offset: 0.0, font_size: 14.0,
+            font_id: FontId(0), id: GlyphId(0), emoji: false, object: false,
+        }).collect();
+        let lines = rows.iter().map(|row| VisualLine {
+            start: row.start, end: row.end,
+            origin_x: text[..row.start].chars().count() as f32 * 10.0,
+            glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None,
+        }).collect();
+        let layout = Rc::new(TextLayout {
+            text: text.into(), natural_width: glyphs.len() as f32 * 10.0, glyphs, lines,
+            max_hit_width: rows.iter().map(|row| text[row.clone()].chars().count()).max().unwrap() as f32 * 10.0,
+            line_height: 20.0, ..TextLayout::default()
+        });
+        BlockLayout { height: layout.height(), items: vec![DisplayItem::Text { x: 0.0, y: 0.0, layout, map }] }
+    }
+
+    #[test]
+    fn multi_click_selects_the_word_under_both_halves_of_each_glyph() {
+        let text = "hello_world, café";
+        let base = 50;
+        let layout = text_fixture(text, &[0..text.len()], vec![
+            MapSeg { text: 0..text.len(), source: base, source_end: base + text.len(), exact: true },
+        ]);
+        // 最后一个字母的右半边会把单击光标放到逗号前。
+        assert_eq!(layout.pointer_source_at(107.5, 10.0), Some(base + 11));
+        for column in 0.."hello_world".len() {
+            for dx in [2.5, 7.5] {
+                assert_eq!(layout.pointer_selection_at(column as f32 * 10.0 + dx, 10.0, false), Some(base..base + 11));
+            }
+        }
+        assert_eq!(layout.pointer_selection_at(117.5, 10.0, false), Some(base + 11..base + 12));
+        assert_eq!(layout.pointer_selection_at(167.5, 10.0, false), Some(base + 13..base + text.len()));
+    }
+
+    #[test]
+    fn multi_click_selects_the_whole_text_item_at_a_shared_wrap_boundary() {
+        let source = "**first**second";
+        let layout = text_fixture("firstsecond", &[0..5, 5..11], vec![
+            MapSeg { text: 0..5, source: 2, source_end: 7, exact: true },
+            MapSeg { text: 5..11, source: 9, source_end: 15, exact: true },
+        ]);
+        for (x, y) in [(49.0, 10.0), (1.0, 30.0), (100.0, 30.0)] {
+            let selected = layout.pointer_selection_at(x, y, true).unwrap();
+            assert_eq!(&source[selected], "first**second");
+        }
+        assert_eq!(layout.pointer_selection_at(1.0, 30.0, false), Some(2..15));
+    }
+
+    #[test]
+    fn multi_click_selects_wrapped_code_lines_and_preserves_fence_boundaries() {
+        use crate::markdown::render::code_layout::CodeViewport;
+        let source = "> ```\r\n> hello_world\r\n> second\r\n> ```";
+        let start = source.find("hello_world").unwrap();
+        let second = source.find("second").unwrap();
+        let end = second + "second".len();
+        let code_line = |text: &str, rows: &[Range<usize>], at: usize| text_fixture(text, rows, vec![
+            MapSeg { text: 0..text.len(), source: at, source_end: at + text.len(), exact: true },
+        ]);
+        let mut code = code_line("hello_world", &[0..5, 5..11], start);
+        let mut next = code_line("second", &[0..6], second).items.pop().unwrap();
+        if let DisplayItem::Text { y, .. } = &mut next { *y = code.height; }
+        code.items.push(next);
+        code.height += 20.0;
+        let body = CodeViewport { code, numbers: BlockLayout { height: 60.0, items: vec![] }, gutter: 10.0,
+            content_width: 100.0, scrollbar: 0.0, horizontal_track: false, vertical_track: false,
+            bottom_inset: 0.0, offset: std::cell::Cell::new((0.0, 20.0)) };
+        let layout = BlockLayout { height: 40.0, items: vec![DisplayItem::CodeBody {
+            x: 0.0, y: 0.0, w: 110.0, h: 40.0, source: 0..source.len(), body: Box::new(body),
+        }] };
+        // 第二个视觉行属于第一个逻辑行；下一逻辑行的隐藏引用前缀也随换行一起选择。
+        assert_eq!(layout.pointer_selection_at(11.0, 5.0, false), Some(start..start + 11));
+        assert_eq!(layout.pointer_selection_at(11.0, 5.0, true), Some(start..second));
+        assert_eq!(layout.pointer_selection_at(11.0, 25.0, true), Some(second..end));
+        let mut edited = source.to_owned();
+        edited.replace_range(layout.pointer_selection_at(11.0, 5.0, true).unwrap(), "");
+        assert_eq!(edited, "> ```\r\n> second\r\n> ```");
+        edited = source.to_owned();
+        edited.replace_range(layout.pointer_selection_at(11.0, 25.0, true).unwrap(), "");
+        assert_eq!(edited, "> ```\r\n> hello_world\r\n> \r\n> ```");
+    }
+
+    #[test]
+    fn multi_click_maps_a_rendered_soft_break_to_the_full_crlf() {
+        let source = "first\r\nsecond";
+        let layout = text_fixture("first second", &[0..12], vec![
+            MapSeg { text: 0..5, source: 0, source_end: 5, exact: true },
+            MapSeg { text: 5..6, source: 5, source_end: 7, exact: false },
+            MapSeg { text: 6..12, source: 7, source_end: 13, exact: true },
+        ]);
+        assert_eq!(layout.pointer_selection_at(47.5, 10.0, false), Some(0..5));
+        assert_eq!(layout.pointer_selection_at(57.5, 10.0, false), Some(5..7));
+        assert_eq!(layout.pointer_selection_at(67.5, 10.0, false), Some(7..13));
+        assert_eq!(layout.pointer_selection_at(67.5, 10.0, true), Some(0..source.len()));
+    }
 
     #[test]
     fn table_pointer_stays_in_tall_cell_even_when_another_paragraph_is_closer() {
@@ -1114,5 +1236,7 @@ mod table_hit_tests {
             w: 50.0, h: 160.0, content_width: 80.0, source: 0..40, offset: std::rc::Rc::new(std::cell::Cell::new(20.0)), layout: Box::new(table) }] };
         assert_eq!(viewport.pointer_source_at(29.0, 145.0), Some(20));
         assert_eq!(viewport.pointer_source_at(30.0, 145.0), Some(35));
+        assert_eq!(viewport.pointer_selection_at(29.0, 145.0, true), Some(20..20));
+        assert_eq!(viewport.pointer_selection_at(30.0, 145.0, false), Some(35..35));
     }
 }

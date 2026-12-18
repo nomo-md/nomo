@@ -3,6 +3,37 @@ use super::*;
 use crate::nomo_mark::{navigation::CursorUnit, session_window::WindowRequest};
 
 impl DocumentHost {
+    pub(super) fn complete_line_selection(&mut self, selection: DocumentSelection, before: bool, after: bool,
+        include_ending: bool, cx: &mut Context<Self>) {
+        if self.control.read(cx).host.selection != selection || !self.ready_for_session_action(cx) { return; }
+        let identity = self.control.read(cx).host.parsed.identity.clone();
+        let revision = identity.revision;
+        let request = self.begin_session_action(cx);
+        let worker_request = request.clone();
+        let port = self.port.clone();
+        let task = cx.background_executor().spawn(async move {
+            let selection = port.complete_logical_line(revision, selection, before, after, include_ending, &worker_request)?;
+            let loaded = port.load_group(revision, selection.head_byte, None, &worker_request)?;
+            Ok::<_, ControlError>((loaded, selection))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |host, cx| {
+                if host.closed || request.is_cancelled() { return; }
+                host.navigating = false;
+                let view = host.control.read(cx);
+                if view.host.parsed.identity != identity || view.host.selection != selection {
+                    host.action_failed(ControlError::Stale, cx);
+                    return;
+                }
+                if let Err(error) = result.and_then(|(loaded, selection)| host.install_window(loaded, Some(selection), true, cx)) {
+                    host.action_failed(error, cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn keyboard_boundary(&mut self, unit: CursorUnit, forward: bool, extend: bool, delete: bool, cx: &mut Context<Self>) {
         if (delete && self.editing_locked()) || !self.ready_for_session_action(cx) { return; }
         let before = self.control.read(cx).host.selection;

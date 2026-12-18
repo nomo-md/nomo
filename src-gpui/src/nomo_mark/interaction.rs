@@ -9,6 +9,7 @@ pub struct EditorInteraction {
     pub composing: bool,
     pub(super) marked: Option<Range<usize>>,
     pub dragging: bool,
+    pub(super) table_drag: Option<Range<usize>>,
     pub draft: bool,
     /// 全局源码锚点上的临时展开状态，不改写 Details 的默认 open 属性。
     pub details_open: std::collections::BTreeMap<u64, bool>,
@@ -54,11 +55,23 @@ impl EditorInteraction {
         self.composition_anchor = None;
         self.revealed.clear();
     }
+    pub(super) fn begin_table_drag(&mut self, parsed: &ParsedWindow, at: usize) {
+        if self.table_drag.is_none() {
+            self.table_drag = parsed.html_tables.iter().map(|table| &table.source)
+                .chain(parsed.nodes.iter().filter(|node| node.kind == "table").map(|node| &node.source))
+                .find(|range| range.start <= at && at <= range.end).cloned();
+        }
+    }
     pub fn markers(&mut self, parsed: &ParsedWindow, selection: Range<usize>) -> &[Range<usize>] {
         let selection = self.composition_anchor.map_or(selection, |at| at..at);
-        // 只有输入法组字需要固定已展开的标记。拖选回退时，立刻收起移出选区的标记。
+        // 表格拖选中保留起点表格已展开的标记，避免行高收缩使下一次鼠标命中跳动。
+        // 正文及其他表格仍随实际选区收起，组字保留原来的标记保护。
         if !self.composing {
-            self.revealed.clear();
+            if self.dragging && let Some(table) = &self.table_drag {
+                self.revealed.retain(|marker| table.start <= marker.start && marker.end <= table.end);
+            } else {
+                self.revealed.clear();
+            }
         }
         self.revealed.extend(parsed.markers_for(&selection));
         self.revealed.sort_unstable_by_key(|r| (r.start, r.end));
@@ -154,6 +167,36 @@ mod tests {
         assert!(markers(&mut state, end..source.len()).is_empty());
         assert_eq!(markers(&mut state, link..end), ["[", "](url)"]);
         assert!(state.protected());
+    }
+    #[test]
+    fn table_drag_retains_markers_until_release() {
+        let parsed = crate::nomo_mark::parse::fixture(
+            "**outside**\n\n| File | Note |\n| --- | --- |\n| [first](long/path/first.md) | A |\n| [second](long/path/second.md) | B |\n",
+        );
+        let source = &parsed.source;
+        let first = source.find("[first]").unwrap();
+        let second = source.find("[second]").unwrap();
+        let first_end = first + "[first](long/path/first.md)".len();
+        let second_end = second + "[second](long/path/second.md)".len();
+        let mut state = EditorInteraction::default();
+        state.dragging = true;
+        state.begin_table_drag(&parsed, second);
+        let markers = |state: &mut EditorInteraction, range| {
+            state.markers(&parsed, range).iter().map(|r| &source[r.clone()]).collect::<Vec<_>>()
+        };
+        assert_eq!(markers(&mut state, second..second_end), ["[", "](long/path/second.md)"]);
+        let both = ["[", "](long/path/first.md)", "[", "](long/path/second.md)"];
+        assert_eq!(markers(&mut state, first..second_end), both);
+        for _ in 0..5 {
+            assert_eq!(markers(&mut state, second..second_end), both);
+            assert_eq!(markers(&mut state, first..second_end), both);
+        }
+        // 跨出表格时，正文标记仍随选区实时收起。
+        assert_eq!(markers(&mut state, 0..first_end), ["**", "**", "[", "](long/path/first.md)", "[", "](long/path/second.md)"]);
+        assert_eq!(markers(&mut state, first..first_end), both);
+        state.dragging = false;
+        state.table_drag = None;
+        assert_eq!(markers(&mut state, second..second_end), ["[", "](long/path/second.md)"]);
     }
 
     #[test]

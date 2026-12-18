@@ -448,6 +448,11 @@ impl DocumentHost {
             ControlEvent::CursorBoundary { identity, unit, forward, extend_selection, delete } if self.production => {
                 if self.control.read(cx).host.parsed.identity == *identity { self.keyboard_boundary(*unit, *forward, *extend_selection, *delete, cx); }
             }
+            ControlEvent::CompleteLogicalLine { identity, selection, before, after, include_ending } if self.production => {
+                if self.control.read(cx).host.parsed.identity == *identity {
+                    self.complete_line_selection(*selection, *before, *after, *include_ending, cx);
+                }
+            }
             ControlEvent::VerticalNavigation { identity, down, extend_selection, page } if self.production => {
                 if self.control.read(cx).host.parsed.identity == *identity { self.keyboard_page(*down, *extend_selection, *page, cx); }
             }

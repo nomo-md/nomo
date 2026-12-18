@@ -127,7 +127,7 @@ impl NomoMark {
 fn click_range(parsed: &crate::nomo_mark::parse::ParsedWindow, target: Range<usize>, mode: ViewMode) -> Option<Range<usize>> {
     // 源码行的映射已经剔除了行尾，保留 Markdown 标记。点击空行时只放置光标。
     if mode == ViewMode::Source { return Some(target); }
-    let range = crate::nomo_mark::editing_rules::text_block_selection(parsed, &target, true);
+    let range = crate::nomo_mark::editing_rules::text_block_selection(parsed, &target);
     let end = range.start + parsed.source[range.clone()].trim_end_matches(['\r', '\n']).len();
     (end > range.start).then_some(range.start..end)
 }

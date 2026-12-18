@@ -85,6 +85,37 @@ pub struct BlockLayout {
     pub items: Vec<DisplayItem>,
 }
 
+enum PointHit<'a> {
+    Text { layout: &'a TextLayout, map: &'a [MapSeg], x: f32, y: f32, next_code_line: Option<usize> },
+    Object { caret: usize, source: Range<usize> },
+}
+
+impl PointHit<'_> {
+    fn caret(self) -> Option<usize> {
+        match self {
+            Self::Text { layout, map, x, y, .. } => map_to_source(map, layout.offset_at(x, y)),
+            Self::Object { caret, .. } => Some(caret),
+        }
+    }
+
+    fn selection(self, whole_text: bool) -> Option<Range<usize>> {
+        match self {
+            Self::Text { layout, map, x, y, next_code_line } => {
+                let display = if whole_text {
+                    0..layout.text.len()
+                } else {
+                    layout.word_at(x, y)
+                };
+                let mut range = map_selection_to_source(map, display)?;
+                // 代码块内部的换行连同下一行隐藏的容器前缀一起选中，末行保留闭围栏前的换行。
+                if whole_text && let Some(next) = next_code_line { range.end = range.end.max(next); }
+                Some(range)
+            }
+            Self::Object { caret, source } => Some(if whole_text { source } else { caret..caret }),
+        }
+    }
+}
+
 impl BlockLayout {
     pub fn math_input_rect(&self) -> Option<(f32, f32, f32, f32)> {
         for item in &self.items {
@@ -413,17 +444,21 @@ impl BlockLayout {
 
     /// 先匹配纵向最近的文本项，再比较横向距离，避免点击短行右侧时跳到其他段落。
     pub fn source_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.source_at_point(x, y, false)
+        self.hit_at_point(x, y, false, false)?.caret()
     }
 
     pub(crate) fn pointer_source_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.source_at_point(x, y, true)
+        self.hit_at_point(x, y, true, false)?.caret()
     }
 
-    fn source_at_point(&self, x: f32, y: f32, pointer: bool) -> Option<usize> {
+    pub(crate) fn pointer_selection_at(&self, x: f32, y: f32, whole_text: bool) -> Option<Range<usize>> {
+        self.hit_at_point(x, y, true, false)?.selection(whole_text)
+    }
+
+    fn hit_at_point(&self, x: f32, y: f32, pointer: bool, in_code: bool) -> Option<PointHit<'_>> {
         let mut cell: Option<&Range<usize>> = None;
-        let mut best: Option<((f32, f32), usize)> = None;
-        for item in &self.items {
+        let mut best: Option<((f32, f32), PointHit<'_>)> = None;
+        for (index, item) in self.items.iter().enumerate() {
             // 两种表格均先发出单元格边界，再发出该格的段落。鼠标落在格内后，
             // 只让该格的文字参与最近位置比较；键盘纵向移动仍按原视觉行查找。
             if pointer && let DisplayItem::TableCell { x: left, y: top, w, h, source, .. } = item
@@ -443,49 +478,62 @@ impl BlockLayout {
                 let distance = (vertical, horizontal);
                 let (width, height) = body.viewport(*w, *h);
                 let (sx, sy) = body.offset.get();
-                if !best.is_some_and(|(current, _)| current <= distance) {
-                    if let Some(source) = body.code.source_at((x-ix-body.gutter).clamp(0.0, width)+sx, (y-iy).clamp(0.0, height)+sy) { best = Some((distance, source)); }
+                if !best.as_ref().is_some_and(|(current, _)| *current <= distance)
+                    && let Some(hit) = body.code.hit_at_point(
+                        (x - ix - body.gutter).clamp(0.0, width) + sx,
+                        (y - iy).clamp(0.0, height) + sy, false, true,
+                    ) {
+                    best = Some((distance, hit));
                 }
                 continue;
             }
-            if let DisplayItem::Horizontal{x:ix,y:iy,w,h,offset,layout,..}=item{
-                let vertical=if y<*iy{iy-y}else if y>iy+h{y-iy-h}else{0.0};
-                let horizontal=if x<*ix{ix-x}else if x>ix+w{x-ix-w}else{0.0};
-                let distance=(vertical,horizontal);
-                if !best.is_some_and(|(current,_)|current<=distance){if let Some(source)=layout.source_at_point((x-ix).clamp(0.0,*w)+offset.get(),(y-iy).clamp(0.0,*h), pointer && distance == (0.0, 0.0)){best=Some((distance,source));}}
+            if let DisplayItem::Horizontal { x: ix, y: iy, w, h, offset, layout, .. } = item {
+                let vertical = (iy - y).max(y - iy - h).max(0.0);
+                let horizontal = (ix - x).max(x - ix - w).max(0.0);
+                let distance = (vertical, horizontal);
+                if !best.as_ref().is_some_and(|(current, _)| *current <= distance)
+                    && let Some(hit) = layout.hit_at_point(
+                        (x - ix).clamp(0.0, *w) + offset.get(), (y - iy).clamp(0.0, *h),
+                        pointer && distance == (0.0, 0.0), in_code,
+                    ) {
+                    best = Some((distance, hit));
+                }
                 continue;
             }
             if let DisplayItem::Image { x: ix, y: iy, w, h, source, .. } = item {
                 if y >= *iy && y <= iy + h {
                     let distance = (0.0, (ix - x).max(x - (ix + w)).max(0.0));
-                    if best.is_none_or(|(current, _)| distance < current) {
+                    if best.as_ref().is_none_or(|(current, _)| distance < *current) {
                         let edge = if x < ix + w / 2.0 { source.start } else { source.end };
-                        best = Some((distance, edge));
+                        best = Some((distance, PointHit::Object { caret: edge, source: source.clone() }));
                     }
                 }
                 continue;
             }
             if let DisplayItem::Embed { x: ix, y: iy, w, h, source, .. } = item {
                 if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h {
-                    return Some(*source);
+                    return Some(PointHit::Object { caret: *source, source: *source..*source });
                 }
                 continue;
             }
             let DisplayItem::Text { x: ix, y: iy, layout, map } = item else { continue };
+            if map.is_empty() { continue; }
             let height = layout.height();
             let vertical = if y < *iy { iy - y } else if y > iy + height { y - iy - height } else { 0.0 };
             let right = ix + layout.max_hit_width();
             let horizontal = if x < *ix { ix-x } else if x > right { x-right } else { 0.0 };
             let distance = (vertical, horizontal);
-            if best.is_some_and(|(current, _)| current <= distance) {
+            if best.as_ref().is_some_and(|(current, _)| *current <= distance) {
                 continue;
             }
-            let offset = layout.offset_at(x - ix, (y - iy).clamp(0.0, height - 1.0));
-            if let Some(source) = map_to_source(map, offset) {
-                best = Some((distance, source));
-            }
+            let next_code_line = if in_code && let Some(DisplayItem::Text { map, .. }) = self.items.get(index + 1) {
+                map.first().map(|seg| seg.source)
+            } else { None };
+            best = Some((distance, PointHit::Text { layout, map, x: x - ix, y: y - iy, next_code_line }));
         }
-        best.map(|(_, source)| source).or_else(|| cell.map(|range| range.start))
+        best.map(|(_, hit)| hit).or_else(|| cell.map(|range| PointHit::Object {
+            caret: range.start, source: range.start..range.start,
+        }))
     }
 
     /// 块内源码区间在各文本项上的覆盖矩形（块坐标）。
@@ -623,6 +671,17 @@ fn map_to_source(map: &[MapSeg], offset: usize) -> Option<usize> {
         .or_else(|| map.iter().rev().find(|seg| seg.text.end <= offset))
         .or(map.first())?;
     Some(seg.mapping().to_source(offset,false))
+}
+
+fn map_selection_to_source(map: &[MapSeg], display: Range<usize>) -> Option<Range<usize>> {
+    // 共用的显示边界可能夹着隐藏的 Markdown 标记，两端都从选中的片段向内取值。
+    let mut selected = map.iter().filter(|seg| seg.text.start < display.end && display.start < seg.text.end);
+    if !display.is_empty() && let Some(first) = selected.next() {
+        let last = selected.next_back().unwrap_or(first);
+        return Some(first.mapping().to_source(display.start, false)..last.mapping().to_source(display.end, true));
+    }
+    let at = map_to_source(map, display.start)?;
+    Some(at..at)
 }
 
 /// 渲染所需的外部环境：图片尺寸查询（未就绪返回 None 并由调用方排队解码）。

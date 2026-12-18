@@ -282,6 +282,13 @@ pub enum ControlEvent {
         extend_selection: bool,
         delete: bool,
     },
+    CompleteLogicalLine {
+        identity: WindowIdentity,
+        selection: DocumentSelection,
+        before: bool,
+        after: bool,
+        include_ending: bool,
+    },
     DocumentBoundary { identity: WindowIdentity, end: bool, extend_selection: bool },
     VerticalNavigation { identity: WindowIdentity, down: bool, extend_selection: bool, page: bool },
     OpenLink(String),
