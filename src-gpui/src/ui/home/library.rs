@@ -870,6 +870,29 @@ mod tests {
     }
 
     #[test]
+    fn folder_history_ignores_manual_order_and_favorites_but_tracks_reopening() {
+        use super::super::history::recent_folders;
+        let mut db = database();
+        let old = PathBuf::from("old");
+        let new = PathBuf::from("new");
+        change(&mut db, Change::AddFolder(old.clone()));
+        change(&mut db, Change::AddFolder(new.clone()));
+        change(&mut db, Change::SetFolderFavorite { path: old.clone(), favorite: true });
+        let placement = crate::ui::tree_drag::Placement {
+            root: PathBuf::new(), parent: PathBuf::new(), before: Some(new.clone()), after: None, siblings: vec![],
+        };
+        let snapshot = change(&mut db, Change::Place { placement, path: old.clone() });
+        assert_eq!(snapshot.home_entries()[0].0.path, old);
+        assert_eq!(snapshot.favorites[0].path, old);
+        assert_eq!(recent_folders(&snapshot)[0].path, new);
+        let snapshot = change(&mut db, Change::AddFolder(old.clone()));
+        assert_eq!(recent_folders(&snapshot)[0].path, old);
+        let snapshot = change(&mut db, Change::Remove { path: old.clone(), folder: true });
+        assert_eq!(recent_folders(&snapshot).len(), 1);
+        assert!(snapshot.is_folder_favorite(&old));
+    }
+
+    #[test]
     fn groups_rename_reorder_and_reject_duplicates() {
         let mut db = database();
         let group = |id, name: &str| Change::Organize(Organize::Group { id, name: name.to_owned(), assign: None });

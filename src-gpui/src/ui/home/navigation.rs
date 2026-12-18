@@ -124,13 +124,15 @@ impl Home {
         }
     }
 
-    pub(super) fn folder_card(&mut self, node: &Node, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let path = node.entry.path.clone();
-        let hover_path: Arc<Path> = path.as_path().into();
+    /// 大卡片和主页小入口共用同一个点击区域、收藏按钮与动效状态机。
+    pub(super) fn folder_button(
+        &mut self, path: &Path, theme: &Theme, cx: &mut Context<Self>,
+    ) -> (gpui::Stateful<gpui::Div>, folder_card::FolderPose, Option<gpui::Stateful<gpui::Div>>) {
+        let hover_path: Arc<Path> = path.into();
         let press_path = hover_path.clone();
         let release_path = hover_path.clone();
         let outside_path = hover_path.clone();
-        let open = path.clone();
+        let open = path.to_path_buf();
         let reduced = reduced_motion(cx);
         let state = self.card_motion.entry(hover_path.clone()).or_default();
         let fx = state.folder.get_or_insert_with(Default::default);
@@ -139,27 +141,34 @@ impl Home {
         let pose = fx.pose(self.grid_time, reduced);
         drop(fx);
         let hovered = state.hovered;
-        let height = card_height(width);
-        let cover = self.folder_cover(node, cx);
-        let placeholder = self.dragging.as_ref() == Some(&path) && !self.grid_drag.committing;
-        let favorite = self.card_favorite(&path, true);
+        let favorite = self.card_favorite(path, true);
         let reveal = if favorite.active { 1.0 } else if reduced { f32::from(hovered) } else { pose.open.clamp(0.0, 1.0) };
-        let favorite_button = (!placeholder && (hovered || reveal > 0.0)).then(|| {
-            Self::favorite_button(hover_path.clone(), true, favorite, reveal, theme, cx)
-                .right(px(document_card::FAVORITE_RIGHT)).top(px(document_card::FAVORITE_TOP))
-                .into_any_element()
-        });
-        let paper = div().absolute().left_0().top(px(CARD_LIFT))
-            .child(cover.render_with_favorite(width, height, pose, favorite_button, theme))
-            .when(placeholder, |el| el.opacity(0.0));
-        let card = div().id((gpui::ElementId::Path(path.as_path().into()), "home-folder-card"))
-            .relative().w(px(width)).h(px(height + CARD_LIFT)).flex_none().cursor_pointer()
-            .when(self.still(&path), |el| el.tooltip(tooltip(views::display_path(&path)))).when(placeholder, |el| el.bg(theme.hover).rounded(px(14.0))).child(paper)
+        let star = (hovered || reveal > 0.0).then(|| Self::favorite_button(hover_path.clone(), true, favorite, reveal, theme, cx));
+        let card = div().id((gpui::ElementId::Path(hover_path.clone()), "home-folder-card"))
+            .relative().cursor_pointer()
+            .when(self.still(path), |el| el.tooltip(tooltip(views::display_path(path))))
             .on_hover(cx.listener(move |home, hovered, _, cx| home.set_card_hover(hover_path.clone(), *hovered, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(press_path.clone(), true, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(release_path.clone(), false, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(move |home, _, _, cx| home.set_card_pressed(outside_path.clone(), false, cx)))
             .on_click(cx.listener(move |home, _, _, cx| home.open_node(open.clone(), true, cx)));
+        (card, pose, star)
+    }
+
+    pub(super) fn folder_card(&mut self, node: &Node, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let path = &node.entry.path;
+        let (card, pose, star) = self.folder_button(path, theme, cx);
+        let height = card_height(width);
+        let cover = self.folder_cover(node, cx);
+        let placeholder = self.dragging.as_ref() == Some(path) && !self.grid_drag.committing;
+        let favorite_button = star.filter(|_| !placeholder).map(|button| {
+            button.right(px(document_card::FAVORITE_RIGHT)).top(px(document_card::FAVORITE_TOP)).into_any_element()
+        });
+        let paper = div().absolute().left_0().top(px(CARD_LIFT))
+            .child(cover.render_with_favorite(width, height, pose, favorite_button, theme))
+            .when(placeholder, |el| el.opacity(0.0));
+        let card = card.w(px(width)).h(px(height + CARD_LIFT)).flex_none()
+            .when(placeholder, |el| el.bg(theme.hover).rounded(px(14.0))).child(paper);
         self.draggable(card, node, Some((width, height)), None, 0.0, cx).into_any_element()
     }
 

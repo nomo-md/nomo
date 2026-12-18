@@ -5,6 +5,7 @@ mod browser;
 mod navigation;
 mod views;
 mod layout;
+mod history;
 mod menus;
 use views::{Page, Views};
 pub(crate) mod folder_card;
@@ -438,6 +439,7 @@ impl Home {
             self.grid_layout = None;
             self.grid_positions.clear(); self.grid_drag = Default::default(); self.grid_drag_rows = None;
             self.visible_folders.clear(); self.views.overlay = None;
+            self.views.history.cancel();
         }
         cx.notify();
     }
@@ -577,6 +579,14 @@ impl Home {
                 }
             });
         }));
+    }
+
+    fn retain_grid_motion(&mut self, files: &[PathBuf], folders: &[PathBuf]) {
+        // 最近文件夹常驻页头，只有下方的文档参加虚拟列表的可见性淘汰。
+        let recent = self.page() == Page::Recent;
+        self.card_motion.retain(|path, state| (recent && state.folder.is_some())
+            || files.iter().chain(folders).any(|visible| visible.as_path() == path.as_ref())
+            || self.dragging.as_deref() == Some(path.as_ref()));
     }
 
     fn set_card_hover(&mut self, path: Arc<Path>, hovered: bool, cx: &mut Context<Self>) {
@@ -827,7 +837,7 @@ impl Render for Home {
         let error = self.browser.error.as_ref().or(library.error.as_ref()).map(|message| message.render(ToolbarLocale::current(cx)));
         let loading = !library.loaded;
         let content = if rows == 0 {
-            self.card_motion.clear();
+            self.retain_grid_motion(&[], &[]);
             self.visible_folders.clear(); self.grid_positions.clear();
             self.cancel_hidden_directory_scan();
             self.empty(loading, &theme, cx)
@@ -883,7 +893,7 @@ impl Render for Home {
                                 // 只在真实可见行预绘制时更新可见集合；测量回调不能清掉其他卡片的状态。
                                 home.visible_folders = folders.clone();
                                 home.cancel_hidden_directory_scan();
-                                home.card_motion.retain(|path, _| paths.iter().chain(&folders).any(|visible| visible.as_path() == path.as_ref()) || home.dragging.as_deref() == Some(path.as_ref()));
+                                home.retain_grid_motion(&paths, &folders);
                                 if !reduced_motion(cx) && paths.iter().any(|path| home.previews.get(path)
                                     .is_some_and(|preview| preview.fade_progress(home.grid_time) < 1.0)) {
                                     window.request_animation_frame();
@@ -956,7 +966,7 @@ impl Render for Home {
                 .child(div().flex_1().min_w(px(0.0)).min_h(px(0.0)).bg(theme.surface).overflow_hidden()
                     .rounded_tl(px(12.0)).border_t_1().border_l_1().border_color(theme.workspace_edge)
                     .pt(px(14.0)).flex().flex_col().gap(px(12.0))
-                    .child(self.header(viewport_width - sidebar_width, window, &theme, cx).px(px(header_padding)))
+                    .child(self.header(viewport_width - sidebar_width, header_padding, window, &theme, cx).px(px(header_padding)))
                     .children(error.map(|error| div().px(px(header_padding)).text_size(px(12.0)).text_color(theme.danger).child(error)))
                     .child(div().flex_1().min_h(px(0.0)).px(px(content_padding)).overflow_hidden().child(content))))
             .children(self.overlay(window, &theme, cx))

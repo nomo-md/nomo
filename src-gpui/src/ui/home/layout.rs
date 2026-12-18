@@ -4,7 +4,7 @@ use super::views::{Filter, display_path, parent_hint};
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn age(time: u64, locale: ToolbarLocale) -> String {
+pub(super) fn age(time: u64, locale: ToolbarLocale) -> String {
     if time == 0 {
         return String::new();
     }
@@ -111,7 +111,29 @@ impl Home {
         self.resume.as_ref()?.1.as_deref()
     }
 
-    pub(super) fn header(&self, width: f32, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+    fn page_title(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let locale = ToolbarLocale::current(cx);
+        div().flex().min_w_0().items_center().gap(px(6.))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .opacity(self.title_opacity)
+                    .child(locale.app_text(self.page().title())),
+            )
+            .child(
+                small_icon_button("home-more", IconName::More, false, theme)
+                    .size(px(26.))
+                    .tooltip(tooltip(locale.app_text("shortcuts.more")))
+                    .on_click(cx.listener(|home, event: &gpui::ClickEvent, window, cx| {
+                        home.show_menu(Menu::More, event.position(), window, cx)
+                    })),
+            )
+    }
+
+    pub(super) fn header(&mut self, width: f32, padding: f32, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let locale = ToolbarLocale::current(cx);
         let focused = self.views.query.read(cx).focus_handle(cx).is_focused(window);
         let search = div()
@@ -162,29 +184,19 @@ impl Home {
         let compact = width < 650.;
         let resume_in_list =
             self.resume_path().is_some_and(|path| self.browser.grid.iter().any(|node| node.entry.path == path));
+        let history = self.history_layout(width - 2. * padding, window);
+        let title = if history.is_some() {
+            self.history_title(theme, cx).into_any_element()
+        } else {
+            self.page_title(theme, cx).into_any_element()
+        };
         let second =
             div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(17.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .opacity(self.title_opacity)
-                        .child(locale.app_text(page.title())),
-                )
-                .child(
-                    small_icon_button("home-more", IconName::More, false, theme)
-                        .size(px(26.))
-                        .tooltip(tooltip(locale.app_text("shortcuts.more")))
-                        .on_click(cx.listener(|home, event: &gpui::ClickEvent, window, cx| {
-                            home.show_menu(Menu::More, event.position(), window, cx)
-                        })),
-                )
+                .child(title)
                 .when(self.restore_layout, |row| {
                     row.child(
                         button(
@@ -252,7 +264,12 @@ impl Home {
                     ))
                 })
                 .child(self.switcher(theme, cx));
-        div().flex_none().w_full().flex().flex_col().gap(px(15.)).child(top).child(second)
+        let toolbar = div().flex_none().w_full().flex().flex_col().gap(px(15.)).child(top).child(second);
+        let Some(layout) = history else { return toolbar; };
+        div().flex_none().w_full().flex().flex_col()
+            .child(toolbar)
+            .child(self.folder_history(layout, theme, cx))
+            .child(self.page_title(theme, cx).mt(px(4.)))
     }
 
     pub(super) fn list_row(&self, node: &Node, row_width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {

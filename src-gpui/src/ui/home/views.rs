@@ -225,6 +225,7 @@ pub(super) struct Views {
     pub cards: bool,
     pub selected: Option<PathBuf>,
     pub overlay: Option<Overlay>,
+    pub history: history::History,
     pub shortcuts: Vec<library::FavoriteEntry>,
     pub shortcut_hints: HashMap<PathBuf, String>,
     pub pending_top: Option<PathBuf>,
@@ -270,6 +271,7 @@ impl Views {
             previous: Default::default(),
             pending_top: None,
             anchor: None,
+            history: history::History::new(cx),
             shortcuts: Vec::new(),
             shortcut_hints: HashMap::new(),
         }
@@ -281,6 +283,7 @@ impl Views {
         {
             self.projection.filter = Filter::All;
         }
+        self.history.update(snapshot);
         self.shortcuts =
             snapshot.favorites.iter().filter(|entry| !catalog.is_archived(&entry.path)).take(5).cloned().collect();
         for (path, title) in &catalog.titles {
@@ -342,6 +345,7 @@ impl Home {
         self.grid_drag = Default::default();
         self.grid_drag_rows = None;
         self.grid_positions.clear();
+        self.views.history.cancel();
         self.card_motion.clear();
         self.visible_folders.clear();
         self.clear_previews(cx);
@@ -430,6 +434,10 @@ impl Home {
     pub(super) fn keyboard(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &*event.keystroke.key;
         if self.views.query.read(cx).is_composing() || self.views.name.read(cx).is_composing() {
+            return;
+        }
+        if self.views.overlay.is_none() && self.history_key(key, window, cx) {
+            cx.stop_propagation();
             return;
         }
         if key == "escape" {

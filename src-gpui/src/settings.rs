@@ -49,6 +49,7 @@ pub enum StatsMetric {
 }
 
 pub(crate) const HOME_VIEW: &str = "homeView";
+pub(crate) const HOME_FOLDER_ROWS: &str = "homeFolderRows";
 
 // 旧版分页面保存。时间精度只有秒，时间相同时优先用主页的选择。
 fn legacy_home_view(stored: &serde_json::Map<String, Value>) -> Option<Value> {
@@ -84,6 +85,7 @@ pub fn default_value(key: &str) -> Value {
         "documentLineNumbersVisible" => json!(false),
         "reviewsEnabled" => json!(false),
         HOME_VIEW => json!("list"),
+        HOME_FOLDER_ROWS => json!(1),
         "openDefaultBehavior" => json!("ask-every-time"),
         "restoreSessionOnStartup" => json!(true),
         "filePreviewEnabled" => json!(true),
@@ -495,6 +497,7 @@ mod startup_tests {
     #[test]
     fn home_view_defaults_to_list_and_reuses_the_latest_valid_choice() {
         assert_eq!(Settings::default().string(HOME_VIEW), "list");
+        assert_eq!(Settings::default().number(HOME_FOLDER_ROWS), 1.0);
         let record = |name: &str, time: u64| json!({"value_json": json!(name).to_string(), "updated_at": time});
         let mut config = json!({"app": {"settings": {
             "homeRecentView": record("list", 7),
