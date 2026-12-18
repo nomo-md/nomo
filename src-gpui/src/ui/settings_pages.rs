@@ -11,6 +11,7 @@ pub(super) fn display_value(settings: &Settings, key: &str) -> Value {
     if !value.is_null() { return value; }
     match key {
         "imageHandlingSettings.imageInsertStrategy" => json!("copy-assets"),
+        "imageHandlingSettings.customImagePath" => json!(crate::image_import::DEFAULT_CUSTOM_PATH),
         "imageHandlingSettings.uploadProvider" => json!("picgo"),
         "imageHandlingSettings.picgoServerUrl" => json!("http://127.0.0.1:36677/upload"),
         "imageHandlingSettings.picgoCoreCommand" => json!("picgo"),
@@ -24,6 +25,7 @@ pub(super) fn item_is_visible(item: &Item, settings: &Settings) -> bool {
     let upload = display_value(settings, "imageHandlingSettings.imageInsertStrategy") == json!("upload");
     let core = display_value(settings, "imageHandlingSettings.uploadProvider") == json!("picgo-core");
     match item.key {
+        "imageHandlingSettings.customImagePath" => display_value(settings, "imageHandlingSettings.imageInsertStrategy") == json!(crate::image_import::CUSTOM_STRATEGY),
         "imageHandlingSettings.uploadProvider" | "imageConnectionTest" => upload,
         "imageHandlingSettings.picgoServerUrl" => upload && !core,
         "imageHandlingSettings.picgoCoreCommand" | "imageHandlingSettings.picgoCoreConfigPath" => upload && core,

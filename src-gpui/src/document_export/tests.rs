@@ -469,6 +469,42 @@ fn base64_html_pdf_and_word_preserve_real_images() {
 }
 
 #[test]
+fn custom_image_paths_export_from_shared_folder() {
+    use crate::image_import::{self, ImageInput, ImageSettings};
+    use image::ImageEncoder;
+    let folder = Folder::new();
+    let notes = folder.0.join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    let document = notes.join("旅行.md");
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[55,23,25,255],1,1,image::ExtendedColorType::Rgba8).unwrap();
+    let settings = ImageSettings::read(&serde_json::json!({
+        "imageInsertStrategy": image_import::CUSTOM_STRATEGY,
+        "customImagePath": "../共享 图片/${filename}",
+    }));
+    let input = ImageInput::Bytes { name: "photo.png".into(), bytes: png.clone().into() };
+    let mut imported = image_import::import_inputs(vec![input], &document, &settings, &Default::default()).unwrap();
+    let src = imported.images.pop().unwrap().src;
+    assert!(src.starts_with("../"));
+    let source = format!("![图片](<{src}>)");
+    let port = NativeWindowPort::open(folder.0.join("session"), "custom-image-export".into(), None, Some(source)).unwrap();
+    for format in [Format::Html, Format::Pdf, Format::Word] {
+        let path = folder.0.join(format!("export.{}", format.extension()));
+        let snapshot = Snapshot::capture(port.clone(), 0, Some(document.clone())).unwrap();
+        let report = export(format, snapshot, &path, "自定义图片路径", appearance(), WindowRequest::default()).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        match format {
+            Format::Html => assert!(String::from_utf8(data).unwrap().contains(&crate::embedded_images::encode(&png).unwrap())),
+            Format::Pdf => assert!(String::from_utf8_lossy(&data).contains("/Image")),
+            Format::Word => assert!(contents(&data, "word/document.xml").contains("<w:drawing>")),
+            Format::CleanMarkdown | Format::AnnotatedPdf => unreachable!(),
+        }
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+    port.close(true).unwrap();
+}
+
+#[test]
 fn html_output_nested_styles_and_suppressed_content_are_shared_by_exports() {
     let request = WindowRequest::default();
     let job = Job { request: &request, started: Instant::now() };

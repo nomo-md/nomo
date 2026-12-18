@@ -205,7 +205,7 @@ impl DocumentHost {
     }
     fn choose_quick_images(&mut self,target:QuickTarget,window:&mut Window,cx:&mut Context<Self>) {
         let settings=ImageSettings::read(&cx.global::<crate::settings::Settings>().value("imageHandlingSettings"));
-        if !matches!(settings.strategy.as_str(),"copy-current-folder"|"copy-assets"|"copy-document-assets"|"upload"|crate::embedded_images::STRATEGY) {self.quick_error(ControlError::Unsupported("图片处理方式无效".into()),cx);return;}
+        if !matches!(settings.strategy.as_str(),"copy-current-folder"|"copy-assets"|"copy-document-assets"|image_import::CUSTOM_STRATEGY|"upload"|crate::embedded_images::STRATEGY) {self.quick_error(ControlError::Unsupported("图片处理方式无效".into()),cx);return;}
         static NEXT:AtomicU64=AtomicU64::new(1);
         let id=NEXT.fetch_add(1,Ordering::Relaxed);
         self.quick.cancel();self.quick.import=Some(ImportRequest{id,target,cancel:Default::default(),settings,path:self.path()});self.dismiss_quick(cx);
