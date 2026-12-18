@@ -969,6 +969,9 @@ impl NomoMark {
         self.dismiss_quick_insert(cx);
         if self.finish_external_composition(true, cx) { return; }
         self.implicit_cell = implicit.map(|cell| (self.host.parsed.identity.clone(), cell));
+        let selection = if self.effective_mode() == ViewMode::Semantic && implicit.is_none() {
+            self.host.parsed.styles.selection(selection, self.host.parsed.identity.from_byte)
+        } else { selection };
         self.pending_navigation_caret = implicit.is_none() && selection.range().is_empty();
         self.host.selection = selection;
         self.ensure_horizontal_caret();
@@ -1011,7 +1014,9 @@ impl NomoMark {
     fn move_to(&mut self, at: usize, extend: bool, cx: &mut Context<Self>) {
         let ready = self.layout_key.as_ref().is_some_and(|key| key.0.identity == self.host.parsed.identity);
         let at = if ready && self.effective_mode() == ViewMode::Semantic {
-            self.layout.as_ref().and_then(|layout| layout.nearest_caret(at)).unwrap_or(at)
+            self.layout.as_ref().and_then(|layout| {
+                self.host.parsed.styles.nearest_caret(at, |pos| layout.nearest_caret(pos))
+            }).unwrap_or(at)
         } else { at };
         if self.effective_mode() == ViewMode::Source
             && let Some(body) = self.host.parsed.image_bodies.iter().find(|b| b.range.start < at && at < b.range.end) {
@@ -2925,6 +2930,11 @@ impl NomoMark {
         } else {
             None
         };
+        let styles = &self.host.parsed.styles;
+        let range = if self.effective_mode() == ViewMode::Semantic && !styles.is_empty()
+            && !self.host.interaction.composing {
+            styles.input_range(range)
+        } else { range };
         let mut start = range.start;
         let open_quick = self.quick_insert_input(&range,text,mark,cx);
         self.dismiss_quick_insert(cx);
@@ -2982,11 +2992,14 @@ impl NomoMark {
                 head_byte: base + (start + offset(r.end)) as u64,
             })
             .unwrap_or(DocumentSelection::caret(base + end as u64));
-        let edit = SourceEdit {
+        let mut edit = SourceEdit {
             from_byte: base + range.start as u64,
             to_byte: base + range.end as u64,
             inserted_text: inserted,
         };
+        if self.effective_mode() == ViewMode::Semantic && !range.is_empty() && !self.host.interaction.composing {
+            self.host.parsed.styles.balance(&self.host.parsed.source, range.clone(), &mut edit.inserted_text, false);
+        }
         if html_input && text.len() <= super::session_window::policy().group_bytes as usize {
             if let Err(error) =
                 commands::validate_html_edits(&self.host.parsed, std::slice::from_ref(&edit))

@@ -4,6 +4,11 @@ use crate::{layout::{InlineAsset, InlineObject}, theme::{Family, Theme}};
 use gpui::{Bounds, ContentMask, Hsla, Pixels, Window, point, px, size};
 use std::ops::Range;
 
+pub(crate) fn is_lint_directive(raw: &str) -> bool {
+    raw.trim().strip_prefix("<!--").and_then(|inner| inner.strip_suffix("-->"))
+        .is_some_and(|inner| !inner.contains("-->") && crate::text_document::markdown_lint::is_directive(inner))
+}
+
 pub(crate) fn content(raw: &str) -> Option<String> {
     let inner = raw.trim().strip_prefix("<!--")?.strip_suffix("-->")?;
     if inner.trim().eq_ignore_ascii_case("toc") || inner.trim().eq_ignore_ascii_case("/toc") { return None; }

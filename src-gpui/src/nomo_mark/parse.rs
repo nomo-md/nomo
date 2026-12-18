@@ -40,6 +40,7 @@ pub struct ParsedWindow {
     pub source: Arc<str>,
     pub events: Vec<(Event<'static>, Range<usize>)>,
     pub inline: Vec<InlineSpan>,
+    pub(super) styles: super::style_boundaries::StyleBoundaries,
     pub nodes: Vec<SemanticNode>,
     pub context: ParseContext,
     pub details: Vec<super::dialect::DetailsBlock>,
@@ -129,7 +130,7 @@ impl ParsedWindow {
         if context.source_only {
             return Self {
                 image_leases: Vec::new(), image_bodies: Vec::new(), identity, source, context,
-                events: Vec::new(), inline: Vec::new(), nodes: Vec::new(),
+                events: Vec::new(), inline: Vec::new(), styles: Default::default(), nodes: Vec::new(),
                 details: Vec::new(), html_tables: Vec::new(), html_fragments: Vec::new(), blank_paragraphs: Vec::new(),
             };
         }
@@ -231,6 +232,7 @@ impl ParsedWindow {
         let mut inline = Vec::new();
         let mut nodes = Vec::new();
         let mut parents = Vec::new();
+        let mut styles = super::style_boundaries::Builder::default();
         let mut html_stack: Vec<(InlineFormat, Range<usize>)> = Vec::new();
         for (event, range) in &events {
             match event {
@@ -274,7 +276,10 @@ impl ParsedWindow {
                         }
                     }
                 }
-                Event::End(_) => {
+                Event::End(tag) => {
+                    if matches!(tag, TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell) {
+                        styles.end_block();
+                    }
                     parents.pop();
                 }
                 Event::Code(_) => {
@@ -290,6 +295,7 @@ impl ParsedWindow {
                     }
                 }
                 Event::InlineHtml(html) => {
+                    styles.observe(&source, range);
                     if let Some((format, close)) = html_format(html) {
                         if close {
                             if let Some(index) =
@@ -339,7 +345,8 @@ impl ParsedWindow {
             }
         }
         inline.sort_by_key(|span| (span.open.start, std::cmp::Reverse(span.close.end)));
-        let blank_paragraphs = blank_paragraphs(&source, &events, context.has_following_block);
+        let styles = styles.finish();
+        let blank_paragraphs = blank_paragraphs(&source, &events, &styles, context.has_following_block);
         Self {
             image_leases: crate::embedded_images::leases(&source, &events),
             image_bodies: crate::embedded_images::bodies(&source, &events),
@@ -347,6 +354,7 @@ impl ParsedWindow {
             source,
             events,
             inline,
+            styles,
             nodes,
             context,
             details,
@@ -378,6 +386,7 @@ impl ParsedWindow {
             + self.image_bodies.capacity() * std::mem::size_of::<crate::embedded_images::Body>()
             + self.image_leases.capacity() * std::mem::size_of::<Arc<crate::embedded_images::Lease>>()
             + self.image_leases.iter().map(|i| i.cost(&self.source)).sum::<usize>()
+            + self.styles.estimated_bytes()
             + self.blank_paragraphs.capacity() * std::mem::size_of::<usize>()
             + self.events.capacity() * std::mem::size_of::<(Event<'static>, Range<usize>)>()
             + self
@@ -705,7 +714,12 @@ impl QuoteProjection {
     }
 }
 
-fn blank_paragraphs(source: &str, events: &[(Event<'static>, Range<usize>)], has_following_block: bool) -> Vec<usize> {
+fn blank_paragraphs(
+    source: &str,
+    events: &[(Event<'static>, Range<usize>)],
+    styles: &super::style_boundaries::StyleBoundaries,
+    has_following_block: bool,
+) -> Vec<usize> {
     let mut roots = Vec::new();
     let mut result = Vec::new();
     let mut depth = 0usize;
@@ -791,6 +805,17 @@ fn blank_paragraphs(source: &str, events: &[(Event<'static>, Range<usize>)], has
             for i in (skip..lines.len()).step_by(2) {
                 if i + 1 < lines.len() {
                     result.push(if i == 0 { end } else { lines[i - 1] });
+                }
+            }
+            // 只有隐藏样式的段落没有文字映射，需要一个空段落落点。
+            // 分段前若已有一次软换行，输入行在这次旧换行之前。
+            if !styles.is_empty() && source.as_bytes().get(root.start) == Some(&b'<') {
+                let after = styles.skip(root.start, true);
+                if after > root.start && after <= root.end && source[after..root.end].trim_end_matches(['\r', '\n']).is_empty() {
+                    let anchor = if lines.len() >= 2 && (lines.len() - skip) % 2 == 1 {
+                        lines[lines.len() - 2]
+                    } else { root.start };
+                    result.push(anchor);
                 }
             }
             append_spaced_lines(end..root.start, &mut result);

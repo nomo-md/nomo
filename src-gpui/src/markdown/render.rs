@@ -1312,6 +1312,7 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                 }
             }
             Event::DisplayMath(tex) => builder.display_math(&tex, range.start + 2),
+            Event::InlineHtml(html) if crate::nomo_mark::comments::is_lint_directive(&html) => {},
             Event::InlineHtml(html) if builder.controlled && crate::nomo_mark::comments::content(&html).is_some() => {
                 builder.image_only = false;
                 let content = crate::nomo_mark::comments::content(&html).unwrap();
@@ -1348,8 +1349,14 @@ fn layout_events<'a>(source: &str, width: f32, env: &RenderEnv, window: &Window,
                 }
             },
             Event::Html(html) => {
-                let fragment = html_fragments.iter().find(|fragment| fragment.source.start == range.start);
-                builder.html_line(&html, range, fragment);
+                let start = range.end - source[range.clone()].trim_start().len();
+                let fragment = html_fragments.iter().find(|fragment| fragment.source.start == start);
+                if let Some(fragment) = fragment.filter(|fragment| !fragment.label.starts_with("<summary>")
+                    && fragment.source.end <= range.end && source[fragment.source.end..range.end].trim().is_empty()) {
+                    builder.html_fragment(fragment, html_tables, revealed);
+                } else {
+                    builder.html_line(&html, range, fragment);
+                }
             }
             Event::FootnoteReference(label) => {
                 builder.image_only = false;
@@ -2075,6 +2082,7 @@ impl Builder<'_> {
         let line = html.trim_end_matches('\n');
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
+        if crate::nomo_mark::comments::is_lint_directive(trimmed) { return; }
         if self.controlled&&source==0&&crate::nomo_mark::nomo_syntax::front_matter_end(html).is_some(){
             self.front_matter(source..source+html.len());self.gap(self.env.metrics.paragraph_gap());return;
         }
@@ -2797,6 +2805,38 @@ pub(crate) fn percent_decode(url: &str) -> String {
 mod tests {
     use super::{Container, ParaBuilder, map_to_source, paragraph_end_gap};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    #[test]
+    fn issue_215_empty_paragraph_is_available_in_mixed_html_block() {
+        use crate::nomo_mark::parse;
+        for eol in ["\n", "\r\n"] {
+            let source = ["<p></p>", r#"<p align="center">简体中文 | <a href="README-EN.md" style="text-decoration:none;">English</a></p>"#,
+                "<!-- markdownlint-enable MD033 -->", ""].join(eol);
+            let parsed = parse::fixture(&source);
+            let (_, range) = parsed.events.iter().find(|(event, _)| matches!(event, Event::Html(html) if html.trim() == "<p></p>")).unwrap();
+            let fragment = parsed.html_fragments.iter().find(|fragment| fragment.source.start == range.start).unwrap();
+            assert_eq!(&source[fragment.source.clone()], "<p></p>");
+            assert_eq!(fragment.cells[0].content, 3..3);
+            assert!(fragment.cells[0].runs.is_empty());
+        }
+    }
+
+    #[test]
+    fn issue_215_only_lint_directives_are_hidden() {
+        use crate::nomo_mark::{comments, html_table::HtmlFragment};
+        assert!(comments::is_lint_directive("<!-- markdownlint-disable MD033 -->\r\n"));
+        assert!(comments::is_lint_directive("<!-- MARKDOWNLINT-enable MD033 -->"));
+        assert!(comments::is_lint_directive("<!-- markdownlint-configure-file\r\n{\"MD033\":false}\r\n-->"));
+        assert!(!comments::is_lint_directive("<!-- ordinary comment -->"));
+        assert!(!comments::is_lint_directive("<!-- markdownlint-unknown -->"));
+        assert!(!comments::is_lint_directive("<!-- markdownlint-disable MD033 -->\n<!-- ordinary comment -->"));
+        let source = "<p>before<!-- markdownlint-disable MD033 --><!-- ordinary comment -->after</p>";
+        let fragment = HtmlFragment::parse(source, 0..source.len()).unwrap();
+        let comments: Vec<_> = fragment.cells[0].runs.iter().filter_map(|run| match &run.atom {
+            Some(crate::nomo_mark::html_table::InlineAtom::Comment(text)) => Some(text.as_str()), _ => None,
+        }).collect();
+        assert_eq!(comments, ["ordinary comment"]);
+    }
 
     #[test]
     fn readme_atomgit_badge_uses_its_html_image_size() {

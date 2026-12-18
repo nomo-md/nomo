@@ -255,6 +255,24 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+fn directive_parts(content: &str) -> Option<(&str, &str)> {
+    let text = content.trim_start();
+    let action_end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let word = &text[..action_end];
+    if !word.get(..13)?.eq_ignore_ascii_case("markdownlint-") { return None; }
+    let action = &word[13..];
+    let configure = action.eq_ignore_ascii_case("configure-file");
+    if !configure && (content.contains(['\r', '\n']) || ![
+        "disable", "enable", "capture", "restore", "disable-file", "enable-file",
+        "disable-line", "disable-next-line",
+    ].iter().any(|known| action.eq_ignore_ascii_case(known))) { return None; }
+    Some((action, text[action_end..].trim()))
+}
+
+pub(crate) fn is_directive(content: &str) -> bool {
+    directive_parts(content).is_some()
+}
+
 pub(super) fn read(
     s: &Syntax<'_>,
     profile: RuleSet,
@@ -294,17 +312,7 @@ pub(super) fn read(
     for comment in &comments {
         checkpoint(request, started)?;
         let content = &s.source[comment.start + 4..comment.end - 3];
-        let text = content.trim_start();
-        let action_end = text.find(char::is_whitespace).unwrap_or(text.len());
-        let word = &text[..action_end];
-        let Some(prefix) = word.get(..13) else {
-            continue;
-        };
-        if !prefix.eq_ignore_ascii_case("markdownlint-") {
-            continue;
-        }
-        let action = &word[13..];
-        let parameter = text[action_end..].trim();
+        let Some((action, parameter)) = directive_parts(content) else { continue; };
         if action.eq_ignore_ascii_case("configure-file") {
             configuration_bytes += parameter.len();
             if configuration_bytes > MAX_CONFIGURATION_BYTES {
@@ -326,31 +334,17 @@ pub(super) fn read(
                 merge(&mut entries, key, value);
             }
         } else if s.line_at(comment.start) == s.line_at(comment.end - 1) {
-            if [
-                "disable",
-                "enable",
-                "capture",
-                "restore",
-                "disable-file",
-                "enable-file",
-                "disable-line",
-                "disable-next-line",
-            ]
-            .iter()
-            .any(|known| action.eq_ignore_ascii_case(known))
-            {
-                if directives.len() == MAX_DIRECTIVES {
-                    return Err(TextDocumentError::new(
-                        "lint-directive-budget",
-                        "文档内格式控制指令超过 4096 条，已停止检查",
-                    ));
-                }
-                directives.push(Directive {
-                    action,
-                    parameter,
-                    line: s.line_at(comment.start),
-                });
+            if directives.len() == MAX_DIRECTIVES {
+                return Err(TextDocumentError::new(
+                    "lint-directive-budget",
+                    "文档内格式控制指令超过 4096 条，已停止检查",
+                ));
             }
+            directives.push(Directive {
+                action,
+                parameter,
+                line: s.line_at(comment.start),
+            });
         }
     }
     let default = entries

@@ -6,6 +6,8 @@ mod rules;
 mod scanner;
 mod width;
 
+pub(crate) use directives::is_directive;
+
 use super::{TextDocumentError, TextDocumentResult};
 use std::{
     ops::Range,

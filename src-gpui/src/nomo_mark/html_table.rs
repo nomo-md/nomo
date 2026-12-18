@@ -141,7 +141,9 @@ impl HtmlFragment {
                 label.push_str(&format!(" {prefix}{value}"));
             }
         }
-        Some(Self { source: root.source, label, card: matches!(root.name.as_str(), "div" | "section"), heading_level, cells, tables })
+        // div 仅组织内部内容的布局，语义区无需为它绘制标签或卡片。
+        let card = root.name == "section";
+        Some(Self { source: root.source, label, card, heading_level, cells, tables })
     }
 
     pub fn estimated_bytes(&self) -> usize {
@@ -434,6 +436,7 @@ fn inline(
     spans: &mut Vec<InlineSpan>,
 ) -> Option<()> {
     if element.name == "#comment" {
+        if super::comments::is_lint_directive(&source[element.source.clone()]) { return Some(()); }
         let atom = InlineAtom::Comment(source[element.content.clone()].trim().into());
         runs.push(InlineRun { text: atom.display_text(), atom: Some(atom), source: element.source.clone(), formats: formats.into(), link: link.map(str::to_owned) });
         return Some(());
@@ -1048,6 +1051,24 @@ pub enum HtmlTableIntent {
 mod tests {
     use super::*;
     const SAMPLE: &str = "<table data-nomo-table=\"semantic\"><tbody><tr><th rowspan=\"2\" data-colwidth=\"80\"><p>中&amp;😀</p></th><th colspan=\"2\"><p><strong>BC</strong></p></th></tr><tr><td><p>b</p></td><td><p>c</p></td></tr></tbody></table>";
+    #[test]
+    fn div_renders_without_container_card() {
+        for align in ["left", "center", "right"] {
+            let source = format!("<div align=\"{align}\"><img src=\"doc/logo.webp\" alt=\"OncePower\"></div>");
+            let fragment = HtmlFragment::parse(&source, 0..source.len()).unwrap();
+            assert!(!fragment.card);
+            assert_eq!(fragment.source, 0..source.len());
+            assert_eq!(fragment.cells[0].align.as_deref(), Some(align));
+            assert!(matches!(fragment.cells[0].runs[0].atom, Some(InlineAtom::Image { .. })));
+        }
+        for source in [r#"<div class="note" id="example" align="center">正文</div>"#, "<div>正文</div>", "<div><p>正文</p></div>"] {
+            let fragment = HtmlFragment::parse(source, 0..source.len()).unwrap();
+            assert!(!fragment.card);
+            assert_eq!(fragment.cells[0].runs[0].text, "正文");
+        }
+        let section = "<section align=\"center\">正文</section>";
+        assert!(HtmlFragment::parse(section, 0..section.len()).unwrap().card);
+    }
     #[test]
     fn original_html_contract_preserves_spans_entities_and_attributes() {
         let table = HtmlTable::parse(SAMPLE, 0..SAMPLE.len()).unwrap();

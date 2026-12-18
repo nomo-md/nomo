@@ -46,6 +46,54 @@ pub fn apply_semantic(
     selection: DocumentSelection,
     intent: EditIntent,
 ) -> Result<EditResult, ControlError> {
+    let styles = &parsed.styles;
+    if styles.is_empty() || !matches!(intent, EditIntent::ParagraphBreak | EditIntent::SoftBreak
+        | EditIntent::Backspace | EditIntent::Delete | EditIntent::Replace(_))
+    {
+        return semantic_command(parsed, selection, intent);
+    }
+
+    let base = parsed.identity.from_byte;
+    let range = local_range(&parsed.source, base, selection.range())?;
+    let selection = if range.is_empty() {
+        let at = match intent {
+            EditIntent::Backspace => styles.skip(range.start, false),
+            EditIntent::Delete => styles.skip(range.start, true),
+            EditIntent::ParagraphBreak | EditIntent::SoftBreak => styles.break_at(range.start),
+            _ => styles.snap(range.start),
+        };
+        if at != range.start && ((at == 0 && matches!(intent, EditIntent::Backspace))
+            || (at == parsed.source.len() && matches!(intent, EditIntent::Delete)))
+        {
+            return Ok(EditResult { edits: Vec::new(), selection, template_update: None });
+        }
+        DocumentSelection::caret(base + at as u64)
+    } else if matches!(intent, EditIntent::ParagraphBreak) {
+        DocumentSelection {
+            anchor_byte: base + styles.break_at(range.start) as u64,
+            head_byte: base + styles.break_at(range.end) as u64,
+        }
+    } else {
+        styles.selection(selection, base)
+    };
+    let cut = selection.range();
+    let paragraph = matches!(intent, EditIntent::ParagraphBreak);
+    let mut result = semantic_command(parsed, selection, intent)?;
+    // 保留列表、引用等命令生成的前缀和其他补丁，只调整实际分割文字的那一笔。
+    if let Some(edit) = result.edits.iter_mut().find(|e| e.from_byte == cut.start && e.to_byte == cut.end) {
+        let split = paragraph && edit.inserted_text.contains('\n');
+        let shift = styles.balance(&parsed.source, local_range(&parsed.source, base, cut)?, &mut edit.inserted_text, split);
+        result.selection.anchor_byte += shift as u64;
+        result.selection.head_byte += shift as u64;
+    }
+    Ok(result)
+}
+
+fn semantic_command(
+    parsed: &ParsedWindow,
+    selection: DocumentSelection,
+    intent: EditIntent,
+) -> Result<EditResult, ControlError> {
     if let Some(result) = super::code_blocks::apply(parsed, selection, &intent) {
         return result;
     }
@@ -1272,6 +1320,74 @@ mod tests {
         }
         source.insert(at, '|');
         source
+    }
+
+    #[test]
+    fn hidden_style_enter_keeps_the_issue_206_tags_out_of_the_new_paragraph() {
+        use EditIntent::{ParagraphBreak as Enter, Replace};
+        let open = r#"<span style="font-family:&quot;PingFangSC-Regular&quot;;color:#2d2d2dff;background-color:#ffffffff">"#;
+        let leading = fixture(&format!("\n\n{open}BCD</span>E"));
+        let first_text = 2 + open.len();
+        // 分段后有两个可见行首，按原始字节距离会误选上一行的 0。
+        let nearest = |at: usize| [0, first_text].into_iter().min_by_key(|pos| pos.abs_diff(at));
+        assert_eq!(leading.styles.nearest_caret(2, nearest), Some(first_text));
+        assert_eq!(leading.styles.nearest_caret(0, nearest), Some(0));
+        for eol in ["\n", "\r\n"] {
+            let tail = format!("{eol}{open}</span>");
+            let input = format!("A{open}B|</span>{tail}");
+            let pending = semantic_keys(&input, vec![Enter]);
+            let at = pending.find('|').unwrap();
+            let parsed = fixture(&pending.replace('|', ""));
+            assert!(parsed.blank_paragraphs.contains(&at), "{pending:?}");
+            assert!(parsed.with_blank_paragraphs(parsed.display_events(&[])).iter()
+                .any(|(event, range)| matches!(event, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Paragraph))
+                    && range == &(at..at)));
+            assert_eq!(semantic_keys(&input, vec![Enter, Replace("x".into())]),
+                format!("A{open}B</span>{eol}{eol}x|{tail}"));
+        }
+        for (input, expected) in [
+            ("<span>|AB</span>", "\n\n|<span>AB</span>"),
+            ("A<span>B|</span>C", "A<span>B</span>\n\n|C"),
+            ("A<span>B|C</span>D", "A<span>B</span>\n\n<span>|C</span>D"),
+            ("A<span><font face='x'>B|C</font></span>", "A<span><font face='x'>B</font></span>\n\n<span><font face='x'>|C</font></span>"),
+            ("- <span>B|C</span>", "- <span>B</span>\n- <span>|C</span>"),
+            ("A<span>B|</span><font>C</font>", "A<span>B</span>\n\n|<font>C</font>"),
+        ] {
+            assert_eq!(semantic_keys(input, vec![Enter]), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn hidden_style_edits_skip_markers_but_keep_visible_text_editable() {
+        use EditIntent::{Backspace, Delete, Replace, SoftBreak};
+        for (input, intent, expected) in [
+            ("A<span>BC|</span>D", Replace("x".into()), "A<span>BCx|</span>D"),
+            ("A<span>BC|</span>D", Backspace, "A<span>B|</span>D"),
+            ("A<span>BC|</span>D", Delete, "A<span>BC</span>|"),
+            ("A|<span>BC</span>D", Delete, "A<span>|C</span>D"),
+            ("A<span>|BC</span>D", Backspace, "|<span>BC</span>D"),
+            ("A|<span></span>😀B", Delete, "A<span></span>|B"),
+            ("A<span>B|</span>", Delete, "A<span>B|</span>"),
+            ("A<span>B|</span>C", SoftBreak, "A<span>B</span>  \n|C"),
+        ] {
+            assert_eq!(semantic_keys(input, vec![intent]), expected, "{input}");
+        }
+        let parsed = fixture("A<span>BC</span>DE");
+        for (start, end, expected) in [
+            (1, 8, "A<span>xC</span>DE"),
+            (8, 17, "A<span>Bx</span>E"),
+            (17, 8, "A<span>Bx</span>E"),
+            (0, 8, "x<span>C</span>DE"),
+            (0, 18, "x"),
+        ] {
+            let selection = DocumentSelection { anchor_byte: 100 + start, head_byte: 100 + end };
+            let result = apply_semantic(&parsed, selection, Replace("x".into())).unwrap();
+            assert_eq!(edited(&parsed, &result.edits), expected);
+        }
+        assert!(fixture("A `<span>x</span>`").styles.is_empty());
+        assert!(fixture("A<span class=\"comment-inline\" data-comment=\"c\"></span>").styles.is_empty());
+        let raw = apply(&parsed, DocumentSelection::caret(109), EditIntent::Newline).unwrap();
+        assert_eq!(edited(&parsed, &raw.edits), "A<span>BC\n</span>DE");
     }
 
     #[test]

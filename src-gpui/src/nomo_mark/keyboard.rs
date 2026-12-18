@@ -18,7 +18,8 @@ impl NomoMark {
         if !self.pending_navigation_caret && !selection.range().is_empty() { return; }
         let identity = &self.host.parsed.identity;
         if selection.head_byte < identity.from_byte || selection.head_byte > identity.to_byte { return; }
-        let Some(at) = self.layout.as_ref().and_then(|layout| layout.nearest_caret(self.local_cursor())) else { return; };
+        let Some(layout) = &self.layout else { return; };
+        let Some(at) = self.host.parsed.styles.nearest_caret(self.local_cursor(), |pos| layout.nearest_caret(pos)) else { return; };
         let navigation = self.pending_navigation_caret;
         self.pending_navigation_caret = false;
         let head_byte = identity.from_byte + at as u64;
