@@ -210,7 +210,7 @@ impl DocumentHost {
                 return;
             }
             ControlEvent::CompositionChanged { active, .. } => {
-                if *active { self.panes[self.active_pane].reveal_selection = true; }
+                if *active { self.outline_follow_input(); self.panes[self.active_pane].reveal_selection = true; }
                 else { self.rewindow_if_needed(cx); }
             }
             ControlEvent::Geometry { stamp, .. } => {
@@ -229,6 +229,7 @@ impl DocumentHost {
                     self.cancel_pane_follow(self.active_pane,cx);
                     // 任务勾选保留原选区；它不是输入或导航，不能滚向屏外的旧光标。
                     self.panes[self.active_pane].reveal_selection = tx.history_group_id != "task-toggle";
+                    if self.panes[self.active_pane].reveal_selection { self.outline_follow_input(); }
                 }
                 let port = self.port.clone();
                 let tx = tx.clone();
@@ -480,6 +481,7 @@ impl DocumentHost {
         }));
     }
     pub(super) fn selection_changed(&mut self, reveal: bool, cx:&mut Context<Self>) {
+        self.outline_follow_input();
         if self.queries.search.hit.is_some_and(|(_, hit)| hit != self.control.read(cx).host.selection) {
             self.queries.search.hit = None;
         }

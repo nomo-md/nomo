@@ -1,8 +1,31 @@
 //! 真实文件宿主的平台连接：后台读取、全局选区/剪贴板、历史、定位和回收门禁。
 //! 控件只接收 LoadedWindow；此处是文档服务调用方，不给控件提供反向全文读取能力。
 use super::*;
+use crate::nomo_mark::commands;
+use crate::nomo_mark::parse::{ParsedWindow, PreparedWindow};
 use crate::nomo_mark::session_window::{LoadedWindow, WindowRequest};
 use std::path::PathBuf;
+
+pub(super) fn outline_heading_caret(mode: ViewMode, parsed: &ParsedWindow, byte: u64, total: u64) -> Option<DocumentSelection> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let base = parsed.identity.from_byte;
+    let local = usize::try_from(byte.checked_sub(base)?).ok()?;
+    let tail = parsed.source.get(local..)?;
+    if mode == ViewMode::Semantic {
+        let mut events = parsed.events.iter();
+        if events.find(|(event, range)| {
+            matches!(event, Event::Start(Tag::Heading { .. })) && commands::line_start(&parsed.source, range.start) == local
+        }).is_some() {
+            // 保留行内格式的结束标记，光标落在 Setext 下划线或 ATX 收尾井号之前。
+            if let Some(end) = events.take_while(|(event, _)| !matches!(event, Event::End(TagEnd::Heading(_))))
+                .map(|(_, range)| range.end).max() {
+                return Some(DocumentSelection::caret(base + end as u64));
+            }
+        }
+    }
+    let line_end = tail.find(['\r', '\n']).or_else(|| (parsed.identity.to_byte == total).then_some(tail.len()))?;
+    Some(DocumentSelection::caret(byte + line_end as u64))
+}
 
 impl Drop for DocumentHost {
     fn drop(&mut self) {
@@ -182,29 +205,27 @@ impl DocumentHost {
     ) {
         self.load_at_focused(byte, selection, true, cx);
     }
-    pub(super) fn navigate_outline_source(&mut self, byte: u64, revision: u64, cx: &mut Context<Self>) {
+    pub(super) fn navigate_outline_window(&mut self, byte: u64, revision: u64, cx: &mut Context<Self>) {
         if self.status().revision != revision || !self.ready_for_session_action(cx) { return; }
+        let mode = self.panes[self.active_pane].mode;
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
-            let loaded = port.load_group(revision, byte, None, &request)?;
-            let local = usize::try_from(byte.saturating_sub(loaded.input.from_byte)).map_err(|_| ControlError::InvalidRange)?;
-            let tail = loaded.input.text.get(local..).ok_or(ControlError::InvalidRange)?;
-            let end = match tail.find(['\r', '\n']) {
-                Some(end) => end,
-                None if loaded.input.to_byte == loaded.total_bytes => tail.len(),
-                None => return Err(ControlError::NeedsContext("标题行超出当前窗口，无法安全定位行末。".into())),
-            };
+            let mut loaded = port.load_group(revision, byte, None, &request)?;
+            let parsed = ParsedWindow::parse(loaded.input.clone(), "outline-heading", 0, loaded.context)?;
+            let selection = outline_heading_caret(mode, &parsed, byte, loaded.total_bytes)
+                .ok_or_else(|| ControlError::NeedsContext("标题行超出当前窗口，无法安全定位行末。".into()))?;
+            loaded.context = WindowContext::Prepared(PreparedWindow(std::sync::Arc::new(parsed)));
             let groups=port.window_groups(revision,&[(loaded.input.from_byte,loaded.input.to_byte)],&request)?;
-            Ok::<_, ControlError>((loaded, byte + end as u64, groups))
+            Ok::<_, ControlError>((loaded, selection, groups))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
                 if host.status().revision != revision { host.action_failed(ControlError::Stale, cx); return; }
-                match result.and_then(|(loaded, end, groups)| {
-                    host.install(loaded, Some(DocumentSelection::caret(end)), cx)?;
+                match result.and_then(|(loaded, selection, groups)| {
+                    host.install(loaded, Some(selection), cx)?;
                     host.replace_pane_groups(host.active_pane,groups,cx);
                     host.position_outline_heading(byte,revision,false,cx);
                     Ok(())

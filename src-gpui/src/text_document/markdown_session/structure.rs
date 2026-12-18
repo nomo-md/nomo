@@ -486,6 +486,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
+    fn outline_at_caret_finds_visible_ancestor_and_reaches_unloaded_pages() {
+        let root = std::env::temp_dir().join(id("nomo-outline-caret"));
+        let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
+        let mut source = "Preamble\n\n# First\n\n## Hidden\n\nInside\n\n".to_string();
+        for index in 0..600 { source.push_str(&format!("# Heading {index}\n\n")); }
+        let status = manager.open("main", None, Some(source.clone())).unwrap();
+        let identity = manager.start_structure("main", &status.document_id, 0).unwrap();
+        ready(&manager, &identity);
+        let query = |query| manager.query_structure("main", identity.clone(), query).unwrap().items;
+        let view = query(Query::OpenOutline { default_level: 1 })[0]["viewId"].as_str().unwrap().to_owned();
+        let page = query(Query::OutlineView { view_id: view.clone(), from_index: 0, view_generation: None });
+        let generation = page[0]["viewGeneration"].as_u64().unwrap();
+        let locate = |byte| query(Query::OutlineAtByte { view_id: view.clone(), view_generation: generation, byte });
+        let first = source.find("# First").unwrap() as u64;
+        assert!(locate(0)[0]["position"].is_null());
+        let folded = locate(source.find("Inside").unwrap() as u64);
+        assert_eq!(folded[0]["position"], 0);
+        assert_eq!(folded[0]["byte"], first);
+        assert_eq!(folded[0]["untilByte"], source.find("# Heading 0").unwrap() as u64);
+        let last = source.find("# Heading 599").unwrap() as u64;
+        assert!(locate(last).is_empty());
+        let far = locate(last);
+        assert_eq!(far[0]["position"], 600);
+        assert_eq!(far[0]["byte"], last);
+        assert_eq!(far[0]["untilByte"], source.len() as u64 + 1);
+        assert_eq!(locate(source.len() as u64)[0]["position"], 600);
+        drop(manager);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn outline_views_fold_independently_and_reject_stale_projection_positions() {
         let root = std::env::temp_dir().join(id("nomo-native-outline"));
         let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();

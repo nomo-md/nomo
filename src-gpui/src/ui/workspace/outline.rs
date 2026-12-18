@@ -9,6 +9,8 @@ const OUTLINE_MIN_WIDTH: f32 = 180.0;
 const OUTLINE_MAX_WIDTH: f32 = 500.0;
 const OUTLINE_EDGE_GAP: f32 = 8.0;
 const MAX_ANIMATED_ROWS: usize = 64;
+const FOLLOW_SCROLL_DURATION: Duration = Duration::from_millis(130);
+const ACTIVE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Copy)]
 struct OutlineRowStyle {
@@ -33,6 +35,35 @@ impl OutlineRowStyle {
 
     fn list_top_padding(self) -> f32 {
         if self.docked { TREE_LIST_TOP_PADDING } else { 0.0 }
+    }
+
+    fn first_visible_row(self, scroll_y: f32) -> usize {
+        ((-scroll_y - self.list_top_padding()) / self.height).floor() as usize
+    }
+
+    fn follow_needs_center(self, row: usize, scroll_y: f32, list_height: f32) -> bool {
+        let top = row as f32 * self.height + self.list_top_padding() + scroll_y;
+        let margin = self.height.min(((list_height - self.height) * 0.5).max(0.0));
+        top < margin || top + self.height > list_height - margin
+    }
+
+    fn trailing_rows(self, count: usize, list_height: f32) -> usize {
+        if count as f32 * self.height + self.list_top_padding() <= list_height { return 0; }
+        // 与正文搜索的尾部留白相同，使最后一个标题也能定位在可视区域中部。
+        (list_height * 0.5 / self.height).ceil() as usize
+    }
+
+    fn center_offset(self, row: usize, count: usize, list_height: f32) -> f32 {
+        let viewport = (list_height - self.list_top_padding()).max(0.0);
+        let max = (count as f32 * self.height - viewport).max(0.0);
+        -((row as f32 + 0.5) * self.height - viewport * 0.5).clamp(0.0, max)
+    }
+
+    fn follow_start_offset(self, current: f32, target: f32, list_height: f32) -> f32 {
+        let delta = current - target;
+        // 远距离直接落到目标附近，只动画最后两行的位移。
+        if delta.abs() > list_height { target + delta.signum() * (2.0 * self.height).min(delta.abs()) }
+        else { current }
     }
 
     fn row_top(self) -> f32 {
@@ -70,6 +101,43 @@ impl OutlineRowStyle {
         let number_len = if self.docked { 0 } else { number_prefix_len(&title) };
         div().flex_1().min_w_0().overflow_hidden()
             .child(TreeLabel::new(title).fade_prefix(number_len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OutlineRowStyle, FollowScrollMotion, FOLLOW_SCROLL_DURATION};
+
+    #[test]
+    fn outline_follow_centers_rows_at_the_viewport_edges() {
+        for docked in [false, true] {
+            let style = OutlineRowStyle::new(docked);
+            let height = style.height * 10.0;
+            let scroll_y = -(style.height * 20.0 + style.list_top_padding());
+            assert!(style.follow_needs_center(19, scroll_y, height));
+            assert!(style.follow_needs_center(20, scroll_y, height));
+            assert!(!style.follow_needs_center(25, scroll_y, height));
+            assert!(style.follow_needs_center(29, scroll_y, height));
+            assert!(style.follow_needs_center(40, scroll_y, height));
+            assert_eq!(style.trailing_rows(2, height), 0);
+            assert_eq!(style.trailing_rows(50, height), 5);
+        }
+    }
+
+    #[test]
+    fn outline_follow_motion_is_short_and_bounded_for_distant_targets() {
+        let style = OutlineRowStyle::new(false);
+        let list_height = 320.0;
+        let target = style.center_offset(79, 85, list_height);
+        let from = style.follow_start_offset(0.0, target, list_height);
+        assert_eq!(from, target + 2.0 * style.height);
+        assert_eq!(style.follow_start_offset(target + 96.0, target, list_height), target + 96.0);
+        assert_eq!(style.center_offset(0, 85, list_height), 0.0);
+        let motion = FollowScrollMotion { row: 79, from, to: target, started: std::time::Instant::now(), revision: 0, generation: 0 };
+        assert_eq!(motion.offset_at(std::time::Duration::ZERO), from);
+        let halfway = motion.offset_at(FOLLOW_SCROLL_DURATION / 2);
+        assert!(target < halfway && halfway < from);
+        assert_eq!(motion.offset_at(FOLLOW_SCROLL_DURATION), target);
     }
 }
 
@@ -116,14 +184,48 @@ impl ProjectionMotion {
 struct RowHover { key: String, motion: ScalarMotion }
 
 #[derive(Clone)]
-struct ActiveMotion { from: Option<u64>, to: Option<u64>, started: Instant, duration: Duration }
+struct ActiveMotion { from: Option<u64>, to: Option<u64>, from_weight: f32, to_weight: f32, started: Instant, duration: Duration }
 impl ActiveMotion {
+    fn new(from: Option<u64>, to: Option<u64>, previous: Option<&Self>, reduced: bool) -> Self {
+        let from_weight = from.map_or(0.0, |byte| previous.map_or(1.0, |motion| motion.weight(byte)));
+        let to_weight = to.map_or(0.0, |byte| previous.map_or(0.0, |motion| motion.weight(byte)));
+        let duration = if reduced { Duration::from_millis(90) } else { ACTIVE_HIGHLIGHT_DURATION };
+        Self { from, to, from_weight, to_weight, started: Instant::now(), duration }
+    }
     fn progress(&self) -> f32 { motion::ease((self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).min(1.0)) }
     fn running(&self) -> bool { self.started.elapsed() < self.duration }
     fn weight(&self, byte: u64) -> f32 {
-        if self.to == Some(byte) { self.progress() }
-        else if self.from == Some(byte) { 1.0 - self.progress() }
+        if self.to == Some(byte) { self.to_weight + (1.0 - self.to_weight) * self.progress() }
+        else if self.from == Some(byte) { self.from_weight * (1.0 - self.progress()) }
         else { 0.0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FollowScrollMotion {
+    row: usize,
+    from: f32,
+    to: f32,
+    started: Instant,
+    revision: u64,
+    generation: u64,
+}
+
+impl FollowScrollMotion {
+    fn new(row: usize, current: f32, style: OutlineRowStyle, count: usize, list_height: f32, snapshot: &OutlineSnapshot) -> Option<Self> {
+        let to = style.center_offset(row, count, list_height);
+        let from = style.follow_start_offset(current, to, list_height);
+        if (from - to).abs() < 0.5 { return None; }
+        let start = style.first_visible_row(from.max(to));
+        let end = style.first_visible_row(from.min(to)).saturating_add((list_height / style.height).ceil() as usize + 2).min(snapshot.count);
+        // 只在已缓存的可见范围内移动，避免在中间帧展示尚未加载的大纲页。
+        if end.saturating_sub(start) > MAX_ANIMATED_ROWS || (start..end).any(|index| snapshot.row(index).is_none()) { return None; }
+        Some(Self { row, from, to, started: Instant::now(), revision: snapshot.revision, generation: snapshot.view_generation })
+    }
+
+    fn offset_at(self, elapsed: Duration) -> f32 {
+        let progress = (elapsed.as_secs_f32() / FOLLOW_SCROLL_DURATION.as_secs_f32()).min(1.0);
+        self.from + (self.to - self.from) * motion::ease(progress)
     }
 }
 
@@ -251,6 +353,7 @@ pub(super) struct OutlineUi {
     projection_motion: Option<ProjectionMotion>,
     active_target: Option<u64>,
     active_motion: Option<ActiveMotion>,
+    follow_motion: Option<FollowScrollMotion>,
     row_hovers: Vec<RowHover>,
     bulk_hover: ScalarMotion,
     panel_drag: Option<PanelDrag>,
@@ -264,11 +367,11 @@ pub(super) struct OutlineUi {
 impl OutlineUi {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let activation = cx.observe_window_activation(window, |workspace, window, cx| {
-            if !window.is_window_active() { workspace.outline_ui.panel_drag = None; workspace.outline_ui.section_drag = None; workspace.outline_ui.auto_scroll = None; workspace.outline_ui.menu = None; cx.notify(); }
+            if !window.is_window_active() { workspace.outline_ui.panel_drag = None; workspace.outline_ui.section_drag = None; workspace.outline_ui.auto_scroll = None; workspace.outline_ui.menu = None; workspace.outline_ui.follow_motion = None; cx.notify(); }
         });
         Self { bounds: Rc::new(Cell::new(None)), sidebar_bounds: Rc::new(Cell::new(None)), panel_bounds: Rc::new(Cell::new(None)), focus: cx.focus_handle(), keyboard_focus_visible: true, selected: 0, selected_key: None, selected_revision: 0, min_panel_height: 0.0, list_height: 24.0, document_id: None,
             showing: false, visibility: ScalarMotion::default(), exit_snapshot: None, pending_projection: None,
-            projection_motion: None, active_target: None, active_motion: None, row_hovers: Vec::new(), bulk_hover: ScalarMotion::default(),
+            projection_motion: None, active_target: None, active_motion: None, follow_motion: None, row_hovers: Vec::new(), bulk_hover: ScalarMotion::default(),
             panel_drag: None, menu: None, section_drag: None, auto_scroll: None, suppress_click: false, drag_generation: 0, _activation: activation }
     }
 
@@ -286,7 +389,7 @@ impl OutlineUi {
     pub(super) fn clear_document(&mut self) {
         self.document_id = None; self.showing = false; self.visibility.reset();
         self.exit_snapshot = None; self.pending_projection = None; self.projection_motion = None;
-        self.active_target = None; self.active_motion = None; self.row_hovers.clear(); self.bulk_hover.reset();
+        self.active_target = None; self.active_motion = None; self.follow_motion = None; self.row_hovers.clear(); self.bulk_hover.reset();
         self.panel_drag = None; self.section_drag = None; self.auto_scroll = None; self.menu = None;
     }
 
@@ -295,7 +398,7 @@ impl OutlineUi {
         self.panel_bounds.set(None);
         self.visibility = ScalarMotion::settled(self.showing);
         self.exit_snapshot = None; self.pending_projection = None; self.projection_motion = None;
-        self.active_motion = None; self.row_hovers.clear(); self.bulk_hover.reset();
+        self.active_motion = None; self.follow_motion = None; self.row_hovers.clear(); self.bulk_hover.reset();
         self.panel_drag = None; self.section_drag = None; self.auto_scroll = None; self.menu = None;
         self.suppress_click = false;
         self.drag_generation += 1;
@@ -331,13 +434,13 @@ fn number_prefix_len(text: &str) -> usize {
 }
 
 fn fading_outline_row(row: &OutlineVisualRow, style: OutlineRowStyle, theme: &Theme) -> AnyElement {
-    let color = if style.docked { theme.fg } else if row.active { theme.accent_strong } else { theme.muted };
+    let color = if row.active { theme.accent_strong } else if style.docked { theme.fg } else { theme.muted };
     let arrow = (row.has_children && style.can_fold(row.level)).then(|| {
         let angle = if row.collapsed { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
         style.chevron(angle, color, theme)
     });
     style.row(row.level).text_color(color)
-        .when(!style.docked && row.active, |el| el.bg(theme.accent.opacity(0.07)).font_weight(FontWeight::SEMIBOLD))
+        .when(row.active, |el| el.bg(theme.accent.opacity(0.07)).font_weight(FontWeight::SEMIBOLD))
         .when(style.can_fold(row.level), |el| el.child(style.chevron_slot().children(arrow)))
         .children(style.row_icon(row.level, theme))
         .child(style.label(row.text.clone()))
@@ -383,9 +486,11 @@ impl Workspace {
         let document = self.document()?;
         let snapshot = document.read(cx).outline_snapshot();
         if snapshot.pending || snapshot.error.is_some() { return None; }
+        self.outline_ui.follow_motion = None;
         let scroll = self.outline_scroll.0.borrow().base_handle.clone();
-        let top = scroll.logical_scroll_top().0;
-        let count = ((self.outline_ui.list_height / OutlineRowStyle::current(cx).height).ceil() as usize + 3).min(MAX_ANIMATED_ROWS);
+        let style = OutlineRowStyle::current(cx);
+        let top = style.first_visible_row(f32::from(scroll.offset().y));
+        let count = ((self.outline_ui.list_height / style.height).ceil() as usize + 3).min(MAX_ANIMATED_ROWS);
         let from = top.saturating_sub(1);
         let rows = (from..from.saturating_add(count).min(snapshot.count)).filter_map(|index| snapshot.row(index)).map(|heading| OutlineVisualRow {
             key: heading.key(), position: heading.position, level: heading.level,
@@ -459,6 +564,7 @@ impl Workspace {
             self.outline_ui.projection_motion = None;
             self.outline_ui.active_target = None;
             self.outline_ui.active_motion = None;
+            self.outline_ui.follow_motion = None;
             self.outline_ui.row_hovers.clear();
             self.outline_ui.bulk_hover.reset();
             self.outline_scroll = self.tab()?.outline_scroll.clone();
@@ -485,12 +591,18 @@ impl Workspace {
                 self.outline_ui.panel_drag = None; self.outline_ui.section_drag = None;
                 self.outline_ui.auto_scroll = None; self.outline_ui.menu = None;
                 self.outline_ui.pending_projection = None; self.outline_ui.projection_motion = None; self.outline_ui.active_motion = None;
+                self.outline_ui.follow_motion = None;
                 self.outline_ui.row_hovers.clear(); self.outline_ui.bulk_hover.reset();
             }
         }
         if !can_show { self.outline_ui.visibility.reset(); self.outline_ui.exit_snapshot = None; }
         // 小窗过渡只绘制已有分页；结束后才恢复查询，避免把目录或大纲重载放进动画热路径。
-        if !self.mini.active() { document.update(cx, |host, cx| host.set_outline_enabled(visible, settings.outline_level, cx)); }
+        if !self.mini.active() {
+            document.update(cx, |host, cx| {
+                host.set_outline_enabled(visible, settings.outline_level, cx);
+                if visible { host.follow_outline(cx); }
+            });
+        }
         if !visible && !self.outline_ui.visibility.running() {
             self.outline_ui.exit_snapshot = None;
             return None;
@@ -508,9 +620,9 @@ impl Workspace {
         if self.outline_ui.projection_motion.as_ref().is_some_and(|animation| !animation.running() || animation.before.revision != snapshot.revision) {
             self.outline_ui.projection_motion = None;
         }
-        if !docked && visible && self.outline_ui.active_target != snapshot.active_byte {
-            self.outline_ui.active_motion = Some(ActiveMotion { from: self.outline_ui.active_target, to: snapshot.active_byte,
-                started: Instant::now(), duration: Duration::from_millis(if reduced { 90 } else { 160 }) });
+        if visible && self.outline_ui.active_target != snapshot.active_byte {
+            self.outline_ui.active_motion = Some(ActiveMotion::new(self.outline_ui.active_target, snapshot.active_byte,
+                self.outline_ui.active_motion.as_ref(), reduced));
             self.outline_ui.active_target = snapshot.active_byte;
         }
         if self.outline_ui.active_motion.as_ref().is_some_and(|animation| !animation.running()) { self.outline_ui.active_motion = None; }
@@ -527,13 +639,7 @@ impl Workspace {
         }
         self.outline_ui.selected = self.outline_ui.selected.min(snapshot.count.saturating_sub(1));
         if let Some(row) = snapshot.row(self.outline_ui.selected) { self.outline_ui.selected_key = Some(row.key()); }
-        if let Some(index) = document.update(cx, |host, _| host.take_outline_scroll()) {
-            self.outline_scroll.scroll_to_item_strict(index, ScrollStrategy::Top);
-        }
         let scroll = self.outline_scroll.0.borrow().base_handle.clone();
-        let top_index = scroll.logical_scroll_top().0;
-        let scroll_y = f32::from(scroll.offset().y);
-        if visible && !self.mini.active() && snapshot.count > 0 { document.update(cx, |host, cx| host.request_outline_page(top_index, cx)); }
         let count = snapshot.count + usize::from(!snapshot.complete && snapshot.count > 0);
         let area_height = f32::from(area.size.height);
         let notice_height = if snapshot.error.is_some() || snapshot.incomplete { 40.0 } else { 0.0 };
@@ -568,6 +674,52 @@ impl Workspace {
             (animation.before.list_height + (target_list_height - animation.before.list_height) * progress).clamp(min_list_height, max_list_height))
         };
         self.outline_ui.list_height = list_height;
+        let trailing_rows = if snapshot.complete { row_style.trailing_rows(count, list_height) } else { 0 };
+        let scroll_count = count.saturating_add(trailing_rows);
+        if visible {
+            let (restore, follow) = document.update(cx, |host, _| (host.take_outline_scroll(), host.take_outline_follow_scroll()));
+            let can_animate = !reduced && window.is_window_active() && !self.mini.active() && animation.is_none()
+                && self.outline_ui.panel_drag.is_none() && self.outline_ui.section_drag.is_none();
+            let mut follow_motion = self.outline_ui.follow_motion.take().filter(|motion| {
+                motion.revision == snapshot.revision && motion.generation == snapshot.view_generation && motion.row < count
+            });
+            if let Some(index) = restore {
+                follow_motion = None;
+                self.outline_scroll.scroll_to_item_strict(index, ScrollStrategy::Top);
+            }
+            if let Some(index) = follow {
+                let interrupted = follow_motion.is_some_and(|motion| motion.row != index);
+                if interrupted { follow_motion = None; }
+                let scroll_y = f32::from(scroll.offset().y);
+                if follow_motion.is_none() && (restore.is_some() || row_style.follow_needs_center(index, scroll_y, list_height)) {
+                    // 沿用搜索的居中规则，对已缓存的区域用短时滚动过渡。
+                    follow_motion = (can_animate && restore.is_none()).then(|| {
+                        FollowScrollMotion::new(index, scroll_y, row_style, scroll_count, list_height, &snapshot)
+                    }).flatten();
+                    if follow_motion.is_none() { self.outline_scroll.scroll_to_item_strict(index, ScrollStrategy::Center); }
+                }
+            }
+            if let Some(motion) = follow_motion {
+                let target = row_style.center_offset(motion.row, scroll_count, list_height);
+                if !can_animate || (target - motion.to).abs() > 0.5 {
+                    self.outline_scroll.scroll_to_item_strict(motion.row, ScrollStrategy::Center);
+                } else {
+                    let elapsed = motion.started.elapsed();
+                    scroll.set_offset(gpui::point(scroll.offset().x, px(motion.offset_at(elapsed))));
+                    if elapsed < FOLLOW_SCROLL_DURATION {
+                        self.outline_ui.follow_motion = Some(motion);
+                        window.request_animation_frame();
+                    }
+                }
+            }
+        }
+        let scroll_y = f32::from(scroll.offset().y);
+        let top_index = row_style.first_visible_row(scroll_y);
+        let load_pages = visible && !self.mini.active() && snapshot.count > 0;
+        if load_pages {
+            let visible_rows = (list_height / row_style.height).ceil() as usize + 2;
+            document.update(cx, |host, cx| host.request_outline_page(top_index, visible_rows, cx));
+        }
         let visibility = self.outline_ui.visibility.value() * self.mini.shell_frame().map_or(1.0, |frame| frame.visibility);
         let active = snapshot.active_byte;
         let active_motion = self.outline_ui.active_motion.clone();
@@ -595,16 +747,17 @@ impl Workspace {
                         .opacity(1.0 - progress).child(fading_outline_row(row, row_style, &theme)).into_any_element())
                 }).collect()
             }).unwrap_or_default();
-            let list = uniform_list("outline", count, {
+            let list = uniform_list("outline", scroll_count, {
                 let theme = theme.clone();
                 let animation = animation.clone();
                 let active_motion = active_motion.clone();
                 cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                     range.map(|index| {
+                        if index >= count { return div().w_full().h(px(row_style.height)).into_any_element(); }
                         let Some(heading) = page.row(index).cloned() else {
                             return div().w_full().h(px(row_style.height)).text_color(theme.muted).child(ToolbarLocale::current(cx).app_text("outline.loadingRow")).into_any_element();
                         };
-                        let active = !docked && active == Some(heading.byte);
+                        let active = active == Some(heading.byte);
                         let active_weight = active_motion.as_ref().map_or(if active { 1.0 } else { 0.0 }, |animation| animation.weight(heading.byte));
                         let key = heading.key();
                         let old = animation.as_ref().and_then(|animation| animation.before.rows.iter().find(|row| row.key == key));
@@ -615,8 +768,8 @@ impl Workspace {
                             } else { (-3.0 * (1.0 - progress), progress) }
                         } else { (0.0, 1.0) };
                         let hover = row_hovers.iter().find(|(hovered,_)| hovered == &key).map_or(0.0, |(_, value)| *value);
-                        let color = if docked { theme.fg }
-                            else { motion::color(motion::color(theme.muted, theme.accent_strong, hover), theme.accent_strong, active_weight) };
+                        let idle_color = if docked { theme.fg } else { motion::color(theme.muted, theme.accent_strong, hover) };
+                        let color = motion::color(idle_color, theme.accent_strong, active_weight);
                         let title = if heading.text.is_empty() { ToolbarLocale::current(cx).app_text("outline.emptyHeading").to_string() } else { heading.text.clone() };
                         let title_hint = ToolbarLocale::current(cx).app_format("outline.headingLine", &[("title", &title), ("line", &heading.line.to_string())]);
                         let fold_heading = heading.clone(); let goto_heading = heading.clone(); let menu_heading = heading.clone();
@@ -647,8 +800,8 @@ impl Workspace {
                             .when(editable, |row| row.cursor(outline_drag_cursor(false)))
                             .when(!editable, |row| row.cursor_pointer())
                             .text_color(color).opacity(opacity)
-                            .when(!docked && active_weight > 0.0, |el| el.bg(theme.accent.opacity(0.07 * active_weight)))
-                            .when(docked && drop.is_none(), |el| el.hover(|style| style.bg(gpui::rgba(TREE_ROW_HOVER))))
+                            .when(active_weight > 0.0, |el| el.bg(theme.accent.opacity(0.07 * active_weight)))
+                            .when(docked && !active && drop.is_none(), |el| el.hover(|style| style.bg(gpui::rgba(TREE_ROW_HOVER))))
                             .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                             .when(selected == Some(index), |el| el.border_1().border_color(theme.accent))
                             .when(drag_visual.is_some_and(|(source,_,_,_)| source == index), |el| el.opacity(0.38))
@@ -666,6 +819,7 @@ impl Workspace {
                             }))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |workspace, event: &gpui::MouseDownEvent, window, cx| {
                                 if !workspace.outline_ui.showing { return; }
+                                workspace.outline_ui.follow_motion = None;
                                 workspace.outline_ui.keyboard_focus_visible = false;
                                 window.focus(&workspace.outline_ui.focus, cx);
                                 if workspace.document().is_none_or(|doc| {
@@ -678,6 +832,7 @@ impl Workspace {
                             }))
                             .on_mouse_down(MouseButton::Right, cx.listener(move |workspace, event: &gpui::MouseDownEvent, _, cx| {
                                 if !workspace.outline_ui.showing { return; }
+                                workspace.outline_ui.follow_motion = None;
                                 workspace.outline_ui.keyboard_focus_visible = false;
                                 cx.stop_propagation(); workspace.outline_ui.menu = Some(OutlineMenu { position: event.position, heading: Some(menu_heading.clone()), revision }); cx.notify();
                             }));
@@ -692,8 +847,19 @@ impl Workspace {
                     }).collect()
                 })
             }).track_scroll(&self.outline_scroll).w_full().h_full().pt(px(row_style.list_top_padding()))
-                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
+                .on_scroll_wheel(cx.listener(|workspace, _, _, cx| {
+                    workspace.outline_ui.follow_motion = None;
+                    cx.notify();
+                }));
+            let workspace = cx.weak_entity();
             div().w_full().h(px(list_height)).min_h_0().px(px(row_style.padding))
+                .when(load_pages, |el| el.on_children_prepainted(move |_, window, _| {
+                    // UniformList 在预绘制才应用延迟滚动；下一帧按实际可见位置取页。
+                    if row_style.first_visible_row(f32::from(scroll.offset().y)) != top_index {
+                        let workspace = workspace.clone();
+                        window.on_next_frame(move |_, cx| { let _ = workspace.update(cx, |_, cx| cx.notify()); });
+                    }
+                }))
                 .child(div().relative().size_full().overflow_hidden().child(list).children(ghosts)).into_any_element()
         };
         let header = (!docked).then(|| {
@@ -722,6 +888,7 @@ impl Workspace {
                     cx.stop_propagation(); window.focus(&workspace.outline_ui.focus, cx);
                     let offset = card.origin - area.origin;
                     let origin = (f32::from(offset.x), f32::from(offset.y));
+                    workspace.outline_ui.follow_motion = None;
                     workspace.outline_ui.panel_drag = Some(PanelDrag::Move { start: event.position, origin, current: origin, moved: false });
                     cx.notify();
                 }))
@@ -744,7 +911,7 @@ impl Workspace {
                 .rounded(px(8.0)).bg(motion::color(theme.surface, theme.app_bg, 0.04)).border_1().border_color(theme.border.opacity(0.82)).shadow(shadows))
             .occlude().track_focus(&self.outline_ui.focus).tab_index(0)
             .on_mouse_move(cx.listener(|workspace, event: &gpui::MouseMoveEvent, _, cx| workspace.outline_mouse_move(event, cx)))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |workspace, event: &gpui::MouseDownEvent, _, cx| { if !workspace.outline_ui.showing { return; } workspace.outline_ui.keyboard_focus_visible = false; cx.stop_propagation(); workspace.outline_ui.menu = Some(OutlineMenu { position: event.position, heading: None, revision }); cx.notify(); }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |workspace, event: &gpui::MouseDownEvent, _, cx| { if !workspace.outline_ui.showing { return; } workspace.outline_ui.follow_motion = None; workspace.outline_ui.keyboard_focus_visible = false; cx.stop_propagation(); workspace.outline_ui.menu = Some(OutlineMenu { position: event.position, heading: None, revision }); cx.notify(); }))
             .on_key_down(cx.listener(|workspace, event: &gpui::KeyDownEvent, _, cx| workspace.outline_key(event, cx)))
             .children(header).children(notice).child(rows).pb(px(bottom_padding));
         let panel_bounds = self.outline_ui.panel_bounds.clone();
@@ -775,6 +942,7 @@ impl Workspace {
             .child(div().w(px(2.0)).h(px(24.0)).rounded(px(1.0)).bg(grip)
                 .group_hover("outline-resizer", move |style| style.bg(edge)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |workspace, event: &gpui::MouseDownEvent, window, cx| {
+                workspace.outline_ui.follow_motion = None;
                 workspace.outline_ui.keyboard_focus_visible = false;
                 window.focus(&workspace.outline_ui.focus, cx);
                 workspace.outline_ui.panel_drag = Some(PanelDrag::Resize {
@@ -838,6 +1006,7 @@ impl Workspace {
     }
 
     fn outline_key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        self.outline_ui.follow_motion = None;
         if event.keystroke.key == "escape" { self.outline_ui.panel_drag = None; self.outline_ui.section_drag = None; self.outline_ui.auto_scroll = None; self.outline_ui.menu = None; cx.notify(); return; }
         if !self.outline_ui.showing { return; }
         let Some(doc) = self.document() else { return; };

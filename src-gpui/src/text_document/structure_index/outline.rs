@@ -1,6 +1,40 @@
 use super::*;
 
 impl Store {
+    pub(super) fn outline_at_byte(
+        &self, identity: &Identity, view: &str, view_generation: u64, byte: u64, response: &mut Response,
+    ) -> TextDocumentResult<()> {
+        let db = self.db();
+        let progress = || db.query_row(
+            "SELECT scan_byte,visible_count,complete FROM outline_views WHERE view_id=?1 AND document=?2 AND generation=?3 AND view_generation=?4",
+            params![view, identity.document_id, identity.index_generation, view_generation],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, usize>(1)?, row.get::<_, bool>(2)?)),
+        ).optional().map_err(sql)?.ok_or_else(|| TextDocumentError::new("outline-cursor-expired", "折叠投影已变化，请重新定位当前视图"));
+        let (mut scan, mut count, mut complete) = progress()?;
+        if byte >= scan && !complete {
+            // 超出已投影范围时继续既有的有界分页；折叠章节仍按整节跳过。
+            self.outline_query(identity, Query::OutlineView {
+                view_id: view.into(), from_index: count as u64, view_generation: Some(view_generation),
+            }, response)?;
+            response.items.clear();
+            (scan, count, complete) = progress()?;
+        }
+        if byte >= scan && !complete { return Ok(()); }
+        let heading: Option<(usize, u64)> = db.query_row(
+            "SELECT position,byte FROM outline_rows WHERE view_id=?1 AND byte<=?2 ORDER BY byte DESC LIMIT 1",
+            params![view, byte], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(sql)?;
+        let end: Option<u64> = db.query_row(
+            "SELECT MIN(byte) FROM outline_rows WHERE view_id=?1 AND byte>?2", params![view, byte], |row| row.get(0),
+        ).map_err(sql)?;
+        response.items.push(json!({
+            "position": heading.map(|(position, _)| position), "byte": heading.map(|(_, byte)| byte),
+            "untilByte": end.unwrap_or(if complete { response.total_bytes + 1 } else { scan }),
+            "visibleCount": count, "projectionComplete": complete,
+        }));
+        Ok(())
+    }
+
     pub fn close_outline(&self, document: &str, view: &str) -> TextDocumentResult<()> {
         if self.connection.is_none() {
             return Ok(());

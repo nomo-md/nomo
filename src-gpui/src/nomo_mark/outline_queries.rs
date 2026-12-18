@@ -45,6 +45,16 @@ struct Page {
 #[derive(Clone)]
 struct CachedPage { from: usize, rows: Rc<Vec<OutlineHeading>>, bytes: usize }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveHeading {
+    position: Option<usize>,
+    byte: Option<u64>,
+    until_byte: u64,
+    visible_count: usize,
+    projection_complete: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct OutlineSnapshot {
     pages: Vec<CachedPage>,
@@ -86,8 +96,11 @@ pub(super) struct OutlineState {
     incomplete: bool,
     error: Option<String>,
     active_byte: Option<u64>,
+    active_position: Option<usize>,
+    active_range: std::ops::Range<u64>,
     anchor: Option<u64>,
-    active_serial: u64,
+    reading_pane: Option<u64>,
+    active_request: super::super::session_window::WindowRequest,
     active_task: Option<gpui::Task<()>>,
     serial: u64,
     has_collapsed: bool,
@@ -98,18 +111,34 @@ pub(super) struct OutlineState {
     dirty_since: Option<Instant>,
     visible_from: usize,
     restore_scroll: Option<usize>,
+    follow_scroll: Option<usize>,
     navigation_request: super::super::session_window::WindowRequest,
 }
-impl Drop for OutlineState { fn drop(&mut self) { self.request.cancel(); self.navigation_request.cancel(); } }
+impl Drop for OutlineState { fn drop(&mut self) { self.request.cancel(); self.navigation_request.cancel(); self.active_request.cancel(); } }
 impl OutlineState {
+    fn cancel_active_lookup(&mut self) {
+        self.active_request.cancel();
+        self.active_task = None;
+        self.anchor = None;
+    }
+    fn reset_follow(&mut self) {
+        self.cancel_active_lookup();
+        self.follow_scroll = None;
+        self.active_range = 0..0;
+    }
     fn clear_pages(&mut self) { self.pages.clear(); self.bytes = 0; self.count = 0; self.complete = false; self.has_collapsed = false; self.has_expandable = false; }
     fn insert(&mut self, page: Page) -> Result<(), ControlError> {
         let bytes = std::mem::size_of::<CachedPage>() + page.rows.capacity() * std::mem::size_of::<OutlineHeading>()
             + page.rows.iter().map(|h| h.text.capacity() + h.block_id.capacity()).sum::<usize>();
         if bytes > CACHE_BYTES { return Err(ControlError::NeedsContext("单页大纲超过缓存预算".into())); }
-        self.view_generation = page.view_generation;
-        self.count = page.visible_count;
-        self.complete = page.projection_complete;
+        if self.view_generation == page.view_generation {
+            self.count = self.count.max(page.visible_count);
+            self.complete |= page.projection_complete;
+        } else {
+            self.view_generation = page.view_generation;
+            self.count = page.visible_count;
+            self.complete = page.projection_complete;
+        }
         if let Some(has_collapsed) = page.has_collapsed { self.has_collapsed = has_collapsed; }
         if let Some(has_expandable) = page.has_expandable { self.has_expandable = has_expandable; }
         if !page.rows.is_empty() {
@@ -209,6 +238,7 @@ impl DocumentHost {
             state.fold_policy_dirty = true;
             state.requested_revision = None;
             state.active_byte = None;
+            state.active_position = None;
         }
         if self.hidden || self.closed || self.mini_layout || self.queries.outline_state.pending { return; }
         if changed || layout_changed || (self.queries.outline_state.identity.is_none() && self.queries.outline_state.error.is_none()) {
@@ -230,7 +260,7 @@ impl DocumentHost {
         state.request.cancel(); state.request = Default::default(); state.serial += 1;
         state.navigation_request.cancel(); state.navigation_request = Default::default();
         state.refresh_task = None; state.dirty_since = None;
-        state.active_serial += 1; state.active_task = None; state.anchor = None;
+        state.reset_follow();
         state.pending = false; state.error = None;
         // 隐藏只停任务，保留原有页数/字节预算内的标题和滚动位置；关闭文档才释放。
     }
@@ -240,6 +270,7 @@ impl DocumentHost {
         self.schedule_outline_refresh(true, cx);
     }
     pub(crate) fn take_outline_scroll(&mut self) -> Option<usize> { self.queries.outline_state.restore_scroll.take() }
+    pub(crate) fn take_outline_follow_scroll(&mut self) -> Option<usize> { self.queries.outline_state.follow_scroll.take() }
     pub(super) fn suspend_outline_for_mini(&mut self, active: bool, cx: &mut Context<Self>) {
         let revision = self.status().revision;
         let state = &mut self.queries.outline_state;
@@ -249,7 +280,7 @@ impl DocumentHost {
             state.request.cancel(); state.request = Default::default(); state.serial += 1;
             state.navigation_request.cancel(); state.navigation_request = Default::default();
             state.refresh_task = None; state.pending = false;
-            state.active_serial += 1; state.active_task = None; state.anchor = None;
+            state.reset_follow();
         } else if state.enabled && (state.identity.is_none() || state.requested_revision != Some(revision)) {
             self.schedule_outline_refresh(true, cx);
         }
@@ -257,10 +288,10 @@ impl DocumentHost {
     pub(super) fn close_outline(&mut self, cx: &mut Context<Self>) {
         self.cancel_outline_navigation(cx);
         let state = &mut self.queries.outline_state;
-        state.request.cancel(); state.serial += 1; state.active_serial += 1;
+        state.request.cancel(); state.serial += 1; state.reset_follow();
         state.navigation_request.cancel(); state.refresh_task = None; state.requested_revision = None;
         state.dirty_since = None; state.visible_from = 0; state.restore_scroll = None;
-        state.pending = false; state.identity = None; state.error = None; state.active_byte = None; state.anchor = None; state.active_task = None; state.reset_level = false;
+        state.pending = false; state.identity = None; state.error = None; state.active_byte = None; state.active_position = None; state.reset_level = false;
         state.clear_pages();
         if let Some(view) = state.view_id.take() {
             let port = self.port.clone();
@@ -278,7 +309,7 @@ impl DocumentHost {
         let state = &mut self.queries.outline_state;
         state.request.cancel(); state.request = Default::default(); state.serial += 1;
         state.navigation_request.cancel(); state.refresh_task = None;
-        state.active_serial += 1; state.anchor = None; state.error = None; state.active_task = None;
+        state.reset_follow(); state.error = None;
         state.pending = true;
         // 主动打开不等待无关的首屏引用，也不走输入防抖；查询仍在后台按需执行。
         if !immediate && waiting && state.identity.is_none() { state.requested_revision = None; return; }
@@ -375,16 +406,20 @@ impl DocumentHost {
             if !accepted { if let Some(view) = cleanup { cx.background_executor().spawn(async move { let _ = port.manager.close_structure_outline(&port.owner, &port.document_id, &view); }).await; } }
         }).detach();
     }
-    pub(crate) fn request_outline_page(&mut self, from: usize, cx: &mut Context<Self>) {
+    pub(crate) fn request_outline_page(&mut self, from: usize, visible_rows: usize, cx: &mut Context<Self>) {
         let revision = self.status().revision;
         let s = &mut self.queries.outline_state;
         s.visible_from = from;
         if s.pending || !s.enabled || s.error.is_some() || self.hidden || self.mini_layout { return; }
-        let cached = s.pages.iter().any(|p| from >= p.from && from < p.from + p.rows.len());
-        if cached && (s.complete || from + 20 < s.count) { return; }
+        let end = from.saturating_add(visible_rows).min(s.count);
+        let missing = (from..end).find(|index| !s.pages.iter().any(|p| *index >= p.from && *index < p.from + p.rows.len()));
+        let from = match missing {
+            Some(index) => index,
+            None if !s.complete && from.saturating_add(visible_rows.max(20)) >= s.count => s.count,
+            None => return,
+        };
         let (Some(identity), Some(view)) = (s.identity.clone(), s.view_id.clone()) else { return; };
         if identity.revision != revision { return; }
-        let from = if cached && from + 20 >= s.count && !s.complete { s.count } else { from };
         let serial = s.serial; let generation = s.view_generation; let request = s.request.clone(); let revision = identity.revision; s.pending = true;
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move { request.check()?; let result = read_page(&port, &identity, &view, from, Some(generation))?; request.check()?; Ok::<_, ControlError>(result) });
@@ -489,6 +524,7 @@ impl DocumentHost {
         let (Some(identity), Some(view)) = (s.identity.clone(), s.view_id.clone()) else { return; };
         if identity.revision != revision { return; }
         // 折叠查询期间继续显示旧投影，成功后再一次性交换，避免整张大纲闪为空状态。
+        s.reset_follow();
         s.serial += 1; let serial = s.serial; let request = s.request.clone(); let revision = identity.revision; s.pending = true; s.error = None;
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
@@ -512,33 +548,130 @@ impl DocumentHost {
         }).detach();
         cx.notify();
     }
-    pub(super) fn update_outline_anchor(&mut self, byte: u64, cx: &mut Context<Self>) {
+    pub(super) fn outline_follow_reading(&mut self, pane: u64) {
+        let state = &mut self.queries.outline_state;
+        if state.reading_pane != Some(pane) {
+            state.reading_pane = Some(pane);
+            state.cancel_active_lookup();
+            state.follow_scroll = None;
+        }
+    }
+
+    pub(super) fn outline_follow_input(&mut self) {
+        let state = &mut self.queries.outline_state;
+        if state.reading_pane.take().is_some() {
+            state.cancel_active_lookup();
+            state.follow_scroll = None;
+        }
+    }
+
+    pub(super) fn outline_follows_reading(&self, pane: u64) -> bool {
+        self.queries.outline_state.enabled && self.queries.outline_state.reading_pane == Some(pane)
+    }
+
+    pub(crate) fn follow_outline(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.queries.outline_state.reading_pane {
+            if !self.panes.iter().any(|state| state.id == pane) {
+                self.outline_follow_reading(self.panes[self.active_pane].id);
+            }
+        }
+        let Some(byte) = self.outline_follow_byte(cx) else { return; };
         let revision = self.status().revision;
         let s = &mut self.queries.outline_state;
-        if !s.enabled || s.docked || self.mini_layout || s.anchor == Some(byte) { return; }
-        let Some(identity) = s.identity.clone() else { return; };
+        if !s.enabled || self.hidden || self.closed || self.mini_layout || s.error.is_some()
+            || s.anchor == Some(byte) { return; }
+        let (Some(identity), Some(view_id)) = (s.identity.clone(), s.view_id.clone()) else { return; };
         if identity.revision != revision { return; }
-        s.anchor = Some(byte); s.active_serial += 1; let serial = s.active_serial;
+        if s.pending && s.active_task.is_none() { return; }
+        if s.active_range.contains(&byte) {
+            s.cancel_active_lookup();
+            s.anchor = Some(byte);
+            if s.reading_pane.is_none() { s.follow_scroll = s.active_position; }
+            return;
+        }
+        // 连续滚动时只保留一个查询；完成后核对最新的阅读位置。
+        s.anchor = Some(byte);
+        if s.active_task.is_some() { return; }
+        s.active_request = Default::default();
+        let request = s.active_request.clone();
+        let completion = request.clone();
+        let view_generation = s.view_generation;
         let port = self.port.clone();
         let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(30)).await;
             let task = cx.background_executor().spawn(async move {
-                port.manager.query_structure(&port.owner, identity, StructureQuery::HeadingAtByte { byte }).map_err(structure_error)
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(30) {
+                    request.check()?;
+                    let response = port.manager.query_structure(&port.owner, identity.clone(), StructureQuery::OutlineAtByte {
+                        view_id: view_id.clone(), view_generation, byte,
+                    }).map_err(structure_error)?;
+                    if let Some(item) = response.items.into_iter().next() {
+                        return serde_json::from_value::<ActiveHeading>(item).map_err(query_error).map(Some);
+                    }
+                }
+                Ok(None)
             });
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
+                let current = host.outline_follow_byte(cx);
                 let s = &mut host.queries.outline_state;
-                if host.hidden || host.closed || host.metadata.status.revision != revision || s.active_serial != serial { return; }
-                if let Ok(response) = result { s.active_byte = response.items.first().and_then(|item| item["byte"].as_u64()); cx.notify(); }
+                if completion.is_cancelled() || host.hidden || host.closed || host.metadata.status.revision != revision
+                    || s.view_generation != view_generation { return; }
+                s.active_task = None;
+                if let Ok(Some(heading)) = result {
+                    s.count = s.count.max(heading.visible_count);
+                    s.complete |= heading.projection_complete;
+                    let range = heading.byte.unwrap_or(0)..heading.until_byte;
+                    if current.is_some_and(|at| range.contains(&at)) {
+                        s.anchor = current;
+                        s.active_range = range;
+                        s.active_byte = heading.byte;
+                        if s.active_position != heading.position {
+                            s.active_position = heading.position;
+                            s.follow_scroll = heading.position.or_else(|| {
+                                (s.reading_pane.is_some() && heading.visible_count > 0).then_some(0)
+                            });
+                        }
+                    } else {
+                        s.anchor = None;
+                    }
+                } else if current != Some(byte) {
+                    s.anchor = None;
+                }
+                cx.notify();
             });
         });
         self.queries.outline_state.active_task = Some(task);
+    }
+
+    fn outline_follow_byte(&self, cx: &gpui::App) -> Option<u64> {
+        match self.queries.outline_state.reading_pane {
+            Some(pane) => self.outline_reading_byte(pane, cx),
+            None => Some(self.selection(cx).head_byte),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_heading_caret_uses_title_content_in_semantic_mode() {
+        use super::super::session_actions::outline_heading_caret;
+        let source = "Intro\r\n\r\n  ## 中文 **Bold** ###\r\n\r\nSetext Title\r\n============\r\n";
+        let base = 8192;
+        let total = base + source.len() as u64;
+        let parsed = crate::nomo_mark::parse::ParsedWindow::parse(DocumentWindow {
+            document_id: "outline-caret".into(), revision: 0, from_byte: base, to_byte: total,
+            text: source.into(), inline_templates: Vec::new(),
+        }, "outline-caret", 0, WindowContext::Complete).unwrap();
+        let atx = base + source.find("  ##").unwrap() as u64;
+        let setext = base + source.find("Setext Title").unwrap() as u64;
+        assert_eq!(outline_heading_caret(ViewMode::Semantic, &parsed, atx, total), Some(DocumentSelection::caret(base + source.find(" ###").unwrap() as u64)));
+        assert_eq!(outline_heading_caret(ViewMode::Source, &parsed, atx, total), Some(DocumentSelection::caret(base + source.find("###\r").unwrap() as u64 + 3)));
+        assert_eq!(outline_heading_caret(ViewMode::Semantic, &parsed, setext, total), Some(DocumentSelection::caret(setext + "Setext Title".len() as u64)));
+    }
 
     #[test]
     fn outline_read_from_before_a_list_edit_is_stale_instead_of_a_host_failure() {

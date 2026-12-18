@@ -274,7 +274,8 @@ impl DocumentHost {
         }
     }
 
-    fn manual_pane_scroll(&mut self, pane: usize, cx: &mut Context<Self>) {
+    fn manual_pane_scroll(&mut self, pane: usize, vertical: bool, cx: &mut Context<Self>) {
+        if vertical { self.outline_follow_reading(self.panes[pane].id); }
         self.cancel_pane_follow(pane, cx);
         self.panes[pane].reveal_selection = false;
         self.request_pane_sync(pane);
@@ -289,7 +290,7 @@ impl DocumentHost {
             return false;
         }
         let pending = self.panes[pane].wheel_scroll.take();
-        self.manual_pane_scroll(pane, cx);
+        self.manual_pane_scroll(pane, true, cx);
         let state = &mut self.panes[pane];
         let now = Instant::now();
         let same_direction = pending.filter(|motion| (motion.remaining > px(0.0)) == (delta > px(0.0)));
@@ -346,6 +347,11 @@ impl DocumentHost {
                 byte, fraction:((line_y-f32::from(bounds.origin.y))/height).clamp(0.0,1.0), revision:None, view_only:false, edge:None, motion:None
             })
         })
+    }
+
+    pub(super) fn outline_reading_byte(&self, pane: u64, cx: &gpui::App) -> Option<u64> {
+        let index = self.panes.iter().position(|state| state.id == pane && !state.stale)?;
+        self.reading_anchor(index, cx).map(|anchor| anchor.byte)
     }
     /// 尾部占位变为真实内容后，首帧按同一正文位置排版，避免估值到实测值的二次跳动。
     pub(super) fn anchor_published_content(&mut self, pane:usize, byte:u64) {
@@ -896,14 +902,8 @@ impl DocumentHost {
     fn pane_prepainted(&mut self, pane:usize, cx:&mut Context<Self>) {
         if self.hidden || self.closed || pane>=self.panes.len() {return;}
         self.panes[pane].layout_width=None;
-        if pane == self.active_pane {
-            let bounds = self.panes[pane].scroll.bounds();
-            let height = f32::from(bounds.size.height);
-            let inset = if self.panes[pane].mode == ViewMode::Source { 0.0 } else { 96.0_f32.min(height.max(0.0) * 0.9) };
-            let y = f32::from(bounds.origin.y) + inset;
-            let byte = self.panes[pane].viewport.mounts.iter().find_map(|mount| mount.view.read(cx).source_at_screen_y(y).map(|v| v.0));
-            if let Some(byte) = byte { self.update_outline_anchor(byte, cx); }
-        }
+        // 滚轮和滚动条以当前帧的正文阅读位置为准，编辑动作恢复光标跟随。
+        if self.outline_follows_reading(self.panes[pane].id) { self.follow_outline(cx); }
         // 输入法与拖选只暂停跨栏跟随；活动输入区仍须保持候选位置/光标可见。
         if pane==self.active_pane {self.reveal_pane(pane,cx);}
         let interaction=&self.control.read(cx).host.interaction;
@@ -922,7 +922,6 @@ impl DocumentHost {
             }
         }
     }
-    /// 语义导航只更新阅读锚点；全局选区继续属于文档，不截成窗口起点。
     pub(crate) fn reveal_outline_heading(&mut self, byte: u64, revision: u64, cx: &mut Context<Self>) {
         if self.status().revision != revision || !self.ready_for_session_action(cx) { return; }
         let pane = self.active_pane;
@@ -937,24 +936,20 @@ impl DocumentHost {
                 view.caret_bounds(byte)?;
                 Some(mount.view.clone())
             })).flatten();
-        if self.panes[pane].mode == ViewMode::Source {
-            let source=loaded.as_ref().and_then(|source| {
-                let view=source.read(cx);
-                let id=&view.host.parsed.identity;
-                let tail=view.host.parsed.source.get((byte-id.from_byte) as usize..)?;
-                let end=tail.find(['\r','\n']).or_else(|| (id.to_byte==self.total_bytes).then_some(tail.len()))?;
-                Some((source.clone(),byte+end as u64))
-            });
-            let Some((source,end))=source else {
-                self.navigate_outline_source(byte, revision, cx);
-                return;
-            };
-            if !self.promote(&source,cx) { return; }
-            source.update(cx,|view,cx| view.restore_session_selection(DocumentSelection::caret(end),cx));
-            self.selection_changed(true, cx);
-            self.focus_pending=true;
-        }
-        self.position_outline_heading(byte,revision,loaded.is_some(),cx);
+        let mode = self.panes[pane].mode;
+        let target = loaded.and_then(|view| {
+            let selection = super::session_actions::outline_heading_caret(mode, &view.read(cx).host.parsed, byte, self.total_bytes)?;
+            Some((view, selection))
+        });
+        let Some((view, selection)) = target else {
+            self.navigate_outline_window(byte, revision, cx);
+            return;
+        };
+        if !self.promote(&view, cx) { return; }
+        view.update(cx, |view, cx| view.restore_session_selection(selection, cx));
+        self.selection_changed(true, cx);
+        self.focus_pending = true;
+        self.position_outline_heading(byte, revision, true, cx);
     }
     pub(super) fn position_outline_heading(&mut self, byte:u64, revision:u64, animate:bool, cx:&mut Context<Self>) {
         let pane=self.active_pane;
@@ -1114,6 +1109,7 @@ impl DocumentHost {
         let fraction = ((f32::from(y - track.top()) - grab * thumb_height) / travel).clamp(0.0, 1.0);
         let scroll = &self.panes[pane].scroll;
         scroll.set_offset(gpui::point(scroll.offset().x, -scroll.max_offset().y * fraction));
+        self.outline_follow_reading(self.panes[pane].id);
         self.panes[pane].reveal_selection = false;
         self.panes[pane].reading_restore = None;
         self.request_pane_sync(pane);
@@ -1306,7 +1302,11 @@ impl DocumentHost {
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |host, event, window, cx| {
                 host.paper_mouse_down(pane, event, window, cx);
             }))
-            .on_scroll(cx.listener(move |host,_,_,cx| host.manual_pane_scroll(pane,cx))).child(document_body);
+            .on_scroll(cx.listener(move |host, event: &gpui::ScrollEvent, _, cx| {
+                let vertical = event.delta.pixel_delta(px(16.0)).y != px(0.0)
+                    && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.platform;
+                host.manual_pane_scroll(pane, vertical, cx);
+            })).child(document_body);
         let error=self.panes[pane].load_error.clone().map(|message| {
             div().flex().items_center().px_4().py_2().gap_2().child(div().flex_1().child(message))
                 .child(crate::ui::components::button(("retry-pane",id),crate::ui::toolbar_i18n::ToolbarLocale::current(cx).text("reloadExternalShort"),None,crate::ui::components::ButtonKind::Secondary,cx.global::<Theme>())

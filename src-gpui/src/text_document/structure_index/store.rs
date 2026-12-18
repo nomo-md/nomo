@@ -115,6 +115,7 @@ pub enum Query {
     },
     Progress,
     LocateOutline { view_id: String, heading_id: String, byte: u64, parent: bool },
+    OutlineAtByte { view_id: String, view_generation: u64, byte: u64 },
     /// 阅读锚点对应的真实标题；不把折叠后可见的父项误认为活动标题。
     HeadingAtByte { byte: u64 },
     Changes { observed_generation: u64 },
@@ -652,6 +653,9 @@ impl Store {
             | Query::SetOutlineLevel { .. }
             | Query::SetOutlineRootFoldable { .. }
             | Query::CloseOutline { .. }) => self.outline_query(identity, query, response)?,
+            Query::OutlineAtByte { view_id, view_generation, byte } => {
+                self.outline_at_byte(identity, &view_id, view_generation, byte, response)?;
+            }
             Query::Progress => {}
             Query::HeadingAtByte { byte } => {
                 if response.state == "ready" {
