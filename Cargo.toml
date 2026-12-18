@@ -1,6 +1,6 @@
 [workspace]
 members = ["src-gpui"]
-exclude = ["vendor/latex-rust", "vendor/gpui-pre-windows", "vendor/merman-export"]
+exclude = ["vendor/latex-rust", "vendor/gpui-pre-windows", "vendor/gpui-pre-macos", "vendor/merman-export"]
 resolver = "3"
 
 [patch.crates-io]
@@ -8,6 +8,8 @@ resolver = "3"
 latex-rust = { path = "vendor/latex-rust" }
 # 0.3.10 的 Windows 补丁：隐藏窗口停帧、可复用的 GIF 独立纹理和选段反向箭头。
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# 0.3.10 macOS Touch Bar 关窗崩溃修复，参考 zed-industries/zed#65186。
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # 0.9.2 的字体读取补丁，按已核验的文件长度分配字体快照。
 merman-export = { path = "vendor/merman-export" }
 
