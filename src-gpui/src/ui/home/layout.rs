@@ -197,19 +197,6 @@ impl Home {
                 .items_center()
                 .gap(px(6.))
                 .child(title)
-                .when(self.restore_layout, |row| {
-                    row.child(
-                        button(
-                            "home-restore-layout",
-                            if compact { "" } else { locale.text("tab_restore_layout") },
-                            Some(IconName::Columns),
-                            ButtonKind::Ghost,
-                            theme,
-                        )
-                        .tooltip(tooltip(locale.text("tab_restore_layout")))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Restore))),
-                    )
-                })
                 .when_some(self.resume.as_ref().filter(|_| !resume_in_list), |row, (title, _)| {
                     row.child(
                         button(

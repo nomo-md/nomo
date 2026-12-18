@@ -326,10 +326,6 @@ impl Workspace {
             }).detach();
         }
     }
-    pub(in crate::ui::workspace) fn has_saved_layout(&self, cx: &App) -> bool {
-        cx.try_global::<Store>()
-            .is_some_and(|store| store.available().is_some())
-    }
     pub(super) fn save_member(&self, tab: &Tab, cx: &App) -> SavedDocument {
         let doc = tab.document.read(cx);
         let selection = doc.selection(cx);

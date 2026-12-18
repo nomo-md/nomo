@@ -58,7 +58,7 @@ fn card_height(width: f32) -> f32 {
 
 #[derive(Clone)]
 pub(crate) enum HomeEvent {
-    OpenWindow(PathBuf, bool), Open { path: PathBuf, directory: bool }, OpenFavoriteFolder(PathBuf), NewFile, OpenFile, OpenFolder, Resume, Restore,
+    OpenWindow(PathBuf, bool), Open { path: PathBuf, directory: bool }, OpenFavoriteFolder(PathBuf), NewFile, OpenFile, OpenFolder, Resume,
     Place { item: PathDrag, placement: crate::ui::tree_drag::Placement },
 }
 
@@ -354,7 +354,6 @@ pub(crate) struct Home {
     active: bool,
     pub resume: Option<(String, Option<PathBuf>)>,
     views: Views,
-    pub restore_layout: bool,
     pub(super) sidebar_frame: motion::SidebarFrame,
     pub title_opacity: f32,
     grid_scroll: UniformListScrollHandle,
@@ -420,7 +419,7 @@ impl Home {
             cx.notify();
         });
         cx.on_release(|home, cx| { home.clear_previews(cx); home.browser.suspend(); }).detach();
-        Self { focus: cx.focus_handle(), library, snapshot, _subscription: subscription, active, views, resume: None, restore_layout:false, sidebar_frame: Default::default(), title_opacity: 1.0,
+        Self { focus: cx.focus_handle(), library, snapshot, _subscription: subscription, active, views, resume: None, sidebar_frame: Default::default(), title_opacity: 1.0,
             grid_scroll: UniformListScrollHandle::new(),
             preview_theme: thumbnail::Palette::new(cx.global::<Theme>(), ToolbarLocale::current(cx)),
             previews: HashMap::new(), card_motion: HashMap::new(), bytes: 0, clock: 0, visible: Vec::new(), pending: VecDeque::new(), scheduled: false, worker: None, running: None,

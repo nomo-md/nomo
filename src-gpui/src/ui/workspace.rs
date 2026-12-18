@@ -351,7 +351,6 @@ impl Workspace {
                 check_record: Some(home::EntryKind::Folder),
                 ..Default::default()
             }], window, cx),
-            HomeEvent::Restore => workspace.restore_last_layout(window,cx),
             HomeEvent::NewFile => workspace.new_file(window, cx),
             HomeEvent::OpenFile => workspace.prompt_open(false, window, cx),
             HomeEvent::OpenFolder => workspace.prompt_open(true, window, cx),
@@ -2102,14 +2101,11 @@ impl Render for Workspace {
         };
         let mut floating_outline = None;
         let main: AnyElement = if self.home_visible {
-            let count = self.tabs.len();
             let resume = self.tabs.get(self.active).map(|tab| {
                 let document = tab.document.read(cx);
                 (document.title(), document.path())
             });
-            let offer_restore = count==0 && self.has_saved_layout(cx);
             self.home.update(cx, |home, _| {
-                home.restore_layout = offer_restore;
                 home.resume = resume;
                 home.sidebar_frame = sidebar_frame;
                 home.title_opacity = page_title_opacity;
