@@ -15,6 +15,13 @@ pub use changes::ChangeScan;
 mod slugs;
 pub use slugs::SlugScan;
 
+/// 只对校准时使用的上一发布代有效。没有结论时照常分页比对。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutlineComparison {
+    pub from: u64,
+    pub changed: bool,
+}
+
 /// 只在执行构建片段期间安装；清理 SQL 不受已取消任务的回调影响。
 pub struct SqlCancellation<'a>(&'a Store);
 impl Drop for SqlCancellation<'_> {
@@ -1038,8 +1045,8 @@ mod tests {
             let mut scan = SlugScan::new(old.clone(), 0, old_end, end);
             assert!(store.calibrate_incremental(&new, &mut scan).unwrap());
             assert_eq!(scan.recalculated, 0);
-            assert_eq!(scan.unchanged_outline_from, Some(old.index_generation));
-            let mut changes = ChangeScan::new(scan.unchanged_outline_from);
+            assert_eq!(scan.outline, Some(OutlineComparison { from: old.index_generation, changed: false }));
+            let mut changes = ChangeScan::new(scan.outline);
             while !store.record_changes_step(&new, Some(&old), &mut changes).unwrap() {}
             let diff = store.changes(new.index_generation, old.index_generation).unwrap();
             assert_eq!(diff["outlineChanged"], false);
@@ -1055,6 +1062,63 @@ mod tests {
                 [new.index_generation], |row| row.get::<_,u64>(0)).unwrap(), 1);
             old = new;
             old_end = end;
+        }
+    }
+
+    #[test]
+    fn rename_duplicate_heading_reindexes_only_affected_suffix_and_reports_outline_change() {
+        let unit = "## Markdown\n\n";
+        let original = unit.repeat(1138);
+        let old_len = original.len() as u64;
+        for position in [0, 568, 1137] {
+            let mut store = store();
+            let old = Identity::new("doc".into(), 0, 1);
+            let new = Identity::new("doc".into(), 1, 2);
+            let blocks = parse_fragment(&original, 0, true).unwrap();
+            let target = &blocks[position];
+            store.create(&old, old_len).unwrap();
+            store.publish(&old, &blocks, old_len, true).unwrap();
+            let mut cursor = 0;
+            while let Some(next) = store.calibrate(&old, cursor).unwrap() { cursor = next; }
+
+            let mut edited = original.clone();
+            edited.insert_str(position * unit.len() + "## Markdown".len(), "12");
+            let mut parsed = parse_fragment(&edited, 1, true).unwrap();
+            let changed = &mut parsed[position];
+            changed.id = target.id.clone();
+            let new_len = edited.len() as u64;
+            store.create(&new, new_len).unwrap();
+            store.reuse_range(&new, &old, 0, target.from_byte, 0, 0).unwrap();
+            store.publish(&new, std::slice::from_ref(changed), changed.to_byte, false).unwrap();
+            store.reuse_range(&new, &old, target.to_byte, old_len, 2, 0).unwrap();
+            let mut scan = SlugScan::new(old.clone(), target.from_byte, target.to_byte, changed.to_byte);
+            loop {
+                let before = scan.recalculated;
+                let done = store.calibrate_incremental(&new, &mut scan).unwrap();
+                assert!(scan.recalculated - before <= 64);
+                if done { break; }
+            }
+            assert_eq!(scan.recalculated, (1138 - position) as u64);
+            assert_eq!(scan.outline, Some(OutlineComparison { from: 1, changed: true }));
+            let mut changes = ChangeScan::new(scan.outline);
+            while !store.record_changes_step(&new, Some(&old), &mut changes).unwrap() {}
+            assert_eq!(store.changes(2, 1).unwrap()["outlineChanged"], true);
+            store.publish(&new, &[], new_len, true).unwrap();
+            store.remove(old.index_generation).unwrap();
+            let mut statement = store.db().prepare(
+                "SELECT byte,slug FROM projected_slugs WHERE generation=2 ORDER BY byte"
+            ).unwrap();
+            let mut rows = statement.query([]).unwrap();
+            for i in 0..1138 {
+                let row = rows.next().unwrap().unwrap();
+                let ordinal = if i > position { i } else { i + 1 };
+                let slug = if i == position { "markdown12".to_owned() }
+                    else if ordinal == 1 { "markdown".to_owned() }
+                    else { format!("markdown-{ordinal}") };
+                assert_eq!(row.get::<_,usize>(0).unwrap(), i * unit.len() + if i > position { 2 } else { 0 });
+                assert_eq!(row.get::<_,String>(1).unwrap(), slug);
+            }
+            assert!(rows.next().unwrap().is_none());
         }
     }
 
