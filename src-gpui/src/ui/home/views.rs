@@ -1,7 +1,7 @@
 //! 同一批记录投影到不同页面，列表和卡片共享过滤、排序与定位。
 use super::menus::Overlay;
 use super::*;
-use crate::settings::Settings;
+use crate::settings::{HOME_VIEW, Settings};
 use crate::ui::text_field::{FieldEvent, TextField};
 use std::collections::HashSet;
 
@@ -23,15 +23,6 @@ impl Page {
             Self::Favorites => "home.favorites",
             Self::Archive => "home.archived",
             Self::Search => "home.results",
-        }
-    }
-    fn preference(self) -> &'static str {
-        match self {
-            Self::Recent => "homeRecentView",
-            Self::Folders => "homeFoldersView",
-            Self::Favorites => "homeFavoritesView",
-            Self::Archive => "homeArchiveView",
-            Self::Search => "homeSearchView",
         }
     }
     pub fn sortable(self) -> bool {
@@ -272,7 +263,7 @@ impl Views {
             query,
             name,
             _events: events,
-            cards: cx.global::<Settings>().string(Page::Recent.preference()) == "cards",
+            cards: cx.global::<Settings>().string(HOME_VIEW) == "cards",
             projection: Default::default(),
             selected: None,
             overlay: None,
@@ -341,7 +332,6 @@ impl Home {
     }
 
     fn reset_view(&mut self, bookmark: Bookmark, cx: &mut Context<Self>) {
-        self.views.cards = cx.global::<Settings>().string(self.page().preference()) == "cards";
         self.views.anchor = bookmark.top.clone();
         self.views.pending_top = bookmark.top;
         self.views.selected = bookmark.selected;
@@ -377,7 +367,8 @@ impl Home {
                 anchor.top = Some(selected.clone())
             }
         }
-        Settings::set(cx, self.page().preference(), serde_json::json!(if cards { "cards" } else { "list" }));
+        self.views.cards = cards;
+        Settings::set(cx, HOME_VIEW, serde_json::json!(if cards { "cards" } else { "list" }));
         self.reset_view(anchor, cx);
     }
 

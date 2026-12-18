@@ -160,18 +160,29 @@ struct GridLayout {
     card_width: f32,
 }
 
-impl GridLayout {
-    fn for_window(width: f32, sidebar: motion::SidebarFrame, cards: bool) -> (f32, Self) {
-        let padding = if width < COMPACT_WINDOW_WIDTH { 18.0 } else if cards { 24.0 } else { 36.0 };
-        let layout = if cards {
-            Self::for_width(width - (padding + GRID_SHADOW_INSET) * 2.0, sidebar)
-        } else {
-            // 列表使用高亮行的实际宽度，卡片的阴影留白不参与列表布局。
-            Self { columns: 1, card_width: (width - padding * 2.0 - sidebar.occupied_width()).max(1.0) }
-        };
-        (padding, layout)
-    }
+struct HomeLayout {
+    header_padding: f32,
+    content_padding: f32,
+    grid: GridLayout,
+}
 
+impl HomeLayout {
+    fn for_window(width: f32, sidebar: motion::SidebarFrame, cards: bool) -> Self {
+        // 页头只跟随窗口宽度。宽窗口的卡片在滚动区内另有一圈阴影留白。
+        let compact = width < COMPACT_WINDOW_WIDTH;
+        let header_padding = if compact { 18.0 } else { 36.0 };
+        let content_padding = if cards && !compact { header_padding - GRID_SHADOW_INSET } else { header_padding };
+        let available = width - 2.0 * content_padding;
+        let grid = if cards {
+            GridLayout::for_width(available - 2.0 * GRID_SHADOW_INSET, sidebar)
+        } else {
+            GridLayout { columns: 1, card_width: (available - sidebar.occupied_width()).max(1.0) }
+        };
+        Self { header_padding, content_padding, grid }
+    }
+}
+
+impl GridLayout {
     fn for_width(available: f32, sidebar: motion::SidebarFrame) -> Self {
         let columns_for_width = |width: f32| {
             // 先让现有列长到上限，再在新列能维持最小宽度时平分空间。
@@ -197,8 +208,19 @@ impl GridLayout {
 
 #[cfg(test)]
 mod grid_layout_tests {
-    use super::{CARD_LIFT, GRID_GAP, GRID_SHADOW_INSET, GridLayout, LIST_ROW_INSET, MAX_CARD_WIDTH, MIN_CARD_WIDTH, card_height, list_row_height};
+    use super::{CARD_LIFT, GRID_GAP, GRID_SHADOW_INSET, GridLayout, HomeLayout, LIST_ROW_INSET, MAX_CARD_WIDTH, MIN_CARD_WIDTH, card_height, list_row_height};
     use crate::ui::motion::SidebarFrame;
+
+    #[test]
+    fn switching_views_keeps_the_header_in_place() {
+        for (width, expected) in [(760.0, 18.0), (849.0, 18.0), (850.0, 36.0), (1280.0, 36.0)] {
+            let sidebar = SidebarFrame { full_width: 252.0, progress: 1.0, target_visible: true };
+            let list = HomeLayout::for_window(width, sidebar, false);
+            let cards = HomeLayout::for_window(width, sidebar, true);
+            assert_eq!(list.header_padding, expected);
+            assert_eq!(cards.header_padding, list.header_padding);
+        }
+    }
 
     #[test]
     fn list_insets_and_row_height_follow_the_window_and_the_space_for_paths() {
@@ -210,7 +232,7 @@ mod grid_layout_tests {
             (760.0, 0.0, 18.0, 724.0, 42.0),
         ] {
             let sidebar = SidebarFrame { full_width: sidebar_width, progress: 1.0, target_visible: true };
-            let (inset, layout) = GridLayout::for_window(width, sidebar, false);
+            let HomeLayout { content_padding: inset, grid: layout, .. } = HomeLayout::for_window(width, sidebar, false);
             assert_eq!((inset, layout.columns, layout.card_width), (padding, 1, row_width));
             assert_eq!(list_row_height(layout.card_width), height);
         }
@@ -243,7 +265,7 @@ mod grid_layout_tests {
     #[test]
     fn compact_grid_fits_two_full_rows_in_the_standard_window() {
         let sidebar = SidebarFrame { full_width: 252.0, progress: 1.0, target_visible: true };
-        let (padding, layout) = GridLayout::for_window(1280.0, sidebar, true);
+        let HomeLayout { content_padding: padding, grid: layout, .. } = HomeLayout::for_window(1280.0, sidebar, true);
         assert_eq!(padding, 24.0);
         assert_eq!((layout.columns, layout.card_width), (4, 227.0));
         let row_height = card_height(layout.card_width) + CARD_LIFT + GRID_GAP;
@@ -255,7 +277,7 @@ mod grid_layout_tests {
         for (width, sidebar_width, padding, columns) in [(760.0, 208.0, 18.0, 2), (1920.0, 252.0, 24.0, 7)] {
             let sidebar = SidebarFrame { full_width: sidebar_width, progress: 1.0, target_visible: true };
             let available = width - 2.0 * (padding + GRID_SHADOW_INSET);
-            let (inset, layout) = GridLayout::for_window(width, sidebar, true);
+            let HomeLayout { content_padding: inset, grid: layout, .. } = HomeLayout::for_window(width, sidebar, true);
             assert_eq!(inset, padding);
             assert_eq!(layout.columns, columns);
             assert!((212.0..=248.0).contains(&layout.card_width));
@@ -773,7 +795,7 @@ impl Render for Home {
         let theme = Theme::ui(cx);
         let viewport_width = f32::from(window.viewport_size().width);
         let cards = self.views.cards;
-        let (content_padding, grid_layout) = GridLayout::for_window(viewport_width, self.sidebar_frame, cards);
+        let HomeLayout { header_padding, content_padding, grid: grid_layout } = HomeLayout::for_window(viewport_width, self.sidebar_frame, cards);
         let GridLayout { columns, card_width } = grid_layout;
         let grid = self.browser.grid.clone();
         self.grid_drag.check_commit(self.browser.revision as usize, || Self::drag_rows(&grid), reduced_motion(cx));
@@ -933,10 +955,10 @@ impl Render for Home {
             .child(div().relative().flex_1().min_w(px(0.0)).min_h(px(0.0)).h_full().flex().flex_col()
                 .child(div().flex_1().min_w(px(0.0)).min_h(px(0.0)).bg(theme.surface).overflow_hidden()
                     .rounded_tl(px(12.0)).border_t_1().border_l_1().border_color(theme.workspace_edge)
-                    .px(px(content_padding)).pt(px(14.0)).flex().flex_col().gap(px(12.0))
-                    .child(self.header(viewport_width - sidebar_width, window, &theme, cx))
-                    .children(error.map(|error| div().text_size(px(12.0)).text_color(theme.danger).child(error)))
-                    .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(content))))
+                    .pt(px(14.0)).flex().flex_col().gap(px(12.0))
+                    .child(self.header(viewport_width - sidebar_width, window, &theme, cx).px(px(header_padding)))
+                    .children(error.map(|error| div().px(px(header_padding)).text_size(px(12.0)).text_color(theme.danger).child(error)))
+                    .child(div().flex_1().min_h(px(0.0)).px(px(content_padding)).overflow_hidden().child(content))))
             .children(self.overlay(window, &theme, cx))
     }
 }

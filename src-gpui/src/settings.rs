@@ -48,6 +48,22 @@ pub enum StatsMetric {
     Chars,
 }
 
+pub(crate) const HOME_VIEW: &str = "homeView";
+
+// 旧版分页面保存。时间精度只有秒，时间相同时优先用主页的选择。
+fn legacy_home_view(stored: &serde_json::Map<String, Value>) -> Option<Value> {
+    ["homeRecentView", "homeFoldersView", "homeFavoritesView", "homeArchiveView", "homeSearchView"]
+        .into_iter()
+        .filter_map(|key| {
+            let record = stored.get(key)?;
+            let view: String = serde_json::from_str(record.get("value_json")?.as_str()?).ok()?;
+            let time = record.get("updated_at").and_then(Value::as_u64).unwrap_or_default();
+            matches!(view.as_str(), "list" | "cards").then_some((time, key == "homeRecentView", view))
+        })
+        .max_by_key(|(time, recent, _)| (*time, *recent))
+        .map(|(_, _, view)| Value::String(view))
+}
+
 /// Web 版 `DEFAULT_APP_PREFERENCES` 中 GPUI 版会读写的键及其默认值。
 pub fn default_value(key: &str) -> Value {
     match key {
@@ -67,7 +83,7 @@ pub fn default_value(key: &str) -> Value {
         "contentWidthPercent" => json!(60),
         "documentLineNumbersVisible" => json!(false),
         "reviewsEnabled" => json!(false),
-        "homeRecentView" | "homeFoldersView" | "homeFavoritesView" | "homeArchiveView" | "homeSearchView" => json!("list"),
+        HOME_VIEW => json!("list"),
         "openDefaultBehavior" => json!("ask-every-time"),
         "restoreSessionOnStartup" => json!(true),
         "filePreviewEnabled" => json!(true),
@@ -211,6 +227,9 @@ impl Settings {
     fn from_config(config: Option<Value>) -> Self {
         let mut settings = Self::default();
         if let Some(Value::Object(stored)) = config.and_then(|config| config.pointer("/app/settings").cloned()) {
+            if !stored.contains_key(HOME_VIEW) && let Some(view) = legacy_home_view(&stored) {
+                settings.values.insert(HOME_VIEW.into(), view);
+            }
             for (key, record) in stored {
                 if default_value(&key).is_null() {
                     continue;
@@ -472,6 +491,25 @@ fn write_setting_at(path: PathBuf, key: &str, value: &Value, zoom_control_visibl
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn home_view_defaults_to_list_and_reuses_the_latest_valid_choice() {
+        assert_eq!(Settings::default().string(HOME_VIEW), "list");
+        let record = |name: &str, time: u64| json!({"value_json": json!(name).to_string(), "updated_at": time});
+        let mut config = json!({"app": {"settings": {
+            "homeRecentView": record("list", 7),
+            "homeFoldersView": record("cards", 7),
+            "homeArchiveView": record("unknown", 10)
+        }}});
+        let view = |config: &Value| Settings::from_config(Some(config.clone())).string(HOME_VIEW);
+        assert_eq!(view(&config), "list");
+        config["app"]["settings"]["homeSearchView"] = record("cards", 8);
+        assert_eq!(view(&config), "cards");
+        config["app"]["settings"]["homeFavoritesView"] = record("list", 9);
+        assert_eq!(view(&config), "list");
+        config["app"]["settings"][HOME_VIEW] = record("cards", 1);
+        assert_eq!(view(&config), "cards");
+    }
 
     #[test]
     fn reviews_default_off_and_persist_changes() {
