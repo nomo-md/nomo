@@ -1,0 +1,48 @@
+name: Issue 204 macOS test package
+
+on:
+  push:
+    branches: [codex/issue-204-macos-test]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue-204-macos-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check macOS toolchain
+        run: |
+          xcodebuild -version
+          xcrun --find metal
+          xcrun --find metallib
+          command -v jq
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-native-complete
+          shared-key: native-aarch64-apple-darwin
+      - name: Check NomoMark development entrypoint
+        run: cargo check --locked --target aarch64-apple-darwin --features nomo-mark-demo --all-targets
+      - name: Package independent macOS test app
+        run: bash scripts/package-macos.sh --side-by-side
+      - name: Record test package checksum
+        run: |
+          cd .artifacts/quick-look-tests/packages
+          shasum -a 256 Nomo_GPUI_Test_0.7.9_aarch64.dmg > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nomo-issue-204-macos-arm64
+          path: |
+            .artifacts/quick-look-tests/packages/Nomo_GPUI_Test_0.7.9_aarch64.dmg
+            .artifacts/quick-look-tests/packages/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
