@@ -140,7 +140,7 @@ impl Scanner {
         }
     }
 
-    fn tree(&mut self, root: &Path, documents: Vec<OpenDoc>) {
+    fn tree(&mut self, root: &Path, documents: Vec<OpenDoc>, respect_gitignore: bool) {
         let mut open_dirs: HashMap<PathBuf, Vec<OpenDoc>> = HashMap::new();
         for doc in documents {
             if let Some(parent) = doc
@@ -159,7 +159,7 @@ impl Scanner {
         while !self.cancel.load(Ordering::Acquire) {
             if let Some(dir) = directory.take() {
                 let disk_dir = if crate::webdav::is_remote(&dir) { crate::webdav::offline::local_path(&dir) } else { Ok(dir.clone()) };
-                match (disk_dir.and_then(fs::read_dir), IgnoreRules::load(root, &dir)) {
+                match (disk_dir.and_then(fs::read_dir), IgnoreRules::load(root, &dir, respect_gitignore)) {
                     (Ok(entries), Ok(rules)) => {
                         let mut visited = HashSet::new();
                         for doc in open_dirs.remove(&dir).unwrap_or_default() {
@@ -245,6 +245,7 @@ pub(super) fn run(
     root: Option<PathBuf>,
     documents: Vec<OpenDoc>,
     pattern: Pattern,
+    respect_gitignore: bool,
     cancel: Arc<AtomicBool>,
     sender: Sender<Batch>,
 ) {
@@ -257,7 +258,7 @@ pub(super) fn run(
         remaining: MAX_HITS,
     };
     if let Some(root) = root {
-        scan.tree(&root, documents);
+        scan.tree(&root, documents, respect_gitignore);
     } else {
         for doc in documents {
             if scan.cancel.load(Ordering::Acquire) {
@@ -268,5 +269,34 @@ pub(super) fn run(
     }
     if !scan.cancel.load(Ordering::Acquire) {
         scan.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitignore_preference_controls_workspace_search() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let dir = root.join("note");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("api.md"), "needle").unwrap();
+        fs::write(dir.join("note.md"), "needle").unwrap();
+        fs::write(root.join(".gitignore"), "note.md\n").unwrap();
+
+        for enabled in [false, true] {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+            run(Some(root.to_path_buf()), Vec::new(), Pattern::new("needle", false, false).unwrap(), enabled, Arc::default(), sender);
+            let mut names = HashSet::new();
+            while let Some(batch) = receiver.blocking_recv() {
+                assert_eq!(batch.failed, 0);
+                names.extend(batch.groups.into_iter().map(|group| group.title));
+            }
+            assert!(names.contains("api.md"));
+            assert_eq!(names.contains("note.md"), !enabled);
+            assert_eq!(names.len(), if enabled { 1 } else { 2 });
+        }
     }
 }

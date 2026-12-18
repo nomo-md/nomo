@@ -71,6 +71,7 @@ pub fn default_value(key: &str) -> Value {
         "openDefaultBehavior" => json!("ask-every-time"),
         "restoreSessionOnStartup" => json!(true),
         "filePreviewEnabled" => json!(true),
+        "respectGitIgnore" => json!(false),
         "openMarkdownReadOnly" => json!(false),
         "closeWindowBehavior" => json!("ask-every-time"),
         "externalFileChangeBehavior" => json!("reload-external"),
@@ -326,6 +327,7 @@ impl Settings {
         if key == "shortcutPreferences" { crate::ui::reload_key_bindings(cx); crate::set_menus(cx); }
         if key == "interfaceLanguage" { crate::set_menus(cx); cx.defer(crate::ui::workspace::refresh_interface_locales); }
         if key == "reviewsEnabled" { crate::set_menus(cx); }
+        if key == "respectGitIgnore" { cx.defer(crate::ui::workspace::Workspace::refresh_gitignore_preference); }
         // 影响排版结果的设置需要让文本与块布局缓存失效。
         if matches!(key, "documentFontFamily" | "monoFontFamily" | "codeBlockLineNumbersVisible" | "codeBlockPreviewLines" | "inlineCodeRenderingEnabled") {
             layout::bump_generation();
@@ -501,6 +503,22 @@ mod startup_tests {
         settings.values.remove("documentLineNumbersVisible");
         settings.derive();
         assert!(!settings.document_line_numbers && !settings.code_line_numbers);
+    }
+
+    #[test]
+    fn gitignore_preference_is_opt_in_for_new_and_existing_configs() {
+        assert!(!Settings::default().bool("respectGitIgnore"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = || Settings::from_config(Some(serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()));
+        write_setting_at(path.clone(), "filePreviewEnabled", &json!(false), true).unwrap();
+        assert!(!load().bool("respectGitIgnore"));
+        for enabled in [true, false] {
+            write_setting_at(path.clone(), "respectGitIgnore", &json!(enabled), true).unwrap();
+            let settings = load();
+            assert_eq!(settings.bool("respectGitIgnore"), enabled);
+            assert!(!settings.bool("filePreviewEnabled"));
+        }
     }
 
     #[test]

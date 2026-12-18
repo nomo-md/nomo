@@ -257,6 +257,13 @@ impl FileTree {
         if !self.loading.is_empty() { self.loading.clear(); self.rebuild(); }
     }
 
+    pub(super) fn invalidate_snapshots(&mut self) {
+        self.children.clear();
+        self.cache_bytes = 0;
+        self.loading.clear();
+        self.rebuild();
+    }
+
     pub fn loading(&self, path: &Path) -> bool {
         self.loading.contains(path) && !self.children.contains_key(path)
     }
@@ -362,13 +369,13 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), ScanError<UiMessage>> {
 
 /// 单次扫描只持有一个有界快照；目录变更通过取消标记和调用方的代次失效。
 pub fn scan_directory(root: &Path, dir: &Path, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError> {
-    scan_directory_message(root, dir, cancel).map_err(|error| match error {
+    scan_directory_message(root, dir, false, cancel).map_err(|error| match error {
         ScanError::Cancelled => ScanError::Cancelled,
         ScanError::DirectoryUnavailable(message) | ScanError::Failed(message) => ScanError::Failed(message.to_string()),
     })
 }
 
-pub(crate) fn scan_directory_message(root: &Path, dir: &Path, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError<UiMessage>> {
+pub(crate) fn scan_directory_message(root: &Path, dir: &Path, respect_gitignore: bool, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError<UiMessage>> {
     check_cancel(cancel)?;
     if crate::webdav::is_remote(root) {
         let list = crate::webdav::offline::Offline::for_path(dir).and_then(|dav| dav.list(dir, true))
@@ -389,7 +396,7 @@ pub(crate) fn scan_directory_message(root: &Path, dir: &Path, cancel: &AtomicBoo
         return Ok(DirectorySnapshot { entries: entries.into(), bytes, unchanged_from: None });
     }
     let iter = std::fs::read_dir(dir).map_err(|error| ScanError::DirectoryUnavailable(UiMessage::new("tree.readDirectory").arg("error", error)))?;
-    let rules = IgnoreRules::load(root, dir)?;
+    let rules = IgnoreRules::load(root, dir, respect_gitignore)?;
     let mut entries = Vec::new();
     let mut bytes = path_cost(dir);
     let resolved_dir = dir.canonicalize().ok();
@@ -475,13 +482,15 @@ pub(super) struct IgnoreRules {
 }
 
 impl IgnoreRules {
-    pub(super) fn load(root: &Path, dir: &Path) -> Result<Self, ScanError<UiMessage>> {
+    pub(super) fn load(root: &Path, dir: &Path, respect_gitignore: bool) -> Result<Self, ScanError<UiMessage>> {
         let mut patterns: Vec<_> = [
             ".git/", ".hg/", ".svn/", "node_modules/", "target/", "dist/",
             "build/", "out/", "coverage/", ".next/", ".svelte-kit/", ".turbo/", ".cache/",
         ].into_iter().filter_map(parse_ignore).collect();
-        append_ignore_file(root, &mut patterns)?;
-        if dir != root { append_ignore_file(dir, &mut patterns)?; }
+        if respect_gitignore {
+            append_ignore_file(root, &mut patterns)?;
+            if dir != root { append_ignore_file(dir, &mut patterns)?; }
+        }
         Ok(Self { patterns })
     }
 
@@ -553,4 +562,50 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     }
     while p < pattern.len() && pattern[p] == b'*' { p += 1; }
     p == pattern.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitignore_preference_controls_local_directory_scan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let dir = root.join("note");
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        for name in ["api.md", "api-other.md", "note.md", "local.md"] {
+            std::fs::write(dir.join(name), "# Test").unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "note.md\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "local.md\n").unwrap();
+
+        let scan = |enabled| {
+            scan_directory_message(root, &dir, enabled, &AtomicBool::new(false))
+                .unwrap().entries.iter().map(|entry| entry.name.clone()).collect::<HashSet<_>>()
+        };
+        assert_eq!(scan(false), ["api.md", "api-other.md", "note.md", "local.md"].map(String::from).into());
+        assert_eq!(scan(true), ["api.md", "api-other.md"].map(String::from).into());
+
+        let mut tree = FileTree::new(root.to_path_buf());
+        let load = |tree: &mut FileTree, path: &Path, enabled| {
+            tree.complete_load_message(path, scan_directory_message(root, path, enabled, &AtomicBool::new(false)).unwrap()).unwrap();
+        };
+        load(&mut tree, root, false);
+        tree.expand(&dir).unwrap();
+        load(&mut tree, &dir, false);
+        assert!(tree.rows().iter().any(|row| row.entry.name == "note.md"));
+
+        tree.invalidate_snapshots();
+        assert!(tree.rows().is_empty());
+        assert!(tree.needs_load(root));
+        load(&mut tree, root, true);
+        assert!(tree.needs_load(&dir));
+        load(&mut tree, &dir, true);
+        assert!(!tree.rows().iter().any(|row| row.entry.name == "note.md"));
+
+        std::fs::write(dir.join(".gitignore"), [0xff]).unwrap();
+        assert!(scan(false).contains("note.md"));
+        assert!(scan_directory_message(root, &dir, true, &AtomicBool::new(false)).is_err());
+    }
 }

@@ -85,6 +85,29 @@ impl ExplorerState {
 }
 
 impl Workspace {
+    pub(crate) fn refresh_gitignore_preference(cx: &mut App) {
+        for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workspace>()) {
+            let _ = handle.update(cx, |workspace, _, cx| {
+                if let Some(tree) = &mut workspace.tree && !crate::webdav::is_remote(&tree.root) {
+                    // 旧规则的快照可能藏在折叠目录中；保留展开记录并使全部快照失效。
+                    workspace.explorer.generation = workspace.explorer.generation.wrapping_add(1);
+                    if let Some(scan) = &workspace.explorer.scan { scan.cancel.store(true, Ordering::Release); }
+                    workspace.explorer.queue.clear();
+                    workspace.explorer.scan_again.clear();
+                    workspace.explorer.failed.clear();
+                    workspace.explorer.clear_folder_reveal();
+                    tree.invalidate_snapshots();
+                    workspace.recompute_tree_search(cx);
+                    workspace.refresh_tree(cx);
+                }
+                workspace.home.update(cx, |home, cx| home.refresh_gitignore_preference(cx));
+            });
+        }
+        for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<global_search::SearchWindow>()) {
+            let _ = handle.update(cx, |search, _, cx| search.refresh_gitignore_preference(cx));
+        }
+    }
+
     pub(super) fn observe_tree_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer.window_hidden = !window.is_visible();
         self.explorer.visibility_subscription = Some(cx.observe_window_visibility(window, |workspace, visibility, _, cx| {
@@ -326,8 +349,9 @@ impl Workspace {
         let cancel = Arc::new(AtomicBool::new(false));
         self.explorer.scan = Some(TreeScan { path: path.clone(), cancel: cancel.clone() });
         let scan_path = path.clone();
+        let respect_gitignore = cx.global::<Settings>().bool("respectGitIgnore");
         let task = cx.background_executor().spawn(async move {
-            let mut snapshot = file_tree::scan_directory_message(&root, &scan_path, &cancel)?;
+            let mut snapshot = file_tree::scan_directory_message(&root, &scan_path, respect_gitignore, &cancel)?;
             snapshot.compare_previous(previous);
             Ok(snapshot)
         });

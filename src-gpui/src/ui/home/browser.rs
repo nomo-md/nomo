@@ -132,6 +132,18 @@ impl Home {
         self.browser.queue = self.browser.queue.iter().filter(|path| self.directory_wanted(path)).cloned().collect();
     }
 
+    pub(crate) fn refresh_gitignore_preference(&mut self, cx: &mut Context<Self>) {
+        self.browser.generation = self.browser.generation.wrapping_add(1);
+        if let Some((_, cancel)) = &self.browser.running { cancel.store(true, Ordering::Release); }
+        self.browser.queue.clear();
+        self.browser.scan_again.clear();
+        self.browser.directories.clear();
+        self.browser.bytes = 0;
+        self.browser.error = None;
+        self.refresh_directories(cx);
+        cx.notify();
+    }
+
     pub(super) fn refresh_directories(&mut self, cx: &mut Context<Self>) {
         if !self.active { return; }
         self.browser.failed.clear();
@@ -169,7 +181,8 @@ impl Home {
         self.browser.running = Some((path.clone(), cancel.clone()));
         let scan_path = path.clone();
         let scan_cancel = cancel.clone();
-        let task = cx.background_executor().spawn(async move { file_tree::scan_directory_message(&root, &scan_path, &scan_cancel) });
+        let respect_gitignore = cx.global::<crate::settings::Settings>().bool("respectGitIgnore");
+        let task = cx.background_executor().spawn(async move { file_tree::scan_directory_message(&root, &scan_path, respect_gitignore, &scan_cancel) });
         self.browser.worker = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |home, cx| {

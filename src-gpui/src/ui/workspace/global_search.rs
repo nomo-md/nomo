@@ -315,6 +315,10 @@ impl SearchWindow {
             .collect()
     }
 
+    pub(super) fn refresh_gitignore_preference(&mut self, cx: &mut Context<Self>) {
+        if self.root.is_some() { self.restart(cx); }
+    }
+
     fn restart(&mut self, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Release);
         self.cancel = Arc::default();
@@ -342,6 +346,7 @@ impl SearchWindow {
         let cancel = self.cancel.clone();
         let identity = cancel.clone();
         let root = self.root.clone();
+        let respect_gitignore = cx.global::<Settings>().bool("respectGitIgnore");
         self.search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             let Ok(docs) = this.update(cx, |s, cx| s.documents(cx)) else {
@@ -350,7 +355,7 @@ impl SearchWindow {
             let (send, mut recv) = tokio::sync::mpsc::channel(4);
             let worker = cx.background_executor().spawn(async move {
                 let pattern = Pattern::new(&query, case, whole)?;
-                scan::run(root, docs, pattern, cancel, send);
+                scan::run(root, docs, pattern, respect_gitignore, cancel, send);
                 Ok::<_, crate::text_document::TextDocumentError>(())
             });
             while let Some(batch) = recv.recv().await {
