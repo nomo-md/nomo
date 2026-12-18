@@ -833,6 +833,8 @@ mod tests {
                         Err(error) => panic!("received {} requests: {error}", received.len()),
                     }
                 };
+                // Windows 接受的连接会继承监听器的非阻塞模式，读请求前恢复阻塞以使用下面的超时。
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
