@@ -118,6 +118,8 @@ enum DownloadSource {
 impl DownloadSource {
     const ALL: [Self; 2] = [Self::Official, Self::GhProxy];
 
+    fn index(self) -> usize { match self { Self::Official => 0, Self::GhProxy => 1 } }
+
     fn file_tag(self) -> &'static str {
         match self {
             Self::Official => "official",
@@ -435,7 +437,7 @@ impl AttemptError {
 type AttemptResult = Result<VerifiedDownload, AttemptError>;
 
 enum AttemptEvent {
-    Progress(u8),
+    Progress(DownloadSource, u8),
     Finished(DownloadSource, AttemptResult),
 }
 
@@ -478,13 +480,24 @@ impl RaceState {
 #[derive(Default)]
 struct DisplayProgress {
     shown: u8,
+    sources: [u8; 2],
 }
 
 impl DisplayProgress {
-    fn update(&mut self, percent: u8) -> Option<u8> {
-        if percent < self.shown.saturating_add(3) {
+    fn update(&mut self, source: DownloadSource, percent: u8) -> Option<u8> {
+        self.sources[source.index()] = percent;
+        let percent = self.sources[0].max(self.sources[1]);
+        if percent == self.shown || (percent != 100 && percent < self.shown.saturating_add(3)) {
             return None;
         }
+        self.shown = percent;
+        Some(percent)
+    }
+
+    fn discard(&mut self, source: DownloadSource) -> Option<u8> {
+        self.sources[source.index()] = 0;
+        let percent = self.sources[0].max(self.sources[1]);
+        if percent >= self.shown { return None; }
         self.shown = percent;
         Some(percent)
     }
@@ -556,8 +569,8 @@ fn race_and_prepare<T>(
                 cancel.hedge_remaining(hedge_delay, Instant::now())
             };
             match receiver.recv_timeout(wait) {
-                Ok(AttemptEvent::Progress(percent)) => {
-                    if let Some(percent) = display.update(percent) {
+                Ok(AttemptEvent::Progress(source, percent)) => {
+                    if let Some(percent) = display.update(source, percent) {
                         progress(percent);
                     }
                 }
@@ -569,6 +582,9 @@ fn race_and_prepare<T>(
                     Err(error) => {
                         if cancel.cancelled() {
                             return Err(UiMessage::new("installer.cancelled"));
+                        }
+                        if let Some(percent) = display.discard(source) {
+                            progress(percent);
                         }
                         let retryable = error.retryable;
                         match source {
@@ -696,7 +712,7 @@ fn download_attempt(
             let percent = (total * 100 / candidate.size).min(99) as u8;
             if percent >= previous.saturating_add(3) {
                 previous = percent;
-                let _ = events.send(AttemptEvent::Progress(percent));
+                let _ = events.send(AttemptEvent::Progress(source, percent));
             }
         }
         if total != candidate.size {
@@ -730,6 +746,8 @@ fn download_attempt(
     });
     drop(writer);
     result?;
+    // 100 表示完整安装包已接收，正在校验和准备。只有 Verified 才表示可安装。
+    let _ = events.send(AttemptEvent::Progress(source, 100));
     verify_download(candidate, staged, cancel)
 }
 
@@ -938,7 +956,7 @@ mod tests {
         for second in 1..=16 {
             let now = start + Duration::from_secs(second);
             cancel.record_activity(DownloadSource::Official, now);
-            assert!(display.update(1).is_none());
+            assert!(display.update(DownloadSource::Official, 1).is_none());
             assert!(
                 !cancel
                     .hedge_remaining(HEDGE_DELAY, now + Duration::from_secs(1))
@@ -955,12 +973,25 @@ mod tests {
     #[test]
     fn progress_display_never_combines_sources() {
         let mut display = DisplayProgress::default();
-        let updates: Vec<_> = [12, 45, 20, 70, 99]
+        use DownloadSource::{Official, GhProxy};
+        let updates: Vec<_> = [(Official,12), (Official,45), (GhProxy,20), (GhProxy,70), (GhProxy,99)]
             .into_iter()
-            .filter_map(|percent| display.update(percent))
+            .filter_map(|(source,percent)| display.update(source,percent))
             .collect();
         assert_eq!(updates, [12, 45, 70, 99]);
         assert_eq!(display.shown, 99);
+    }
+
+    #[test]
+    fn progress_leaves_verification_when_the_leading_source_fails() {
+        use DownloadSource::{Official, GhProxy};
+        let mut display = DisplayProgress::default();
+        assert_eq!(display.update(Official, 99), Some(99));
+        assert_eq!(display.update(GhProxy, 27), None);
+        assert_eq!(display.update(Official, 100), Some(100));
+        assert_eq!(display.discard(Official), Some(27));
+        assert_eq!(display.update(GhProxy, 30), Some(30));
+        assert_eq!(display.update(GhProxy, 100), Some(100));
     }
 
     #[test]

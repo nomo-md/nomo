@@ -10,100 +10,30 @@ pub(super) enum State {
     Installed(String),
 }
 
-impl State {
-    pub(super) fn stage(&self) -> Option<ChromeUpdateState> {
-        match self {
-            Self::Installing => Some(ChromeUpdateState::Installing),
-            Self::Installed(_) => Some(ChromeUpdateState::RestartRequired),
-            _ => None,
-        }
-    }
+pub(super) fn ready_controls(install: &InstallState, later: A) -> (Option<UiMessage>, Vec<A>) {
+    let detail = match &install.linux {
+        State::Failed(error) => error.clone().context("updates.installFailedDetail"),
+        _ => UiMessage::new("updates.linuxInstallHint"),
+    };
+    (Some(detail), vec![
+        later,
+        A::new(UiMessage::new("updates.linuxInstall"), IconName::Download, Tone::Primary).with_mnemonic('i'),
+        A::new(UiMessage::new("updates.linuxShowPackage"), IconName::ExternalLink, Tone::Normal).with_mnemonic('o'),
+    ])
 }
 
-pub(in crate::ui::updates) fn confirm(window: &mut Window, cx: &mut App) {
-    let install = &cx.global::<Updates>().install;
-    let later = A::new(
-        UiMessage::toolbar("softwareUpdateLater"),
-        IconName::Close,
-        Tone::Normal,
-    ).with_mnemonic('l');
-    let (title, message, actions) = match &install.linux {
-        State::Installing => return,
-        State::Installed(version) => (
-            UiMessage::toolbar("softwareUpdateInstalledTitle").arg("version", version),
-            UiMessage::new("updates.linuxRestartHint"),
-            vec![
-                later,
-                A::new(
-                    UiMessage::new("updates.linuxRestart"),
-                    IconName::RefreshCw,
-                    Tone::Primary,
-                ).with_mnemonic('r'),
-            ],
-        ),
-        phase => {
-            let Some(ready) = &install.ready else {
-                return;
-            };
-            let (title, message) = match phase {
-                State::Failed(error) => {
-                    (UiMessage::new("updates.linuxInstallFailed"), error.clone())
-                }
-                _ => (
-                    UiMessage::toolbar("nativeUpdateReady").arg("version", &ready.version),
-                    UiMessage::new("updates.linuxInstallHint"),
-                ),
-            };
-            (
-                title,
-                message,
-                vec![
-                    later,
-                    A::new(
-                        UiMessage::new("updates.linuxInstall"),
-                        IconName::Download,
-                        Tone::Primary,
-                    ).with_mnemonic('i'),
-                    A::new(
-                        UiMessage::new("updates.linuxShowPackage"),
-                        IconName::ExternalLink,
-                        Tone::Normal,
-                    ).with_mnemonic('o'),
-                ],
-            )
+pub(super) fn ready_action(index: usize, window: &Window, cx: &mut App) {
+    match index {
+        1 => start_install(window, cx),
+        2 => {
+            if let Some(ready) = &mut cx.global_mut::<Updates>().install.ready {
+                ready.keep_for_manual_install();
+                let path = ready.path().to_owned();
+                cx.reveal_path(&path);
+            }
         }
-    };
-    let restarting = matches!(install.linux, State::Installed(_));
-    let dialog = SecondaryDialog {
-        kind: SecondaryKind::Update,
-        title,
-        message,
-        detail: None,
-        notes: None,
-        actions,
-        cancel: 0,
-        remember: None,
-        leading: vec![],
-    };
-    let reply = dialogs::choose(dialog, window, cx);
-    window
-        .to_async(cx)
-        .spawn(async move |context| {
-            let choice = reply.await;
-            let _ = context.update(|window, cx| match choice.index {
-                1 if restarting => cx.defer(crate::quit_to_install),
-                1 => start_install(window, cx),
-                2 => {
-                    if let Some(ready) = &mut cx.global_mut::<Updates>().install.ready {
-                        ready.keep_for_manual_install();
-                        let path = ready.path().to_owned();
-                        cx.reveal_path(&path);
-                    }
-                }
-                _ => {}
-            });
-        })
-        .detach();
+        _ => {}
+    }
 }
 
 fn start_install(window: &Window, cx: &mut App) {
@@ -123,40 +53,31 @@ fn start_install(window: &Window, cx: &mut App) {
         let result = work.await;
         cx.update(|cx| {
             let state = &mut cx.global_mut::<Updates>().install;
-            let pending = match result {
+            let message = match result {
                 Ok((ready, Ok(()))) => {
-                    state.linux = State::Installed(ready.version.clone());
+                    let version = ready.version.clone();
+                    state.linux = State::Installed(version.clone());
                     Settings::set(
                         cx,
                         "nativeReleaseNotesVersion",
                         serde_json::json!(env!("CARGO_PKG_VERSION")),
                     );
-                    Pending::Install
+                    UiMessage::toolbar("softwareUpdateInstalledTitle").arg("version", version)
                 }
                 Ok((mut ready, Err(error))) => {
                     ready.keep_for_manual_install();
                     state.ready = Some(ready);
                     state.linux = State::Failed(error);
-                    Pending::Install
+                    UiMessage::new("updates.linuxInstallFailed")
                 }
                 Err(error) => {
                     state.linux = State::Ready;
-                    Pending::Failure(error)
+                    state.failure = Some(error);
+                    UiMessage::new("updates.downloadFailedNotice")
                 }
             };
+            notify_result(owner, message, cx);
             cx.refresh_windows();
-            let windows = cx.windows();
-            if let Some(owner) = windows
-                .iter()
-                .find(|w| **w == owner)
-                .or(windows.first())
-                .copied()
-            {
-                cx.global_mut::<Updates>().pending = Some((owner, pending));
-                let _ = owner.update(cx, |_, window, cx| {
-                    present_pending(window, cx);
-                });
-            }
         });
     });
     cx.global_mut::<Updates>().task = Some(task);

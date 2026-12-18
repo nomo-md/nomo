@@ -192,6 +192,8 @@ struct Confirmation {
     remember: bool,
     release_notes: Vec<secondary::NoteBlock>,
     release_scroll: gpui::ScrollHandle,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    update_phase: Option<super::updates::PanelPhase>,
 }
 
 impl Confirmation {
@@ -199,14 +201,16 @@ impl Confirmation {
         let release_notes=match &kind {DialogKind::Secondary(dialog)=>dialog.notes.as_deref().map(secondary::parse_notes).unwrap_or_default(),_=>Vec::new()};
         let keyboard_choice = match &kind {
             DialogKind::Unsaved(_) => Some(0),
-            DialogKind::Secondary(dialog) if matches!(dialog.kind, SecondaryKind::Update | SecondaryKind::UpdateSuccess) => Some(actions.len()),
+            DialogKind::Secondary(dialog) if dialog.kind.is_update() => Some(actions.len()),
             DialogKind::Delete { dirty, .. } if !dirty.is_empty() => actions.iter().position(PromptButton::is_cancel),
             _ => None,
         };
         Self { kind, level, title: title.to_owned().into(), message: message.map(|text| text.to_owned().into()),
             actions: actions.to_vec(), focus: cx.focus_handle(), keyboard_choice,
             hover: vec![motion::ScalarMotion::default(); actions.len()],
-            opened: Instant::now(), closing: None, completion: None, remember: false, release_notes, release_scroll: gpui::ScrollHandle::new() }
+            opened: Instant::now(), closing: None, completion: None, remember: false, release_notes, release_scroll: gpui::ScrollHandle::new(),
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            update_phase: None }
     }
 
     fn cancel_index(&self) -> Option<usize> {
@@ -216,6 +220,8 @@ impl Confirmation {
 
     fn respond(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.closing.is_some() || (index >= self.actions.len() && self.cancel_index()!=Some(index)) { return; }
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        if self.update_phase.is_some() { super::updates::panel_closing(cx); }
         self.closing = Some(Instant::now());
         let index = index | if self.remember { secondary::REMEMBER } else { 0 };
         let duration = Duration::from_millis(if reduced_motion(cx) { 90 } else { 120 });
@@ -226,6 +232,40 @@ impl Confirmation {
         cx.notify();
     }
 
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing.is_some() || index >= self.actions.len() { return; }
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        if let Some(phase) = self.update_phase {
+            if super::updates::panel_action(phase, index, window, cx) {
+                cx.notify();
+                window.refresh();
+                return;
+            }
+        }
+        self.respond(index, cx);
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn refresh_update_panel(&mut self, cx: &App) {
+        let DialogKind::Secondary(dialog) = &mut self.kind else { return; };
+        if dialog.kind != SecondaryKind::UpdateFlow || self.closing.is_some() { return; }
+        let phase = super::updates::panel_phase(cx);
+        let (title, detail, actions) = super::updates::panel_controls(phase, cx);
+        if self.update_phase.is_none_or(|previous| !previous.same_controls(phase)) || actions.len() != self.actions.len() {
+            let locale = ToolbarLocale::current(cx);
+            self.actions = actions.iter().enumerate().map(|(index, action)| {
+                if index == dialog.cancel { PromptButton::cancel(action.label.render(locale)) }
+                else { PromptButton::new(action.label.render(locale)) }
+            }).collect();
+            self.hover = vec![motion::ScalarMotion::default(); actions.len()];
+            self.keyboard_choice = Some(actions.len());
+        }
+        dialog.title = title;
+        dialog.detail = detail;
+        dialog.actions = actions;
+        self.update_phase = Some(phase);
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !event.is_held && self.closing.is_none() {
             match event.keystroke.key.as_str() {
@@ -233,7 +273,7 @@ impl Confirmation {
                 "enter" | "space" => {
                     let index = self.keyboard_choice.unwrap_or(0);
                     if self.activate_secondary_control(index,window,cx) {}
-                    else { self.respond(index, cx); }
+                    else { self.select(index, window, cx); }
                 }
                 "tab" | "left" | "right" | "up" | "down" => {
                     let mut order: Vec<_> = (0..self.actions.len()).collect();
@@ -259,7 +299,7 @@ impl Confirmation {
                     if let Some(key) = mnemonic_key(event)
                         && let Some(index) = (0..self.actions.len()).find(|&index| self.kind.mnemonic(index) == Some(key))
                     {
-                        self.respond(index, cx);
+                        self.select(index, window, cx);
                     }
                 }
             }
@@ -336,6 +376,8 @@ impl Focusable for Confirmation {
 
 impl Render for Confirmation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        self.refresh_update_panel(cx);
         if !self.focus.is_focused(window) { window.focus(&self.focus, cx); }
         let locale = ToolbarLocale::current(cx);
         let theme = Theme::ui(cx);
@@ -411,7 +453,7 @@ impl Render for Confirmation {
         }
         let cancel = self.cancel_index();
         let backdrop = match &self.kind { DialogKind::Secondary(dialog) => dialog.backdrop(), _ if delete => 0.4, _ => 0.34 };
-        let shade:gpui::Hsla=if matches!(&self.kind,DialogKind::Secondary(dialog) if matches!(dialog.kind,SecondaryKind::Update|SecondaryKind::UpdateSuccess)){rgb(0x111827).into()}else{gpui::black()};
+        let shade:gpui::Hsla=if matches!(&self.kind,DialogKind::Secondary(dialog) if dialog.kind.is_update()){rgb(0x111827).into()}else{gpui::black()};
         div().id("confirmation-backdrop").key_context("ConfirmationDialog").track_focus(&self.focus)
             .size_full().absolute().top_0().left_0().p(inset + px(16.0)).flex().items_center().justify_center()
             .font_family(ui_font).bg(shade.opacity(backdrop * backdrop_alpha)).occlude()

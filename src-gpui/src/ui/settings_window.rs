@@ -398,7 +398,12 @@ impl SettingsWindow {
                 let busy=super::updates::busy(cx);
                 let state = super::updates::chrome_state(cx);
                 let label = match state {
+                    Some(super::chrome::ChromeUpdateState::Available) => locale.text("softwareUpdateViewDetails").into(),
+                    Some(super::chrome::ChromeUpdateState::Downloading(0)) => locale.app_text("updates.connecting").into(),
                     Some(super::chrome::ChromeUpdateState::Downloading(p)) => locale.app_format("settings.downloading", &[("progress", &p.to_string())]),
+                    Some(super::chrome::ChromeUpdateState::Verifying) => locale.app_text("updates.verifying").into(),
+                    Some(super::chrome::ChromeUpdateState::Cancelling) => locale.app_text("updates.cancelling").into(),
+                    Some(super::chrome::ChromeUpdateState::Failed) => locale.app_text("updates.downloadFailedNotice").into(),
                     Some(super::chrome::ChromeUpdateState::Downloaded) => locale.app_text(if cfg!(target_os="linux") { "updates.linuxInstall" } else { "settings.restartInstall" }).into(),
                     #[cfg(target_os = "linux")]
                     Some(super::chrome::ChromeUpdateState::Installing) => locale.app_text("updates.linuxInstalling").into(),
@@ -407,7 +412,7 @@ impl SettingsWindow {
                     _ if busy => locale.app_text("settings.checking").into(), _ => locale.app_text(label).into(),
                 };
                 super::components::button_shell("update-check", ButtonKind::Secondary, theme)
-                    .when(matches!(state, Some(super::chrome::ChromeUpdateState::Downloading(_))), |el| {
+                    .when(matches!(state, Some(super::chrome::ChromeUpdateState::Downloading(_) | super::chrome::ChromeUpdateState::Verifying | super::chrome::ChromeUpdateState::Cancelling)), |el| {
                         el.min_w(px(142.0)).justify_center().child(div().size(px(15.0)).flex_none().text_color(theme.accent_strong).child(super::components::DownloadingArrow))
                     }).child(label)
                     .when(!busy,|el|el.on_click(cx.listener(|_,_,window,cx|super::updates::action(window,cx))))
@@ -648,7 +653,8 @@ impl Render for SettingsWindow {
                     .child(header)
                     .child(div().flex_1().min_h(px(0.0)).flex().flex_col()
                         .when(reveal < 1.0, |el| el.opacity(0.82 + 0.18 * reveal)).child(body)),
-            );
+            )
+            .children((!window.has_active_prompt()).then(||super::updates::render_notice(window,cx)).flatten().map(|notice|gpui::deferred(notice).with_priority(10)));
         #[cfg(target_os = "windows")]
         if !window.is_maximized() && !window.is_fullscreen() {
             root = root.child(window_chrome::top_resize_guard(window));

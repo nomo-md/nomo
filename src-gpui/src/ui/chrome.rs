@@ -69,7 +69,7 @@ pub struct ChromeRecentEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChromeUpdateState { Available, Downloading(u8), Downloaded,
+pub enum ChromeUpdateState { Available, Downloading(u8), Verifying, Cancelling, Failed, Downloaded,
     #[cfg(target_os = "linux")] Installing,
     #[cfg(target_os = "linux")] RestartRequired }
 
@@ -585,12 +585,13 @@ impl Render for Chrome {
         if let Some(update) = self.state.update {
             let enabled = self.capable(ChromeCapability::SoftwareUpdate);
             right = right.child(self.basic_button("chrome-update", &theme).relative()
-                .child(if matches!(update, ChromeUpdateState::Downloading(_)) {
+                .child(if matches!(update, ChromeUpdateState::Downloading(_) | ChromeUpdateState::Verifying | ChromeUpdateState::Cancelling) {
                     super::components::DownloadingArrow.into_any_element()
                 } else { icon(IconName::ArrowDown, 15.0, theme.fg).into_any_element() })
                 .when(!enabled, |el| el.opacity(0.5)).tooltip(tooltip(locale.app_text("chrome.softwareUpdate")))
                 .child(div().absolute().right_0().top_0().text_size(px(8.0)).text_color(theme.accent)
-                    .child(match update { ChromeUpdateState::Available => "●".to_owned(), ChromeUpdateState::Downloading(percent) => percent.min(100).to_string(), ChromeUpdateState::Downloaded => "✓".to_owned(),
+                    .child(match update { ChromeUpdateState::Available => "●".to_owned(), ChromeUpdateState::Downloading(percent) => percent.min(99).to_string(), ChromeUpdateState::Downloaded => "✓".to_owned(),
+                        ChromeUpdateState::Verifying | ChromeUpdateState::Cancelling => "…".to_owned(), ChromeUpdateState::Failed => "!".to_owned(),
                         #[cfg(target_os = "linux")] ChromeUpdateState::Installing => "…".to_owned(),
                         #[cfg(target_os = "linux")] ChromeUpdateState::RestartRequired => "↻".to_owned() }))
                 .on_click(cx.listener(move |this, _, window, cx| { if enabled { this.dismiss(window, cx); cx.emit(ChromeEvent::SoftwareUpdate); } })));

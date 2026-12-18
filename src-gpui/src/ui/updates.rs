@@ -11,11 +11,13 @@ mod installer;
 mod install_ui;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) use install_ui::launch_after_close;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(super) use install_ui::{PanelPhase, panel_phase, panel_controls, panel_action, panel_closing};
 
 #[derive(Default)]
 struct Updates { started:bool, busy:bool, task:Option<Task<()>>, notice:Option<(AnyWindowHandle,Entity<notice::UpdateNotice>)>, pending:Option<(AnyWindowHandle,Pending)>,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))] install:install_ui::InstallState }
-enum Pending { Release(Release,bool), Failure(UiMessage), #[cfg(any(windows, target_os = "macos", target_os = "linux"))] Install }
+enum Pending { Release(Release,bool), Failure(UiMessage) }
 impl Global for Updates {}
 #[derive(Clone,Deserialize)]
 struct Release {tag_name:String, html_url:String, body:Option<String>, published_at:Option<String>,#[serde(default)]assets:Vec<ReleaseAsset>,
@@ -114,7 +116,7 @@ fn show_store_update(window:&mut Window,cx:&mut App) {
 pub(crate) fn present_pending(window:&mut Window,cx:&mut App)->bool {
     let matches=cx.try_global::<Updates>().and_then(|state|state.pending.as_ref()).is_some_and(|(owner,_)|*owner==window.window_handle());
     if !matches||window.has_active_prompt(){return false;}
-    if let Some((_,pending))=cx.global_mut::<Updates>().pending.take(){match pending {Pending::Release(release,success)=>show_release(release,success,window,cx),Pending::Failure(error)=>show_error(error,window,cx), #[cfg(any(windows, target_os = "macos", target_os = "linux"))] Pending::Install=>install_ui::confirm(window,cx)}return true;}
+    if let Some((_,pending))=cx.global_mut::<Updates>().pending.take(){match pending {Pending::Release(release,success)=>show_release(release,success,window,cx),Pending::Failure(error)=>show_error(error,window,cx)}return true;}
     false
 }
 pub(crate) fn defer_pending(window:&Window,cx:&mut App) {
@@ -146,11 +148,12 @@ fn show_release(release:Release,success:bool,window:&mut Window,cx:&mut App) {
     let notes=format!("{}\n\n[{}]({})",if summary.is_empty(){locale.text("softwareUpdateReleaseFallback")}else{summary},locale.text("softwareUpdateFullReleaseNotes"),release.html_url);
     let detail=if success{Some(UiMessage::toolbar("softwareUpdateInstalledHint"))}else if in_app && cfg!(target_os="linux") {Some(UiMessage::new("updates.linuxDownloadHint"))}else if in_app {Some(UiMessage::toolbar("nativeUpdateDownloadHint"))}else if !newer {Some(UiMessage::toolbar("nativeUpdateCurrent"))}else if download.is_some(){Some(UiMessage::new(if cfg!(target_os="macos"){"updates.macosManualHint"}else{"updates.portableHint"}))}else{None};
     let dialog=SecondaryDialog {kind:if success {SecondaryKind::UpdateSuccess}else{SecondaryKind::Update},title,message:UiMessage::raw(message),detail,notes:Some(notes),actions,cancel:0,remember:None,leading:Vec::new()};
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    if in_app { install_ui::show(release,dialog,window,cx); return; }
     let response=dialogs::choose(dialog,window,cx);
-    window.to_async(cx).spawn(async move |context| {let choice=response.await;let _=context.update(|window,cx| {
+    window.to_async(cx).spawn(async move |context| {let choice=response.await;let _=context.update(|_,cx| {
         if success {Settings::set(cx,"nativeReleaseNotesVersion",serde_json::json!(env!("CARGO_PKG_VERSION")));}
         if choice.index==1 {
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))] if in_app { install_ui::start(&release,window,cx); return; }
             cx.open_url(&primary);
         }
     });}).detach();

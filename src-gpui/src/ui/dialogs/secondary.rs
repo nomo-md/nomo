@@ -6,9 +6,12 @@ use std::sync::Arc;
 pub(super) const REMEMBER: usize = 1 << 16;
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum SecondaryKind {
-    External, Folder, Close, Recovery, Update, UpdateSuccess,
+    External, Folder, Close, Recovery, Update, UpdateSuccess, UpdateFlow,
     #[cfg(any(not(windows), test))]
     Export,
+}
+impl SecondaryKind {
+    pub(super) fn is_update(self) -> bool { matches!(self, Self::Update | Self::UpdateSuccess | Self::UpdateFlow) }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Tone { Normal, Primary, Accent, TextAccent, Quiet, Warning, Danger, DangerSoft }
@@ -50,7 +53,7 @@ impl SecondaryDialog {
         SecondaryKind::Export => 360.0,
         SecondaryKind::Close | SecondaryKind::Recovery => 392.0, _ => 640.0,
     } }
-    pub(super) fn backdrop(&self) -> f32 { if self.kind == SecondaryKind::Folder { 0.45 } else if matches!(self.kind,SecondaryKind::Update|SecondaryKind::UpdateSuccess) {0.32} else { 0.34 } }
+    pub(super) fn backdrop(&self) -> f32 { if self.kind == SecondaryKind::Folder { 0.45 } else if self.kind.is_update() {0.32} else { 0.34 } }
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Selection { pub index: usize, pub remember: bool }
@@ -74,7 +77,7 @@ impl Confirmation {
     }
     pub(super) fn secondary_controls(&self,dialog:&SecondaryDialog)->Vec<usize> {
         let mut order=Vec::new();
-        if matches!(dialog.kind,SecondaryKind::Update|SecondaryKind::UpdateSuccess) {
+        if dialog.kind.is_update() {
             order.push(self.actions.len());
             let links=self.release_notes.iter().map(NoteBlock::link_count).sum::<usize>();
             order.extend(self.actions.len()+1..self.actions.len()+1+links);
@@ -86,7 +89,7 @@ impl Confirmation {
     pub(super) fn activate_secondary_control(&mut self,index:usize,window:&mut Window,cx:&mut Context<Self>)->bool {
         let DialogKind::Secondary(dialog)=&self.kind else{return false;};
         if index==self.actions.len() && dialog.remember.is_some(){self.remember=!self.remember;cx.notify();window.refresh();return true;}
-        if matches!(dialog.kind,SecondaryKind::Update|SecondaryKind::UpdateSuccess) && index>=self.actions.len(){
+        if dialog.kind.is_update() && index>=self.actions.len(){
             if index==self.actions.len(){let cancel=dialog.cancel;self.respond(cancel,cx);}
             else if let Some(link)=self.release_notes.iter().flat_map(|block|block.spans.iter().filter_map(|span|span.4.as_deref())).nth(index-self.actions.len()-1){cx.open_url(link);}
             return true;
@@ -102,23 +105,25 @@ impl Confirmation {
         let background = if solid { color } else if accent { motion::color(theme.surface, color, 0.1) } else if matches!(action.tone,Tone::Quiet){gpui::transparent_black()} else { theme.surface };
         let border=if solid{color}else if accent{motion::color(theme.border,color,0.42)}else{theme.border};
         let hover = self.hover[index].value();
-        let update = matches!(dialog.kind, SecondaryKind::Update | SecondaryKind::UpdateSuccess);
+        let update = dialog.kind.is_update();
         let mut button = div().id(("confirmation-action", index)).relative().min_w_0().min_h(px(if update { 32.0 } else { 36.0 })).py(px(6.0))
             .px(px(if update { 13.0 } else { 10.0 })).flex().items_center().justify_center().gap(px(6.0))
             .rounded(px(if update { 7.0 } else { 4.0 })).border_1().border_color(if solid{border}else{motion::color(border,if accent{color}else{motion::color(theme.border,theme.fg,0.18)},hover)})
             .bg(if solid { background } else { motion::color(background, if accent{motion::color(theme.surface,color,0.16)}else{theme.hover}, hover) })
             .text_color(foreground).text_size(px(if update {12.0}else if dialog.kind==SecondaryKind::Folder{13.0}else{12.5})).cursor_pointer()
             .opacity(if solid { 1.0 - 0.1 * hover } else { 1.0 })
-            .on_hover(cx.listener(move |dialog, hovered, window, cx| { dialog.hover[index].set(*hovered, reduced_motion(cx), Duration::from_millis(140)); cx.notify(); window.refresh(); }))
+            .on_hover(cx.listener(move |dialog, hovered, window, cx| {
+                if let Some(hover) = dialog.hover.get_mut(index) { hover.set(*hovered, reduced_motion(cx), Duration::from_millis(140)); cx.notify(); window.refresh(); }
+            }))
             .when(dialog.kind!=SecondaryKind::Folder,|el|el.child(icon(action.icon,15.0,foreground))).child(div().min_w_0().line_height(relative(1.35)).child(action.button_label(ToolbarLocale::current(cx))))
-            .on_click(cx.listener(move |dialog, _, _, cx| { dialog.respond(index, cx); cx.stop_propagation(); }));
+            .on_click(cx.listener(move |dialog, _, window, cx| { dialog.select(index, window, cx); cx.stop_propagation(); }));
         if self.keyboard_choice == Some(index) { button = button.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(6.0)).border_2().border_color(theme.accent)); }
         button
     }
 
     pub(super) fn secondary_panel(&self, dialog: &SecondaryDialog, theme: &Theme, viewport: gpui::Size<gpui::Pixels>, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let locale = ToolbarLocale::current(cx);
-        let update = matches!(dialog.kind, SecondaryKind::Update | SecondaryKind::UpdateSuccess);
+        let update = dialog.kind.is_update();
         let folder = dialog.kind == SecondaryKind::Folder;
         let recovery = dialog.kind == SecondaryKind::Recovery;
         let accent = if dialog.kind == SecondaryKind::External || recovery { theme.warning } else { theme.accent };
@@ -169,10 +174,20 @@ impl Confirmation {
         }
         let mut footer = div().flex_none().when(!folder, |el| el.p(px(if update { 22.0 } else { 18.0 })).pt(px(if update {14.0} else {0.0})))
             .when(update, |el| el.border_t_1().border_color(theme.border).pt(px(14.0))).child(actions);
-        if update {footer=div().flex_none().px(px(22.0)).py(px(14.0)).border_t_1().border_color(theme.border).flex().items_center().gap(px(16.0))
-            .when(viewport.width<=px(520.0),|el|el.flex_col().items_start())
-            .child(div().flex_1().text_size(px(11.0)).line_height(relative(1.5)).text_color(theme.muted).children(dialog.detail.as_ref().map(|detail| detail.render(locale))))
-            .child(div().flex().flex_wrap().min_w_0().justify_end().gap(px(8.0)).children((0..dialog.actions.len()).map(|index|self.secondary_action(dialog,index,theme,cx))));}
+        if update {
+            let detail = div().flex_1().min_w_0().flex().flex_col().gap(px(6.0)).text_size(px(11.0)).line_height(relative(1.5)).text_color(theme.muted)
+                .when(viewport.width<=px(520.0), |el|el.w_full())
+                .children(dialog.detail.as_ref().map(|detail| detail.render(locale)));
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            let detail = detail.when_some(match self.update_phase { Some(crate::ui::updates::PanelPhase::Downloading(percent)) => Some(percent), _ => None },|el,percent| {
+                el.child(div().id("update-download-progress").w_full().h(px(4.0)).rounded_full().bg(theme.rail_bg).overflow_hidden()
+                    .child(div().h_full().w(relative(f32::from(percent) / 100.0)).rounded_full().bg(theme.accent_fill)))
+            });
+            footer=div().flex_none().px(px(22.0)).py(px(14.0)).border_t_1().border_color(theme.border).flex().items_center().gap(px(16.0))
+                .when(viewport.width<=px(520.0),|el|el.flex_col().items_start())
+                .child(detail)
+                .child(div().flex().flex_wrap().min_w_0().justify_end().gap(px(8.0)).children((0..dialog.actions.len()).map(|index|self.secondary_action(dialog,index,theme,cx))));
+        }
         if let Some(label) = &dialog.remember {
             footer = footer.child(div().id("dialog-remember").relative().mt(px(16.0)).flex().items_center().gap(px(8.0)).text_size(px(12.0)).text_color(theme.muted).cursor_pointer()
                 .child(div().relative().size(px(16.0)).flex_none().flex().items_center().justify_center().rounded(px(4.0)).border_1().border_color(if self.remember {theme.accent} else {theme.border}).bg(if self.remember {theme.accent} else {theme.app_bg})
