@@ -357,8 +357,11 @@ fn open_workspace_window(
         || (WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(820.0)), cx)), None),
         |(bounds, display)| (bounds, Some(display)),
     );
+    // Windows 先创建隐藏窗口，让 GPUI 记录最大化状态，再直接按该状态显示。
+    let show = !cfg!(windows) || !matches!(window_bounds, WindowBounds::Maximized(_));
     let options = WindowOptions {
         focus,
+        show,
         app_id: Some("com.nomo.desktop".into()),
         window_bounds: Some(window_bounds),
         display_id,
@@ -369,6 +372,7 @@ fn open_workspace_window(
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
+        if !show { window.activate_window(); }
         theme::Theme::apply(window.appearance(), cx);
         // 跟随系统深浅色：外观变化时重新应用主题（手动指定模式时 apply 会忽略外观）。
         window.observe_window_appearance(|window, cx| theme::Theme::apply(window.appearance(), cx)).detach();
