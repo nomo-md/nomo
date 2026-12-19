@@ -104,13 +104,6 @@ impl Home {
         )
     }
 
-    fn resume_path(&self) -> Option<&Path> {
-        if self.views.cards || self.page() != Page::Recent {
-            return None;
-        }
-        self.resume.as_ref()?.1.as_deref()
-    }
-
     fn page_title(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let locale = ToolbarLocale::current(cx);
         div().flex().min_w_0().items_center().gap(px(6.))
@@ -181,9 +174,6 @@ impl Home {
             .child(open)
             .child(create);
         let page = self.page();
-        let compact = width < 650.;
-        let resume_in_list =
-            self.resume_path().is_some_and(|path| self.browser.grid.iter().any(|node| node.entry.path == path));
         let history = self.history_layout(width - 2. * padding, window);
         let title = if history.is_some() {
             self.history_title(theme, cx).into_any_element()
@@ -197,19 +187,6 @@ impl Home {
                 .items_center()
                 .gap(px(6.))
                 .child(title)
-                .when_some(self.resume.as_ref().filter(|_| !resume_in_list), |row, (title, _)| {
-                    row.child(
-                        button(
-                            "home-resume",
-                            if compact { "" } else { locale.app_text("home.resume") },
-                            Some(IconName::SquarePen),
-                            ButtonKind::Ghost,
-                            theme,
-                        )
-                        .tooltip(tooltip(format!("{} · {title}", locale.app_text("home.resume"))))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Resume))),
-                    )
-                })
                 .child(div().flex_1())
                 .when(page == Page::Folders, |row| {
                     let label = match self.views.projection.filter {
@@ -264,7 +241,6 @@ impl Home {
         let open = path.clone();
         let star_path = path.clone();
         let folder = node.directory;
-        let active = !folder && self.resume_path() == Some(path);
         let manage = folder && self.page() == Page::Folders;
         let archive = folder && self.page() == Page::Archive;
         let favorite = self.card_favorite(path, folder).active;
@@ -354,9 +330,9 @@ impl Home {
                     .items_center()
                     .gap(px(8.))
                     .child(icon(
-                        if active { IconName::SquarePen } else { navigation::entry_icon(path, folder) },
+                        navigation::entry_icon(path, folder),
                         17.,
-                        if folder || active { theme.accent } else { theme.muted },
+                        if folder { theme.accent } else { theme.muted },
                     ))
                     .child(label),
             )
@@ -397,19 +373,7 @@ impl Home {
                         })),
                 )
             })
-            .when(active, |r| {
-                r.child(
-                    div()
-                        .w(px(104.))
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_right()
-                        .text_color(theme.accent)
-                        .text_size(px(13.))
-                        .child(locale.app_text("home.resume")),
-                )
-            })
-            .when(!active && !manage && width > 440., |r| {
+            .when(!manage && width > 440., |r| {
                 r.child(
                     div()
                         .w(px(104.))
@@ -450,9 +414,7 @@ impl Home {
                         })),
                 )
             })
-            .on_click(cx.listener(move |home, _, _, cx| {
-                if active { cx.emit(HomeEvent::Resume) } else { home.open_node(open.clone(), folder, cx) }
-            }));
+            .on_click(cx.listener(move |home, _, _, cx| home.open_node(open.clone(), folder, cx)));
         self.draggable(row, node, None, None, row_width, cx).into_any_element()
     }
 

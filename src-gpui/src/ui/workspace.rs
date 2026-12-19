@@ -354,7 +354,6 @@ impl Workspace {
             HomeEvent::NewFile => workspace.new_file(window, cx),
             HomeEvent::OpenFile => workspace.prompt_open(false, window, cx),
             HomeEvent::OpenFolder => workspace.prompt_open(true, window, cx),
-            HomeEvent::Resume => workspace.activate(workspace.active, window, cx),
             HomeEvent::Place { item, placement } => workspace.place_tree_entry(item.clone(), placement.clone(), cx),
         });
         let mut last_library_error = None;
@@ -2101,12 +2100,7 @@ impl Render for Workspace {
         };
         let mut floating_outline = None;
         let main: AnyElement = if self.home_visible {
-            let resume = self.tabs.get(self.active).map(|tab| {
-                let document = tab.document.read(cx);
-                (document.title(), document.path())
-            });
             self.home.update(cx, |home, _| {
-                home.resume = resume;
                 home.sidebar_frame = sidebar_frame;
                 home.title_opacity = page_title_opacity;
             });
