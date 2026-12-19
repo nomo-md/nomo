@@ -2046,12 +2046,7 @@ impl Builder<'_> {
             };
             let layout = self.env.layout(&spec, (width - pad * 2.0 - gutter).max(40.0), self.window);
             let height = layout.height();
-            let mut map:Vec<_> = text_map.iter().filter_map(|segment| {
-                let from=segment.text.start.max(offset);let to=segment.text.end.min(offset+line.len());
-                if from>to || (from==to&&!line.is_empty()){return None;}
-                Some(MapSeg{text:from-offset..to-offset,source:segment.mapping().to_source(from,false),source_end:segment.mapping().to_source(to,true),exact:segment.exact})
-            }).collect();
-            if map.is_empty() {let at=text_map.iter().find(|seg|seg.text.start<=offset&&offset<=seg.text.end).map_or(text_start,|seg|seg.mapping().to_source(offset,false));map.push(MapSeg{text:0..0,source:at,source_end:at,exact:true});}
+            let map = code_layout::line_map(text_map, text_start, offset, line.len());
             lines.push(DisplayItem::Text { x: x + pad + gutter, y, layout, map });
             y += height;
             offset += line.len() + 1;

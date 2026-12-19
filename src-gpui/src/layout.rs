@@ -1167,6 +1167,40 @@ mod pointer_hit_tests {
     }
 
     #[test]
+    fn code_empty_lines_keep_click_and_caret_on_the_same_row() {
+        use crate::markdown::render::code_layout::line_map;
+        use crate::nomo_mark::mapping::text_segments;
+
+        // 首行和选区行首回车、末行连按两次回车。最后一个换行分隔闭围栏。
+        let lines = ["", "alpha", "", "avo", "echo", "", ""];
+        for eol in ["\r\n", "\n"] {
+            let raw = lines.join(eol) + eol;
+            let base = "```bash".len() + eol.len();
+            let segments: Vec<_> = text_segments(&raw.replace("\r\n", "\n"), &raw, base)
+                .into_iter().map(|seg| MapSeg {
+                    text: seg.display, source: seg.source.start, source_end: seg.source.end, exact: seg.exact,
+                }).collect();
+            let mut code = BlockLayout { height: 0.0, items: Vec::new() };
+            let mut offset = 0;
+            for line in lines {
+                let map = line_map(&segments, base, offset, line.len());
+                let mut row = text_fixture(line, &[0..line.len()], map);
+                if let DisplayItem::Text { y, .. } = &mut row.items[0] { *y = code.height; }
+                code.items.extend(row.items);
+                code.height += row.height;
+                offset += line.len() + 1;
+            }
+            let mut start = base;
+            for (index, line) in lines.iter().enumerate() {
+                let y = index as f32 * 20.0;
+                assert_eq!(code.source_at(0.0, y + 10.0), Some(start), "{eol:?} row {index}");
+                assert_eq!(code.caret_at(start), Some((0.0, y, 20.0)), "{eol:?} row {index}");
+                start += line.len() + eol.len();
+            }
+        }
+    }
+
+    #[test]
     fn multi_click_selects_wrapped_code_lines_and_preserves_fence_boundaries() {
         use crate::markdown::render::code_layout::CodeViewport;
         let source = "> ```\r\n> hello_world\r\n> second\r\n> ```";

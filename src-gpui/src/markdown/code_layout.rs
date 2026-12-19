@@ -2,6 +2,32 @@
 use super::*;
 use std::cell::Cell;
 
+pub(crate) fn line_map(text_map: &[MapSeg], text_start: usize, offset: usize, len: usize) -> Vec<MapSeg> {
+    // 映射按显示字节依次追加。跳过前一行及换行，保留本行容器前缀之后的起点。
+    let first = text_map.partition_point(|seg| seg.text.end <= offset);
+    let mut map = Vec::new();
+    for segment in &text_map[first..] {
+        if segment.text.start >= offset + len { break; }
+        let from = segment.text.start.max(offset);
+        let to = segment.text.end.min(offset + len);
+        if from >= to { continue; }
+        let mapping = segment.mapping();
+        map.push(MapSeg {
+            text: from - offset..to - offset,
+            source: mapping.to_source(from, false),
+            source_end: mapping.to_source(to, true),
+            exact: segment.exact,
+        });
+    }
+    if map.is_empty() {
+        // 空行只锚定换行前的一点。映射整个 CRLF 会让下一行行首也命中本行。
+        let at = text_map.get(first).or_else(|| text_map.last())
+            .map_or(text_start, |seg| seg.mapping().to_source(offset, false));
+        map.push(MapSeg { text: 0..0, source: at, source_end: at, exact: true });
+    }
+    map
+}
+
 pub struct CodeViewport {
     pub code: BlockLayout,
     pub numbers: BlockLayout,
@@ -124,15 +150,7 @@ impl Builder<'_> {
                 let label = self.env.layout(&number_spec((line_offset + number as u64 + 1).to_string()), gutter, self.window);
                 numbers.push(DisplayItem::Text { x: gutter-border-8.0*zoom-label.max_line_width(), y, layout: label, map: Vec::new() });
             }
-            let mut map: Vec<_> = text_map.iter().filter_map(|segment| {
-                let from = segment.text.start.max(offset); let to = segment.text.end.min(offset+line.len());
-                if from > to || (from == to && !line.is_empty()) { return None; }
-                Some(MapSeg { text: from-offset..to-offset, source: segment.mapping().to_source(from, false), source_end: segment.mapping().to_source(to, true), exact: segment.exact })
-            }).collect();
-            if map.is_empty() {
-                let at = text_map.iter().find(|seg| seg.text.start <= offset && offset <= seg.text.end).map_or(text_start, |seg| seg.mapping().to_source(offset, false));
-                map.push(MapSeg { text: 0..0, source: at, source_end: at, exact: true });
-            }
+            let map = line_map(text_map, text_start, offset, line.len());
             content_width = content_width.max(left_pad+layout.max_line_width()+if fragment { 0.0 } else { 16.0*zoom });
             code.push(DisplayItem::Text { x: left_pad, y, layout, map });
             y += height;
