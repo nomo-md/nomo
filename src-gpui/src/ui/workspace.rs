@@ -643,7 +643,7 @@ impl Workspace {
     }
 
     fn open_path_now(&mut self, mut request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
+        if !self.mini.owns_open(request.generation) && self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
         let Some(path) = request.path.take() else { return; };
         let generation = request.generation;
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
@@ -679,7 +679,11 @@ impl Workspace {
         let anchor = request.anchor.take();
         if let Some(key)=self.saved_path_key(&path) {
             if generation == self.open_requests.generation {
-                self.open_saved_member(key,anchor,request.search_jump.take(),window,cx);
+                if self.mini.owns_open(generation) {
+                    self.open_saved_member_at(key, generation, anchor, request.search_jump.take(), window, cx);
+                } else {
+                    self.open_saved_member(key,anchor,request.search_jump.take(),window,cx);
+                }
             }
             return;
         }
@@ -1101,11 +1105,15 @@ impl Workspace {
                 }
             }) { return; }
         }
-        // 从主窗再次打开已弹出的文章，只定位并聚焦现有小窗。
-        if self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
         let key=self.tabs[index].key;
         let desired=self.comparison.item(key).map(|item|item.keys()).unwrap_or_else(||vec![key]);
-        if !self.show_members(&desired, cx) { return; }
+        if self.mini.owns_open(generation) {
+            if !self.switch_mini_document(index, window, cx) { return; }
+        } else {
+            // 从主窗再次打开已弹出的文章，只定位并聚焦现有小窗。
+            if self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
+            if !self.show_members(&desired, cx) { return; }
+        }
         if let Some(item)=self.comparison.item_mut(key) { item.focus(key); }
         if self.active != index { self.dismiss_search(cx); }
         if self.active!=index && desired.len()==2 {
@@ -1864,6 +1872,10 @@ impl Workspace {
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mini.active() {
+            self.toggle_mini_files(window, cx);
+            return;
+        }
         if self.home_visible {
             Settings::toggle(cx, "homeSidebarHidden");
             return;
@@ -2183,6 +2195,11 @@ impl Render for Workspace {
                 Self::open_dropped_documents(paths, window, cx);
             })
             .capture_key_down(|_, _, _| crate::frame_profile::input())
+            .when(self.mini.files_visible(), |root| root
+                .capture_action(cx.listener(|workspace, _: &crate::nomo_mark::view::Dismiss, window, cx| {
+                    workspace.dismiss_mini_files(window, cx);
+                    cx.stop_propagation();
+                })))
             .on_modifiers_changed(cx.listener(|workspace, event: &gpui::ModifiersChangedEvent, window, _| {
                 let held = event.modifiers.control || event.modifiers.platform;
                 if workspace.link_modifier != held {

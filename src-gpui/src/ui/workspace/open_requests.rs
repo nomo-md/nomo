@@ -18,6 +18,8 @@ pub(super) struct OpenRequest {
     pub home_file_root: Option<PathBuf>,
     pub newly_created: bool,
     pub document_only: bool,
+    /// 只有小窗文件选择器发起的打开请求可在当前 Mini 会话内切换。
+    pub mini_file: bool,
     pub favorite_folder: bool,
     pub check_record: Option<home::EntryKind>,
     pub generation: u64,
@@ -132,6 +134,7 @@ impl Workspace {
         // 连续单击预览可合并；显式多选、新建和固定打开都必须保留。
         self.open_requests.pending.retain(|request| !request.preview);
         request.generation = self.next_open_intent();
+        if request.mini_file { self.mini.mark_open(request.generation); }
         self.open_requests.pending.push_back(request);
     }
 
@@ -157,6 +160,7 @@ impl Workspace {
                 }
             }
             let request=self.open_requests.pending.pop_front().expect("pending open");
+            if request.mini_file && request.generation != self.open_requests.generation { continue; }
             self.route_open_request(request, window, cx);
             if !self.opening.is_empty() || self.pending_document_transition.is_some()
                 || self.application_dialogs.busy || window.has_active_prompt() || self.folder_open_pending() { break; }

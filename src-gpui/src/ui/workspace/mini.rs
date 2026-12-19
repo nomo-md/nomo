@@ -1,6 +1,9 @@
 //! Mini 呈现当前文档。独立小窗还记录返回位置，正文和历史继续由文档会话持有。
 use super::*;
-use crate::ui::mini::{MiniBar, MiniEvent, MiniFrame, MiniGeometry, MiniPin, MiniReturn, MiniTarget, MiniTitle, MiniWindow};
+use crate::ui::mini::{MiniBar, MiniEvent, MiniFrame, MiniGeometry, MiniPin, MiniReturn, MiniTab, MiniTarget, MiniTitle, MiniWindow};
+
+mod files;
+use files::{FileChoice, FilePosition, MiniFiles};
 
 pub(super) struct MiniState {
     session: Option<MiniSession>,
@@ -41,6 +44,10 @@ pub(super) struct PreparedMini {
 
 struct MiniSession {
     origin: Option<MiniOrigin>,
+    key: u64,
+    open_generation: Option<u64>,
+    files: Option<(Entity<MiniFiles>, Subscription)>,
+    file_position: FilePosition,
     window: MiniWindow,
     previous_mode: EditorMode,
     paper_mini: bool,
@@ -107,10 +114,19 @@ impl Default for MiniState {
 
 impl MiniState {
     pub(super) fn origin(&self) -> Option<MiniOrigin> { self.session.as_ref()?.origin }
-    pub(super) fn detached_mode(&self) -> Option<EditorMode> {
-        self.session.as_ref().filter(|s| s.origin.is_some()).map(|s| s.previous_mode)
+    pub(super) fn saved_mode(&self, key: u64, mode: EditorMode) -> EditorMode {
+        self.session.as_ref().filter(|s| s.key == key).map_or(mode, |s| s.previous_mode)
+    }
+    pub(super) fn mark_open(&mut self, generation: u64) {
+        if let Some(session) = &mut self.session && session.origin.is_none() {
+            session.open_generation = Some(generation);
+        }
+    }
+    pub(super) fn owns_open(&self, generation: u64) -> bool {
+        self.session.as_ref().is_some_and(|s| s.open_generation == Some(generation))
     }
     pub(super) fn active(&self) -> bool { self.session.is_some() }
+    pub(super) fn files_visible(&self) -> bool { self.session.as_ref().is_some_and(|s| s.files.is_some()) }
     pub(super) fn has_native_bounds(&self) -> bool { self.active() || self.restoring.is_some() }
     pub(super) fn shell_frame(&self) -> Option<ShellFrame> {
         let session = self.session.as_ref()?;
@@ -152,6 +168,9 @@ impl Workspace {
         let document = self.document()?;
         let host = document.read(cx);
         Some(MiniTitle { name: host.display_title(cx).into(), dirty: host.is_dirty(cx),
+            has_project: self.tree.is_some() && self.mini.origin().is_none(),
+            files_open: self.mini.files_visible(),
+            tabs: self.mini.origin().is_none() && self.comparison.items.iter().filter(|i| i.pair().is_none()).nth(1).is_some(),
             external: self.external_save_blocked(&document, cx), return_action: MiniReturn::Restore,
             pin: self.mini.session.as_ref().map_or(MiniPin::Ready(self.mini.pinned), |session| session.window.pin_state()) })
     }
@@ -243,9 +262,20 @@ impl Workspace {
         title.pin = native.pin_state();
         if let Some(notice) = native.take_notice(ToolbarLocale::current(cx)) { self.notice = Some(notice.into()); }
         let bar = cx.new(|cx| MiniBar::new(title, window, cx));
-        let subscription = cx.subscribe_in(&bar, window, |workspace, _, event, window, cx| match event {
+        let subscription = cx.subscribe_in(&bar, window, |workspace, bar, event, window, cx| match event {
             MiniEvent::Return => workspace.return_from_mini(window, cx),
+            MiniEvent::Files => workspace.toggle_mini_files(window, cx),
+            MiniEvent::Tabs => {
+                if !workspace.mini_can_switch(window) { return; }
+                workspace.dismiss_mini_files(window, cx);
+                let Some(key) = workspace.tab().map(|tab| tab.key) else { return; };
+                let tabs = workspace.mini_tabs(cx);
+                bar.update(cx, |bar, cx| bar.open_tabs(key, tabs, window, cx));
+            }
+            MiniEvent::DismissMenu => workspace.dismiss_mini_menu(window, cx),
+            MiniEvent::Select(key) => workspace.select_mini_tab(*key, window, cx),
             MiniEvent::Pin => {
+                workspace.dismiss_mini_menu(window, cx);
                 let Some(session) = &mut workspace.mini.session else { return; };
                 let MiniPin::Ready(pinned) = session.window.pin_state() else { return; };
                 match session.window.set_pinned(!pinned, window) {
@@ -258,7 +288,9 @@ impl Workspace {
                 cx.notify();
             }
         });
-        self.mini.session = Some(MiniSession { origin, window: native, previous_mode, paper_mini, main_paper, main_viewport, bar, _subscription: subscription });
+        self.mini.session = Some(MiniSession { origin, key: self.tabs[self.active].key, open_generation: None,
+            files: None, file_position: FilePosition::default(),
+            window: native, previous_mode, paper_mini, main_paper, main_viewport, bar, _subscription: subscription });
         self.update_paper_frame(window, cx);
         window.focus(&document.focus_handle(cx), cx);
         self.schedule_mini_frame(window, cx);
@@ -306,6 +338,9 @@ impl Workspace {
 
     fn switch_mini_target(&mut self, target: MiniTarget, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_prompt() || self.closing_window { return; }
+        if target == MiniTarget::Main {
+            self.dismiss_mini_menu(window, cx);
+        }
         if target == MiniTarget::Main && self.document().is_some_and(|document| document.read(cx).has_failed_input(cx)) {
             // 失败输入不能切换编辑模式；直接恢复窗框，保留当前控件以供取消或关闭确认。
             self.leave_mini(window, cx);
@@ -547,16 +582,166 @@ impl Workspace {
         true
     }
 
+    fn mini_can_switch(&self, window: &Window) -> bool {
+        self.mini.session.as_ref().is_some_and(|s| s.origin.is_none()
+            && s.paper_mini && s.window.moving_to().is_none()) && !self.workspace_transition_busy(window)
+    }
+
+    fn dismiss_mini_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mini.files_visible() {
+            self.dismiss_mini_files(window, cx);
+            return;
+        }
+        let Some(session) = &self.mini.session else { return; };
+        if session.bar.update(cx, |bar, cx| bar.dismiss_tabs(window, cx))
+            && !window.has_active_prompt() && let Some(document) = self.document() {
+            window.focus(&document.focus_handle(cx), cx);
+        }
+    }
+
+    pub(super) fn dismiss_mini_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &mut self.mini.session else { return; };
+        let Some((files, _)) = session.files.take() else { return; };
+        session.file_position = files.read(cx).position();
+        if !window.has_active_prompt() && (files.read(cx).search_focus(cx).is_focused(window)
+            || session.bar.focus_handle(cx).contains_focused(window, cx))
+            && let Some(doc) = self.document() {
+            window.focus(&doc.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_mini_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mini.files_visible() {
+            self.dismiss_mini_files(window, cx);
+            return;
+        }
+        if !self.mini_can_switch(window) { return; }
+        let Some(root) = self.tree.as_ref().map(|tree| tree.root.clone()) else { return; };
+        self.dismiss_mini_menu(window, cx);
+        let current = self.document().and_then(|d| d.read(cx).path());
+        self.dismiss_search(cx);
+        let session = self.mini.session.as_mut().unwrap();
+        let position = std::mem::take(&mut session.file_position);
+        let mut tree = FileTree::new(root);
+        tree.set_order(self.library.read(cx).snapshot.order.clone());
+        let region = session.bar.read(cx).menu_region();
+        let files = cx.new(|cx| MiniFiles::new(tree, current, position, region, cx));
+        window.focus(&files.read(cx).search_focus(cx), cx);
+        let subscription = cx.subscribe_in(&files, window, |workspace, _, choice, window, cx| {
+            workspace.dismiss_mini_files(window, cx);
+            if let FileChoice::Open(path) = choice && workspace.mini_can_switch(window) {
+                workspace.open_batch([OpenRequest {
+                    path: Some(path.clone()), document_only: true, mini_file: true, ..Default::default()
+                }], window, cx);
+            }
+        });
+        session.files = Some((files, subscription));
+        cx.notify();
+    }
+
+    pub(super) fn select_mini_tab(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mini_can_switch(window) || self.comparison.item(key) != Some(TabItem::Single(key)) { return; }
+        self.dismiss_mini_menu(window, cx);
+        let generation = self.next_open_intent();
+        self.mini.mark_open(generation);
+        if let Some(index) = self.tab_index(key) {
+            self.activate_after_open(index, generation, AfterOpen::default(), window, cx);
+        } else {
+            self.open_saved_member_at(key, generation, None, None, window, cx);
+        }
+    }
+
+    // 调用方已按正常标签切换流程收尾两篇文档的输入。只交接 Mini 布局，文档会话不迁移。
+    pub(super) fn switch_mini_document(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.mini_can_switch(window) { return false; }
+        let key = self.tabs[index].key;
+        if self.comparison.item(key).is_some_and(|item| item.pair().is_some()) {
+            self.notice = Some(ToolbarLocale::current(cx).app_text("mini.paired").into());
+            cx.notify();
+            return false;
+        }
+        if index == self.active { return true; }
+        let old = self.tabs[self.active].document.clone();
+        let new = self.tabs[index].document.clone();
+        let old_key = self.tabs[self.active].key;
+        let previous = self.mini.session.as_ref().unwrap().previous_mode;
+        let target = self.tabs[index].mode;
+        if !self.show_members(&[key], cx) {
+            self.show_members(&[old_key], cx);
+            return false;
+        }
+        let result = set_document_layout(&old, previous, false, cx)
+            .and_then(|()| set_document_layout(&new, target, true, cx));
+        if let Err(error) = result {
+            let locale = ToolbarLocale::current(cx);
+            self.failure_notice = Some(match set_document_layout(&old, previous, true, cx) {
+                Ok(()) => locale.error(&error),
+                Err(rollback) => locale.app_format("mini.editorRollbackFailed",
+                    &[("error", &locale.error(&error)), ("restore", &locale.error(&rollback))]),
+            }.into());
+            self.show_members(&[old_key], cx);
+            cx.notify();
+            return false;
+        }
+        self.tabs[self.active].mode = previous;
+        self.tabs[index].mode = EditorMode::Semantic;
+        let session = self.mini.session.as_mut().unwrap();
+        session.key = key;
+        session.previous_mode = target;
+        true
+    }
+
+    fn mini_tabs(&self, cx: &App) -> Vec<MiniTab> {
+        let mut tabs: std::collections::HashMap<_, _> = self.tabs.iter().map(|tab| {
+            let doc = tab.document.read(cx);
+            (tab.key, MiniTab::new(tab.key, doc.display_title(cx), doc.path(), doc.is_dirty(cx)))
+        }).collect();
+        tabs.extend(self.unloaded_tabs().map(|(key, doc)| {
+            (key, MiniTab::new(key, doc.display_title(cx), doc.path.clone(), doc.dirty))
+        }));
+        self.comparison.items.iter().filter_map(|item| match item {
+            TabItem::Single(key) => tabs.remove(key),
+            TabItem::Pair(_) => None,
+        }).collect()
+    }
+
     pub(super) fn render_mini_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let session = self.mini.session.as_ref()?;
         if let Some(mut title) = self.mini_title(cx) {
             if let Some(origin) = session.origin {
                 title.return_action = if origin.available(cx) { MiniReturn::Dock } else { MiniReturn::Expand };
             }
-            session.bar.update(cx, |bar, cx| bar.set_title(title, cx));
+            let tabs = session.bar.read(cx).showing_tabs().then(|| self.mini_tabs(cx));
+            session.bar.update(cx, |bar, cx| bar.set_title(title, session.key, tabs, cx));
         }
         let opacity = session.window.progress().unwrap_or(1.0);
-        Some(gpui::deferred(div().absolute().inset_0().opacity(opacity).child(session.bar.clone()))
+        Some(gpui::deferred(div().absolute().inset_0().opacity(opacity).child(session.bar.clone())
+            .children(session.files.as_ref().map(|(files, _)| files.clone())))
             .with_priority(2).into_any_element())
+    }
+}
+
+pub(super) fn adjacent_single(items: &[TabItem], current: usize, forward: bool) -> Option<u64> {
+    let n = items.len();
+    (1..n).find_map(|step| match items[(current + if forward { step } else { n - step }) % n] {
+        TabItem::Single(key) => Some(key),
+        TabItem::Pair(_) => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mini_cycles_in_visible_tab_order_without_splitting_comparisons() {
+        let pair = TabItem::Pair(comparison::Pair { left: 7, right: 9, focused: 7, ratio: 0.5 });
+        let items = [TabItem::Single(10), pair, TabItem::Single(3), TabItem::Single(1)];
+        assert_eq!(adjacent_single(&items,0,true), Some(3));
+        assert_eq!(adjacent_single(&items,2,false), Some(10));
+        assert_eq!(adjacent_single(&items,3,true), Some(10));
+        assert_eq!(adjacent_single(&items,0,false), Some(1));
+        assert_eq!(adjacent_single(&items[..2],0,true), None);
     }
 }

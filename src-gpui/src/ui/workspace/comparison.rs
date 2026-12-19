@@ -179,7 +179,7 @@ impl Workspace {
     pub(super) fn tab_interaction_busy(&self, window: &Window) -> bool {
         self.mini.active() || self.workspace_transition_busy(window)
     }
-    fn workspace_transition_busy(&self, window: &Window) -> bool {
+    pub(super) fn workspace_transition_busy(&self, window: &Window) -> bool {
         window.has_active_prompt()
             || self.close_prompt
             || self.comparison.closing.is_some()
@@ -417,6 +417,12 @@ impl Workspace {
             return;
         };
         let count = self.comparison.items.len();
+        if self.mini.active() {
+            if let Some(key) = super::mini::adjacent_single(&self.comparison.items, pos, forward) {
+                self.select_mini_tab(key, window, cx);
+            }
+            return;
+        }
         let item = self.comparison.items[(pos + if forward { 1 } else { count - 1 }) % count];
         self.activate_item(item, window, cx);
     }

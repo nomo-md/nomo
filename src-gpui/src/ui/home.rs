@@ -8,6 +8,7 @@ mod layout;
 mod history;
 mod menus;
 use views::{Page, Views};
+pub(super) use views::duplicate_path_hints;
 pub(crate) mod folder_card;
 pub(crate) mod document_card;
 

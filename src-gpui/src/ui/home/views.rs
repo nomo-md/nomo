@@ -127,9 +127,15 @@ pub(super) fn parent_hint(path: &Path) -> String {
 
 /// 只在同名条目中向上补一级，直到能区分；不在列表中铺开绝对路径。
 pub(super) fn hints<'a>(items: impl Iterator<Item = (&'a Path, bool)>) -> HashMap<PathBuf, String> {
+    duplicate_path_hints(items.map(|(path, folder)| {
+        (path, if folder { entry_name(path) } else { document_name(path) })
+    }))
+}
+
+// 用各处实际展示的名称分组。主页隐藏 Markdown 扩展名，Mini 保留完整文件名。
+pub(in crate::ui) fn duplicate_path_hints<'a>(items: impl Iterator<Item = (&'a Path, SharedString)>) -> HashMap<PathBuf, String> {
     let mut names: HashMap<String, Vec<&Path>> = HashMap::new();
-    for (path, folder) in items {
-        let name = if folder { entry_name(path) } else { document_name(path) };
+    for (path, name) in items {
         names.entry(name.to_lowercase()).or_default().push(path);
     }
     let mut result = HashMap::new();

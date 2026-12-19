@@ -336,7 +336,7 @@ impl Workspace {
             path: doc.path(),
             session: doc.status().document_id.clone(),
             kept_in: None,
-            mode: self.mini.detached_mode().unwrap_or(tab.mode),
+            mode: self.mini.saved_mode(tab.key, tab.mode),
             dirty: doc.is_dirty(cx),
             revision: doc.status().revision,
             byte,
@@ -720,6 +720,12 @@ impl Workspace {
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         let generation = self.next_open_intent();
+        self.open_saved_member_at(key, generation, anchor, jump, window, cx);
+    }
+    pub(in crate::ui::workspace) fn open_saved_member_at(
+        &mut self, key: u64, generation: u64, anchor: Option<String>, jump: Option<crate::ui::workspace::global_search::Jump>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
         self.search_destination = jump.map(|jump| (generation, jump));
         self.comparison.layout.after_load = None;
         self.comparison.layout.target = Some((key, generation, false));
