@@ -1,5 +1,5 @@
 //! GPUI 的 Windows 保存框只提供“所有文件”。文档保存需要 Shell 在确认覆盖前确定实际扩展名。
-use super::{dialog_error, ControlError, ToolbarLocale, Window, WindowRequest};
+use super::{dialog_error, ControlError, ExportOption, ToolbarLocale, Window, WindowRequest};
 use crate::ui::file_manager::explorer_path;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -50,30 +50,35 @@ pub(crate) fn prompt(
     })
 }
 
-const INCLUDE_REVIEWS: u32 = 1001;
+const INCLUDE_OPTION: u32 = 1001;
 
-fn pdf_controls(dialog: &IFileSaveDialog, locale: ToolbarLocale) -> Result<IFileDialogCustomize> {
+fn export_controls(dialog: &IFileSaveDialog, locale: ToolbarLocale, option: ExportOption) -> Result<IFileDialogCustomize> {
     let controls: IFileDialogCustomize = dialog.cast()?;
-    let label = HSTRING::from(locale.app_text("review.includePdf"));
+    let label = HSTRING::from(locale.app_text(option.label_key()));
+    let (name, pattern, extension) = match option {
+        ExportOption::PdfReviews => (w!("PDF"), w!("*.pdf"), w!("pdf")),
+        ExportOption::HtmlOutline => (w!("HTML"), w!("*.html;*.htm"), w!("html")),
+    };
     unsafe {
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("PDF"), pszSpec: w!("*.pdf") }])?;
-        dialog.SetDefaultExtension(w!("pdf"))?;
-        controls.AddCheckButton(INCLUDE_REVIEWS, &label, false)?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: name, pszSpec: pattern }])?;
+        dialog.SetDefaultExtension(extension)?;
+        controls.AddCheckButton(INCLUDE_OPTION, &label, false)?;
     }
     Ok(controls)
 }
 
-pub(crate) fn prompt_pdf(
+pub(crate) fn prompt_export(
     window: &Window,
+    option: ExportOption,
     directory: PathBuf,
     filename: String,
     locale: ToolbarLocale,
     request: WindowRequest,
 ) -> std::result::Result<oneshot::Receiver<Result<Option<(PathBuf, bool)>>>, ControlError> {
     with_dialog(window, locale, move |owner, dialog| {
-        let controls = pdf_controls(dialog, locale)?;
+        let controls = export_controls(dialog, locale, option)?;
         let Some(path) = choose_path(owner, dialog, &directory, &filename, request)? else { return Ok(None); };
-        let include = unsafe { controls.GetCheckButtonState(INCLUDE_REVIEWS)? }.as_bool();
+        let include = unsafe { controls.GetCheckButtonState(INCLUDE_OPTION)? }.as_bool();
         Ok(Some((path, include)))
     })
 }
@@ -148,19 +153,19 @@ unsafe extern "system" fn close_if_cancelled(_: HWND, _: u32, _: usize, _: u32) 
 }
 
 #[test]
-fn pdf_export_native_checkbox_starts_clear_for_each_dialog() -> Result<()> {
+fn export_native_checkbox_starts_clear_for_each_dialog() -> Result<()> {
     // 仅创建控件并读取状态，不调用 Show 或写入文件。
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?; }
     struct Apartment;
     impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
     let _apartment = Apartment;
-    for _ in 0..2 {
+    for option in [ExportOption::PdfReviews, ExportOption::HtmlOutline].repeat(2) {
         let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
-        let controls = pdf_controls(&dialog, ToolbarLocale::fallback())?;
+        let controls = export_controls(&dialog, ToolbarLocale::fallback(), option)?;
         unsafe {
-            assert!(!controls.GetCheckButtonState(INCLUDE_REVIEWS)?.as_bool());
-            controls.SetCheckButtonState(INCLUDE_REVIEWS, true)?;
-            assert!(controls.GetCheckButtonState(INCLUDE_REVIEWS)?.as_bool());
+            assert!(!controls.GetCheckButtonState(INCLUDE_OPTION)?.as_bool());
+            controls.SetCheckButtonState(INCLUDE_OPTION, true)?;
+            assert!(controls.GetCheckButtonState(INCLUDE_OPTION)?.as_bool());
         }
     }
     Ok(())

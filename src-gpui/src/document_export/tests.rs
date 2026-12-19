@@ -15,7 +15,7 @@ impl Folder {
 }
 impl Drop for Folder { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 fn appearance() -> Appearance { Appearance { print_sheet: None, theme: Theme::light(), font: "Microsoft YaHei".into(), mono: "Consolas".into(), size: 16.0,
-    line_height: 1.5, width: 0.8, justify: false, line_numbers: true } }
+    line_height: 1.5, width: 0.8, justify: false, line_numbers: true, outline_title: "文档大纲" } }
 fn contents(bytes: &[u8], name: &str) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut text = String::new(); archive.by_name(name).unwrap().read_to_string(&mut text).unwrap(); text
@@ -415,7 +415,7 @@ fn exports_all_five_1080p_placements_and_embeds_each_picture_once() {
 #[test]
 fn cancellation_and_invalid_extension_never_replace_existing_file() {
     let folder = Folder::new(); let old = b"existing output";
-    for format in [Format::Pdf, Format::Word] {
+    for format in [Format::Pdf, Format::Word, Format::HtmlWithOutline] {
         let path = folder.0.join(format!("old.{}", format.extension())); std::fs::write(&path, old).unwrap();
         let port = NativeWindowPort::open(folder.0.join(format!("session-{}", format.extension())), "cancel-test".into(), None, Some("原文".into())).unwrap();
         let revision = port.status().unwrap().revision; let snapshot = Snapshot::capture(port.clone(), revision, None).unwrap();
@@ -462,7 +462,7 @@ fn base64_html_pdf_and_word_preserve_real_images() {
             Format::Html => assert_eq!(String::from_utf8(data).unwrap().matches(&url).count(),3,"{:?}", report.warnings),
             Format::Pdf => assert!(String::from_utf8_lossy(&data).contains("/Image"),"{:?}",report.warnings),
             Format::Word => assert_eq!(contents(&data,"word/document.xml").matches("<w:drawing>").count(),3,"{:?}",report.warnings),
-            Format::CleanMarkdown | Format::AnnotatedPdf => unreachable!("media test only exercises HTML, PDF and Word"),
+            Format::CleanMarkdown | Format::AnnotatedPdf | Format::HtmlWithOutline => unreachable!("media test only exercises HTML, PDF and Word"),
         }
     }
     port.close(true).unwrap();
@@ -497,11 +497,113 @@ fn custom_image_paths_export_from_shared_folder() {
             Format::Html => assert!(String::from_utf8(data).unwrap().contains(&crate::embedded_images::encode(&png).unwrap())),
             Format::Pdf => assert!(String::from_utf8_lossy(&data).contains("/Image")),
             Format::Word => assert!(contents(&data, "word/document.xml").contains("<w:drawing>")),
-            Format::CleanMarkdown | Format::AnnotatedPdf => unreachable!(),
+            Format::CleanMarkdown | Format::AnnotatedPdf | Format::HtmlWithOutline => unreachable!(),
         }
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
     port.close(true).unwrap();
+}
+
+fn export_html_sample(source: &str, format: Format, name: &str) -> String {
+    let folder = Folder::new();
+    let port = NativeWindowPort::open(folder.0.join("session"), "html-outline".into(), None, Some(source.into())).unwrap();
+    let path = folder.0.join(name);
+    export(format, Snapshot::capture(port.clone(), 0, None).unwrap(), &path, "离线阅读指南", appearance(), WindowRequest::default()).unwrap();
+    let markup = std::fs::read_to_string(path).unwrap();
+    artifact(name, markup.as_bytes());
+    port.close(true).unwrap();
+    markup
+}
+
+#[test]
+fn html_export_outline_links_to_rendered_headings_only_when_requested() {
+    let source = r#"---
+title: 示例元数据
+---
+# 离线阅读指南
+
+这份文档可以保存到本地。点击文档大纲中的标题，直接跳到相应章节。
+
+## 阅读
+
+宽屏上，大纲在正文右侧。缩小窗口后，可以点击顶部的「文档大纲」展开目录。
+
+#### **示例** 与 `a < b`
+
+下面的代码块里也有井号，它属于脚本注释。
+
+```bash
+# 脚本注释
+echo "Hello"
+```
+
+## 阅读
+
+同名标题也有独立链接。点击大纲中第二个「阅读」，会定位到这里。
+
+### 打印
+
+打印时隐藏大纲，保留正文。
+
+## 分享
+
+把这一个 HTML 文件发给读者，就可以在离线时使用目录。
+"#;
+    let plain = export_html_sample(source, Format::Html, "plain.htm");
+    assert!(!plain.contains("nomo-outline") && !plain.contains("<nav"));
+    let markup = export_html_sample(source, Format::HtmlWithOutline, "outline.html");
+    fn body(s: &str) -> &str { s.split_once("<main").unwrap().1.split_once("</main>").unwrap().0 }
+    assert_eq!(body(&plain), body(&markup));
+    let (_, nav) = markup.split_once("<nav class=\"nomo-outline\" aria-label=\"文档大纲\">").unwrap();
+    assert!(nav.contains("<ol><li><a href=\"#离线阅读指南\">离线阅读指南</a><ol><li><a href=\"#阅读\">阅读</a><ol>"));
+    assert!(nav.contains(">示例 与 a &lt; b</a></li></ol></li><li><a href=\"#阅读-2\">阅读</a>"));
+    assert_eq!(nav.matches("<a href=").count(), 6);
+    assert_eq!(nav.matches("<ol>").count(), nav.matches("</ol>").count());
+    for link in nav.split("href=\"#").skip(1) {
+        let id = link.split_once('"').unwrap().0;
+        assert_eq!(markup.matches(&format!(" id=\"{id}\"")).count(), 1, "{id}");
+    }
+    assert!(!nav.contains("脚本注释") && !markup.contains("示例元数据") && !markup.contains("<script"));
+    assert!(markup.contains("@media print") && markup.contains("input:not(:checked) ~ div"));
+}
+
+#[test]
+fn html_export_outline_preserves_safe_html_anchors_and_skips_hidden_content() {
+    let source = r##"<h2 id="notes"><em>笔记</em> &amp; 资料</h2>
+
+# Notes
+
+<script><h2>隐藏标题</h2></script>
+
+<h3 id="a%20b">字面百分号</h3>
+
+<h3>附录</h3>
+"##;
+    let markup = export_html_sample(source, Format::HtmlWithOutline, "raw-headings.html");
+    let (main, nav) = markup.split_once("<nav ").unwrap();
+    assert!(main.contains("<h2 id=\"notes\">") && nav.contains("href=\"#notes\">笔记 &amp; 资料</a>"));
+    assert!(main.contains("<h1 id=\"notes-2\">") && nav.contains("href=\"#notes-2\">Notes</a>"));
+    assert!(main.contains("id=\"a%20b\"") && nav.contains("href=\"#a%2520b\""));
+    assert!(main.contains("id=\"nomo_html_4\"") && nav.contains("href=\"#nomo_html_4\">附录</a>"));
+    assert!(!markup.contains("隐藏标题") && !nav.contains("<em>"));
+    assert!(!nav.contains("</ol><ol>"), "跳回一级标题时应复用根列表");
+}
+
+#[test]
+fn html_export_outline_bounds_multibyte_labels_without_truncating_the_heading() {
+    let title = format!("{}🌱 **结尾**", "树".repeat(341));
+    let markup = export_html_sample(&format!("# {title}\n"), Format::HtmlWithOutline, "long-title.html");
+    let (main, nav) = markup.split_once("<nav ").unwrap();
+    assert!(main.contains("🌱 <strong>结尾</strong>"));
+    assert!(nav.contains("🌱…</a>"));
+    assert_eq!(nav.matches('…').count(), 1);
+}
+
+#[test]
+fn html_export_outline_omits_empty_navigation() {
+    let markup = export_html_sample("#\n\n正文\n\n```md\n# 代码\n```\n", Format::HtmlWithOutline, "no-headings.html");
+    assert!(markup.contains("正文") && markup.contains("代码"));
+    assert!(!markup.contains("<nav ") && !markup.contains("nomo_outline_toggle"));
 }
 
 #[test]

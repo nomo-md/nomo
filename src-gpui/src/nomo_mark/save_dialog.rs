@@ -9,6 +9,18 @@ use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 #[path = "save_dialog_windows.rs"]
 pub(crate) mod windows;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ExportOption { PdfReviews, HtmlOutline }
+
+impl ExportOption {
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
+            Self::PdfReviews => "review.includePdf",
+            Self::HtmlOutline => "export.includeOutline",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SaveDialog {
     directory: Option<PathBuf>,

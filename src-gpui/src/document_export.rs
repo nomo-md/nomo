@@ -16,10 +16,10 @@ mod word;
 #[cfg(test)] mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Format { Html, Pdf, Word, CleanMarkdown, AnnotatedPdf }
+pub(crate) enum Format { Html, HtmlWithOutline, Pdf, Word, CleanMarkdown, AnnotatedPdf }
 impl Format {
-    pub(crate) fn extension(self) -> &'static str { match self { Self::Html => "html", Self::Pdf | Self::AnnotatedPdf => "pdf", Self::Word => "docx", Self::CleanMarkdown => "md" } }
-    pub(crate) fn label(self) -> &'static str { match self { Self::Html => "HTML", Self::Pdf | Self::AnnotatedPdf => "PDF", Self::Word => "Word", Self::CleanMarkdown => "Markdown" } }
+    pub(crate) fn extension(self) -> &'static str { match self { Self::Html | Self::HtmlWithOutline => "html", Self::Pdf | Self::AnnotatedPdf => "pdf", Self::Word => "docx", Self::CleanMarkdown => "md" } }
+    pub(crate) fn label(self) -> &'static str { match self { Self::Html | Self::HtmlWithOutline => "HTML", Self::Pdf | Self::AnnotatedPdf => "PDF", Self::Word => "Word", Self::CleanMarkdown => "Markdown" } }
 }
 
 // 只由用户触发；排版、字体和资源均随这次任务释放。
@@ -107,6 +107,7 @@ pub(crate) struct Appearance {
     width: f32,
     justify: bool,
     line_numbers: bool,
+    outline_title: &'static str,
 }
 impl Appearance {
     pub(crate) fn for_print(mut self) -> Self {
@@ -120,7 +121,8 @@ impl Appearance {
             mono: theme::font_for(Family::Code, false, false).family.to_string(),
             size: settings.font_size, line_height: settings.line_height,
             width: settings.content_width_percent, justify: settings.typography,
-            line_numbers: settings.code_line_numbers }
+            line_numbers: settings.code_line_numbers,
+            outline_title: crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text("outline.title") }
     }
 }
 
@@ -189,7 +191,7 @@ impl Output<'_> {
     }
 }
 
-pub(crate) fn html(snapshot: Arc<Snapshot>, target: &Path, title: &str, appearance: Appearance, request: WindowRequest) -> Result<ExportReport, String> {
+fn html(snapshot: Arc<Snapshot>, target: &Path, title: &str, appearance: Appearance, request: WindowRequest, outline: bool) -> Result<ExportReport, String> {
     if !target.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("html") || s.eq_ignore_ascii_case("htm")) {
         return Err("请使用 .html 或 .htm 扩展名。".into());
     }
@@ -201,7 +203,7 @@ pub(crate) fn html(snapshot: Arc<Snapshot>, target: &Path, title: &str, appearan
     let mut report = ExportReport::default();
     crate::file_system::write_file_atomically_checked(target, |file| {
         let mut output = Output { writer: BufWriter::new(file), bytes: 0, request: &request, started };
-        let mut renderer = html::Renderer::new(&mut output, &appearance, snapshot.path.as_deref(), &mut report);
+        let mut renderer = html::Renderer::new(&mut output, &appearance, snapshot.path.as_deref(), &mut report, outline);
         renderer.document(&source, title)?;
         output.check()?;
         output.writer.flush().map_err(|e| e.to_string())?;
@@ -211,7 +213,9 @@ pub(crate) fn html(snapshot: Arc<Snapshot>, target: &Path, title: &str, appearan
 }
 
 pub(crate) fn export(format: Format, snapshot: Arc<Snapshot>, target: &Path, title: &str, appearance: Appearance, request: WindowRequest) -> Result<ExportReport, String> {
-    if format == Format::Html { return html(snapshot, target, title, appearance, request); }
+    if matches!(format, Format::Html | Format::HtmlWithOutline) {
+        return html(snapshot, target, title, appearance, request, format == Format::HtmlWithOutline);
+    }
     if !target.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(format.extension())) {
         return Err(format!("请使用 .{} 扩展名。", format.extension()));
     }
@@ -254,7 +258,7 @@ pub(crate) fn export(format: Format, snapshot: Arc<Snapshot>, target: &Path, tit
                 for chunk in bytes.chunks(64 * 1024) { job.check()?; file.write_all(chunk).map_err(|e| e.to_string())?; }
             },
             Format::Word => word::write(file, &model, assets, title, snapshot.path.as_deref(), &appearance, &job, &mut report)?,
-            Format::Html | Format::CleanMarkdown => unreachable!(),
+            Format::Html | Format::HtmlWithOutline | Format::CleanMarkdown => unreachable!(),
         }
         job.check()
     }, || job.check())?;

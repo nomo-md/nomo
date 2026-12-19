@@ -5,6 +5,12 @@ use crate::nomo_mark::{nomo_syntax, html_table::{self, InlineAtom}, image_proper
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path, sync::Arc};
 
+mod outline;
+
+fn valid_id(value: &str) -> bool {
+    value.len() <= 256 && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
 fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES | Options::ENABLE_MATH | Options::ENABLE_GFM
@@ -20,9 +26,10 @@ pub(super) struct Renderer<'a, 'file> {
     pub(super) resource_count: usize,
     pub(super) embed_count: usize,
     pub(super) remote: super::remote::RemoteImages,
-    slugs: BTreeSet<String>,
+    slugs: BTreeSet<Arc<str>>,
     suffixes: BTreeMap<String, usize>,
     headings: usize,
+    outline: Option<outline::Outline>,
     footnotes: BTreeMap<String, usize>,
     references: Arc<BTreeMap<String, (String, String)>>,
     events: usize,
@@ -30,9 +37,9 @@ pub(super) struct Renderer<'a, 'file> {
     comment: bool,
 }
 impl<'a, 'file> Renderer<'a, 'file> {
-    pub(super) fn new(output: &'a mut Output<'file>, appearance: &'a Appearance, path: Option<&'a Path>, report: &'a mut ExportReport) -> Self {
+    pub(super) fn new(output: &'a mut Output<'file>, appearance: &'a Appearance, path: Option<&'a Path>, report: &'a mut ExportReport, outline: bool) -> Self {
         Self { output, appearance, path, report, resource_bytes: 0, resource_count: 0, embed_count: 0, remote: Default::default(),
-            slugs: BTreeSet::new(), suffixes: BTreeMap::new(), headings: 0, footnotes: BTreeMap::new(),
+            slugs: BTreeSet::new(), suffixes: BTreeMap::new(), headings: 0, outline: outline.then(outline::Outline::default), footnotes: BTreeMap::new(),
             references: Arc::new(BTreeMap::new()), events: 0, hidden: HiddenHtml::default(), comment: false }
     }
     pub(super) fn document(&mut self, source: &str, title: &str) -> Result<(), String> {
@@ -40,6 +47,12 @@ impl<'a, 'file> Renderer<'a, 'file> {
         self.output.text(title)?;
         self.output.raw("</title><style>")?;
         self.output.raw(&stylesheet(self.appearance))?;
+        if self.outline.is_some() {
+            let theme = &self.appearance.theme;
+            self.output.raw(&format!(":root{{--outline-accent:{};--outline-border:{};--outline-hover:{}}}\n",
+                color(theme.link), color(theme.border), color(theme.hover)))?;
+            self.output.raw(include_str!("html/outline.css"))?;
+        }
         self.output.raw("</style></head><body><main class=\"nomo-document\">")?;
         let source = &source[nomo_syntax::front_matter_end(source).unwrap_or(0)..];
         let projected = nomo_syntax::project_comment_paragraphs(source, options());
@@ -60,7 +73,14 @@ impl<'a, 'file> Renderer<'a, 'file> {
             for warning in &self.report.warnings { self.output.raw("<li>")?; self.output.text(warning)?; self.output.raw("</li>")?; }
             self.output.raw("</ul></aside>")?;
         }
-        self.output.raw("</main></body></html>\n")
+        self.output.raw("</main>")?;
+        if let Some(outline) = self.outline.take() {
+            outline.write(self.output, self.appearance.outline_title)?;
+        }
+        self.output.raw("</body></html>\n")
+    }
+    fn outline_text(&mut self, value: &str) {
+        if let Some(outline) = &mut self.outline { outline.text(value); }
     }
     fn tick(&mut self) -> Result<(), String> {
         self.events += 1;
@@ -116,15 +136,20 @@ impl<'a, 'file> Renderer<'a, 'file> {
                             props.width = parsed.width; props.align = parsed.align; skip = end..end + attributes;
                         }
                     }
+                    self.outline_text(&props.alt);
                     self.image(&props)?;
                 }
                 Event::Start(Tag::Paragraph) => self.output.raw("<p>")?,
                 Event::End(TagEnd::Paragraph) => self.output.raw("</p>\n")?,
                 Event::Start(Tag::Heading { level, .. }) => {
                     let id = self.heading_id(&source[range.clone()])?;
+                    if let Some(outline) = &mut self.outline { outline.begin(level as u8, &id); }
                     self.output.raw(&format!("<h{} id=\"", level as u8))?; self.output.attr(&id)?; self.output.raw("\">")?;
                 }
-                Event::End(TagEnd::Heading(level)) => self.output.raw(&format!("</h{}>\n", level as u8))?,
+                Event::End(TagEnd::Heading(level)) => {
+                    if let Some(outline) = &mut self.outline { outline.end(); }
+                    self.output.raw(&format!("</h{}>\n", level as u8))?;
+                }
                 Event::Start(Tag::BlockQuote(kind)) => {
                     let class = kind.map(|kind| format!("callout-{}", format!("{kind:?}").to_ascii_lowercase())).unwrap_or_default();
                     self.output.raw("<blockquote class=\"")?; self.output.attr(&class)?; self.output.raw("\">")?;
@@ -166,9 +191,13 @@ impl<'a, 'file> Renderer<'a, 'file> {
                 }
                 Event::End(TagEnd::FootnoteDefinition) => self.output.raw("</aside>\n")?,
                 Event::FootnoteReference(label) => self.footnote_link(&label)?,
-                Event::Text(value) => self.output.text(&value)?,
-                Event::Code(value) => { self.output.raw("<code>")?; self.output.text(&value)?; self.output.raw("</code>")?; }
-                Event::InlineMath(value) => self.math(&value, false)?, Event::DisplayMath(value) => self.math(&value, true)?,
+                Event::Text(value) => { self.outline_text(&value); self.output.text(&value)?; }
+                Event::Code(value) => {
+                    self.outline_text(&value);
+                    self.output.raw("<code>")?; self.output.text(&value)?; self.output.raw("</code>")?;
+                }
+                Event::InlineMath(value) => { self.outline_text(&value); self.math(&value, false)?; }
+                Event::DisplayMath(value) => self.math(&value, true)?,
                 Event::Html(value) | Event::InlineHtml(value) => {
                     if let Some(run) = html_table::atom_at(source, range.start).filter(|run| run.atom.is_some()) {
                         self.atom(run.atom.unwrap())?;
@@ -181,7 +210,8 @@ impl<'a, 'file> Renderer<'a, 'file> {
                         skip = range.start..details.end;
                     } else { self.raw_html(&value)?; }
                 }
-                Event::SoftBreak | Event::HardBreak => self.output.raw("<br>\n")?, Event::Rule => self.output.raw("<hr>\n")?,
+                Event::SoftBreak | Event::HardBreak => { self.outline_text(" "); self.output.raw("<br>\n")?; }
+                Event::Rule => self.output.raw("<hr>\n")?,
                 Event::TaskListMarker(done) => self.output.raw(if done { "<input type=\"checkbox\" disabled checked> " } else { "<input type=\"checkbox\" disabled> " })?,
                 Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => {},
                 _ => self.report.warn("部分扩展结构按文本导出"),
@@ -189,9 +219,13 @@ impl<'a, 'file> Renderer<'a, 'file> {
         }
         Ok(())
     }
-    fn heading_id(&mut self, source: &str) -> Result<String, String> {
+    fn count_heading(&mut self) -> Result<(), String> {
         self.headings += 1;
         if self.headings > 16384 { return Err("标题数量超过 HTML 导出预算。".into()); }
+        Ok(())
+    }
+    fn heading_id(&mut self, source: &str) -> Result<Arc<str>, String> {
+        self.count_heading()?;
         let mut title = String::new();
         for event in Parser::new_ext(source, options()) {
             match event {
@@ -202,11 +236,15 @@ impl<'a, 'file> Renderer<'a, 'file> {
         let filtered: String = title.to_lowercase().chars().filter(|ch| ch.is_alphanumeric() || ch.is_whitespace() || *ch == '-').collect();
         let base = filtered.split_whitespace().collect::<Vec<_>>().join("-");
         let base = if base.is_empty() { format!("heading-{}", self.headings) } else { base };
+        Ok(self.unique_id(base))
+    }
+    fn unique_id(&mut self, base: String) -> Arc<str> {
         let mut slug = base.clone();
         let suffix = self.suffixes.entry(base.clone()).or_insert(2);
-        while self.slugs.contains(&slug) { slug = format!("{base}-{suffix}"); *suffix += 1; }
+        while self.slugs.contains(slug.as_str()) { slug = format!("{base}-{suffix}"); *suffix += 1; }
+        let slug: Arc<str> = slug.into();
         self.slugs.insert(slug.clone());
-        Ok(slug)
+        slug
     }
     fn footnote(&mut self, label: &str) -> Result<usize, String> {
         if let Some(id) = self.footnotes.get(label) { return Ok(*id); }
@@ -221,7 +259,7 @@ impl<'a, 'file> Renderer<'a, 'file> {
     }
     fn atom(&mut self, atom: InlineAtom) -> Result<(), String> {
         match atom {
-            InlineAtom::Math(source) => self.math(&source, false),
+            InlineAtom::Math(source) => { self.outline_text(&source); self.math(&source, false) }
             InlineAtom::Comment(content) => {
                 if matches!(content.trim(), "toc" | "/toc") || crate::text_document::markdown_lint::is_directive(&content) { return Ok(()); }
                 self.output.raw("<span class=\"comment\" title=\"注释\">")?;
@@ -229,8 +267,11 @@ impl<'a, 'file> Renderer<'a, 'file> {
                 self.output.raw("</span>")
             }
             InlineAtom::Footnote(label) => self.footnote_link(&label),
-            InlineAtom::Image { src, alt, width, align, height } => self.sized_image(&ImageProperties { src, alt, title: String::new(),
-                width: width.map(|width| match width { ImageWidth::Pixels(n) => format!("{n}px"), ImageWidth::Percent(n) => format!("{n}%") }).unwrap_or_default(), align: align.unwrap_or_default() }, height),
+            InlineAtom::Image { src, alt, width, align, height } => {
+                self.outline_text(&alt);
+                self.sized_image(&ImageProperties { src, alt, title: String::new(),
+                    width: width.map(|width| match width { ImageWidth::Pixels(n) => format!("{n}px"), ImageWidth::Percent(n) => format!("{n}%") }).unwrap_or_default(), align: align.unwrap_or_default() }, height)
+            }
         }
     }
     fn raw_html(&mut self, input: &str) -> Result<(), String> {
@@ -262,20 +303,37 @@ impl<'a, 'file> Renderer<'a, 'file> {
                         title: tag.attrs.get("title").cloned().unwrap_or_default(), width: size("width").unwrap_or_default(),
                         align: tag.attrs.get("data-align").or_else(|| tag.attrs.get("align")).cloned().unwrap_or_default() };
                     let height = size("height").and_then(|value| value.parse::<f32>().ok());
+                    self.outline_text(&props.alt);
                     self.sized_image(&props, height)?; continue;
                 }
                 if !output_tag(&tag.name) || tag.name == "img" { continue; }
-                if tag.closing { self.output.raw(&format!("</{}>", tag.name))?; continue; }
+                let heading = match tag.name.as_bytes() {
+                    [b'h', level @ b'1'..=b'6'] if self.outline.is_some() => Some(*level - b'0'),
+                    _ => None,
+                };
+                if tag.closing {
+                    if heading.is_some() && let Some(outline) = &mut self.outline { outline.end(); }
+                    self.output.raw(&format!("</{}>", tag.name))?;
+                    continue;
+                }
                 self.output.raw(&format!("<{}", tag.name))?;
+                if let Some(level) = heading {
+                    self.count_heading()?;
+                    let base = tag.attrs.get("id").filter(|id| !id.is_empty() && valid_id(id)).cloned()
+                        .unwrap_or_else(|| format!("nomo_html_{}", self.headings));
+                    let id = self.unique_id(base);
+                    self.output.raw(" id=\"")?; self.output.attr(&id)?; self.output.raw("\"")?;
+                    if let Some(outline) = &mut self.outline { outline.begin(level, &id); }
+                }
+                if tag.name == "br" { self.outline_text(" "); }
                 let css = crate::nomo_mark::html_style::safe_tag_style(&tag, Some(&self.appearance.theme));
                 if !css.is_empty() { self.output.raw(" style=\"")?; self.output.attr(&css)?; self.output.raw("\"")?; }
                 for (name, value) in &tag.attrs {
-                    if name == "style" { continue; }
+                    if name == "style" || (heading.is_some() && name == "id") { continue; }
                     let value = match name.as_str() {
                         "href" if tag.name == "a" => self.link(value),
                         "title" => Some(value.clone()),
-                        "id" | "name" if (name == "id" || tag.name == "a") && value.len() <= 256
-                            && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace()) => Some(value.clone()),
+                        "id" | "name" if (name == "id" || tag.name == "a") && valid_id(value) => Some(value.clone()),
                         "width" if matches!(tag.name.as_str(), "table" | "col" | "th" | "td") => image_dimension(value),
                         "valign" if matches!(value.as_str(), "top" | "middle" | "bottom" | "baseline") => Some(value.clone()),
                         "open" if tag.name == "details" => Some(String::new()),
@@ -289,12 +347,17 @@ impl<'a, 'file> Renderer<'a, 'file> {
                 }
                 self.output.raw(">")?;
                 if tag.self_closing && !matches!(tag.name.as_str(), "br" | "hr" | "wbr" | "col") {
+                    if heading.is_some() && let Some(outline) = &mut self.outline { outline.end(); }
                     self.output.raw(&format!("</{}>", tag.name))?;
                 }
             } else {
                 let step = input[at..].chars().next().unwrap().len_utf8();
                 let end = input[at + step..].find('<').map_or(input.len(), |n| at + step + n);
-                if !self.hidden.active() { self.output.text(&html_escape::decode_html_entities(&input[at..end]))?; }
+                if !self.hidden.active() {
+                    let value = html_escape::decode_html_entities(&input[at..end]);
+                    self.outline_text(&value);
+                    self.output.text(&value)?;
+                }
                 at = end;
             }
         }

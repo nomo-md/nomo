@@ -2,6 +2,7 @@
 use super::*;
 use crate::ui::toolbar_i18n::{ToolbarLocale, UiMessage};
 use crate::document_export::{self, Appearance, ExportPermit, Snapshot, Format};
+use crate::nomo_mark::document_host::save_dialog::ExportOption;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -9,48 +10,59 @@ enum OutputCommand { Export(Format), Print }
 
 type Target = Option<(Format, PathBuf)>;
 
-fn pdf_target(choice: Option<(PathBuf, bool)>) -> Target {
-    choice.map(|(path, include)| (if include { Format::AnnotatedPdf } else { Format::Pdf }, path))
+fn export_target(option: ExportOption, choice: Option<(PathBuf, bool)>) -> Target {
+    let (path, include) = choice?;
+    let format = match (option, include) {
+        (ExportOption::PdfReviews, false) => Format::Pdf,
+        (ExportOption::PdfReviews, true) => Format::AnnotatedPdf,
+        (ExportOption::HtmlOutline, false) => Format::Html,
+        (ExportOption::HtmlOutline, true) => Format::HtmlWithOutline,
+    };
+    Some((format, path))
 }
 
 // 只针对本次快照询问，不把勾选状态带到下一个文档或下次导出。
-fn prompt_pdf(directory: PathBuf, filename: String, request: WindowRequest, window: &mut Window, cx: &mut App)
+fn prompt_export(option: ExportOption, directory: PathBuf, filename: String, request: WindowRequest, window: &mut Window, cx: &mut App)
     -> Task<Result<Target, String>>
 {
     #[cfg(windows)]
     {
-        let response = match crate::nomo_mark::document_host::save_dialog::windows::prompt_pdf(
-            window, directory, filename, ToolbarLocale::current(cx), request,
+        let response = match crate::nomo_mark::document_host::save_dialog::windows::prompt_export(
+            window, option, directory, filename, ToolbarLocale::current(cx), request,
         ) {
             Ok(response) => response,
             Err(error) => return Task::ready(Err(error.to_string())),
         };
         cx.spawn(async move |_| {
             let choice = response.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-            Ok(pdf_target(choice))
+            Ok(export_target(option, choice))
         })
     }
     #[cfg(not(windows))]
     {
         // GPUI 的通用系统保存框不提供自定义控件，沿用应用的勾选框和取消流程。
-        let options = dialogs::choose(pdf_options(&filename), window, cx);
+        let options = dialogs::choose(export_options(option, &filename), window, cx);
         cx.spawn(async move |cx| {
             let choice = options.await;
             if choice.index != 0 || request.is_cancelled() { return Ok(None); }
             let response = cx.update(|cx| cx.prompt_for_new_path(&directory, Some(&filename)));
             let path = response.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-            Ok(pdf_target(path.map(|path| (path, choice.remember))))
+            Ok(export_target(option, path.map(|path| (path, choice.remember))))
         })
     }
 }
 
 #[cfg(any(not(windows), test))]
-fn pdf_options(filename: &str) -> dialogs::SecondaryDialog {
+fn export_options(option: ExportOption, filename: &str) -> dialogs::SecondaryDialog {
     use dialogs::{SecondaryAction, SecondaryDialog, SecondaryKind, Tone};
+    let title = match option {
+        ExportOption::PdfReviews => "shortcuts.exportPdf",
+        ExportOption::HtmlOutline => "shortcuts.exportHtml",
+    };
     SecondaryDialog {
-        kind: SecondaryKind::Export, title: UiMessage::new("shortcuts.exportPdf"),
+        kind: SecondaryKind::Export, title: UiMessage::new(title),
         message: UiMessage::raw(filename), detail: None, notes: None, leading: Vec::new(),
-        remember: Some(UiMessage::new("review.includePdf")),
+        remember: Some(UiMessage::new(option.label_key())),
         actions: vec![
             SecondaryAction::new(UiMessage::toolbar("confirm"), IconName::Check, Tone::Primary).with_mnemonic('o'),
             SecondaryAction::new(UiMessage::toolbar("cancel"), IconName::Close, Tone::Normal).with_mnemonic('c'),
@@ -114,8 +126,13 @@ impl Workspace {
                 let directory=local.as_deref().unwrap_or(directory);
                 let suffix = if format == Format::CleanMarkdown { "-clean" } else { "" };
                 let filename = format!("{}{suffix}.{}", Path::new(&title).file_stem().unwrap_or_else(|| std::ffi::OsStr::new("未命名")).to_string_lossy(), format.extension());
-                if reviews_enabled && format == Format::Pdf && snapshot.has_pdf_reviews() {
-                    Some(prompt_pdf(directory.to_owned(), filename, request.clone(), window, cx))
+                let option = match format {
+                    Format::Html => Some(ExportOption::HtmlOutline),
+                    Format::Pdf if reviews_enabled && snapshot.has_pdf_reviews() => Some(ExportOption::PdfReviews),
+                    _ => None,
+                };
+                if let Some(option) = option {
+                    Some(prompt_export(option, directory.to_owned(), filename, request.clone(), window, cx))
                 } else {
                     let response = cx.prompt_for_new_path(directory, Some(&filename));
                     Some(cx.spawn(async move |_, _| {
@@ -198,18 +215,33 @@ mod tests {
     #[test]
     fn pdf_export_requires_explicit_opt_in_and_keeps_the_confirmed_filename() {
         let path = PathBuf::from("报告.pdf");
-        assert_eq!(pdf_target(None), None);
+        assert_eq!(export_target(ExportOption::PdfReviews, None), None);
         for (include, expected) in [(false, Format::Pdf), (true, Format::AnnotatedPdf), (false, Format::Pdf)] {
-            assert_eq!(pdf_target(Some((path.clone(), include))), Some((expected, path.clone())));
+            assert_eq!(export_target(ExportOption::PdfReviews, Some((path.clone(), include))), Some((expected, path.clone())));
         }
     }
 
     #[test]
     fn pdf_export_has_one_localized_option_and_a_short_success_message() {
-        let options = pdf_options("walk.pdf");
+        let options = export_options(ExportOption::PdfReviews, "walk.pdf");
         assert_eq!(options.cancel, 1);
         let locale = ToolbarLocale::fallback();
         assert_eq!(options.remember.unwrap().render(locale), "包含批注");
         assert_eq!(UiMessage::new("export.complete").render(locale), "导出成功");
+    }
+
+    #[test]
+    fn html_export_outline_is_optional_per_document() {
+        let option = ExportOption::HtmlOutline;
+        let locale = ToolbarLocale::fallback();
+        let options = export_options(option, "walk.htm");
+        assert_eq!(options.title.render(locale), "导出 HTML");
+        assert_eq!(options.remember.unwrap().render(locale), "包含文档大纲");
+        assert_eq!(options.cancel, 1);
+        assert_eq!(export_target(option, None), None);
+        let path = PathBuf::from("walk.htm");
+        for (include, expected) in [(false, Format::Html), (true, Format::HtmlWithOutline), (false, Format::Html)] {
+            assert_eq!(export_target(option, Some((path.clone(), include))), Some((expected, path.clone())));
+        }
     }
 }
