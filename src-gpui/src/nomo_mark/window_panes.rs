@@ -1438,16 +1438,19 @@ impl DocumentHost {
                 });
             },
         ).absolute().size_0();
-        let owner = self.panes[pane].control.downgrade();
+        let overlay = host.clone();
         // 跨片段预编辑要在同一栏的正文上方绘制，不能被活动片段自己的边界裁掉。
         let preedit = gpui::canvas(|_,_,_| (), move |_, _, window, cx| {
-            if let Some(view) = owner.upgrade() {
-                let view = view.read(cx);
-                if view.host.interaction.composing {
-                    view.paint_pane_composition(&Theme::ui(cx), window);
-                } else if let Some(rect) = view.transfer_caret() {
-                    crate::layout::paint_box(crate::ui::caret::snapped(rect, window.scale_factor()), Theme::ui(cx).caret, 0., None, window);
-                }
+            let Some(host) = overlay.upgrade() else { return; };
+            let host = host.read(cx);
+            let Some(state) = host.panes.get(pane).filter(|state| state.id == id) else { return; };
+            let view = state.control.read(cx);
+            if view.host.interaction.composing && view.windowed_navigation {
+                let others = state.viewport.mounts.iter().filter(|mount| mount.view != state.control)
+                    .map(|mount| mount.view.read(cx));
+                view.paint_pane_composition(host.total_bytes, state.scroll.bounds(), others, &Theme::ui(cx), window);
+            } else if let Some(rect) = view.transfer_caret() {
+                crate::layout::paint_box(crate::ui::caret::snapped(rect, window.scale_factor()), Theme::ui(cx).caret, 0., None, window);
             }
         }).absolute().size_0();
         let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx)).child(preedit)

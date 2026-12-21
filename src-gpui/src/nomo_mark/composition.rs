@@ -197,8 +197,41 @@ impl NomoMark {
         self.foreign_caret.filter(|(at, _)| *at == start).map(|(_, rect)| rect)
     }
 
-    pub(in crate::nomo_mark) fn paint_pane_composition(&self, theme: &Theme, window: &mut Window) {
-        if self.replacement_start().is_some() { self.paint_external_composition(theme, window); }
+    /// 预编辑只遮住本栏内正在替换的可见内容。撤销组字时不必重建任何片段。
+    pub(in crate::nomo_mark) fn paint_pane_composition<'a>(
+        &self, total: u64, viewport: Bounds<Pixels>, others: impl Iterator<Item = &'a NomoMark>,
+        theme: &Theme, window: &mut Window,
+    ) {
+        let Some((origin, preview)) = self.external_preview() else { return; };
+        let selection = self.host.selection;
+        if self.cell_selection.is_none() && total > 0 && selection.range() == (0..total) {
+            let rect = Bounds::new(origin, size(px(preview.max_line_width().max(2.)), px(preview.height())));
+            if !viewport.intersect(&rect).is_empty() {
+                paint_box(viewport, theme.surface, 0., None, window);
+                self.paint_preedit(origin, preview, theme, window);
+            }
+            return;
+        }
+        if self.cell_selection.is_none() && !selection.range().is_empty() {
+            let id = &self.host.parsed.identity;
+            for other in others {
+                let other_id = &other.host.parsed.identity;
+                if other_id.revision == id.revision && other_id.document_id == id.document_id {
+                    other.mask_replacement(selection, theme, window);
+                }
+            }
+        }
+        self.paint_external_composition(theme, window);
+    }
+
+    fn mask_replacement(&self, selection: DocumentSelection, theme: &Theme, window: &mut Window) {
+        let (Some(layout), Some(bounds), Some(visible)) = (&self.layout, self.bounds, self.visible_bounds) else { return; };
+        let Some(range) = selection.highlight_in(&self.host.parsed.identity) else { return; };
+        let clip = f32::from(visible.top() - bounds.top())..f32::from(visible.bottom() - bounds.top());
+        for (x, y, w, h) in layout.selection_rects(range, clip, &self.host.parsed.source) {
+            let rect = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h))).intersect(&visible);
+            if !rect.is_empty() { paint_box(rect, theme.surface, 0., None, window); }
+        }
     }
 
     fn external_preview(&self) -> Option<(Point<Pixels>, &TextLayout)> {
@@ -220,9 +253,53 @@ impl NomoMark {
         Some((self.host.parsed.identity.clone(), Bounds::new(origin + point(px(x), px(line as f32 * layout.line_height)),
             size(px(1.5), px(layout.line_height)))))
     }
+    // 预编辑仍在独立缓冲中。用本行已有的字形重绘后缀，避免选中 alpha 输入 X 时看到 Xpha。
+    // 跨行、对象和双向行只能覆盖原选区，不把一段文字移入相邻的视觉行。
+    fn paint_replacement_row(&self, origin: Point<Pixels>, preview: &TextLayout, theme: &Theme, window: &mut Window) {
+        let (Some(block), Some(bounds)) = (&self.layout, self.bounds) else { return; };
+        let Some(selection) = self.host.selection.highlight_in(&self.host.parsed.identity) else { return; };
+        if self.cell_selection.is_some() { return; }
+        if self.replacement_start().is_some() {
+            self.mask_replacement(self.host.selection, theme, window);
+            return;
+        }
+        let top: f32 = (origin.y - bounds.top()).into();
+        let width = preview.max_line_width();
+        if preview.lines.len() == 1 {
+            for item in &block.items {
+                let DisplayItem::Text { x, y, layout, map } = item else { continue; };
+                if top < y - 0.5 || top >= y + layout.height() { continue; }
+                let Some(seg) = map.iter().find(|seg| seg.exact && seg.source <= selection.start && selection.end <= seg.source_end) else { continue; };
+                let range = seg.text.start + (selection.start - seg.source)..seg.text.start + (selection.end - seg.source);
+                let Some((row, left, right, end)) = layout.inline_replacement(range) else { break; };
+                let offset = row as f32 * layout.line_height;
+                let start = bounds.origin + point(px(x + left), px(y + offset));
+                let delta = width - (right - left);
+                if (start.x - origin.x).abs() > px(0.5) || (start.y - origin.y).abs() > px(0.5)
+                    || px(x + end + delta) > bounds.size.width { break; }
+                let height = px(layout.line_height);
+                let tail = (end - right).max(0.);
+                paint_box(Bounds::new(start, size(px((end - left).max(width + tail)), height)), theme.surface, 0., None, window);
+                if tail > 0. {
+                    let clip = Bounds::new(start + point(px(width), px(0.)), size(px(tail), height));
+                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                        layout.paint(bounds.origin + point(px(x + delta), px(*y)), offset..offset + layout.line_height, theme, window);
+                    });
+                }
+                return;
+            }
+        }
+        self.mask_replacement(self.host.selection, theme, window);
+    }
+
     pub(super) fn paint_external_composition(&self, theme: &Theme, window: &mut Window) {
-        let Some(composition) = self.external_composition.as_ref() else { return; };
         let Some((origin, layout)) = self.external_preview() else { return; };
+        self.paint_replacement_row(origin, layout, theme, window);
+        self.paint_preedit(origin, layout, theme, window);
+    }
+
+    fn paint_preedit(&self, origin: Point<Pixels>, layout: &TextLayout, theme: &Theme, window: &mut Window) {
+        let Some(composition) = self.external_composition.as_ref() else { return; };
         paint_box(Bounds::new(origin, size(px(layout.max_line_width().max(2.0)), px(layout.height()))), theme.surface, 0.0, None, window);
         for (line, x, width) in layout.range_rects(composition.selected.clone()) {
             paint_box(Bounds::new(origin + point(px(x), px(line as f32 * layout.line_height)), size(px(width), px(layout.line_height))),

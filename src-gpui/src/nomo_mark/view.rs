@@ -2667,7 +2667,7 @@ impl NomoMark {
             {
                 paint_box(crate::ui::caret::snapped(caret, window.scale_factor()), if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
             }
-            if self.replacement_start().is_none() { self.paint_external_composition(&theme, window); }
+            if !self.windowed_navigation { self.paint_external_composition(&theme, window); }
         });
         // 角标位于正文左侧留白，沿用外层编辑区裁切，不能套用正文矩形的裁切。
         if let Some(numbers) = &self.line_numbers {

@@ -401,6 +401,19 @@ impl TextLayout {
         self.logical_x(line, line.end).max(0.0)
     }
 
+    /// 仅在同一普通视觉行内平移组字后的文字。双向行、虚拟连字符和行内对象保留原排版。
+    pub(crate) fn inline_replacement(&self, range: Range<usize>) -> Option<(usize, f32, f32, f32)> {
+        let row = self.line_for_offset(range.start);
+        let line = self.lines.get(row)?;
+        if range.is_empty() || range.end > line.end || line.bidi.is_some() || line.hyphen.is_some()
+            || self.objects.iter().any(|object| (line.start..line.end).contains(&object.at)) {
+            return None;
+        }
+        let left = self.x_in_line(line, range.start);
+        let right = self.x_in_line(line, range.end);
+        (right > left).then(|| (row, left, right, self.line_width(line)))
+    }
+
     pub fn x_in_line(&self, line: &VisualLine, offset: usize) -> f32 {
         line.bidi.as_ref().map_or_else(|| self.logical_x(line, offset), |b| b.caret(offset))
     }
