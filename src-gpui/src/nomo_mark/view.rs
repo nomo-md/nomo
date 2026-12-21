@@ -13,7 +13,7 @@ use crate::{
     editor::{self, ViewMode},
     embeds::EmbedStore,
     images::ImageStore,
-    layout::{layout_text, paint_box},
+    layout::{Caret, layout_text, paint_box},
     markdown::render::{
         BlockLayout, DisplayItem, MapSeg, RenderEnv, layout_parsed,
     },
@@ -1077,6 +1077,9 @@ impl NomoMark {
         self.ensure_horizontal_caret();
     }
     fn visual_caret_at(&self, at: usize) -> Option<(f32, f32, f32)> {
+        self.locate_caret(at).map(Caret::geometry)
+    }
+    fn locate_caret(&self, at: usize) -> Option<Caret> {
         let layout = self.layout.as_ref()?;
         if let Some(cell) = self.active_implicit_cell() {
             if at == self.local_cursor() {
@@ -1084,7 +1087,7 @@ impl NomoMark {
             }
         }
         let byte = self.host.parsed.identity.from_byte + at as u64;
-        layout.caret_at_with_affinity(at, self.upstream_caret == Some(byte))
+        layout.locate_caret(at, self.upstream_caret == Some(byte))
     }
     fn horizontal(&mut self, forward: bool, word: bool, extend: bool, cx: &mut Context<Self>) {
         if self.keyboard_protected() {
@@ -1883,7 +1886,7 @@ impl NomoMark {
                         self.host.interaction.horizontal_offsets.insert(base + source.start as u64, next);
                         continue;
                     }
-                    let caret = if let Some(cell) = implicit { layout.implicit_table_caret(cell) }
+                    let caret = if let Some(cell) = implicit { layout.implicit_table_caret(cell).map(Caret::geometry) }
                         else { layout.caret_at_with_affinity(at, self.upstream_caret == Some(self.host.selection.head_byte)) };
                     if let Some((x, _, _)) = caret {
                         let current = offset.get();
@@ -2102,6 +2105,9 @@ impl NomoMark {
         self.document_caret_bounds(byte)
     }
     fn document_caret_bounds(&self, byte: u64) -> Option<(WindowIdentity, Bounds<Pixels>)> {
+        Some((self.host.parsed.identity.clone(), self.document_caret(byte)?.line))
+    }
+    pub(super) fn document_caret(&self, byte: u64) -> Option<Caret> {
         if self.layout_key.as_ref()?.0.identity != self.host.parsed.identity {
             return None;
         }
@@ -2128,15 +2134,14 @@ impl NomoMark {
                 if source.contains(&local) && !body.caret_visible(local, *w, *h, self.upstream_caret == Some(byte)) { return None; }
             }
         }
-        let (x, y, h) = self.visual_caret_at(local)?;
+        let mut caret = self.locate_caret(local)?;
+        let x = f32::from(caret.line.left());
         let width = f32::from(bounds.size.width);
         let caret_width = crate::layout::CARET_WIDTH;
         // 满宽图片的右缘和正文裁切边界重合，保留一整条可见光标。
-        let x = if (width - x).abs() < caret_width { (width - caret_width).max(0.0) } else { x };
-        Some((
-            self.host.parsed.identity.clone(),
-            Bounds::new(bounds.origin + point(px(x), px(y)), size(px(caret_width), px(h))),
-        ))
+        if (width - x).abs() < caret_width { caret.line.origin.x = px((width - caret_width).max(0.0)); }
+        caret.line.origin += bounds.origin;
+        Some(caret)
     }
     #[cfg(target_os = "macos")]
     fn clear_ime_geometry(&mut self) {
@@ -2659,13 +2664,13 @@ impl NomoMark {
             }
             let caret = (self.focus.is_focused(window) && self.host.presentation == Presentation::Editable
                 && self.external_composition.is_none() && self.cell_selection.is_none() && selected.is_empty())
-                .then(|| self.caret_bounds(selected.start)).flatten()
-                .filter(|(_, rect)| self.visible_bounds.is_some_and(|visible| !visible.intersect(rect).is_empty()));
+                .then(|| self.document_caret(selected.start)).flatten()
+                .filter(|caret| self.visible_bounds.is_some_and(|visible| !visible.intersect(&caret.line).is_empty()));
             let steady = self.host.interaction.composing || self.dragging_selection();
             if self.blink.visible(caret.is_some(), steady, window, cx)
-                && let Some((_, caret)) = caret
+                && let Some(caret) = caret
             {
-                paint_box(crate::ui::caret::snapped(caret, window.scale_factor()), if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
+                paint_box(crate::ui::caret::snapped(caret, window), if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
             }
             if !self.windowed_navigation { self.paint_external_composition(&theme, window); }
         });

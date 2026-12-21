@@ -214,8 +214,8 @@ pub(super) fn paint(entity: &Entity<TextField>, bounds: Bounds<Pixels>, window: 
         layout.paint(origin, scroll..bottom, &theme, window);
         let row = layout.caret_row(cursor, field.upstream);
         let x = layout.x_in_line(&layout.lines[row], cursor);
-        let at = origin + point(px(x), px(row as f32 * LINE + 2.0));
-        field.paint_caret(Bounds::new(at, size(px(crate::layout::CARET_WIDTH), px(LINE - 4.))), &theme, window, cx);
+        let caret = layout.caret_box(x, row as f32 * LINE, row, cursor).translated(origin.x.into(), origin.y.into());
+        field.paint_caret(caret, &theme, window, cx);
     });
     entity.update(cx, |field, _| {
         if let Some(rows) = &mut field.multiline {

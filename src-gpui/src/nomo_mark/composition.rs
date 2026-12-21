@@ -249,9 +249,13 @@ impl NomoMark {
             let caret = self.replacement_start().or_else(|| self.document_caret_bounds(anchor).map(|(_, b)| b))?;
             return Some((self.host.parsed.identity.clone(), caret));
         };
-        let (line, x) = layout.caret(at.min(layout.text.len()));
-        Some((self.host.parsed.identity.clone(), Bounds::new(origin + point(px(x), px(line as f32 * layout.line_height)),
-            size(px(1.5), px(layout.line_height)))))
+        Some((self.host.parsed.identity.clone(), Self::preedit_caret(origin, layout, at).line))
+    }
+
+    fn preedit_caret(origin: Point<Pixels>, layout: &TextLayout, at: usize) -> Caret {
+        let at = at.min(layout.text.len());
+        let (row, x) = layout.caret(at);
+        layout.caret_box(x, row as f32 * layout.line_height, row, at).translated(origin.x.into(), origin.y.into())
     }
     // 预编辑仍在独立缓冲中。用本行已有的字形重绘后缀，避免选中 alpha 输入 X 时看到 Xpha。
     // 跨行、对象和双向行只能覆盖原选区，不把一段文字移入相邻的视觉行。
@@ -310,9 +314,9 @@ impl NomoMark {
             paint_box(Bounds::new(origin + point(px(x), px((line + 1) as f32 * layout.line_height - 1.0)), size(px(width), px(1.0))),
                 theme.caret, 0.0, None, window);
         }
-        if self.focus.is_focused(window) && window.is_window_active()
-            && let Some((_, caret)) = self.external_caret_bounds(composition.selected.end) {
-            paint_box(crate::ui::caret::snapped(caret, window.scale_factor()), theme.caret, 0.0, None, window);
+        if self.focus.is_focused(window) && window.is_window_active() {
+            let caret = Self::preedit_caret(origin, layout, composition.selected.end);
+            paint_box(crate::ui::caret::snapped(caret, window), theme.caret, 0.0, None, window);
         }
     }
 }

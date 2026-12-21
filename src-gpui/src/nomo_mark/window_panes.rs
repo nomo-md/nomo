@@ -1453,8 +1453,8 @@ impl DocumentHost {
                 let others = state.viewport.mounts.iter().filter(|mount| mount.view != state.control)
                     .map(|mount| mount.view.read(cx));
                 view.paint_pane_composition(host.total_bytes, state.scroll.bounds(), others, &Theme::ui(cx), window);
-            } else if let Some(rect) = view.transfer_caret() {
-                crate::layout::paint_box(crate::ui::caret::snapped(rect, window.scale_factor()), Theme::ui(cx).caret, 0., None, window);
+            } else if let Some(caret) = view.transfer_caret() {
+                crate::layout::paint_box(crate::ui::caret::snapped(caret, window), Theme::ui(cx).caret, 0., None, window);
             }
         }).absolute().size_0();
         let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx)).child(preedit)

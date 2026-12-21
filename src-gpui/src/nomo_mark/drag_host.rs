@@ -200,9 +200,9 @@ impl DocumentHost {
                 .scroll
                 .bounds()
                 .contains(&motion.position)
-                .then(|| target.read(cx).caret_bounds(hit.byte))
+                .then(|| target.read(cx).document_caret(hit.byte))
                 .flatten()
-                .map(|(_, rect)| (hit.byte, rect));
+                .map(|caret| (hit.byte, caret));
             self.control.update(cx, |v, _| v.update_transfer(motion.position, drop));
         } else {
             self.control.update(cx, |v, cx| v.extend_drag_at(motion.position, hit, scrolled, cx));

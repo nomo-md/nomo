@@ -207,12 +207,12 @@ impl TextField {
         }
     }
 
-    fn paint_caret(&self, rect: Bounds<Pixels>, theme: &Theme, window: &mut Window, cx: &App) {
+    fn paint_caret(&self, caret: crate::layout::Caret, theme: &Theme, window: &mut Window, cx: &App) {
         let visible = self.selected.is_empty()
             && self.focus.is_focused(window)
-            && !window.content_mask().bounds.intersect(&rect).is_empty();
+            && !window.content_mask().bounds.intersect(&caret.line).is_empty();
         if self.blink.visible(visible, self.drag.is_some() || self.is_composing(), window, cx) {
-            window.paint_quad(fill(caret::snapped(rect, window.scale_factor()), theme.caret));
+            window.paint_quad(fill(caret::snapped(caret, window), theme.caret));
         }
     }
 

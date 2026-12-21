@@ -6,7 +6,7 @@
 
 use super::highlight;
 use crate::embeds::{EmbedKind, EmbedState};
-use crate::layout::{ColorRole, InlineAsset, InlineObject, InlineStyle, OBJECT_CHAR, ParaSpec, TextLayout, Wrap, layout_text};
+use crate::layout::{Caret, ColorRole, InlineAsset, InlineObject, InlineStyle, OBJECT_CHAR, ParaSpec, TextLayout, Wrap, layout_text};
 use crate::theme::{Family, Metrics};
 use crate::nomo_mark::parse::ParsedWindow;
 use crate::nomo_mark::table::{ImplicitCell, cell_content_start};
@@ -66,7 +66,7 @@ pub enum DisplayItem {
     CalloutHeader { x: f32, y: f32, size: f32, button_offset: f32, source: usize, kind: BlockQuoteKind, role: ColorRole },
     /// 当前窗口内单元格的真实边界，供控件命中和矩形选区使用；不绘制正文。
     TableCell { x: f32, y: f32, w: f32, h: f32, table: usize, row: usize, column: usize, rowspan: usize, colspan: usize, source: Range<usize> },
-    ImplicitTableCell { x: f32, y: f32, w: f32, h: f32, caret: (f32, f32, f32), table: usize, row: usize, cell: ImplicitCell },
+    ImplicitTableCell { x: f32, y: f32, w: f32, h: f32, caret: Caret, table: usize, row: usize, cell: ImplicitCell },
     /// 宽表格及无法拆开的段落只在自己的矩形内横向滚动，宿主纵向调度保持原位。
     Horizontal {x:f32,y:f32,w:f32,h:f32,content_width:f32,source:Range<usize>,offset:Rc<std::cell::Cell<f32>>,layout:Box<BlockLayout>},
     Text { x: f32, y: f32, layout: Rc<TextLayout>, map: Vec<MapSeg> },
@@ -211,14 +211,14 @@ impl BlockLayout {
         })
     }
 
-    pub(crate) fn implicit_table_caret(&self, target: ImplicitCell) -> Option<(f32, f32, f32)> {
+    pub(crate) fn implicit_table_caret(&self, target: ImplicitCell) -> Option<Caret> {
         self.items.iter().find_map(|item| match item {
-            DisplayItem::ImplicitTableCell { x, y, caret: (dx, dy, height), cell, .. } if *cell == target =>
-                Some((x + dx, y + dy, *height)),
+            DisplayItem::ImplicitTableCell { x, y, caret, cell, .. } if *cell == target =>
+                Some(caret.translated(*x, *y)),
             DisplayItem::Horizontal { x, y, w, offset, layout, .. } =>
-                layout.implicit_table_caret(target).and_then(|(cx, cy, height)| {
-                    let cx = cx - offset.get();
-                    (0.0 <= cx && cx < *w).then_some((x + cx, y + cy, height))
+                layout.implicit_table_caret(target).and_then(|caret| {
+                    let cx = f32::from(caret.line.left()) - offset.get();
+                    (0.0 <= cx && cx < *w).then(|| caret.translated(x - offset.get(), *y))
                 }),
             _ => None,
         })
@@ -653,26 +653,30 @@ impl BlockLayout {
         self.caret_at_with_affinity(source, false)
     }
     pub fn caret_at_with_affinity(&self, source: usize, upstream: bool) -> Option<(f32,f32,f32)> {
+        self.locate_caret(source, upstream).map(Caret::geometry)
+    }
+    pub(crate) fn locate_caret(&self, source: usize, upstream: bool) -> Option<Caret> {
         let mut best = None;
         let mut distance = usize::MAX;
         let mut image_end = None;
         for item in &self.items {
             if let DisplayItem::CodeBody { x, y, source: range, body, .. } = item {
                 if range.contains(&source) {
-                    if let Some((sx, sy, h)) = body.code.caret_at_with_affinity(source, upstream) {
+                    if let Some(caret) = body.code.locate_caret(source, upstream) {
                         let (dx, dy) = body.offset.get();
-                        return Some((x+body.gutter+sx-dx, y+sy-dy, h));
+                        return Some(caret.translated(x + body.gutter - dx, y - dy));
                     }
                 }
                 continue;
             }
             if let DisplayItem::Horizontal{x,y,w,source:range,offset,layout,..}=item{
                 if range.start<=source&&source<=range.end {
-                    if let Some((sx,sy,h))=layout.caret_at_with_affinity(source,upstream) {
-                        let sx = sx - offset.get();
+                    if let Some(mut caret) = layout.locate_caret(source, upstream) {
+                        let sx = f32::from(caret.line.left()) - offset.get();
                         if sx < 0.0 || sx > *w { return None; }
                         // 手动滚动后屏外光标不穿出容器；IME 与可见光标使用同一落点。
-                        return Some((x + sx.min((w - crate::layout::CARET_WIDTH).max(0.0)), y + sy, h));
+                        caret.line.origin.x = px(sx.min((w - crate::layout::CARET_WIDTH).max(0.0)));
+                        return Some(caret.translated(*x, *y));
                     }
                 }
                 continue;
@@ -682,7 +686,7 @@ impl BlockLayout {
                 | DisplayItem::BlockControls { x, y, w, h, source: range, kind: "rule", .. } = item {
                 if range.start <= source && source <= range.end {
                     let caret_x = if source == range.start { *x } else { x + w };
-                    let caret = (caret_x, *y, *h);
+                    let caret = Caret::new(caret_x, *y, *h);
                     if source < range.end || upstream { return Some(caret); }
                     // 文末虚拟续写行可能与图片右缘共用同一字节。
                     image_end = Some(caret);
@@ -695,13 +699,15 @@ impl BlockLayout {
                 let delta = source.abs_diff(at);
                 if delta >= distance { continue; }
                 let byte = segment.mapping().to_display(at,at>segment.source&&!segment.exact);
-                let row = layout.caret_row(byte, upstream);
-                let cx = layout.x_in_line(&layout.lines[row], byte);
-                best = Some((x+cx,y+row as f32*layout.line_height,layout.line_height));
+                best = Some((x, y, layout, byte));
                 distance = delta;
             }
         }
-        if distance == 0 { best } else { image_end.or(best) }
+        if distance != 0 && image_end.is_some() { return image_end; }
+        let (x, y, layout, byte) = best?;
+        let row = layout.caret_row(byte, upstream);
+        let cx = layout.x_in_line(&layout.lines[row], byte);
+        Some(layout.caret_box(x + cx, y + row as f32 * layout.line_height, row, byte))
     }
 }
 
@@ -2956,7 +2962,7 @@ impl Builder<'_> {
                     } else {
                         let (text_x, layout, _) = &laid[column];
                         cells_out.push(DisplayItem::ImplicitTableCell {
-                            x, y, w: widths[column], h: height, caret: (*text_x - x, pad_y, layout.line_height),
+                            x, y, w: widths[column], h: height, caret: layout.caret_box(*text_x - x, pad_y, 0, 0),
                             table: table.source.start, row, cell: ImplicitCell { row_end: *row_end, column },
                         });
                     }

@@ -1,18 +1,24 @@
 //! 只为可见插入点预约下一次重绘。任务不持有文档或视图，重置、隐藏和释放均取消。
-use gpui::{App, Task, Window};
+use crate::layout::Caret;
+use gpui::{App, Bounds, Pixels, Task, Window};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 const DEFAULT_MS: u32 = 500;
 
 /// 仅将绘制的插入线对齐到物理像素，IME 和命中仍使用原有的浮点坐标。
-pub(crate) fn snapped(rect: gpui::Bounds<gpui::Pixels>, scale: f32) -> gpui::Bounds<gpui::Pixels> {
+pub(crate) fn snapped(caret: Caret, window: &Window) -> Bounds<Pixels> {
+    snap_bar(caret.text_bounds(window), window.scale_factor())
+}
+
+fn snap_bar(rect: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
     use gpui::{Bounds, point, px, size};
     let align = |n| (f32::from(n) * scale).round();
     let left = align(rect.left());
     let top = align(rect.top());
-    let width = align(rect.size.width).max(1.);
-    let height = (align(rect.bottom()) - top).max(1.);
+    // 浏览器的竖线宽度为 1 个逻辑像素。独立取整尺寸，避免随行顶的小数部分忽长忽短。
+    let width = scale.round().max(1.);
+    let height = align(rect.size.height).max(1.);
     Bounds::new(point(px(left / scale), px(top / scale)), size(px(width / scale), px(height / scale)))
 }
 
@@ -156,12 +162,14 @@ mod tests {
     fn caret_and_selection_follow_scale_and_focus() {
         use gpui::{Bounds, point, px, size};
         for scale in [1., 1.25, 1.5, 1.75, 2., 3.] {
-            let rect = snapped(Bounds::new(point(px(17.17), px(8.23)), size(px(1.5), px(21.33))), scale);
+            let rect = snap_bar(Bounds::new(point(px(17.17), px(8.23)), size(px(1.5), px(21.33))), scale);
             for n in [rect.left(), rect.top(), rect.right(), rect.bottom()] {
                 let x = f32::from(n) * scale;
                 assert!((x - x.round()).abs() < 0.0001);
             }
             assert!(f32::from(rect.size.width) * scale >= 1.);
+            assert_eq!(f32::from(rect.size.width) * scale, scale.round());
+            assert_eq!(f32::from(rect.size.height) * scale, (21.33 * scale).round());
         }
         for theme in [crate::theme::Theme::light(), crate::theme::Theme::dark()] {
             let active = selection(theme.selection, true);

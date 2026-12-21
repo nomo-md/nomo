@@ -53,7 +53,7 @@ struct Transfer {
     pressed: usize,
     revision: u64,
     moving: bool,
-    target: Option<(u64, Bounds<Pixels>)>,
+    target: Option<(u64, Caret)>,
 }
 
 pub(super) struct Drag {
@@ -231,7 +231,7 @@ impl NomoMark {
     pub(in crate::nomo_mark) fn update_transfer(
         &mut self,
         position: Point<Pixels>,
-        hit: Option<(u64, Bounds<Pixels>)>,
+        hit: Option<(u64, Caret)>,
     ) {
         if let Some(drag) = &mut self.selection_drag
             && let Some(transfer) = &mut drag.transfer
@@ -243,7 +243,7 @@ impl NomoMark {
         }
     }
 
-    pub(in crate::nomo_mark) fn transfer_caret(&self) -> Option<Bounds<Pixels>> {
+    pub(in crate::nomo_mark) fn transfer_caret(&self) -> Option<Caret> {
         Some(self.selection_drag.as_ref()?.transfer?.target?.1)
     }
 
@@ -266,7 +266,7 @@ impl NomoMark {
             self.move_to_row(transfer.pressed, f32::from(position.y - bounds.top()), false, cx);
             self.preferred_x = None;
         }
-        transfer.target
+        transfer.target.map(|(at, caret)| (at, caret.line))
     }
 
     pub(super) fn begin_node_press(

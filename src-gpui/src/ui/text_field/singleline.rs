@@ -147,9 +147,9 @@ pub(super) fn paint(entity: &Entity<TextField>, bounds: Bounds<Pixels>, window: 
         }
         let dy = (bounds.size.height - px(line.layout.line_height)) * 0.5;
         line.layout.paint(origin + point(px(0.), dy), 0.0..line.layout.line_height, &theme, window);
-        let rect =
-            Bounds::new(origin + point(x, px(2.)), size(px(crate::layout::CARET_WIDTH), bounds.size.height - px(4.)));
-        field.paint_caret(rect, &theme, window, cx);
+        let cursor = field.display_offset(field.cursor());
+        let caret = line.layout.caret_box((origin.x + x).into(), (origin.y + dy).into(), 0, cursor);
+        field.paint_caret(caret, &theme, window, cx);
     });
     entity.update(cx, |field, _| {
         field.scroll_x = scroll;
