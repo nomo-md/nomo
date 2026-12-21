@@ -2,7 +2,54 @@
 use super::*;
 use crate::nomo_mark::{navigation::CursorUnit, session_window::WindowRequest};
 
+/// 只读导航任务的结果只能交给发起它的那次选择。已提交的编辑仍必须走会话确认。
+pub(super) struct NavigationOrigin {
+    identity: WindowIdentity,
+    selection: DocumentSelection,
+    view: gpui::EntityId,
+}
+
+impl NavigationOrigin {
+    pub(super) fn capture(host: &DocumentHost, cx: &Context<DocumentHost>) -> Self {
+        let control = host.control.read(cx);
+        Self { identity: control.host.parsed.identity.clone(), selection: control.host.selection, view: host.control.entity_id() }
+    }
+
+    pub(super) fn accept(&self, host: &mut DocumentHost, request: &WindowRequest, cx: &mut Context<DocumentHost>) -> bool {
+        if host.closed || request.is_cancelled() { return false; }
+        host.navigating = false;
+        let current = host.control.read(cx);
+        if current.host.parsed.identity == self.identity && self.view == host.control.entity_id()
+            && current.host.selection == self.selection && !host.hidden { return true; }
+        if current.host.parsed.identity.revision != host.status().revision {
+            host.action_failed(ControlError::Stale, cx);
+        } else {
+            let stale = host.panes[host.active_pane].stale;
+            host.control.update(cx, |v, cx| { v.host.set_readonly(stale); cx.notify(); });
+            host.message.clear();
+            host.schedule_pane(host.active_pane, 0, cx);
+            cx.notify();
+        }
+        false
+    }
+}
+
 impl DocumentHost {
+    // 连续方向键优先交接给已经测量好的相邻窗口，不重复读盘和重新建立视口。
+    fn mounted_neighbor(&self, byte: u64, cx: &Context<Self>) -> Option<Entity<NomoMark>> {
+        let pane = &self.panes[self.active_pane];
+        if pane.stale || pane.viewport.dirty { return None; }
+        let revision = self.status().revision;
+        pane.viewport.mounts.iter().find_map(|mount| {
+            if mount.view == self.control { return None; }
+            let view = mount.view.read(cx);
+            let id = &view.host.parsed.identity;
+            if id.revision != revision || !(id.from_byte..id.to_byte).contains(&byte) || view.content_bounds().is_none() { return None; }
+            let index = pane.viewport.groups.binary_search_by_key(&id.from_byte, |g| g.from).ok()?;
+            pane.viewport.groups[index].matches_mount(id, false).then(|| mount.view.clone())
+        })
+    }
+
     pub(super) fn complete_line_selection(&mut self, selection: DocumentSelection, before: bool, after: bool,
         include_ending: bool, cx: &mut Context<Self>) {
         if self.control.read(cx).host.selection != selection || !self.ready_for_session_action(cx) { return; }
@@ -41,7 +88,8 @@ impl DocumentHost {
         let revision = self.control.read(cx).host.parsed.identity.revision;
         let semantic = self.control.read(cx).effective_mode() == ViewMode::Semantic;
         // 语义布局耗尽可见落点后只能进入邻窗，逐字查询会倒退到本窗隐藏的 #、> 或列表标记里。
-        let semantic_target = if semantic && !delete {
+        let id = &self.control.read(cx).host.parsed.identity;
+        let semantic_target = if semantic && !delete && (id.from_byte..=id.to_byte).contains(&before.head_byte) {
             let identity = &self.control.read(cx).host.parsed.identity;
             if forward {
                 if identity.to_byte >= self.total_bytes { return; }
@@ -51,7 +99,19 @@ impl DocumentHost {
                 Some(identity.from_byte - 1)
             }
         } else { None };
+        if let Some(next) = semantic_target && let Some(neighbor) = self.mounted_neighbor(next, cx)
+            && self.promote(&neighbor, cx) {
+            neighbor.update(cx, |v, cx| {
+                v.move_to_window_edge(!forward, extend, cx);
+                if !extend { v.pending_block_entry = Some(forward); }
+            });
+            self.focus_pending = true;
+            cx.notify();
+            return;
+        }
+        let origin = NavigationOrigin::capture(self, cx);
         let request = self.begin_session_action(cx);
+        let pending = request.clone();
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let next = match semantic_target {
@@ -82,8 +142,11 @@ impl DocumentHost {
         cx.spawn(async move |this,cx| {
             let result = task.await;
             let _ = this.update(cx,|host,cx| {
-                host.navigating = false;
-                match result.and_then(|(loaded,after)|host.install(loaded,Some(after),cx)) {
+                if delete {
+                    if host.closed || pending.is_cancelled() { return; }
+                    host.navigating = false;
+                } else if !origin.accept(host, &pending, cx) { return; }
+                match result.and_then(|(loaded,after)|host.install_window(loaded,Some(after),!delete,cx)) {
                     Ok(()) if semantic && !delete => host.control.update(cx, |view, cx| {
                         view.defer_navigation_caret(cx);
                         if !extend { view.pending_block_entry = Some(forward); }
@@ -101,6 +164,10 @@ impl DocumentHost {
         let Some((x,y,line_height)) = self.control.read(cx).page_origin() else { return; };
         let pane = &self.panes[self.active_pane];
         let identity = &self.control.read(cx).host.parsed.identity;
+        if !page && ((down && identity.to_byte >= self.total_bytes) || (!down && identity.from_byte == 0)) {
+            self.control.update(cx, |v,cx| v.move_to_window_edge(down, extend, cx));
+            return;
+        }
         let (byte, limit, fraction) = if page {
             let Ok(current) = pane.viewport.groups.binary_search_by_key(&identity.from_byte, |group| group.from) else {
                 self.adjacent(down,extend,cx); return;
@@ -135,7 +202,18 @@ impl DocumentHost {
         let current_start = identity.from_byte;
         let anchor = extend.then_some(self.control.read(cx).host.selection.anchor_byte);
         let revision = self.control.read(cx).host.parsed.identity.revision;
+        if let Some(neighbor) = self.mounted_neighbor(byte, cx) && self.promote(&neighbor, cx) {
+            neighbor.update(cx, |v, cx| {
+                v.defer_page_cursor(x, fraction, anchor, cx);
+                if !extend && !page { v.pending_block_entry = Some(down); }
+            });
+            self.focus_pending = true;
+            cx.notify();
+            return;
+        }
+        let origin = NavigationOrigin::capture(self, cx);
         let request: WindowRequest = self.begin_session_action(cx);
+        let pending = request.clone();
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let loaded = port.load_group(revision, byte, limit, &request)?;
@@ -147,8 +225,8 @@ impl DocumentHost {
         cx.spawn(async move |this,cx| {
             let result = task.await;
             let _ = this.update(cx,|host,cx| {
-                host.navigating = false;
-                match result.and_then(|loaded|host.install(loaded,None,cx)) {
+                if !origin.accept(host, &pending, cx) { return; }
+                match result.and_then(|loaded|host.install_window(loaded,None,true,cx)) {
                     Ok(()) => host.control.update(cx,|view,cx| {
                         view.defer_page_cursor(x,fraction,anchor,cx);
                         if !extend && !page { view.pending_block_entry = Some(down); }

@@ -437,10 +437,7 @@ impl TextLayout {
             offset
         };
         if at == line.end { return at..at; }
-        self.text.split_word_bound_indices()
-            .map(|(start, word)| start..start + word.len())
-            .find(|word| word.contains(&at))
-            .unwrap_or(at..at)
+        crate::text_boundary::word_at(&self.text, at)
     }
 
     fn offset_in_line(&self, x: f32, line: &VisualLine) -> usize {
@@ -1128,6 +1125,24 @@ mod pointer_hit_tests {
             line_height: 20.0, ..TextLayout::default()
         });
         BlockLayout { height: layout.height(), items: vec![DisplayItem::Text { x: 0.0, y: 0.0, layout, map }] }
+    }
+
+    #[test]
+    fn keyboard_paragraph_skips_wrapping_and_retains_the_preferred_column() {
+        let mut blocks = BlockLayout { height: 0., items: vec![] };
+        for (start, text, rows) in [(0, "abcdefghij", vec![0..5, 5..10]), (12, "a", vec![0..1]), (15, "12345", vec![0..5])] {
+            let mut part = text_fixture(text, &rows, vec![
+                MapSeg { text: 0..text.len(), source: start, source_end: start+text.len(), exact: true }
+            ]);
+            if let DisplayItem::Text { y, .. } = &mut part.items[0] { *y = blocks.height; }
+            blocks.items.extend(part.items);
+            blocks.height += part.height + 12.;
+        }
+        assert_eq!(blocks.adjacent_row(30.,20.,true), Some((8,30.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,0.,20.,10,true), Some((13,62.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,52.,20.,13,true), Some((18,94.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,52.,20.,12,false), Some((8,30.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,20.,20.,0,false), None);
     }
 
     #[test]

@@ -87,6 +87,21 @@ fn selection_follows_the_current_fragment_in_both_directions() {
             assert_eq!(second.read(cx).host.selection, full);
             assert_eq!(h.port.copy_range(0, full.range()).unwrap(), source);
         });
+        host.update(cx, |h, cx| {
+            let origin = keyboard_session::NavigationOrigin::capture(h, cx);
+            let request = WindowRequest::default();
+            h.navigating = true;
+            first.update(cx, |v, cx| v.select(left, cx));
+            assert!(!origin.accept(h, &request, cx));
+            assert!(!h.navigating);
+            assert_eq!(h.selection(cx), left);
+            let origin = keyboard_session::NavigationOrigin::capture(h, cx);
+            h.navigating = true;
+            request.cancel();
+            assert!(!origin.accept(h, &request, cx));
+            assert!(h.navigating, "cancelled request must not release newer navigation");
+            h.navigating = false;
+        });
         cx.quit();
     });
 }

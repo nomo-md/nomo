@@ -35,6 +35,7 @@ unicode-normalization = "=0.1.26"
 # 文件树采用内置的中文拼音排序规则，三平台共用锁文件中的 ICU4X 版本。
 icu_collator = "=2.4.0"
 icu_locale_core = "=2.4.0"
+icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "=2.5.8"

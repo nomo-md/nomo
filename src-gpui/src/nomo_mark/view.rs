@@ -60,7 +60,8 @@ mod image_controls;
 #[path = "code_ui.rs"]
 mod code_ui;
 
-gpui::actions!(nomo_mark, [Dismiss, SoftBreak, DeleteWordRight, SelectPageUp, SelectPageDown, PastePlain, ParagraphBefore, ParagraphAfter]);
+gpui::actions!(nomo_mark, [Dismiss, SoftBreak, DeleteWordRight, SelectPageUp, SelectPageDown, PastePlain, ParagraphBefore, ParagraphAfter,
+    MoveParagraphUp, MoveParagraphDown, SelectParagraphUp, SelectParagraphDown]);
 
 #[cfg(target_os = "macos")]
 #[derive(Default)]
@@ -1094,6 +1095,7 @@ impl NomoMark {
         let at = self.local_cursor();
         let selected = self.host.selection.range();
         if !extend && !selected.is_empty() {
+            self.preferred_x = None;
             let target = if forward {
                 selected.end
             } else {
@@ -1109,6 +1111,13 @@ impl NomoMark {
             } else {
                 self.move_to((target - identity.from_byte) as usize, false, cx);
             }
+            return;
+        }
+        if self.windowed_navigation && !(self.host.parsed.identity.from_byte..=self.host.parsed.identity.to_byte).contains(&self.host.selection.head_byte) {
+            cx.emit(ControlEvent::CursorBoundary {
+                forward, identity: self.host.parsed.identity.clone(), extend_selection: extend,
+                unit: if word { super::navigation::CursorUnit::Word } else { super::navigation::CursorUnit::Grapheme }, delete: false,
+            });
             return;
         }
         let unit = if word { super::navigation::CursorUnit::Word } else { super::navigation::CursorUnit::Grapheme };
@@ -3179,6 +3188,10 @@ impl Render for NomoMark {
             }))
             .on_action(cx.listener(|v, _: &editor::SelectWordLeft, _, cx| v.horizontal(false, true, true, cx)))
             .on_action(cx.listener(|v, _: &editor::SelectWordRight, _, cx| v.horizontal(true, true, true, cx)))
+            .on_action(cx.listener(|v, _: &MoveParagraphUp, window, cx| v.paragraph(false, false, window, cx)))
+            .on_action(cx.listener(|v, _: &MoveParagraphDown, window, cx| v.paragraph(true, false, window, cx)))
+            .on_action(cx.listener(|v, _: &SelectParagraphUp, window, cx| v.paragraph(false, true, window, cx)))
+            .on_action(cx.listener(|v, _: &SelectParagraphDown, window, cx| v.paragraph(true, true, window, cx)))
             .on_action(cx.listener(|v, _: &editor::MoveDocStart, _, cx| v.document_edge(false, false, cx)))
             .on_action(cx.listener(|v, _: &editor::MoveDocEnd, _, cx| v.document_edge(true, false, cx)))
             .on_action(cx.listener(|v, _: &editor::SelectDocStart, _, cx| v.document_edge(false, true, cx)))
@@ -3408,6 +3421,8 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
+            KeyBinding::new("alt-up", MoveParagraphUp, context), KeyBinding::new("alt-down", MoveParagraphDown, context),
+            KeyBinding::new("alt-shift-up", SelectParagraphUp, context), KeyBinding::new("alt-shift-down", SelectParagraphDown, context),
             KeyBinding::new("alt-left", MoveWordLeft, context), KeyBinding::new("alt-right", MoveWordRight, context),
             KeyBinding::new("alt-shift-left", SelectWordLeft, context), KeyBinding::new("alt-shift-right", SelectWordRight, context),
             KeyBinding::new("cmd-left", MoveLineStart, context), KeyBinding::new("cmd-right", MoveLineEnd, context),
@@ -3419,6 +3434,8 @@ pub fn bind_keys(cx: &mut App) {
         ]);
     } else {
         cx.bind_keys([
+            KeyBinding::new("ctrl-up", MoveParagraphUp, context), KeyBinding::new("ctrl-down", MoveParagraphDown, context),
+            KeyBinding::new("ctrl-shift-up", SelectParagraphUp, context), KeyBinding::new("ctrl-shift-down", SelectParagraphDown, context),
             KeyBinding::new("ctrl-left", MoveWordLeft, context), KeyBinding::new("ctrl-right", MoveWordRight, context),
             KeyBinding::new("ctrl-shift-left", SelectWordLeft, context), KeyBinding::new("ctrl-shift-right", SelectWordRight, context),
             KeyBinding::new("ctrl-home", MoveDocStart, context), KeyBinding::new("ctrl-end", MoveDocEnd, context),

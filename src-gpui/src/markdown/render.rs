@@ -396,6 +396,12 @@ impl BlockLayout {
             .sum::<usize>() + self.items.capacity()*std::mem::size_of::<DisplayItem>()
     }
 
+    pub(crate) fn adjacent_paragraph(&self, x: f32, y: f32, h: f32, edge: usize, down: bool) -> Option<(usize, f32)> {
+        let (_, top, height) = self.caret_at_with_affinity(edge, down).unwrap_or((x, y, h));
+        let boundary = if down { (top + height).max(y+h) } else { top.min(y) };
+        self.adjacent_row(x, boundary, down)
+    }
+
     /// 方向键只考虑当前行之外的落点。段距和卡片留白本身不占一行。
     pub(crate) fn adjacent_row(&self, x: f32, edge: f32, down: bool) -> Option<(usize, f32)> {
         let mut best = None;

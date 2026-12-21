@@ -74,19 +74,8 @@ impl DocumentHost {
         let at = loaded.input.from_byte;
         let selection = selection.map(|mut selection| {
             // 全局锚点可留在屏外；活动端必须在新窗口的真实 UTF-8 / CRLF 边界。
-            let mut head = selection
-                .head_byte
-                .clamp(at, loaded.input.to_byte)
-                .saturating_sub(at) as usize;
-            while head > 0 && !loaded.input.text.is_char_boundary(head) {
-                head -= 1;
-            }
-            if head > 0
-                && loaded.input.text.as_bytes().get(head - 1) == Some(&b'\r')
-                && loaded.input.text.as_bytes().get(head) == Some(&b'\n')
-            {
-                head -= 1;
-            }
+            let raw = selection.head_byte.clamp(at, loaded.input.to_byte).saturating_sub(at) as usize;
+            let head = crate::text_boundary::floor(&loaded.input.text, raw);
             if selection.anchor_byte == selection.head_byte {
                 selection.anchor_byte = at + head as u64;
             }
@@ -246,7 +235,9 @@ impl DocumentHost {
         if !self.ready_for_session_action(cx) {
             return;
         }
+        let origin = super::keyboard_session::NavigationOrigin::capture(self, cx);
         let request = self.begin_session_action(cx);
+        let pending = request.clone();
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let revision = port.status()?.revision;
@@ -255,7 +246,7 @@ impl DocumentHost {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
-                host.navigating = false;
+                if !origin.accept(host, &pending, cx) { return; }
                 match result.and_then(|loaded| host.install(loaded, selection, cx)) {
                     Ok(()) => {
                         host.focus_pending = focus;

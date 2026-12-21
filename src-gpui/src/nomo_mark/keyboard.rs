@@ -3,7 +3,7 @@ use super::*;
 use crate::nomo_mark::navigation::{self, CursorUnit};
 
 impl NomoMark {
-    pub(super) fn keyboard_protected(&self) -> bool { self.host.interaction.composing || self.host.interaction.draft }
+    pub(super) fn keyboard_protected(&self) -> bool { self.host.interaction.composing || self.host.interaction.draft || self.dragging_selection() }
 
     pub(crate) fn defer_navigation_caret(&mut self, cx: &mut Context<Self>) {
         self.pending_navigation_caret = true;
@@ -40,6 +40,37 @@ impl NomoMark {
         if self.windowed_navigation {
             cx.emit(ControlEvent::DocumentBoundary { identity: self.host.parsed.identity.clone(), end, extend_selection: extend });
         } else { self.move_to(if end { self.host.parsed.source.len() } else { 0 }, extend, cx); }
+    }
+
+    /// 跨过本段所有视觉行，再在相邻段落靠近原横坐标的位置落下。
+    pub(super) fn paragraph(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keyboard_protected() { return; }
+        let Some((x, y, h)) = self.page_origin() else { return; };
+        let Some(layout) = &self.layout else { return; };
+        let at = self.local_cursor();
+        let source = &self.host.parsed.source;
+        let visible = self.visual_caret_at(at).map_or(x, |p| p.0);
+        let mut range = layout.pointer_selection_at(visible, y + 0.5*h, true).unwrap_or(at..at);
+        if self.effective_mode() == ViewMode::Semantic {
+            range = crate::nomo_mark::editing_rules::triple_selection(&self.host.parsed, range, false);
+        }
+        // 代码行的选段范围可能包含 CRLF。向下时行尾仍属于本行。
+        let end = range.start + source[range.clone()].trim_end_matches(['\n','\r']).len();
+        let edge = if down { end } else { range.start };
+        let next = layout.adjacent_paragraph(x, y, h, edge, down);
+        self.preferred_x = Some(x);
+        if let Some((next, target)) = next {
+            if !extend && self.enter_block_at(next, !down, window, cx) { return; }
+            self.move_to_row(next, target, extend, cx);
+        } else if self.windowed_navigation {
+            cx.emit(ControlEvent::VerticalNavigation { identity: self.host.parsed.identity.clone(), down, extend_selection: extend, page: false });
+        } else {
+            self.move_to(if down { self.host.parsed.source.len() } else { 0 }, extend, cx);
+        }
+    }
+
+    pub(in crate::nomo_mark) fn move_to_window_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        self.move_to(if end { self.host.parsed.source.len() } else { 0 }, extend, cx);
     }
 
     pub(super) fn page(&mut self, down: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
@@ -119,7 +150,9 @@ impl NomoMark {
     }
     pub(crate) fn defer_page_cursor(&mut self, x: f32, fraction: f32, anchor: Option<u64>, cx: &mut Context<Self>) {
         self.pending_page = Some((x,fraction,anchor));
-        self.invalidate();
+        if self.layout_key.as_ref().is_some_and(|key| key.0.identity == self.host.parsed.identity) {
+            self.resolve_page_cursor(cx);
+        } else { self.invalidate(); }
         cx.notify();
     }
 }
