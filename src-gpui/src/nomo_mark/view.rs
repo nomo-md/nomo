@@ -286,6 +286,7 @@ impl NomoMark {
         }
         if self.mode != mode { self.end_drag(); }
         self.mode = mode;
+        self.cell_selection = None;
         self.implicit_cell = None;
         self.upstream_caret = None;
         self.pending_navigation_caret = false;
@@ -986,6 +987,18 @@ impl NomoMark {
         });
         cx.notify();
     }
+    // 被动片段只参与绘制，不能校正活动端、展开语法或让内部滚动条追随屏外光标。
+    pub(super) fn mirror_selection(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) {
+        let changed = self.host.selection.highlight_in(&self.host.parsed.identity)
+            != selection.highlight_in(&self.host.parsed.identity);
+        self.host.selection = selection;
+        self.pending_navigation_caret = false;
+        self.upstream_caret = None;
+        self.implicit_cell = None;
+        self.context_menu = None;
+        self.context_form = None;
+        if self.cell_selection.take().is_some() || changed { cx.notify(); }
+    }
     /// 会话装载结束当前历史合并组，但不伪造用户移动光标事件。
     pub(crate) fn restore_session_selection(&mut self, selection:DocumentSelection, cx:&mut Context<Self>) {
         self.restore_selection(selection,cx);
@@ -993,6 +1006,7 @@ impl NomoMark {
     }
     /// 宿主恢复/同步全局选区，不伪造用户选区事件或切换活动输入视图。
     pub(crate) fn restore_selection(&mut self, selection:DocumentSelection, cx:&mut Context<Self>) {
+        self.cell_selection = None;
         if self.host.selection != selection {
             self.upstream_caret = None;
             self.implicit_cell = None;
@@ -2256,11 +2270,9 @@ impl NomoMark {
         let anchor = layout.source_at(0.0, top).unwrap_or(0);
         let anchor_y =
             layout.caret_at(anchor).map_or(top, |(_, y, _)| y) + f32::from(bounds.origin.y);
-        let selected = self.host.selection.range();
         let selection = layout
             .source_rects_clipped(
-                selected.start.saturating_sub(base) as usize
-                    ..selected.end.saturating_sub(base) as usize,
+                self.host.selection.highlight_in(&stamp.identity).unwrap_or_default(),
                 top..top + f32::from(visible.size.height),
             )
             .into_iter()
@@ -2668,8 +2680,7 @@ impl NomoMark {
                 layout,
                 bounds,
                 clip.clone(),
-                self.cell_selection.is_none().then_some(selected.start.saturating_sub(base) as usize
-                    ..selected.end.saturating_sub(base) as usize),
+                if self.cell_selection.is_none() { self.host.selection.highlight_in(&self.host.parsed.identity) } else { None },
                 &self.selected_cell_ranges(),
                 self.search_hit.filter(|_| self.host.pending_count() == 0).map(|s| s.range()),
                 self.find_marks.as_deref().filter(|marks| marks.revision == self.host.parsed.identity.revision && self.host.pending_count() == 0),

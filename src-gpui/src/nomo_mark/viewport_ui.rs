@@ -355,11 +355,19 @@ impl DocumentHost {
         }
         if view.read(cx).host.parsed.identity.revision != self.status().revision { return false; }
         self.cancel_pane_follow(pane,cx);
-        self.control.update(cx, |v,_| v.host.set_readonly(true));
+        let selection = self.selection(cx);
+        self.control.update(cx, |v, cx| {
+            v.host.set_readonly(true);
+            v.mirror_selection(selection, cx);
+        });
         self.active_pane=pane;
         self.control=view.clone();
         self.panes[pane].control=view.clone();
-        self.control.update(cx, |v,_| v.host.set_readonly(false));
+        self.control.update(cx, |v, cx| {
+            // Shift 点击、右键命中均需要交接前的完整锚点。
+            v.mirror_selection(selection, cx);
+            v.host.set_readonly(false);
+        });
         self.refresh_toolbar_marks(cx);
         true
     }
@@ -614,6 +622,7 @@ impl DocumentHost {
                     Ok(mut adapter)=> {
                         adapter.set_readonly(true);
                         adapter.set_editing_locked(host.editing_locked());
+                        adapter.selection = host.selection(cx);
                         let mode=host.panes[pane].mode;
                         let base_dir=host.panes[pane].control.read(cx).base_dir.clone();
                         let embedded=host.embedded;

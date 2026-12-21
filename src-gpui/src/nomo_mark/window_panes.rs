@@ -356,12 +356,30 @@ impl DocumentHost {
     pub(super) fn sync_selection(&mut self, cx:&mut Context<Self>) {
         // 用户选择比尚未完成的滚动跟随更新；同修订号不能说明旧选择仍有效。
         self.cancel_pane_follow(self.active_pane,cx);
-        let selection=self.control.read(cx).host.selection;
         self.request_pane_sync(self.active_pane);
         self.panes[self.active_pane].reading_restore=None;
-        for (index,pane) in self.panes.iter().enumerate() {
-            if index==self.active_pane || pane.stale {continue;}
-            for mount in &pane.viewport.mounts {mount.view.update(cx,|view,cx| {view.restore_selection(selection,cx);});}
+        self.sync_selection_projections(cx);
+    }
+    pub(super) fn sync_selection_projections(&self, cx: &mut Context<Self>) {
+        // 活动控件持有唯一可编辑的全文选区。只处理已挂载片段，不能跳过一整栏。
+        let selection = self.selection(cx);
+        for pane in &self.panes {
+            if pane.stale { continue; }
+            for mount in &pane.viewport.mounts {
+                if mount.view == self.control { continue; }
+                let local = &mount.view.read(cx).host;
+                if local.selection == selection { continue; }
+                if mount.view != pane.control
+                    && local.selection.highlight_in(&local.parsed.identity) == selection.highlight_in(&local.parsed.identity)
+                { continue; }
+                mount.view.update(cx, |view, cx| {
+                    if mount.view == pane.control {
+                        view.restore_selection(selection, cx);
+                    } else {
+                        view.mirror_selection(selection, cx);
+                    }
+                });
+            }
         }
     }
     pub(super) fn cancel_pane_follow(&mut self,pane:usize,cx:&mut Context<Self>) {
@@ -437,6 +455,7 @@ impl DocumentHost {
         selection.anchor_byte=selection.anchor_byte.min(self.total_bytes);
         selection.head_byte=selection.head_byte.min(self.total_bytes);
         self.control.update(cx,|view,cx|view.restore_session_selection(selection,cx));
+        self.sync_selection_projections(cx);
         self.restore_file_viewport(byte.min(self.total_bytes), fraction.clamp(0.0, 1.0), cx);
     }
     /// 普通打开时光标已随首个窗口装载；双栏从同一行开始显示。
@@ -828,6 +847,8 @@ impl DocumentHost {
                 }
                 if host.status().revision!=revision {host.panes[pane].stale=true;host.schedule_pane(pane,150,cx);return;}
                 let result=result.and_then(|(loaded,groups)| {
+                    // 后台刷新另一栏时可能已在原栏重新选择，不能恢复请求发起时的旧范围。
+                    let selected = if pane == host.active_pane { selected } else { host.selection(cx) };
                     target.update(cx,|view,cx| {
                         let generation=view.host.parsed.identity.view_generation+1;
                         view.update_window(loaded.input,generation,loaded.context,cx)?;

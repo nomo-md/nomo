@@ -8,6 +8,9 @@ use gpui::{
     AppContext, Context, Entity, Focusable, IntoElement, Render, Subscription, Window,
     div, prelude::*, px,
 };
+#[cfg(all(test, windows))]
+#[path = "selection_tests.rs"]
+mod selection_tests;
 #[path = "session_actions.rs"]
 mod session_actions;
 #[path = "keyboard_session.rs"]
@@ -254,6 +257,7 @@ impl DocumentHost {
                                     host.message = error.to_string();
                                 }
                                 if source.read(cx).host.pending_count() == 0 {
+                                    host.sync_selection_projections(cx);
                                     if host.rewindow_if_needed(cx) { cx.notify(); return; }
                                     let identity = &source.read(cx).host.parsed.identity;
                                     match host
