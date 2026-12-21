@@ -53,6 +53,9 @@ pub(crate) use application_dialogs::refresh_interface_locales;
 mod mini;
 mod document_transition;
 mod open_requests;
+mod startup;
+pub(crate) use startup::WindowStart;
+use startup::{Startup, WorkspacePage};
 mod recovery_ui;
 mod export;
 mod print;
@@ -315,7 +318,7 @@ pub struct Workspace {
     toast: Option<Entity<Toast>>,
     /// 工具栏内容宽度滑杆是否正在拖动。
     width_dragging: bool,
-    restore_layout_on_start: bool,
+    startup: Startup,
     application_dialogs: application_dialogs::ApplicationDialogs,
 }
 
@@ -327,14 +330,15 @@ impl Focusable for Workspace {
 
 impl Workspace {
     pub fn new(
-        paths: Vec<PathBuf>,
+        start: WindowStart,
         normal_window_bounds: gpui::Bounds<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let home_visible = paths.is_empty();
-        // 只有进程首窗续接上次会话。显式打开目录由目录自己的布局接管。
-        let first_window = cx.try_global::<DocumentServices>().is_none();
+        // 只有进程首窗查询上次会话。一起恢复的其他窗口由首窗直接交付布局。
+        let startup = start.initial(cx.try_global::<DocumentServices>().is_none()
+            && cx.global::<Settings>().bool("restoreSessionOnStartup"));
+        let home_visible = startup == Startup::Ready;
         let library = home::library::shared(cx);
         // 编辑页独占连体标签轮廓；主页使用平面左右分栏。
         let surface = WorkspaceSurface::default();
@@ -497,7 +501,7 @@ impl Workspace {
             last_notice: None,
             toast: None,
             width_dragging: false,
-            restore_layout_on_start: false,
+            startup,
             application_dialogs: Default::default(),
             mini: Default::default(),
         };
@@ -505,15 +509,17 @@ impl Workspace {
         workspace.init_layout_store(cx);
         workspace.init_tree_search(window, cx);
         workspace.observe_tree_visibility(window, cx);
-        let restore = first_window && workspace.services.is_some()
-            && cx.global::<Settings>().bool("restoreSessionOnStartup");
-        for path in paths {
-            workspace.enqueue_open(Some(path), false, None, false, cx);
-        }
-        workspace.restore_layout_on_start = restore && workspace.has_startup_layout(cx);
         window.focus(&workspace.focus, cx);
         workspace.start_application_dialogs(window, cx);
-        workspace.drain_open_requests(window, cx);
+        if let WindowStart::Open(paths) = start {
+            for path in paths {
+                workspace.enqueue_open(Some(path), false, None, false, cx);
+            }
+            if startup == Startup::WaitingForLayout && (workspace.services.is_none() || !workspace.has_startup_layout(cx)) {
+                workspace.startup = Startup::Opening;
+            }
+            workspace.drain_open_requests(window, cx);
+        }
         #[cfg(feature = "automation")]
         workspace.start_automation(window, cx);
         workspace
@@ -572,6 +578,8 @@ impl Workspace {
     pub(crate) fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing_window || window.has_active_prompt() { return; }
         if self.folder_open_pending() { self.cancel_close(cx); }
+        self.startup = Startup::Ready;
+        self.open_requests.fallback_tab = None;
         self.next_open_intent();
         self.open_requests.pending.clear();
         self.open_requests.checking_record.take();
@@ -2041,7 +2049,9 @@ impl Render for Workspace {
         let settings = cx.global::<Settings>().clone();
         let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let ui_font = Some(settings.string("uiFontFamily")).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| crate::theme::ui_font_family().into());
-        let mode = self.tab().map(|tab| tab.mode);
+        let page = self.startup.page(self.home_visible, self.tab().map(|tab| tab.mode));
+        let mode = if let WorkspacePage::Document(mode) = page { Some(mode) } else { None };
+        let waiting = page == WorkspacePage::Waiting;
         if self.active_pair().is_none() {
             self.comparison.pane_focus=None;
             self.comparison.resizing=false;
@@ -2082,7 +2092,7 @@ impl Render for Workspace {
             view_menu.sync_native(cx);
         }
         // 编辑页始终保留标签栏，单个文档也通过标签显示名称与修改状态。
-        let show_tabs = !self.home_visible && shell_visible;
+        let show_tabs = page.has_workspace() && shell_visible;
         self.surface.set_rail_hidden(!show_tabs);
         let snapshot = &self.library.read(cx).snapshot;
         let recent = snapshot.recent.iter().filter(|entry| !snapshot.catalog.is_archived(&entry.path)).take(10).map(|entry| crate::ui::chrome::ChromeRecentEntry {
@@ -2111,26 +2121,28 @@ impl Render for Workspace {
         let default_sidebar_width = if viewport_width < home::COMPACT_WINDOW_WIDTH { 208.0 } else { 250.0 };
         let saved_sidebar_width = settings.value("documentSidebarWidth").as_f64().filter(|width| width.is_finite()).map(|width| (width as f32).clamp(180.0, 500.0));
         let sidebar_width = self.explorer.sidebar_width.or(saved_sidebar_width).unwrap_or(default_sidebar_width).min((viewport_width - 420.0).max(180.0));
-        let sidebar_frame = if mini {
+        let sidebar_frame = if mini || waiting {
             motion::SidebarFrame::default()
         } else {
             self.sidebar_frame(sidebar_visible, sidebar_width, window)
         };
-        let sidebar = if self.home_visible || !shell_visible {
+        let sidebar = if !show_tabs {
             None
         } else {
             self.render_workspace_sidebar(sidebar_frame, &theme, window, cx)
         };
         let mut floating_outline = None;
-        let main: AnyElement = if self.home_visible {
-            self.home.update(cx, |home, _| {
-                home.sidebar_frame = sidebar_frame;
-                home.title_opacity = page_title_opacity;
-            });
-            self.home.clone().into_any_element()
-        } else { match mode {
-            None => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),
-            Some(mode) => {
+        let main: AnyElement = match page {
+            WorkspacePage::Waiting => div().flex_1().bg(theme.surface).into_any_element(),
+            WorkspacePage::Home => {
+                self.home.update(cx, |home, _| {
+                    home.sidebar_frame = sidebar_frame;
+                    home.title_opacity = page_title_opacity;
+                });
+                self.home.clone().into_any_element()
+            }
+            WorkspacePage::Empty => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),
+            WorkspacePage::Document(mode) => {
                 let toolbar = if !shell_visible { None } else { self.render_toolbar_animated(settings.show_toolbar, &theme, mode, window, cx) };
                 let tab = self.tab().expect("active tab");
                 tab.document.update(cx, |host, _| host.set_save_directory(self.tree.as_ref().map(|tree|tree.root.as_path())));
@@ -2174,7 +2186,7 @@ impl Render for Workspace {
                         .children(reviews).children(search).children(reveal_toolbar))
                     .into_any_element()
             }
-        }};
+        };
         let popover=self.popover.as_ref().map(|pending|gpui::deferred(pending.view.clone()).with_priority(4));
         let review_popup = if settings.reviews_enabled { self.render_review_popup(floating_outline, &theme, window, cx) } else { None };
         let toolbar_popup = self.render_toolbar_popup(&theme, cx);
@@ -2184,7 +2196,7 @@ impl Render for Workspace {
         let outline_drag_preview = self.render_outline_drag_preview(&theme);
         let toast = self.toast.clone().filter(|_|!window.has_active_prompt()).map(|toast| gpui::deferred(toast).with_priority(9));
         let update_notice=if window.has_active_prompt(){None}else{crate::ui::updates::render_notice(window,cx).map(|notice|gpui::deferred(notice).with_priority(10))};
-        let status = if !shell_visible { None } else { self.render_status_controls(&theme, window, cx)
+        let status = if waiting || !shell_visible { None } else { self.render_status_controls(&theme, window, cx)
             .map(|status| div().absolute().inset_0().opacity(shell_visibility).child(status).into_any_element()) };
         let status_popup = self.render_status_popup(&theme, cx);
         let mini_bar = self.render_mini_bar(cx);
@@ -2350,7 +2362,7 @@ impl Render for Workspace {
             .children(update_notice)
             .children(status_popup)
             .child(
-                if self.home_visible { main } else {
+                if !page.has_workspace() { main } else {
                 div()
                     .flex_1()
                     .min_h(px(0.0))

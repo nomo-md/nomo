@@ -290,6 +290,9 @@ impl SettingsWindow {
             && (key != "quickInsertTrigger" || settings.bool("quickInsertEnabled"))
             && (key != "markdownLintRuleSet" || settings.bool("markdownLintEnabled"));
         let value = display_value(&settings, key);
+        let segment_group = || div().w(px(width)).flex().p(px(4.0)).gap(px(4.0)).rounded(px(8.0))
+            .bg(crate::ui::motion::color(theme.app_bg, theme.surface, 0.82))
+            .border_1().border_color(theme.border).when(!enabled, |el| el.opacity(0.55));
         match &item.control {
             Control::Toggle => {
                 let on = value.as_bool().unwrap_or(false);
@@ -304,6 +307,15 @@ impl SettingsWindow {
                     .when(enabled, |el| el.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Settings::set(cx, key, json!(!on)))))
                     .when(!enabled, |el| el.opacity(0.55).cursor(gpui::CursorStyle::OperationNotAllowed))
                     .into_any_element()
+            }
+            Control::BoolSegments(options) => {
+                let current = value.as_bool().unwrap_or(false);
+                segment_group().children(options.iter().map(|&(choice, label)| {
+                    text_segment(eid(key, label), locale.app_text(label), current == choice, enabled, theme)
+                        .when(enabled, |el| el.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            Settings::set(cx, key, Value::Bool(choice));
+                        })))
+                })).into_any_element()
             }
             Control::Choice(options) if key == "documentNavigationLayout" => {
                 self.render_navigation_layout(options, value.as_str().unwrap_or_default(), width, theme, cx)
@@ -321,14 +333,11 @@ impl SettingsWindow {
                             .into_any_element()
                     }).collect()
                 };
-                let group = div().w(px(width)).flex().p(px(4.0)).gap(px(4.0)).rounded(px(8.0))
-                    .bg(crate::ui::motion::color(theme.app_bg, theme.surface, 0.82))
-                    .border_1().border_color(theme.border).when(!enabled, |el| el.opacity(0.55));
                 let widest = options.iter().map(|(_, label)| locale.app_text(label).chars()
                     .map(|ch| if ch.is_ascii() { 7.0 } else { 13.0 }).sum::<f32>() + 24.0).fold(1.0_f32, f32::max);
                 let preferred = if options.len() == 4 { 2 } else { options.len() };
                 let columns = ((width / widest).floor() as usize).clamp(1, preferred);
-                group.flex_col().children(options.chunks(columns).map(|row| div().flex().gap(px(4.0)).children(buttons(row)))).into_any_element()
+                segment_group().flex_col().children(options.chunks(columns).map(|row| div().flex().gap(px(4.0)).children(buttons(row)))).into_any_element()
             }
             Control::Choice(options) => {
                 let current = value.as_str().unwrap_or_default();

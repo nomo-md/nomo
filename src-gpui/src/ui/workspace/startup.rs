@@ -1,0 +1,128 @@
+//! 只在首次打开时等待布局和首篇文档。后续切换标签仍显示当前页面。
+use super::*;
+
+pub(crate) enum WindowStart {
+    Open(Vec<PathBuf>),
+    /// 首窗创建此窗口后立即交付它在上次退出时的布局。
+    Restored,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Startup {
+    WaitingForLayout,
+    Opening,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspacePage {
+    Waiting,
+    Home,
+    Empty,
+    Document(EditorMode),
+}
+
+impl WindowStart {
+    pub(super) fn initial(&self, restore: bool) -> Startup {
+        match self {
+            Self::Restored => Startup::Opening,
+            Self::Open(_) if restore => Startup::WaitingForLayout,
+            Self::Open(paths) if paths.is_empty() => Startup::Ready,
+            Self::Open(_) => Startup::Opening,
+        }
+    }
+}
+
+impl WorkspacePage {
+    pub(super) fn has_workspace(self) -> bool {
+        matches!(self, Self::Empty | Self::Document(_))
+    }
+}
+
+impl Startup {
+    fn finish(&mut self, pending: bool, mode: Option<EditorMode>, has_folder: bool) -> Option<WorkspacePage> {
+        if *self != Self::Opening || pending {
+            return None;
+        }
+        *self = Self::Ready;
+        Some(self.page(mode.is_none() && !has_folder, mode))
+    }
+
+    pub(super) fn page(self, home_visible: bool, mode: Option<EditorMode>) -> WorkspacePage {
+        match self {
+            Self::WaitingForLayout | Self::Opening => WorkspacePage::Waiting,
+            Self::Ready if home_visible => WorkspacePage::Home,
+            Self::Ready => mode.map_or(WorkspacePage::Empty, WorkspacePage::Document),
+        }
+    }
+}
+
+impl Workspace {
+    /// 只等打开队列实际请求的文档，布局里尚未选中的标签继续按需加载。
+    pub(super) fn finish_startup(&mut self, cx: &mut Context<Self>) {
+        if self.startup != Startup::Opening { return; }
+        let pending = !self.opening.is_empty() || !self.open_requests.pending.is_empty()
+            || self.folder_open_pending() || self.application_dialogs.busy || self.pending_document_transition.is_some();
+        // 显式打开的文件夹本身就是有效工作区。仅由失效文件推断的目录不算。
+        let has_folder = self.tree.as_ref().is_some_and(|tree| !tree.inferred_from_file);
+        let mode = self.tab().map(|tab| tab.mode);
+        let Some(page) = self.startup.finish(pending, mode, has_folder) else { return; };
+        if page == WorkspacePage::Home {
+            self.home_visible = true;
+            self.rendered_home_visible = true;
+            self.home.update(cx, |home, cx| home.set_active(true, cx));
+        }
+        cx.notify();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_restore_never_shows_home_or_empty_between_frames() {
+        let mut startup = WindowStart::Open(vec![]).initial(true);
+        assert_eq!(startup, Startup::WaitingForLayout);
+        assert_eq!(startup.page(true, None), WorkspacePage::Waiting);
+        assert_eq!(startup.finish(false, None, false), None);
+
+        startup = Startup::Opening;
+        assert_eq!(startup.finish(true, None, true), None);
+        assert_eq!(startup.page(false, None), WorkspacePage::Waiting);
+        // 对比标签只挂载了一侧时也不能提前露出编辑区。
+        let mode = Some(EditorMode::Semantic);
+        assert_eq!(startup.finish(true, mode, true), None);
+        assert!(!startup.page(false, mode).has_workspace());
+        let document = WorkspacePage::Document(EditorMode::Semantic);
+        assert_eq!(startup.finish(false, mode, true), Some(document));
+        assert_eq!(startup.page(false, mode), document);
+        assert_eq!(startup.finish(false, None, false), None);
+        assert_eq!(startup.page(true, None), WorkspacePage::Home);
+    }
+
+    #[test]
+    fn startup_explicit_files_and_restored_windows_wait_for_their_document() {
+        let file = WindowStart::Open(vec!["note.md".into()]);
+        assert_eq!(file.initial(true), Startup::WaitingForLayout);
+        for mut startup in [file.initial(false), WindowStart::Restored.initial(false)] {
+            assert_eq!(startup.page(false, None), WorkspacePage::Waiting);
+            assert_eq!(startup.finish(true, None, false), None);
+            let mode = EditorMode::Source;
+            assert_eq!(startup.finish(false, Some(mode), false), Some(WorkspacePage::Document(mode)));
+        }
+    }
+
+    #[test]
+    fn startup_falls_back_to_home_but_preserves_a_real_empty_folder() {
+        let home = WindowStart::Open(vec![]).initial(false);
+        assert_eq!(home.page(true, None), WorkspacePage::Home);
+        let mut failed = Startup::Opening;
+        assert_eq!(failed.finish(false, None, false), Some(WorkspacePage::Home));
+        let mut folder = Startup::Opening;
+        assert_eq!(folder.finish(true, None, false), None);
+        assert_eq!(folder.finish(false, None, true), Some(WorkspacePage::Empty));
+        assert_eq!(folder.page(false, None), WorkspacePage::Empty);
+    }
+}

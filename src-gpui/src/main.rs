@@ -347,11 +347,11 @@ fn open_workspace(paths: Vec<PathBuf>, cx: &mut App) {
 fn try_open_workspace(paths: Vec<PathBuf>, cx: &mut App) -> Result<gpui::WindowHandle<Workspace>,String> {
     let first_workspace = !cx.windows().iter().any(|window| window.downcast::<Workspace>().is_some());
     let placement = if first_workspace { WindowPlacement::restore(cx) } else { None };
-    open_workspace_window(paths, placement, true, cx)
+    open_workspace_window(workspace::WindowStart::Open(paths), placement, true, cx)
 }
 
 fn open_workspace_window(
-    paths: Vec<PathBuf>, placement: Option<(WindowBounds, gpui::DisplayId)>, focus: bool, cx: &mut App,
+    start: workspace::WindowStart, placement: Option<(WindowBounds, gpui::DisplayId)>, focus: bool, cx: &mut App,
 ) -> Result<gpui::WindowHandle<Workspace>, String> {
     let (window_bounds, display_id) = placement.map_or_else(
         || (WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(820.0)), cx)), None),
@@ -378,7 +378,7 @@ fn open_workspace_window(
         window.observe_window_appearance(|window, cx| theme::Theme::apply(window.appearance(), cx)).detach();
         #[cfg(windows)]
         window.observe_window_visibility(|_, _, cx| cx.defer(ui::tray::windows::refresh_icon)).detach();
-        cx.new(|cx| Workspace::new(paths, window_bounds.get_bounds(), window, cx))
+        cx.new(|cx| Workspace::new(start, window_bounds.get_bounds(), window, cx))
     })
     .map_err(|error|error.to_string())
 }

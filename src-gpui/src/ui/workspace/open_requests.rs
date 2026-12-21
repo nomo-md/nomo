@@ -139,9 +139,9 @@ impl Workspace {
     }
 
     pub(super) fn drain_open_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restore_layout_on_start {
+        if self.startup == Startup::WaitingForLayout {
             if self.startup_layout_loading(cx) || self.tab_interaction_busy(window) { return; }
-            self.restore_layout_on_start = false;
+            self.startup = Startup::Opening;
             self.restore_startup_layout(window, cx);
         }
         if self.open_requests.checking_record.is_some() || !self.opening.is_empty() || self.pending_document_transition.is_some()
@@ -171,6 +171,7 @@ impl Workspace {
         {
             self.load_saved_item(item, window, cx);
         }
+        self.finish_startup(cx);
     }
 
     fn check_record_access(&mut self, kind: home::EntryKind, path: PathBuf, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
