@@ -51,6 +51,17 @@ impl Focusable for DocumentHost {
     }
 }
 
+fn read_preview_head(port: &NativeWindowPort, revision: u64, end: u64) -> Option<String> {
+    let mut text = port.read_window(revision, 0..end).ok()?.text;
+    // 会话向外补全 UTF-8 字符和 CRLF，卡片则向内取整，保持请求的字节上限。
+    if text.len() > end as usize {
+        let mut cut = text.floor_char_boundary(end as usize);
+        if text[..cut].ends_with('\r') && text[cut..].starts_with('\n') { cut -= 1; }
+        text.truncate(cut);
+    }
+    Some(text)
+}
+
 impl DocumentHost {
     pub(crate) fn workspace(
         port: NativeWindowPort,
@@ -184,6 +195,16 @@ impl DocumentHost {
             || self.status().dirty || view.host.pending_count() > 0 { return None; }
         let source: &str = &parsed.source;
         Some(&source[..source.floor_char_boundary(4096.min(source.len()))])
+    }
+    /// 悬停只借会话端口和修订。待输入确认后再取页首，不提交草稿，也不移动当前编辑窗口。
+    pub(crate) fn preview_head(
+        &self, limit: usize, cx: &App,
+    ) -> Option<impl FnOnce() -> Option<String> + Send + 'static + use<>> {
+        self.ready(cx).ok()?;
+        let port = self.port.clone();
+        let revision = self.status().revision;
+        let end = self.status().byte_length.min(limit as u64);
+        Some(move || read_preview_head(&port, revision, end))
     }
     pub(crate) fn title(&self) -> String {
         self.path()
@@ -681,4 +702,27 @@ impl Render for DocumentHost {
             .children(animate_theme.then(crate::ui::motion::theme_frame))
             .children(save_error).children(error_bar).child(self.render_panes(window,cx)).children(overlay).into_any_element()
     }
+}
+
+#[test]
+fn explorer_preview_reads_unsaved_head_without_splitting_characters_or_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.md");
+    std::fs::write(&path, "old").unwrap();
+    let port = NativeWindowPort::open(dir.path().join("sessions"), "preview".into(), Some(path.clone()), None).unwrap();
+    let before = port.status().unwrap().revision;
+    let extra = "新🌊\r\n";
+    let revision = port.submit(DocumentTransaction {
+        base_revision: before, operation_id: "insert".into(), history_group_id: "insert".into(),
+        edits: vec![SourceEdit { from_byte: 0, to_byte: 0, inserted_text: extra.into() }],
+        selection_before: DocumentSelection::caret(0), selection_after: DocumentSelection::caret(extra.len() as u64),
+        template_update: None,
+    }).unwrap();
+    assert!(read_preview_head(&port, before, 3).is_none());
+    assert_eq!(read_preview_head(&port, revision, 5).as_deref(), Some("新"));
+    assert_eq!(read_preview_head(&port, revision, 8).as_deref(), Some("新🌊"));
+    assert_eq!(read_preview_head(&port, revision, 9).as_deref(), Some(extra));
+    assert!(port.status().unwrap().dirty);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
+    port.close(true).unwrap();
 }

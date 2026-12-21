@@ -194,7 +194,7 @@ pub(super) fn load(path: &Path, palette: &Palette, known: Option<&str>, cancel: 
     Ok(ThumbnailLoad::Ready(Thumbnail { pixels: image, title, fingerprint }))
 }
 
-fn decode_head(bytes: &[u8]) -> String {
+pub(in crate::ui) fn decode_head(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xff, 0xfe]) { return encoding_rs::UTF_16LE.decode(&bytes[2..]).0.into_owned(); }
     if bytes.starts_with(&[0xfe, 0xff]) { return encoding_rs::UTF_16BE.decode(&bytes[2..]).0.into_owned(); }
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);

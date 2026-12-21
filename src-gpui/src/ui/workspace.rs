@@ -38,6 +38,7 @@ mod explorer_actions;
 mod explorer_delete;
 mod explorer_ui;
 mod explorer_label;
+mod explorer_preview;
 mod explorer_search;
 mod outline;
 mod reviews;
@@ -424,6 +425,7 @@ impl Workspace {
                 if let Some(document)=workspace.document(){let _=document.update(cx,|host,cx|host.set_active(true,cx));}
                 if workspace.home_visible { workspace.home.update(cx, |home, cx| home.refresh(cx)); }
             } else {
+                workspace.explorer.preview.clear();
                 workspace.finish_navigation_resize(cx);
             }
         });

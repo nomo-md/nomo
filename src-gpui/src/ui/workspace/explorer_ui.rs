@@ -66,6 +66,7 @@ impl Workspace {
         if !self.explorer.drag.active() { self.explorer.drag_rows = None; }
         let rows = self.explorer.drag_rows.clone().unwrap_or(rows);
         self.explorer.drag.begin_frame(self.explorer.reduce_motion);
+        self.sync_tree_preview(&rows, cx);
         let drag_layout = self.explorer.drag.layout();
         let landing = self.explorer.drag.landing_index();
         let preview_path = self.tabs.iter().find(|tab| tab.preview).and_then(|tab| tab.document.read(cx).path());
@@ -186,6 +187,7 @@ impl Workspace {
                     let weak = cx.entity().downgrade();
                     let indent = TREE_ROW_INDENT * (row.depth + 1) as f32 + TREE_CHEVRON_SLOT + TREE_ROW_GAP;
                     let animated_path = path.clone();
+                    let entry = row.entry.clone();
                     let button = tree_row(if is_dir { indent - TREE_CHEVRON_SLOT - TREE_ROW_GAP } else { indent })
                         .id(("tree", index)).when(row.entry.pending_download, |el|{let hint=ToolbarLocale::current(cx).app_text("dav.pending");el.aria_label(format!("{} · {hint}",row.entry.name)).tooltip(tooltip(hint))}).relative().cursor_pointer().text_color(if active { theme.accent } else { theme.fg })
                         .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
@@ -194,6 +196,14 @@ impl Workspace {
                         .when(!workspace.explorer.drag.active(), |el| el.hover(|style| style.bg(row_hover)))
                         .children(chevron).child(file_icon)
                         .child(label)
+                        .when(!is_dir && !row.entry.pending_download, |el| el
+                            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+                            .on_mouse_move(cx.listener(move |workspace, event: &gpui::MouseMoveEvent, window, cx| {
+                                if event.pressed_button.is_none() && window.is_window_active() {
+                                    workspace.request_tree_preview(row_index, &entry, event.position, cx);
+                                }
+                            }))
+                            .children(workspace.explorer.preview.card(row_index, &theme, workspace.explorer.reduce_motion, cx)))
                         .children(controls)
                         .when(edit.is_none() && workspace.explorer.mutating.is_empty() && !workspace.explorer.drag.committing, |el| el.on_drag(drag, move |item, offset, window, cx| {
                             *item.visual.lock().expect("drag geometry lock") = Some(crate::ui::path_drag::DragPose {
@@ -213,7 +223,10 @@ impl Workspace {
                         }))
                         .on_hover(cx.listener(move |workspace, entered, _, cx| {
                             if *entered { workspace.explorer.hovered = Some(hover_path.clone()); }
-                            else if workspace.explorer.hovered.as_ref() == Some(&hover_path) { workspace.explorer.hovered = None; }
+                            else {
+                                workspace.explorer.preview.leave(&hover_path);
+                                if workspace.explorer.hovered.as_ref() == Some(&hover_path) { workspace.explorer.hovered = None; }
+                            }
                             cx.notify();
                         }))
                         .on_mouse_down(MouseButton::Right, cx.listener(move |workspace, event: &gpui::MouseDownEvent, _, cx| {
@@ -347,8 +360,16 @@ impl Workspace {
                     workspace.open_tree_menu(root, true, true, event.position, cx);
                 }
             }))
-            .on_scroll_wheel(cx.listener(|workspace, _, _, cx| workspace.show_tree_scrollbar(Duration::from_millis(900), cx)))
+            .capture_any_mouse_down(cx.listener(|workspace, event: &gpui::MouseDownEvent, _, cx| {
+                if workspace.explorer.preview.dismiss(event.position) { cx.notify(); }
+            }))
+            .on_scroll(cx.listener(|workspace, event: &gpui::ScrollEvent, _, cx| {
+                workspace.explorer.preview.dismiss(event.position);
+                workspace.show_tree_scrollbar(Duration::from_millis(900), cx);
+            }))
             .on_mouse_move(cx.listener(|workspace, event: &gpui::MouseMoveEvent, _, cx| {
+                // 离开点击位置经过目录或行间空白再原路返回时，也允许重新预览。
+                if event.pressed_button.is_none() { workspace.explorer.preview.moved_since_dismissal(event.position); }
                 let bounds = workspace.tree_scroll.0.borrow().base_handle.bounds();
                 if workspace.explorer.scroll_dragging {
                     workspace.move_tree_scrollbar(f32::from(event.position.y - bounds.top()), cx);
@@ -360,8 +381,10 @@ impl Workspace {
                     }
                 }
             }))
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|workspace, hovered: &bool, _, cx| {
                 if !*hovered {
+                    if workspace.explorer.preview.clear() { cx.notify(); }
                     workspace.explorer.scroll_near = false;
                     if workspace.explorer.scroll_visible { workspace.show_tree_scrollbar(Duration::from_millis(240), cx); }
                 }

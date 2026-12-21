@@ -1,6 +1,7 @@
 //! 文档主页：轻量目录入口、收藏、最近文件与按可见行请求的位图预览。
 pub(crate) mod library;
 mod thumbnail;
+pub(super) use thumbnail::decode_head;
 mod browser;
 mod navigation;
 mod views;

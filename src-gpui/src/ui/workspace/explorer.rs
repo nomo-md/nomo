@@ -36,6 +36,7 @@ pub(super) struct ExplorerState {
     window_hidden: bool,
     visibility_subscription: Option<Subscription>,
     pub(super) hovered: Option<PathBuf>,
+    pub(super) preview: super::explorer_preview::TreePreview,
     pub(super) scroll_visible: bool,
     pub(super) scroll_animation: Option<(Instant, usize, f32, f32)>,
     pub(super) scroll_animation_id: usize,
@@ -115,6 +116,7 @@ impl Workspace {
             if workspace.explorer.window_hidden {
                 // 已启动的单个扫描可以收尾，保留行内编辑和待扫描路径供还原时继续。
                 workspace.explorer.refresh_task.take();
+                workspace.explorer.preview.clear();
             } else if workspace.tree_panel_visible(cx.global::<Settings>()) {
                 workspace.resume_tree(cx);
             }
@@ -135,6 +137,7 @@ impl Workspace {
         self.explorer.scroll_animation = None;
         self.explorer.scroll_visible = false;
         self.explorer.hovered = None;
+        self.explorer.preview.clear();
         self.explorer.menu = None;
         self.explorer.edit = None;
         self.explorer.clear_folder_reveal();
@@ -156,6 +159,7 @@ impl Workspace {
         self.explorer.scan_again.clear();
         self.explorer.failed.clear();
         self.explorer.hovered = None;
+        self.explorer.preview.clear();
         self.explorer.menu = None;
         self.explorer.edit = None;
         self.explorer.clear_folder_reveal();
