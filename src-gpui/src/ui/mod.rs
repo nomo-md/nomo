@@ -1,3 +1,4 @@
+pub(crate) mod caret;
 pub mod chrome;
 pub mod components;
 pub(crate) mod dialogs;

@@ -198,7 +198,8 @@ impl NomoMark {
             paint_box(Bounds::new(origin + point(px(x), px((line + 1) as f32 * layout.line_height - 1.0)), size(px(width), px(1.0))),
                 theme.caret, 0.0, None, window);
         }
-        if let Some((_, caret)) = self.external_caret_bounds(composition.selected.end) {
+        if self.focus.is_focused(window) && window.is_window_active()
+            && let Some((_, caret)) = self.external_caret_bounds(composition.selected.end) {
             paint_box(caret, theme.caret, 0.0, None, window);
         }
     }

@@ -126,6 +126,7 @@ pub struct NomoMark {
     pub(crate) windowed_navigation: bool,
     pub(crate) open_profile: Option<crate::open_profile::OpenProfile>,
     focus: FocusHandle,
+    blink: crate::ui::caret::CaretBlink,
     layout: Option<Rc<BlockLayout>>,
     layout_key: Option<(LayoutStamp, ViewMode, Vec<Range<usize>>, u64)>,
     device_scale: f32,
@@ -217,6 +218,7 @@ impl NomoMark {
             mode: ViewMode::Semantic,
             base_dir: None,
             focus: cx.focus_handle(),
+            blink: Default::default(),
             layout: None,
             layout_key: None,
             device_scale: 1.0,
@@ -267,6 +269,7 @@ impl NomoMark {
             return;
         }
         self.host.set_editing_locked(locked);
+        self.blink.reset();
         if locked {
             self.context_menu = None;
             self.context_form = None;
@@ -286,6 +289,7 @@ impl NomoMark {
         }
         if self.mode != mode { self.end_drag(); }
         self.mode = mode;
+        self.blink.reset();
         self.cell_selection = None;
         self.implicit_cell = None;
         self.upstream_caret = None;
@@ -307,6 +311,7 @@ impl NomoMark {
         cx: &mut Context<Self>,
     ) -> Result<(), ControlError> {
         self.host.replace_window(window, generation, context)?;
+        self.blink.reset();
         self.heading_indicator = Default::default();
         self.context_menu = None;
         self.context_form = None;
@@ -405,6 +410,7 @@ impl NomoMark {
         self.context_form = None;
         self.dismiss_quick_insert(cx);
         self.host.suspend()?;
+        self.blink.reset();
         self.implicit_cell = None;
         // 切换标签后恢复输入时不能继续合并隐藏前的编辑。
         self.history_serial += 1;
@@ -452,6 +458,7 @@ impl NomoMark {
         self.dismiss_quick_insert(cx);
         let identity = self.host.parsed.identity.clone();
         self.host.detach(discard)?;
+        self.blink.reset();
         self.last_allocated_width = None;
         self.implicit_cell = None;
         self.layout = None;
@@ -531,6 +538,7 @@ impl NomoMark {
         }
         let inserted_details = result.edits.iter().any(|e| e.inserted_text.contains("<details"));
         let previous_selection = self.host.selection;
+        self.blink.reset();
         let previous_generation = self.host.parsed.identity.projection_generation;
         if !self.auxiliary_input && self.host.projected_window_bytes(&result.edits)? > crate::text_document::MAX_EXTENDED_BYTES {
             self.host.queue_rewindow(result.edits, result.selection, group, result.template_update)?;
@@ -977,6 +985,7 @@ impl NomoMark {
             self.host.parsed.styles.selection(selection, self.host.parsed.identity.from_byte)
         } else { selection };
         self.pending_navigation_caret = implicit.is_none() && selection.range().is_empty();
+        self.blink.reset();
         self.host.selection = selection;
         self.ensure_horizontal_caret();
         self.history_serial += 1;
@@ -989,6 +998,7 @@ impl NomoMark {
     }
     // 被动片段只参与绘制，不能校正活动端、展开语法或让内部滚动条追随屏外光标。
     pub(super) fn mirror_selection(&mut self, selection: DocumentSelection, cx: &mut Context<Self>) {
+        self.blink.reset();
         let changed = self.host.selection.highlight_in(&self.host.parsed.identity)
             != selection.highlight_in(&self.host.parsed.identity);
         self.host.selection = selection;
@@ -1015,6 +1025,7 @@ impl NomoMark {
         self.dismiss_quick_insert(cx);
         self.pending_navigation_caret = false;
         self.host.selection=selection;
+        self.blink.reset();
         if self.layout_key.as_ref().is_some_and(|key| key.0.identity == self.host.parsed.identity) {
             self.resolve_navigation_caret(cx);
         }
@@ -1841,6 +1852,7 @@ impl NomoMark {
         self.horizontal_drag = None;
         self.code_scroll_drag = None;
         self.host.interaction.dragging = false;
+        self.blink.reset();
     }
     fn scroll_horizontal(
         &mut self,
@@ -2705,10 +2717,15 @@ impl NomoMark {
                     );
                 }
             }
-            if self.focus.is_focused(window) && self.external_composition.is_none() && selected.is_empty() {
-                if let Some((_, caret)) = self.caret_bounds(selected.start) {
-                    paint_box(caret, if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
-                }
+            let caret = (self.focus.is_focused(window) && self.host.presentation == Presentation::Editable
+                && self.external_composition.is_none() && self.cell_selection.is_none() && selected.is_empty())
+                .then(|| self.caret_bounds(selected.start)).flatten()
+                .filter(|(_, rect)| self.visible_bounds.is_some_and(|visible| !visible.intersect(rect).is_empty()));
+            let steady = self.host.interaction.composing || self.dragging_selection();
+            if self.blink.visible(caret.is_some(), steady, window, cx)
+                && let Some((_, caret)) = caret
+            {
+                paint_box(caret, if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
             }
             self.paint_external_composition(&theme, window);
         });
