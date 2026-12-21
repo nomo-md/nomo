@@ -236,7 +236,8 @@ impl Home {
             .child(self.page_title(theme, cx).mt(px(4.)))
     }
 
-    pub(super) fn list_row(&self, node: &Node, row_width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn list_row(&self, node: &Node, layout: GridLayout, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let row_width = layout.card_width;
         let path = &node.entry.path;
         let open = path.clone();
         let star_path = path.clone();
@@ -251,8 +252,9 @@ impl Home {
         } else {
             self.views.projection.titles.get(path).cloned().unwrap_or_else(|| document_name(path))
         };
-        let stacked = row_width < STACKED_LIST_WIDTH;
+        let stacked = layout.list_value(|width| f32::from(width < STACKED_LIST_WIDTH));
         let width = row_width - 2. * LIST_ROW_INSET;
+        let time_visible = layout.list_value(|width| f32::from(width - 2. * LIST_ROW_INSET > 440.));
         let hint = self.browser.hints.get(path).cloned().unwrap_or_else(|| parent_hint(path));
         let group = self.snapshot.catalog.group_name(path).unwrap_or(locale.app_text("home.ungrouped")).to_owned();
         let group_path = path.clone();
@@ -296,22 +298,19 @@ impl Home {
             .flex_col()
             .justify_center()
             .child(div().w_full().truncate().text_color(theme.fg).text_size(px(14.)).line_height(px(19.)).child(name))
-            .when(stacked && !hint.is_empty(), |col| {
-                col.child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_color(theme.muted)
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .child(hint.clone()),
-                )
+            .when(stacked > 0. && !hint.is_empty(), |col| {
+                // 只收缩给路径预留的空间。文字始终按完整行高绘制，淡出时不会被横向切断。
+                col.child(div().relative().w_full().h(px(15. * stacked)).child(
+                    div().absolute().top_0().w_full().truncate()
+                        .text_color(theme.muted).text_size(px(11.)).line_height(px(15.))
+                        .opacity(stacked).child(hint.clone()),
+                ))
             });
         let row = div()
             .id((gpui::ElementId::Path(path.as_path().into()), "home-record"))
             .group("home-list-row")
             .w_full()
-            .h(px(list_row_height(row_width) - LIST_ROW_GAP))
+            .h(px(layout.list_value(list_row_height) - LIST_ROW_GAP))
             .px(px(LIST_ROW_INSET))
             .flex()
             .items_center()
@@ -336,10 +335,11 @@ impl Home {
                     ))
                     .child(label),
             )
-            .when(!stacked, |r| {
+            .when(stacked < 1., |r| {
                 r.child(
                     div()
-                        .w(px((width * if manage { 0.22 } else { 0.32 }).min(300.)))
+                        .w(px((width * if manage { 0.22 } else { 0.32 }).min(300.) * (1. - stacked)))
+                        .ml(px(-12. * stacked)).opacity(1. - stacked)
                         .min_w(px(0.))
                         .truncate()
                         .text_color(theme.muted)
@@ -351,7 +351,7 @@ impl Home {
                 r.child(
                     div()
                         .id((gpui::ElementId::Path(path.as_path().into()), "folder-group"))
-                        .w(px(if width > 520. { 136. } else { 90. }))
+                        .w(px(layout.list_value(|w| if w - 2. * LIST_ROW_INSET > 520. { 136. } else { 90. })))
                         .min_w(px(0.))
                         .flex()
                         .gap(px(5.))
@@ -373,10 +373,10 @@ impl Home {
                         })),
                 )
             })
-            .when(!manage && width > 440., |r| {
+            .when(!manage && time_visible > 0., |r| {
                 r.child(
                     div()
-                        .w(px(104.))
+                        .w(px(104. * time_visible)).ml(px(-12. * (1. - time_visible))).opacity(time_visible)
                         .text_right()
                         .truncate()
                         .text_color(theme.muted)

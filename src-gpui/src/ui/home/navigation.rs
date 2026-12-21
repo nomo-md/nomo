@@ -195,6 +195,7 @@ impl Home {
         reduced: bool,
         theme: &Theme,
     ) -> gpui::AnyElement {
+        if layout.slide.is_some() && self.dragging.is_none() { return child; }
         let pitch = layout.card_width + GRID_GAP;
         let target = [(index % layout.columns) as f32 * pitch, (index / layout.columns) as f32 * row_height];
         let position = self.grid_positions.entry(path.to_path_buf()).or_default();
@@ -227,7 +228,7 @@ impl Home {
             drop(visual);
             // 快速松手时最后一次位移可能还未绘制，不能从旧帧跨过中间的列表行。
             if pose.row && let Some(y) = drop_y && let Some(layout) = self.grid_layout {
-                let height = list_row_height(layout.card_width);
+                let height = layout.list_value(list_row_height);
                 pose.bounds.origin.y = y - px(height / 2.0);
                 pose.bounds.size.height = px(height);
                 pose.lift = 1.0;

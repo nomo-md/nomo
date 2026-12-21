@@ -244,6 +244,7 @@ pub struct Workspace {
     home_visible: bool,
     rendered_home_visible: bool,
     sidebar_motion: Option<(motion::Spring<1>, Instant)>,
+    home_slide: Option<home::SidebarSlide>,
     page_title_started: Option<Instant>,
     link_modifier: bool,
     home: Entity<Home>,
@@ -444,6 +445,7 @@ impl Workspace {
             home_visible, home, library, link_modifier: false,
             rendered_home_visible: home_visible,
             sidebar_motion: None,
+            home_slide: None,
             page_title_started: None,
             _home_subscription: home_subscription,
             _library_subscription: library_subscription,
@@ -1918,6 +1920,12 @@ impl Workspace {
 
     fn sidebar_frame(&mut self, visible: bool, full_width: f32, window: &Window) -> motion::SidebarFrame {
         let now = Instant::now();
+        if self.home_visible {
+            let slide = self.home_slide.get_or_insert_with(|| home::SidebarSlide::new(visible, now));
+            let frame = slide.advance(visible, full_width, self.explorer.reduce_motion, now);
+            if frame.progress != f32::from(visible) { window.request_animation_frame(); }
+            return frame;
+        }
         let target = if visible { 1.0 } else { 0.0 };
         let (spring, last) = self.sidebar_motion.get_or_insert_with(|| {
             (motion::Spring::new([target], 420.0, 31.0), now)
@@ -2026,6 +2034,7 @@ impl Render for Workspace {
             self.page_title_started = (!reduced).then(Instant::now);
             // 切页按当前显隐和完整宽度绘制，不续播上一页的侧栏收放。
             self.sidebar_motion = None;
+            self.home_slide = None;
         }
         let mut page_title_opacity = 1.0;
         if let Some(started) = self.page_title_started {
