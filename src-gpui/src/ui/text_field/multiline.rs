@@ -15,8 +15,9 @@ struct Measurement {
 
 pub(super) struct Rows {
     limit: usize,
-    scroll: f32,
+    pub(super) scroll: f32,
     cursor: usize,
+    upstream: bool,
     // 点击、上下键使用上次实际绘制的布局。测量时只保留最后一次宽度的结果。
     layout: Option<Rc<TextLayout>>,
     measured: RefCell<Option<Measurement>>,
@@ -39,8 +40,12 @@ impl Rows {
         let scale = window.scale_factor();
         let width = px((f32::from(width) * scale).round() / scale);
         if let Some(old) = self.measured.borrow().as_ref()
-            && old.width == width && old.generation == generation && old.placeholder == empty
-            && old.marked == field.marked && old.layout.text == text {
+            && old.width == width
+            && old.generation == generation
+            && old.placeholder == empty
+            && old.marked == field.marked
+            && old.layout.text == text
+        {
             return old.layout.clone();
         }
         let base = InlineStyle {
@@ -55,7 +60,11 @@ impl Rows {
         }
         let layout = Rc::new(layout_text(&spec, (f32::from(width) - 2.0).max(1.0), window));
         self.measured.replace(Some(Measurement {
-            width, generation, placeholder: empty, marked: field.marked.clone(), layout: layout.clone(),
+            width,
+            generation,
+            placeholder: empty,
+            marked: field.marked.clone(),
+            layout: layout.clone(),
         }));
         layout
     }
@@ -63,27 +72,34 @@ impl Rows {
     fn frame(&self, field: &TextField, bounds: Bounds<Pixels>, window: &Window) -> (Rc<TextLayout>, f32) {
         let layout = self.measure(field, bounds.size.width, window);
         // 滚轮可单独浏览。只在移动光标、修改文本或重新折行后将光标滚回视口。
-        let reveal = self.cursor != field.cursor() || self.layout.as_ref().is_none_or(|old| !Rc::ptr_eq(old, &layout));
-        let caret = reveal.then(|| layout.line_for_offset(field.cursor()) as f32 * LINE);
+        let reveal = !field.panning()
+            && (self.cursor != field.cursor()
+                || self.upstream != field.upstream
+                || self.layout.as_ref().is_none_or(|old| !Rc::ptr_eq(old, &layout)));
+        let caret = reveal.then(|| layout.caret_row(field.cursor(), field.upstream) as f32 * LINE);
         let scroll = scroll_top(self.scroll, layout.height(), bounds.size.height.into(), caret);
         (layout, scroll)
     }
 
-    pub(super) fn offset_at(&self, content: &str, bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<usize> {
-        if content.is_empty() { return Some(0); }
-        let layout = self.layout.as_ref().filter(|layout| layout.text == content)?;
-        let delta = position - bounds.origin;
-        Some(layout.offset_at(delta.x.into(), f32::from(delta.y) + self.scroll))
+    pub(super) fn current(&self, content: &str) -> Option<&TextLayout> {
+        self.layout.as_deref().filter(|l| l.text == content)
     }
 
-    pub(super) fn ime_bounds(&self, field: &TextField, range: Range<usize>, bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
+    pub(super) fn ime_bounds(
+        &self,
+        field: &TextField,
+        range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Bounds<Pixels> {
         // 输入法可能在下一帧绘制前请求新组字位置。
         let (layout, scroll) = self.frame(field, bounds, window);
-        let (row, x) = layout.caret(range.start);
+        let row = layout.caret_row(range.start, field.upstream && range.start == field.cursor());
+        let x = layout.x_in_line(&layout.lines[row], range.start);
         let line = &layout.lines[row];
         let right = layout.x_in_line(line, range.end.min(line.end));
-        let origin = bounds.origin + point(px(x), px(row as f32 * LINE - scroll));
-        Bounds::new(origin, size(px((right - x).max(0.0)), px(LINE)))
+        let origin = bounds.origin + point(px(x.min(right)), px(row as f32 * LINE - scroll));
+        Bounds::new(origin, size(px((right - x).abs()), px(LINE)))
     }
 }
 
@@ -91,16 +107,27 @@ impl TextField {
     /// 批注正文按实际视觉行撑开，达到上限后在卡内滚动。留白由卡片提供。
     pub(crate) fn set_multiline(&mut self, limit: usize) {
         self.multiline = Some(Box::new(Rows {
-            limit, scroll: 0.0, cursor: 0, layout: None, measured: RefCell::new(None),
+            limit,
+            scroll: 0.0,
+            cursor: 0,
+            upstream: false,
+            layout: None,
+            measured: RefCell::new(None),
         }));
     }
 
     pub(super) fn scroll_rows(&mut self, event: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(rows) = self.multiline.as_mut() else { return; };
-        let Some(layout) = &rows.layout else { return; };
+        let Some(rows) = self.multiline.as_mut() else {
+            return;
+        };
+        let Some(layout) = &rows.layout else {
+            return;
+        };
         let delta = f32::from(event.delta.pixel_delta(px(LINE)).y);
         let scroll = scroll_top(rows.scroll - delta, layout.height(), row_height(layout.lines.len(), rows.limit), None);
-        if scroll == rows.scroll { return; }
+        if scroll == rows.scroll {
+            return;
+        }
         rows.scroll = scroll;
         cx.stop_propagation();
         cx.notify();
@@ -109,18 +136,31 @@ impl TextField {
     pub(super) fn vertical(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let modifiers = &key.modifiers;
-        if self.is_composing() || modifiers.control || modifiers.platform || modifiers.alt { return; }
-        let step = match key.key.as_str() { "up" => -1, "down" => 1, _ => return };
-        let Some(layout) = self.multiline.as_ref().and_then(|rows| rows.layout.as_ref())
-            .filter(|layout| layout.text == self.content) else { return; };
-        let (row, x) = layout.caret(self.cursor());
-        let target = row.saturating_add_signed(step).min(layout.lines.len() - 1);
-        let mut offset = layout.offset_at(x, target as f32 * LINE);
-        if layout.line_for_offset(offset) > target {
-            // 软换行的行尾也是下一行的行首，向上时避免原地不动。
-            offset = self.previous_boundary(offset);
+        if self.is_composing() || modifiers.control || modifiers.platform || modifiers.alt {
+            return;
         }
-        if modifiers.shift { self.extend_to(offset, cx); } else { self.move_to(offset, cx); }
+        let step = match key.key.as_str() {
+            "up" => -1,
+            "down" => 1,
+            _ => return,
+        };
+        let Some(layout) =
+            self.multiline.as_ref().and_then(|rows| rows.layout.as_ref()).filter(|layout| layout.text == self.content)
+        else {
+            return;
+        };
+        let row = layout.caret_row(self.cursor(), self.upstream);
+        let x = self.preferred_x.unwrap_or_else(|| layout.x_in_line(&layout.lines[row], self.cursor()));
+        let target = row.saturating_add_signed(step).min(layout.lines.len() - 1);
+        let offset = if target == row {
+            if step < 0 { 0 } else { self.content.len() }
+        } else {
+            layout.offset_at(x, target as f32 * layout.line_height)
+        };
+        let upstream = layout.line_for_offset(offset) > target;
+        self.go(offset, modifiers.shift, cx);
+        self.upstream = upstream;
+        self.preferred_x = Some(x);
         window.prevent_default();
         cx.stop_propagation();
     }
@@ -136,9 +176,15 @@ pub(super) fn request_layout(entity: Entity<TextField>, mut style: Style, window
         // 直接参与本帧布局，宽度未确定时只报最小高度，不在绘制后通知父视图重排。
         let height = known.height.unwrap_or_else(|| {
             let field = entity.read(cx);
-            let Some(rows) = &field.multiline else { return px(LINE); };
-            let Some(width) = width.filter(|w| *w > px(0.) && f32::from(*w).is_finite()) else { return px(LINE); };
-            if field.content.is_empty() { return px(LINE); }
+            let Some(rows) = &field.multiline else {
+                return px(LINE);
+            };
+            let Some(width) = width.filter(|w| *w > px(0.) && f32::from(*w).is_finite()) else {
+                return px(LINE);
+            };
+            if field.content.is_empty() {
+                return px(LINE);
+            }
             let layout = rows.measure(field, width, window);
             px(row_height(layout.lines.len(), rows.limit))
         });
@@ -148,7 +194,9 @@ pub(super) fn request_layout(entity: Entity<TextField>, mut style: Style, window
 
 pub(super) fn paint(entity: &Entity<TextField>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let field = entity.read(cx);
-    let Some(rows) = &field.multiline else { return; };
+    let Some(rows) = &field.multiline else {
+        return;
+    };
     let (layout, scroll) = rows.frame(field, bounds, window);
     let cursor = field.cursor();
     let theme = Theme::ui(cx);
@@ -156,23 +204,24 @@ pub(super) fn paint(entity: &Entity<TextField>, bounds: Bounds<Pixels>, window: 
     let bottom = scroll + f32::from(bounds.size.height);
     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
         let visible = (scroll / LINE) as usize..(bottom / LINE).ceil() as usize;
+        let color = caret::selection(theme.selection, field.focus.is_focused(window) && window.is_window_active());
         if !field.selected.is_empty() {
             for (row, x0, x1) in layout.range_rects_in(field.selected.clone(), visible) {
                 let at = origin + point(px(x0), px(row as f32 * LINE));
-                window.paint_quad(fill(Bounds::new(at, size(px(x1 - x0), px(LINE))), theme.selection));
+                window.paint_quad(fill(Bounds::new(at, size(px(x1 - x0), px(LINE))), color));
             }
         }
         layout.paint(origin, scroll..bottom, &theme, window);
-        if field.selected.is_empty() && field.focus.is_focused(window) {
-            let (row, x) = layout.caret(cursor);
-            let at = origin + point(px(x), px(row as f32 * LINE + 2.0));
-            window.paint_quad(fill(Bounds::new(at, size(px(1.5), px(LINE - 4.0))), theme.caret));
-        }
+        let row = layout.caret_row(cursor, field.upstream);
+        let x = layout.x_in_line(&layout.lines[row], cursor);
+        let at = origin + point(px(x), px(row as f32 * LINE + 2.0));
+        field.paint_caret(Bounds::new(at, size(px(crate::layout::CARET_WIDTH), px(LINE - 4.))), &theme, window, cx);
     });
     entity.update(cx, |field, _| {
         if let Some(rows) = &mut field.multiline {
             rows.scroll = scroll;
             rows.cursor = cursor;
+            rows.upstream = field.upstream;
             rows.layout = Some(layout);
             field.last_bounds = Some(bounds);
         }
