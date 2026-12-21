@@ -1,6 +1,6 @@
 use super::super::TextDocumentResult;
 use super::{
-    check,
+    check, images, ByteRange,
     source::{Line, Source},
     tape::{CopySource, Tape},
     CHUNK,
@@ -18,11 +18,13 @@ const HEADING: u64 = 1;
 const TABLE: u64 = 2;
 const HTML: u64 = 3;
 const SKIP: u64 = 4;
+const IMAGE_DEFINITION: u64 = 5;
 const LIST: u64 = 1;
 const QUOTE: u64 = 2;
 const TABLE_CELL: u64 = 4;
 const REUSED: u64 = 1;
 const NEUTRAL_HTML: u64 = 2;
+const HAS_IMAGES: u64 = 4;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Block {
@@ -462,12 +464,18 @@ fn structure(
                         }
                         if url < url_end {
                             let value = src.small(url, url_end.min(url + CHUNK as u64))?;
+                            let embedded = crate::embedded_images::parts(value.trim_start_matches('<')).is_some();
                             refs.insert(
                                 &label,
-                                valid_link(value.split_whitespace().next().unwrap_or(""))
-                                    || crate::embedded_images::parts(value.trim_start_matches('<')).is_some(),
+                                embedded || valid_link(value.split_whitespace().next().unwrap_or("")),
                             )?;
-                            block.kind = SKIP;
+                            if embedded {
+                                block.kind = IMAGE_DEFINITION;
+                                block.content = url;
+                                block.end = url_end;
+                            } else {
+                                block.kind = SKIP;
+                            }
                             if reference_end < src.len {
                                 let title = src.line(reference_end)?;
                                 let (left, right) = src.trim(title.start, title.end)?;
@@ -595,6 +603,14 @@ struct Tag {
     closing: bool,
     self_closing: bool,
     attrs: Attributes,
+}
+impl Tag {
+    fn image_body(&self, src: &mut Source) -> TextDocumentResult<Option<ByteRange>> {
+        if self.name == "img" && !self.closing && let Some(range) = self.attrs.src {
+            return images::body(src, range.from, range.to);
+        }
+        Ok(None)
+    }
 }
 fn tag(src: &mut Source, start: u64, end: u64) -> TextDocumentResult<Option<Tag>> {
     let mut p = start + 1;
@@ -753,7 +769,7 @@ pub(super) fn build(
     src: &mut Source,
     root: &Path,
     previous: Option<(&Path, &super::super::chunk_reader::DocumentSnapshot)>,
-) -> TextDocumentResult<(u64, u64, u64)> {
+) -> TextDocumentResult<(u64, u64, u64, u64)> {
     let local = if let Some((path, snapshot)) = previous {
         local_structure(src, root, path, snapshot)?
     } else {
@@ -801,6 +817,7 @@ pub(super) fn build(
     let mut input = BufReader::with_capacity(CHUNK, File::open(root.join("structure"))?);
     let mut output = BufWriter::with_capacity(CHUNK, File::create(root.join("blocks"))?);
     let mut tape = Tape::new(root)?;
+    let mut old_images = None;
     let mut reused = 0;
     for index in 0..count {
         check(&src.cancel)?;
@@ -839,16 +856,29 @@ pub(super) fn build(
                 let old = Block::read(file)?;
                 *position = offset + Block::SIZE;
                 if old.reused & NEUTRAL_HTML != 0 {
+                    let delta = block.from as i128 - old.from as i128;
+                    if old.reused & HAS_IMAGES != 0 {
+                        if old_images.is_none() {
+                            old_images = Some(images::Ranges::open(previous.unwrap())?);
+                        }
+                        let range = ByteRange { from: old.from, to: old.to };
+                        old_images.as_mut().unwrap().visit(range, &src.cancel, |image| {
+                            tape.images.add(root, ByteRange {
+                                from: (image.from as i128 + delta) as u64,
+                                to: (image.to as i128 + delta) as u64,
+                            })
+                        })?;
+                    }
                     tape.copy(
                         reader,
                         old.body,
                         old.body_end,
-                        block.from as i128 - old.from as i128,
+                        delta,
                     )?;
                     block.body_end = tape.len;
                     block.words = old.words;
                     block.visible = old.visible;
-                    block.reused = REUSED | NEUTRAL_HTML;
+                    block.reused = old.reused | REUSED;
                     block.write(&mut output)?;
                     reused += 1;
                     continue;
@@ -856,8 +886,14 @@ pub(super) fn build(
             }
         }
         let neutral_before = tape.marks_empty();
+        let image_bytes = tape.images.bytes;
         match block.kind {
             SKIP => {}
+            IMAGE_DEFINITION => {
+                if let Some(body) = images::body(src, block.content, block.end)? {
+                    tape.images.add(root, body)?;
+                }
+            }
             HTML => html(src, &mut tape, block)?,
             TABLE => {
                 let (mut start, mut end) = src.trim(block.content, block.end)?;
@@ -897,9 +933,13 @@ pub(super) fn build(
         if neutral_before && tape.marks_empty() {
             block.reused |= NEUTRAL_HTML;
         }
+        if image_bytes != tape.images.bytes {
+            block.reused |= HAS_IMAGES;
+        }
         block.write(&mut output)?;
     }
     output.flush()?;
+    let image_bytes = tape.images.bytes;
     tape.finish()?;
     drop((output, input, refs, lookup, prior));
     let length = super::tape::compact(root, src.cancel.clone())?;
@@ -908,7 +948,7 @@ pub(super) fn build(
     if stack.exists() {
         std::fs::remove_file(stack)?;
     }
-    Ok((length, headings, reused))
+    Ok((length, headings, reused, image_bytes))
 }
 
 /// Initial counts stream once over the complete tape. Incremental scans reuse
@@ -1188,6 +1228,7 @@ const ATTRIBUTE_NAMES: &[&str] = &[
 #[derive(Default)]
 struct Attributes {
     values: [Option<String>; 13],
+    src: Option<ByteRange>,
     unknown: bool,
     double_href: Option<String>,
 }
@@ -1317,6 +1358,9 @@ fn read_attributes(
         }
         if let Some(key) = key {
             if result.values[key].is_none() {
+                if ATTRIBUTE_NAMES[key] == "src" {
+                    result.src = Some(ByteRange { from: start, to: end });
+                }
                 result.values[key] = Some(attribute_value(src, start, end, true)?);
             }
         }
@@ -1490,7 +1534,11 @@ fn inline_scan(
                     if let Some(close) = closing(src, end + 2, to, b'(', b')')? {
                         let value = src.small(end + 2, (end + 2 + 4096).min(close))?;
                         let url = value.trim().trim_matches(['<', '>']);
-                        if value.is_empty() || valid_link(url) || (image && crate::embedded_images::parts(url).is_some()) {
+                        let embedded = image && crate::embedded_images::parts(url).is_some();
+                        if embedded && let Some(body) = images::body(src, end + 2, close)? {
+                            tape.images.add(&tape.root, body)?;
+                        }
+                        if value.is_empty() || valid_link(url) || embedded {
                             finish = Some(close + 1);
                         }
                     }
@@ -1632,6 +1680,9 @@ fn inline_scan(
                     }
                 }
                 if token.name == "img" && attribute(&token.attrs, "src").is_some() {
+                    if let Some(body) = token.image_body(src)? {
+                        tape.images.add(&tape.root, body)?;
+                    }
                     p = token.end;
                     continue;
                 }
@@ -1824,10 +1875,12 @@ fn editable_html(
 fn html_block(src: &mut Source, tape: &mut Tape, block: Block) -> TextDocumentResult<()> {
     let (from, to) = src.trim(block.content, block.end)?;
     let first = tag(src, from, to)?;
-    if first
-        .as_ref()
-        .is_some_and(|t| t.name == "img" && t.end == to && attribute(&t.attrs, "src").is_some())
+    if let Some(img) = first.as_ref()
+        && img.name == "img" && img.end == to && attribute(&img.attrs, "src").is_some()
     {
+        if let Some(body) = img.image_body(src)? {
+            tape.images.add(&tape.root, body)?;
+        }
         return Ok(());
     }
     if first
@@ -1840,6 +1893,9 @@ fn html_block(src: &mut Source, tape: &mut Tape, block: Block) -> TextDocumentRe
                     && src.trim(img.end, to)?.0 + 4 == to
                     && src.starts(to - 4, b"</p>")?
                 {
+                    if let Some(body) = img.image_body(src)? {
+                        tape.images.add(&tape.root, body)?;
+                    }
                     return Ok(());
                 }
             }
@@ -1850,7 +1906,22 @@ fn html_block(src: &mut Source, tape: &mut Tape, block: Block) -> TextDocumentRe
         let mut p = block.content;
         while p < block.end {
             let line = src.line(p)?;
-            tape.literal(src, p, line.end.min(block.end))?;
+            let end = line.end.min(block.end);
+            // 未支持的 HTML 仍保留字面内容，但不能把 img 编码写入可见正文。
+            let mut at = p;
+            while let Some(start) = src.find(at, end, b"<")? {
+                at = start + 1;
+                if start + 4 <= end && equals_ascii(src, start, start + 4, "<img")?
+                    && let Some(img) = tag(src, start, end)?
+                    && let Some(body) = img.image_body(src)?
+                {
+                    tape.literal(src, p, body.from)?;
+                    tape.images.add(&tape.root, body)?;
+                    p = body.to;
+                    at = img.end;
+                }
+            }
+            tape.literal(src, p, end)?;
             if line.end < block.end {
                 tape.text("\n", line.end, line.next)?;
             }
@@ -1868,6 +1939,9 @@ fn html_block(src: &mut Source, tape: &mut Tape, block: Block) -> TextDocumentRe
     while p < to {
         if src.byte(p)? == b'<' {
             if let Some(token) = tag(src, p, to)? {
+                if let Some(body) = token.image_body(src)? {
+                    tape.images.add(&tape.root, body)?;
+                }
                 if token.name == "code" {
                     if token.closing {
                         code_depth = 0;

@@ -1,6 +1,6 @@
 use super::super::{chunk_reader::DocumentSnapshot, TextDocumentError, TextDocumentResult};
 use super::{
-    check, count,
+    check, count, images,
     scan::{self, Block},
     source::Source,
     ByteRange, DocumentStats, StatsMetrics, StatsQuery, StatsResult, DISK_BUDGET, MEMORY_BUDGET,
@@ -38,6 +38,8 @@ struct Index {
     revision: u64,
     snapshot: DocumentSnapshot,
     full: DocumentStats,
+    // 增量按原文差异计算，必须保留未扣除图片编码的 UTF-16 总数。
+    raw_chars: u64,
     bytes: u64,
     body_length: u64,
 }
@@ -261,7 +263,7 @@ impl WritingStatsService {
             let directory = Arc::new(Directory(path));
             #[cfg(test)]
             super::tests::pause_scratch_scan(&job.root);
-            let (body_length, headings, reused) = scan::build(
+            let (body_length, headings, reused, image_bytes) = scan::build(
                 &mut source,
                 &directory.0,
                 previous
@@ -271,13 +273,15 @@ impl WritingStatsService {
             reused_blocks = reused;
             let (words, visible_chars) =
                 scan::summarize(&directory.0, body_length, reused, job.cancel.clone())?;
-            let (chars, lines) = if let Some(previous) = &previous {
-                source.incremental_raw_counts(&previous.snapshot, previous.full.chars, previous.full.lines - 1)?
+            let (raw_chars, lines) = if let Some(previous) = &previous {
+                source.incremental_raw_counts(&previous.snapshot, previous.raw_chars, previous.full.lines - 1)?
             } else {
-                source.raw_counts(0, source.len)?
+                let range = ByteRange { from: 0, to: source.len };
+                let (chars, lines) = images::selected_counts(&mut source, &directory.0, range, image_bytes)?;
+                (chars + image_bytes, lines)
             };
             let full = DocumentStats {
-                chars,
+                chars: raw_chars.checked_sub(image_bytes).ok_or_else(|| super::invalid("图片编码超出原文字符数"))?,
                 words,
                 visible_chars,
                 lines,
@@ -295,6 +299,7 @@ impl WritingStatsService {
                 revision: job.query.revision,
                 snapshot: job.snapshot.clone(),
                 full,
+                raw_chars,
                 bytes,
                 body_length,
             });
@@ -331,7 +336,9 @@ impl WritingStatsService {
                     Some(range),
                     job.cancel.clone(),
                 )?;
-                let (chars, lines) = source.raw_counts(range.from, range.to)?;
+                let (chars, lines) = images::selected_counts(
+                    &mut source, &index.directory.0, range, index.raw_chars - index.full.chars,
+                )?;
                 Some(
                     DocumentStats {
                         chars,

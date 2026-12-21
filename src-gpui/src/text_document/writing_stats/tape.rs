@@ -1,5 +1,5 @@
 use super::super::TextDocumentResult;
-use super::{source::Source, CHUNK};
+use super::{images::Images, source::Source, CHUNK};
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -71,6 +71,7 @@ impl HtmlMarks {
 }
 pub(super) struct Tape {
     pub in_code: bool,
+    pub images: Images,
     html_marks: HtmlMarks,
     pub root: PathBuf,
     removed: File,
@@ -84,6 +85,7 @@ impl Tape {
     pub fn new(root: &Path) -> TextDocumentResult<Self> {
         Ok(Self {
             in_code: false,
+            images: Images::default(),
             html_marks: HtmlMarks::default(),
             root: root.to_owned(),
             removed: File::create(root.join("removed"))?,
@@ -243,6 +245,7 @@ impl Tape {
     }
     pub fn finish(mut self) -> TextDocumentResult<(u64, u64)> {
         self.flush_span()?;
+        self.images.flush()?;
         self.removed.set_len(self.span_count)?;
         self.body.flush()?;
         self.spans.flush()?;

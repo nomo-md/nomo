@@ -4,6 +4,7 @@
 mod allocation_test;
 mod count;
 mod delimiters;
+mod images;
 mod scan;
 mod service;
 mod source;

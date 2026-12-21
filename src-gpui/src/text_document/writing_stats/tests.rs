@@ -51,7 +51,7 @@ fn measure(
     let file = File::open(path)?;
     let mut source =
         source::Source::file(file.try_clone()?, file.metadata()?.len(), cancel.clone());
-    let (len, headings, reused) = scan::build(&mut source, root, None)?;
+    let (len, headings, reused, image_bytes) = scan::build(&mut source, root, None)?;
     let totals = scan::summarize(root, len, reused, cancel.clone())?;
     let (words, visible_chars) = totals;
     let (sw, sc) = if range.is_some() {
@@ -61,18 +61,18 @@ fn measure(
     } else {
         (0, 0)
     };
-    let (chars, lines) = source.raw_counts(0, source.len)?;
+    let (raw_chars, lines) = source.raw_counts(0, source.len)?;
     let full = DocumentStats {
         words,
         visible_chars,
-        chars,
+        chars: raw_chars - image_bytes,
         lines,
         headings,
         reading_minutes: 0,
     }
     .finish();
     let selected = range.map(|r| {
-        let (chars, lines) = source.raw_counts(r.from, r.to).unwrap();
+        let (chars, lines) = images::selected_counts(&mut source, root, r, image_bytes).unwrap();
         DocumentStats {
             words: sw,
             visible_chars: sc,
@@ -631,9 +631,109 @@ fn failed_scratch_writes_and_cancelled_requests_release_the_session() {
 fn base64_omitted_from_visible_characters() {
     let fixture = Fixture::new();
     let path = fixture.0.join("input");
-    let url = format!("data:image/png;base64,{}", "ZgAA".repeat(35000));
-    fs::write(&path, format!("hi ![alt]({url}) end\n\n[id]: {url}\n\n![x][id]\n\n<img src=\"{url}\">")).unwrap();
+    let body = "ZgAA".repeat(35000);
+    let url = format!("data:image/png;base64,{body}");
+    let markdown = format!("hi ![alt]({url}) end\n\n[id]: <{url}> \"图\"\n\n![x][id]\n\n<img src=\"{url}\">");
+    fs::write(&path, &markdown).unwrap();
+    let from = markdown.find(&body).unwrap() + body.len() - 7;
+    let to = markdown.rfind(&body).unwrap() + 13;
+    let range = ByteRange { from: from as u64, to: to as u64 };
+    let (stats, selected) = measure(&path, &fixture.0, Some(range)).unwrap();
+    assert_eq!((stats.visible_chars, stats.words), (5, 2));
+    assert_eq!(stats.chars, markdown.replace(&body, "").encode_utf16().count() as u64);
+    let middle = &markdown[from + 7..to - 13];
+    assert_eq!(selected.unwrap().chars, middle.replace(&body, "").encode_utf16().count() as u64);
+    let mut source = source::Source::file(
+        File::open(&path).unwrap(), markdown.len() as u64, Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(source.raw_counts(0, source.len).unwrap().0, markdown.encode_utf16().count() as u64);
+}
+
+#[test]
+fn base64_only_image_bodies_are_excluded() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("input");
+    let url = "data:image/png;base64,AA+/AA==";
+    let literal = format!("普通 {url} `![图]({url})`\r\n\r\n~~~md\r\n<img src=\"{url}\">\r\n![图]({url})\r\n~~~\r\n");
+    let images = format!(
+        "\r\n![甲](<{url}> \"标题\"){{align=center}} 和 <img src='{url}'>🙂\r\n\r\n\
+         <div><img src=\"{url}\"></div>\r\n\r\n<p><IMG SRC=\"{url}\"></p>\r\n"
+    );
+    let markdown = format!("{literal}{images}");
+    fs::write(&path, &markdown).unwrap();
     let (stats, _) = measure(&path, &fixture.0, None).unwrap();
-    assert!(stats.visible_chars < 20, "{stats:?}");
-    assert!(stats.chars > 400000);
+    let expected = literal + &images.replace("AA+/AA==", "");
+    assert_eq!(stats.chars, expected.encode_utf16().count() as u64);
+    assert_eq!(stats.lines, markdown.matches('\n').count() as u64 + 1);
+}
+
+#[test]
+fn base64_selection_and_incremental_edits_reuse_shifted_image_ranges() {
+    use super::super::markdown_session::{
+        MarkdownDocumentSessionManager, MarkdownEdit, MarkdownTransaction,
+    };
+    crate::async_runtime::block_on(async {
+        let fixture = Fixture::new();
+        let manager = MarkdownDocumentSessionManager::new(fixture.0.join("sessions")).unwrap();
+        let body = "AG+/".repeat(200_000);
+        let markdown = format!(
+            "正文🙂\n\n<p align=\"center\">\n  <img src=\"data:image/gif;base64,{body}\" alt=\"打拳.jpg\">\n</p>\n\n结尾"
+        );
+        let mut offset = markdown.find(&body).unwrap() as u64;
+        let expected = markdown.replace(&body, "").encode_utf16().count() as u64;
+        let doc = manager.open("main", None, Some(markdown)).unwrap();
+        let query = StatsQuery {
+            document_id: doc.document_id.clone(),
+            revision: 0,
+            request_id: 1,
+            selection_version: 0,
+            selection: None,
+        };
+        let first = manager.writing_stats("main".into(), query.clone()).await.unwrap();
+        assert_eq!(first.full.chars, expected);
+        assert_eq!(first.full.visible_chars, 5);
+        let mut revision = 0;
+        for (at, text) in [("正".len() as u64, "新"), (offset + 16, "AAAA")] {
+            let inserted_in_text = at < offset;
+            let operation = format!("edit-{revision}");
+            revision = manager.apply("main", MarkdownTransaction {
+                template_update: None,
+                derived: false,
+                document_id: doc.document_id.clone(),
+                base_revision: revision,
+                operation_id: operation.clone(),
+                history_group_id: operation,
+                edits: vec![MarkdownEdit { from_byte: at, to_byte: at, inserted_text: text.into() }],
+                selection_before: None,
+                selection_after: None,
+            }).unwrap().revision;
+            if inserted_in_text {
+                offset += text.len() as u64;
+            }
+            let changed = manager.writing_stats("main".into(), StatsQuery {
+                revision,
+                request_id: revision + 1,
+                selection: Some(ByteRange { from: offset + body.len() as u64, to: offset - 1 }),
+                ..query.clone()
+            }).await.unwrap();
+            assert_eq!(changed.full.chars, expected + 1);
+            assert_eq!(changed.full.visible_chars, 6);
+            assert_eq!(changed.selected.unwrap().chars, 1);
+            if inserted_in_text {
+                assert!(changed.metrics.reused_blocks > 0);
+                assert!(changed.metrics.snapshot_bytes_read < body.len() as u64);
+            }
+        }
+        let cached = manager.writing_stats("main".into(), StatsQuery {
+            revision,
+            request_id: revision + 2,
+            selection: Some(ByteRange { from: offset + 8, to: offset + 700_000 }),
+            ..query
+        }).await.unwrap();
+        assert!(cached.metrics.cache_hit);
+        assert_eq!(cached.metrics.snapshot_bytes_read, 0);
+        let selected = cached.selected.unwrap();
+        assert_eq!((selected.chars, selected.visible_chars, selected.words), (0, 0, 0));
+        manager.close("main", &doc.document_id, true).unwrap();
+    });
 }
