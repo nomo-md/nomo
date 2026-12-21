@@ -18,6 +18,7 @@ use gpui::{
 use std::path::PathBuf;
 
 pub const TITLEBAR_HEIGHT: f32 = 42.0;
+pub const COMPACT_TITLEBAR_HEIGHT: f32 = 38.0;
 const TITLEBAR_EDGE_INSET: f32 = 8.0;
 const MENU_WIDTH: f32 = 278.0;
 
@@ -82,6 +83,14 @@ pub struct ChromeState {
     pub recent: Vec<ChromeRecentEntry>,
     /// 单文档隐藏标签栏时在标题栏居中显示的文档名与未保存标记；显示标签栏或在主页时为 None。
     pub document_title: Option<(SharedString, bool)>,
+    /// 精简模式编辑页生效；顶栏切换为单行极简布局。
+    pub compact_document: bool,
+    /// 精简模式下标签栏与顶栏合为一行；顶栏中部透明透传给下方标签栏与连体卡片。
+    pub compact_unified_tabs: bool,
+    /// 精简模式下左侧栏当前实际占用宽度，用于与正文分隔线像素对齐。
+    pub compact_sidebar_width: f32,
+    /// 当前窗口标签数量，用于精简模式顶栏 `<` `>` 导航状态。
+    pub tab_count: usize,
     pub capabilities: Vec<ChromeCapability>,
     pub update: Option<ChromeUpdateState>,
 }
@@ -90,21 +99,24 @@ impl Default for ChromeState {
     fn default() -> Self {
         Self {
             view_menu: ViewMenuState::default(), can_undo: false, can_redo: false, word_export_busy: false,
-            recent: Vec::new(), document_title: None, capabilities: Vec::new(), update: None,
+            recent: Vec::new(), document_title: None, compact_document: false, compact_unified_tabs: false, compact_sidebar_width: 0.0,
+            tab_count: 0, capabilities: Vec::new(), update: None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Menu { File, Edit, Paragraph, Format, View, Help, ViewReviews, ViewText, ViewCorner, ViewAppearance, Recent, Export, Heading, Diagram, Window }
+enum Menu { CompactRoot, File, Edit, Paragraph, Format, View, Help, ViewWriting, ViewReviews, ViewText, ViewCorner, ViewAppearance, Recent, Export, Heading, Diagram, Window }
 
 impl Menu {
     const TOP_LEVEL: [Self; 6] = [Self::File, Self::Edit, Self::Paragraph, Self::Format, Self::View, Self::Help];
 
     fn label(self, locale: ToolbarLocale) -> &'static str {
         match self {
+            Self::CompactRoot => locale.app_text("chrome.menu"),
             Self::File => locale.app_text("menu.file"), Self::Edit => locale.app_text("menu.edit"), Self::Paragraph => locale.app_text("chrome.paragraph"),
             Self::Format => locale.app_text("menu.format"), Self::View => locale.app_text("menu.view"), Self::Recent => locale.app_text("chrome.openRecent"),
+            Self::ViewWriting => locale.app_text("menu.writingModes"),
             Self::ViewReviews => locale.app_text("review.title"),
             Self::ViewText => locale.app_text("menu.viewText"), Self::ViewCorner => locale.app_text("menu.viewCorner"), Self::ViewAppearance => locale.app_text("menu.viewAppearance"),
             Self::Export => locale.app_text("chrome.export"), Self::Heading => locale.app_text("chrome.quickInsertHeading"), Self::Diagram => locale.app_text("chrome.diagram"),
@@ -112,7 +124,7 @@ impl Menu {
         }
     }
     fn index(self) -> usize {
-        Self::TOP_LEVEL.iter().position(|menu| *menu == self).expect("top-level menu")
+        Self::TOP_LEVEL.iter().position(|menu| *menu == self).unwrap_or(0)
     }
 }
 
@@ -207,6 +219,25 @@ impl Chrome {
         let action = |label: &'static str, shortcut: &'static str, action: fn() -> Box<dyn Action>, enabled: bool| MenuItem::new(label, shortcut, A::Dispatch(action), enabled);
         let event = |label, shortcut, value, capability, document| self.event_item(label, shortcut, value, capability, document);
         let mut entries = match menu {
+            Menu::CompactRoot => vec![
+                MenuItem::submenu(Menu::File, locale),
+                MenuItem::submenu(Menu::Edit, locale),
+                MenuItem::submenu(Menu::Paragraph, locale),
+                MenuItem::submenu(Menu::Format, locale),
+                MenuItem::submenu(Menu::View, locale),
+                MenuItem::submenu(Menu::Help, locale),
+                separator(),
+                action(locale.app_text("menu.focusMode"), "", || Box::new(action::ToggleFocusMode), true)
+                    .checked(self.state.view_menu.focus_mode),
+                action(locale.app_text("menu.typewriterMode"), "", || Box::new(action::ToggleTypewriterMode), true)
+                    .checked(self.state.view_menu.typewriter_mode),
+                action(locale.app_text("menu.zenMode"), "", || Box::new(action::ToggleZenMode), true)
+                    .checked(self.state.view_menu.zen_mode),
+                separator(),
+                action(locale.app_text("navigation.home"), "", || Box::new(action::ShowHome), true),
+                action(locale.app_text("chrome.settings"), "", || Box::new(action::OpenSettings), true),
+                action(locale.app_text("chrome.exitCompact"), "", || Box::new(action::ToggleCompactMode), true),
+            ],
             Menu::File => vec![
                 action(locale.app_text("shortcuts.newFile"), "Ctrl + N", || Box::new(action::NewFile), true),
                 event(locale.app_text("settings.openDefaultBehavior.choice.new-window"), "Ctrl + Shift + N", E::NewWindow, C::NewWindow, false), separator(),
@@ -266,7 +297,7 @@ impl Chrome {
                 action(locale.app_text("chrome.imageMenu"), "", || Box::new(action::InsertImage), doc), separator(),
                 event(locale.app_text("shortcuts.clear"), r"Ctrl + \", E::Command(Cmd::ClearFormatting), C::ClearFormatting, true),
             ],
-            Menu::View | Menu::ViewReviews | Menu::ViewText | Menu::ViewCorner | Menu::ViewAppearance => self.state.view_menu.items(menu, locale),
+            Menu::View | Menu::ViewWriting | Menu::ViewReviews | Menu::ViewText | Menu::ViewCorner | Menu::ViewAppearance => self.state.view_menu.items(menu, locale),
             Menu::Help => vec![
                 action(locale.app_text("menu.community"), "", || Box::new(action::OpenCommunity), true),
                 action(locale.app_text("settings.issue"), "", || Box::new(action::ReportIssue), true),
@@ -367,9 +398,60 @@ impl Chrome {
         cx.notify();
     }
 
+    pub fn dismiss_if_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() || self.context_position.is_some() {
+            self.dismiss(window, cx);
+        }
+    }
+
+    pub fn open_window_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Menu::Window, window, cx);
+        self.context_position = Some(position);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn titlebar_drag<E: gpui::InteractiveElement>(&self, bar: E, allow_maximize: bool) -> E {
+        window_chrome::titlebar_drag(bar, &self.caption_focus, allow_maximize)
+    }
+
+    /// 精简模式顶栏左侧控件区的实际宽度；供合行标签栏计算左避让距离，避免动画或窄侧栏时重叠。
+    pub fn compact_left_width(sidebar_width: f32, window: &Window) -> f32 {
+        let macos_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() { 76.0 } else { 0.0 };
+        if sidebar_width > 4.0 {
+            sidebar_width.max(140.0 + macos_inset)
+        } else {
+            130.0 + macos_inset
+        }
+    }
+
+    /// 精简模式顶栏右侧控件区的实际宽度；供合行标签栏计算右避让距离。
+    pub fn compact_right_width(has_update: bool, has_doc: bool, window: &Window) -> f32 {
+        let mut count = 1usize;
+        if has_update { count += 1; }
+        if has_doc { count += 1; }
+        let mut width = count as f32 * 28.0 + count.saturating_sub(1) as f32 * 2.0;
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if window_chrome::uses_caption_controls(window) {
+            let controls = window.window_controls();
+            let buttons = 1 + usize::from(controls.minimize) + usize::from(controls.maximize);
+            width += 2.0 + buttons as f32 * (COMPACT_TITLEBAR_HEIGHT - 8.0) + TITLEBAR_EDGE_INSET;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window;
+            width += 12.0;
+        }
+        width
+    }
+
     fn run(&mut self, item: &MenuItem, window: &mut Window, cx: &mut Context<Self>) {
         if !item.enabled { return; }
         if let MenuAction::Submenu(menu) = item.action {
+            if self.submenu.is_some() && self.submenu != Some(menu) {
+                // 精简根菜单展开第三级子菜单时，将当前二级菜单提升为左侧主菜单，保持键盘与视觉清晰。
+                self.menu = self.submenu;
+                self.selected = self.subselected;
+            }
             self.submenu = Some(menu); self.subselected = None;
             self.submenu_scroll.set_offset(point(px(0.0), px(0.0))); cx.notify(); return;
         }
@@ -411,13 +493,13 @@ impl Chrome {
             "right" => {
                 if let Some(item) = current.and_then(|index| entries.get(index)).filter(|item| matches!(item.action, MenuAction::Submenu(_))) {
                     self.run(item, window, cx);
-                } else if self.submenu.is_none() && menu != Menu::Window {
+                } else if self.submenu.is_none() && !matches!(menu, Menu::Window | Menu::CompactRoot) {
                     self.open(Menu::TOP_LEVEL[(menu.index() + 1) % Menu::TOP_LEVEL.len()], window, cx);
                 }
             }
             "left" => {
                 if self.submenu.take().is_some() { self.subselected = None; cx.notify(); }
-                else if menu != Menu::Window { self.open(Menu::TOP_LEVEL[(menu.index() + Menu::TOP_LEVEL.len() - 1) % Menu::TOP_LEVEL.len()], window, cx); }
+                else if !matches!(menu, Menu::Window | Menu::CompactRoot) { self.open(Menu::TOP_LEVEL[(menu.index() + Menu::TOP_LEVEL.len() - 1) % Menu::TOP_LEVEL.len()], window, cx); }
             }
             "tab" => self.dismiss(window, cx),
             _ => return,
@@ -502,8 +584,196 @@ impl Chrome {
     }
 
     fn icon_button(&self, id: &'static str, name: IconName, theme: &Theme) -> Stateful<Div> {
-        let size = match name { IconName::PanelLeft => 16.0, IconName::Moon | IconName::Sun => 14.0, _ => 15.0 };
+        let size = match name { IconName::PanelLeft | IconName::PanelRight => 16.0, IconName::Moon | IconName::Sun => 14.0, _ => 15.0 };
         self.basic_button(id, theme).child(icon(name, size, theme.fg))
+    }
+
+    fn compact_icon_button(&self, id: &'static str, name: IconName, enabled: bool, active: bool, theme: &Theme) -> Stateful<Div> {
+        let size = match name { IconName::PanelLeft | IconName::PanelRight | IconName::Menu => 15.5, IconName::ChevronLeft | IconName::ChevronRight => 15.0, _ => 14.5 };
+        let color = if active { theme.accent_strong } else if enabled { theme.muted } else { theme.muted.opacity(0.4) };
+        div().id(id).size(px(28.0)).flex_none().flex().items_center().justify_center().rounded(px(6.0))
+            .text_color(color)
+            .when(active, |el| el.bg(theme.hover))
+            .when(enabled, |el| el.cursor_pointer().hover(|style| style.bg(gpui::rgba(TITLEBAR_HOVER)).text_color(theme.fg)))
+            .when(!enabled, |el| el.opacity(0.45))
+            .when(cfg!(target_os = "windows"), |el| el.occlude())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(icon(name, size, color))
+    }
+
+    fn attach_compact_drag(&self, mut area: Stateful<Div>, drag_id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        area = area
+            .when(cfg!(target_os = "macos"), |el| el.on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                this.dismiss_if_open(window, cx);
+                if event.click_count == 2 { window.titlebar_double_click(); } else { window.start_window_move(); }
+            })))
+            .when(!cfg!(target_os = "windows"), |el| el.on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                this.open(Menu::Window, window, cx); this.context_position = Some(event.position); cx.stop_propagation();
+            })));
+        #[cfg(target_os = "linux")]
+        {
+            area = window_chrome::titlebar_drag(area, &self.caption_focus, true)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.dismiss_if_open(window, cx)));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            area = area.child(window_chrome::drag_surface(drag_id)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.dismiss_if_open(window, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.open(Menu::Window, window, cx); this.context_position = Some(event.position); cx.stop_propagation();
+                })));
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = drag_id;
+        area
+    }
+
+    fn render_compact(&mut self, theme: &Theme, locale: ToolbarLocale, animate_theme: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let viewport = window.viewport_size();
+        let unified_tabs = self.state.compact_unified_tabs;
+        let sidebar_width = self.state.compact_sidebar_width.max(0.0);
+        let has_sidebar = sidebar_width > 4.0;
+        let left_width = Self::compact_left_width(sidebar_width, window);
+        let can_cycle = self.state.tab_count > 1;
+        let has_doc = self.state.view_menu.mode.is_some();
+        let menu_open = self.menu.is_some() && self.menu != Some(Menu::Window);
+        let active_menu = self.menu.filter(|menu| *menu != Menu::Window).unwrap_or(Menu::CompactRoot);
+
+        let mut root = div().id("nomo-chrome").track_focus(&self.focus).key_context("NomoChrome")
+            .relative().children(animate_theme.then(crate::ui::motion::theme_frame))
+            .h(px(COMPACT_TITLEBAR_HEIGHT)).w_full().flex_none().flex().items_center()
+            .when(unified_tabs, |el| el.justify_between())
+            .when(!unified_tabs, |el| el.bg(theme.rail_bg).occlude())
+            .text_color(theme.titlebar_fg).text_size(px(13.0))
+            .on_key_down(cx.listener(Self::on_key));
+        if !unified_tabs {
+            root = self.attach_compact_drag(root, "chrome-drag", cx);
+        }
+
+        let menu_button = {
+            let trigger = self.compact_icon_button("chrome-compact-menu", IconName::Menu, true, menu_open, theme)
+                .tooltip(tooltip(locale.app_text("chrome.menu")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.menu.is_some() && this.menu != Some(Menu::Window) { this.dismiss(window, cx); }
+                    else { this.open(Menu::CompactRoot, window, cx); }
+                }));
+            let mut wrap = div().relative().flex().flex_col().child(trigger);
+            if menu_open {
+                let panel = self.menu_panel(active_menu, false, window, cx);
+                wrap = wrap.child(deferred(popup(("chrome-menu-enter", active_menu as usize),
+                    PopupAnchor::Parent, PopupPlacement::BelowLeft, panel, reduced_motion(cx))).with_priority(2));
+            }
+            wrap
+        };
+        let prev_btn = self.compact_icon_button("chrome-compact-prev", IconName::ChevronLeft, can_cycle, false, theme)
+            .tooltip(tooltip(format!("{} {}", locale.app_text("shortcuts.previousTab"), super::shortcuts::current("previous-tab", cx)).trim_end().to_owned()))
+            .when(can_cycle, |el| el.on_click(cx.listener(|this, _, window, cx| {
+                this.dismiss(window, cx);
+                window.dispatch_action(Box::new(action::PrevTab), cx);
+            })));
+        let next_btn = self.compact_icon_button("chrome-compact-next", IconName::ChevronRight, can_cycle, false, theme)
+            .tooltip(tooltip(format!("{} {}", locale.app_text("shortcuts.nextTab"), super::shortcuts::current("next-tab", cx)).trim_end().to_owned()))
+            .when(can_cycle, |el| el.on_click(cx.listener(|this, _, window, cx| {
+                this.dismiss(window, cx);
+                window.dispatch_action(Box::new(action::NextTab), cx);
+            })));
+        let sidebar_btn = self.compact_icon_button("chrome-sidebar", IconName::PanelLeft, true, self.state.view_menu.sidebar_visible, theme)
+            .tooltip(tooltip(if self.state.view_menu.sidebar_visible { locale.app_text("chrome.hideSidebar") } else { locale.app_text("chrome.showSidebar") }))
+            .on_click(cx.listener(|this, _, window, cx| { this.dismiss(window, cx); cx.emit(ChromeEvent::ToggleSidebar); }));
+
+        let mut left_zone = if has_sidebar {
+            div().id("chrome-compact-left").relative().h_full().w(px(left_width)).flex_none().flex().items_center().justify_between()
+                .px(px(8.0))
+                .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| el.pl(px(84.0)))
+        } else {
+            div().id("chrome-compact-left").relative().h_full().w(px(left_width)).flex_none().flex().items_center().gap(px(2.0)).pl(px(8.0)).pr(px(4.0))
+                .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| el.pl(px(84.0)))
+        };
+        if unified_tabs {
+            left_zone = self.attach_compact_drag(left_zone, "chrome-left-drag", cx);
+        }
+        left_zone = if has_sidebar {
+            left_zone.child(menu_button)
+                .child(div().flex().items_center().gap(px(2.0)).child(prev_btn).child(next_btn).child(sidebar_btn))
+        } else {
+            left_zone.child(menu_button).child(sidebar_btn).child(prev_btn).child(next_btn)
+        };
+        root = root.child(left_zone);
+
+        if !unified_tabs {
+            // 禅模式隐藏标签栏但保留顶栏时，在正文区顶栏左侧展示文档标题。
+            let title_slot = div().flex_1().min_w(px(0.0)).h_full().flex().items_center().pl(px(12.0)).pr(px(8.0))
+                .children(self.state.document_title.clone().map(|(title, dirty)| {
+                    div().flex().items_center().gap(px(7.0)).min_w(px(0.0))
+                        .text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.fg.opacity(0.9))
+                        .child(icon(IconName::FileText, 14.5, if dirty { theme.accent } else { theme.muted }))
+                        .child(div().min_w(px(0.0)).truncate().child(title))
+                        .children(dirty.then(|| div().size(px(6.0)).flex_none().rounded_full().bg(theme.accent)))
+                }));
+            root = root.child(title_slot);
+        }
+
+        let mut right = div().id("chrome-compact-right").relative().flex().items_center().gap(px(2.0)).h_full().flex_none()
+            .when(cfg!(target_os = "macos"), |el| el.pr(px(12.0)));
+        if unified_tabs {
+            right = self.attach_compact_drag(right, "chrome-right-drag", cx);
+        }
+        if self.state.update.is_some() {
+            let enabled = self.capable(ChromeCapability::SoftwareUpdate);
+            right = right.child(self.compact_icon_button("chrome-update", IconName::ArrowDown, enabled, false, theme).relative()
+                .tooltip(tooltip(locale.app_text("chrome.softwareUpdate")))
+                .child(div().absolute().right(px(2.0)).top(px(2.0)).size(px(5.0)).rounded_full().bg(theme.accent))
+                .on_click(cx.listener(move |this, _, window, cx| { if enabled { this.dismiss(window, cx); cx.emit(ChromeEvent::SoftwareUpdate); } })));
+        }
+        if has_doc {
+            right = right.child(self.compact_icon_button("chrome-compact-outline", IconName::PanelRight, true, self.state.view_menu.outline_visible, theme)
+                .tooltip(tooltip(format!("{} {}", locale.app_text("chrome.toggleOutline"), super::shortcuts::current("toggle-outline", cx)).trim_end().to_owned()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss(window, cx);
+                    window.dispatch_action(Box::new(action::ToggleOutline), cx);
+                })));
+        }
+        right = right.child(self.compact_icon_button("chrome-theme", if theme.dark { IconName::Sun } else { IconName::Moon }, true, false, theme)
+            .tooltip(tooltip(locale.app_text("chrome.switchTheme")))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.dismiss(window, cx);
+                window.dispatch_action(Box::new(action::ToggleTheme), cx);
+            })));
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if window_chrome::uses_caption_controls(window) {
+            use window_chrome::CaptionAction;
+            let on_action = cx.listener(|this, action: &CaptionAction, window, cx| {
+                this.dismiss(window, cx);
+                match action {
+                    CaptionAction::Minimize => window.minimize_window(),
+                    CaptionAction::Maximize => window_chrome::toggle_maximize(window),
+                    CaptionAction::Close => cx.emit(ChromeEvent::CloseWindow),
+                }
+            });
+            let controls = window_chrome::caption_controls(theme, window, &self.caption_focus, COMPACT_TITLEBAR_HEIGHT - 8.0,
+                move |action, window, cx| on_action(&action, window, cx));
+            right = right.pr(px(TITLEBAR_EDGE_INSET)).child(controls.h(px(COMPACT_TITLEBAR_HEIGHT - 8.0)));
+        }
+        root = root.child(right);
+        if self.menu.is_some() {
+            root = root.child(deferred(anchored().position(point(px(0.0), px(COMPACT_TITLEBAR_HEIGHT))).child(
+                div().id("chrome-dismiss-overlay").w(viewport.width).h((viewport.height - px(COMPACT_TITLEBAR_HEIGHT)).max(px(0.0))).occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.dismiss(window, cx); }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.dismiss(window, cx); }))
+            )).with_priority(1));
+        }
+        if let Some(position) = self.context_position.filter(|_| self.menu == Some(Menu::Window)) {
+            let panel = self.menu_panel(Menu::Window, false, window, cx);
+            root = root.child(deferred(popup("chrome-window-menu-enter",
+                PopupAnchor::Bounds(gpui::Bounds::new(position, gpui::size(px(0.0), px(0.0)))),
+                PopupPlacement::BelowLeft, panel, reduced_motion(cx))).with_priority(2));
+        }
+        #[cfg(target_os = "windows")]
+        if !window.is_maximized() && !window.is_fullscreen() {
+            root = root.child(window_chrome::top_resize_guard(window));
+        }
+        root
     }
 }
 
@@ -512,6 +782,9 @@ impl Render for Chrome {
         let locale = ToolbarLocale::current(cx);
         let animate_theme = Theme::ui_transition_active(cx);
         let theme = Theme::ui(cx);
+        if self.state.compact_document {
+            return self.render_compact(&theme, locale, animate_theme, window, cx);
+        }
         let viewport = window.viewport_size();
         let mut root = div().id("nomo-chrome").track_focus(&self.focus).key_context("NomoChrome")
             .relative().children(animate_theme.then(crate::ui::motion::theme_frame))

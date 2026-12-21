@@ -48,7 +48,7 @@ impl TabMotion {
 struct Geometry {
     bounds: Bounds<Pixels>,
     tab: Option<TabRect>,
-    /// 面板顶边距 bounds 顶部的高度：显示标签栏时为 `TAB_RAIL_HEIGHT`，单文档隐藏标签栏时为 0。
+    /// 面板顶边距 bounds 顶部的高度：普通模式为 `TAB_RAIL_HEIGHT`，精简合行模式为 `COMPACT_TITLEBAR_HEIGHT`，隐藏标签栏时为 0。
     rail: f32,
 }
 
@@ -59,7 +59,6 @@ struct Paths {
     corner: Bounds<Pixels>,
 }
 
-#[derive(Default)]
 struct SurfaceState {
     reduced_motion: bool,
     active: Option<EntityId>,
@@ -72,8 +71,26 @@ struct SurfaceState {
     // 只保留当前两条短路径和一套压缩边缘阴影；不缓存历史尺寸或文档。
     paths: Option<Paths>,
     shadow: shadow::ShadowCache,
-    /// 由工作区每帧渲染时写入；隐藏标签栏时面板上移，几何与阴影缓存随之失效重建。
-    rail_hidden: bool,
+    /// 由工作区每帧渲染时写入；标签轨高度变化或隐藏时，几何与阴影缓存随之失效重建。
+    rail_height: f32,
+}
+
+impl Default for SurfaceState {
+    fn default() -> Self {
+        Self {
+            reduced_motion: false,
+            active: None,
+            tab_count: 0,
+            scroll_x: 0.0,
+            viewport_width: None,
+            target: None,
+            motion: None,
+            visual: None,
+            paths: None,
+            shadow: shadow::ShadowCache::default(),
+            rail_height: TAB_RAIL_HEIGHT,
+        }
+    }
 }
 
 impl SurfaceState {
@@ -155,15 +172,15 @@ impl WorkspaceSurface {
         self.0.borrow_mut().clear();
     }
 
-    /// 隐藏标签栏时清除标签位置，使轮廓退化为普通圆角面板。
-    pub fn set_rail_hidden(&self, hidden: bool) {
+    /// 设置面板顶边距容器顶部的标签轨高度；为 0 时清除标签位置，使轮廓退化为普通圆角面板。
+    pub fn set_rail_height(&self, height: f32) {
         let mut state = self.0.borrow_mut();
-        state.rail_hidden = hidden;
-        if hidden { state.clear(); }
+        state.rail_height = height.max(0.0);
+        if state.rail_height <= 0.0 { state.clear(); }
     }
 
     fn rail(&self) -> f32 {
-        if self.0.borrow().rail_hidden { 0.0 } else { TAB_RAIL_HEIGHT }
+        self.0.borrow().rail_height
     }
 
     pub fn tab_marker(&self, id: EntityId, index: usize, count: usize, scroll: ScrollHandle) -> impl IntoElement {

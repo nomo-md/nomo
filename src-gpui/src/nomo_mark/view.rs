@@ -3,7 +3,7 @@ use super::{
     commands::{self, EditIntent},
     host::WindowHostAdapter,
     mapping::{local_range, utf8_to_utf16, utf16_to_utf8},
-    paint::paint_block,
+    paint::{FocusHighlight, paint_block},
     parse::InlineFormat,
     protocol::*,
     resources::ResourceAdapter,
@@ -2647,12 +2647,73 @@ impl NomoMark {
             pending_bytes: self.host.pending_bytes(),
         });
     }
+    fn focus_highlight(&self, window: &Window, cx: &App) -> FocusHighlight {
+        if !cx.global::<Settings>().focus_mode {
+            return FocusHighlight::None;
+        }
+        let id = &self.host.parsed.identity;
+        let head = self.host.selection.head_byte;
+        let active_mount = self.host.presentation == Presentation::Editable
+            || (self.focus.is_focused(window) && head >= id.from_byte && head <= id.to_byte);
+        if !active_mount {
+            return FocusHighlight::DimAll;
+        }
+        let source = &self.host.parsed.source;
+        let cursor = self.local_cursor().min(source.len());
+        if self.effective_mode() == ViewMode::Source {
+            let line_start = source[..cursor].rfind('\n').map_or(0, |index| index + 1);
+            let line_end = source[cursor..].find('\n').map_or(source.len(), |offset| cursor + offset);
+            return FocusHighlight::Block { source: line_start..line_end, y: None };
+        }
+        let mut best: Option<Range<usize>> = None;
+        let mut quote_fallback: Option<Range<usize>> = None;
+        let consider = |slot: &mut Option<Range<usize>>, range: Range<usize>| {
+            if range.start <= cursor && cursor <= range.end {
+                if slot.as_ref().is_none_or(|current| range.len() <= current.len()) {
+                    *slot = Some(range);
+                }
+            }
+        };
+        for block in &self.host.parsed.details {
+            consider(&mut best, block.source.clone());
+        }
+        for table in &self.host.parsed.html_tables {
+            consider(&mut best, table.source.clone());
+        }
+        for (event, range) in &self.host.parsed.events {
+            use pulldown_cmark::{Event, Tag};
+            match event {
+                Event::Start(
+                    Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::CodeBlock(_)
+                    | Tag::Item
+                    | Tag::Table(_)
+                    | Tag::HtmlBlock
+                    | Tag::FootnoteDefinition(_)
+                    | Tag::MetadataBlock(_),
+                )
+                | Event::DisplayMath(_)
+                | Event::Rule => consider(&mut best, range.clone()),
+                Event::Start(Tag::BlockQuote(_)) => consider(&mut quote_fallback, range.clone()),
+                _ => {}
+            }
+        }
+        let range = best.or(quote_fallback).unwrap_or_else(|| {
+            let line_start = source[..cursor].rfind('\n').map_or(0, |index| index + 1);
+            let line_end = source[cursor..].find('\n').map_or(source.len(), |offset| cursor + offset);
+            line_start..line_end
+        });
+        FocusHighlight::Block { source: range, y: None }
+    }
+
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
         let animate_theme = Theme::ui_transition_active(cx);
         let Some(layout) = &self.layout else {
             return;
         };
         let theme = Theme::ui(cx);
+        let focus_highlight = self.focus_highlight(window, cx);
         let base = self.host.parsed.identity.from_byte;
         let selected = self.host.selection.range();
         let clip = self.visible_bounds.map_or(0.0..f32::from(bounds.size.height), |visible| {
@@ -2669,6 +2730,7 @@ impl NomoMark {
                 self.search_hit.filter(|_| self.host.pending_count() == 0).map(|s| s.range()),
                 self.find_marks.as_deref().filter(|marks| marks.revision == self.host.parsed.identity.revision && self.host.pending_count() == 0),
                 self.review_marks.as_ref().filter(|marks| marks.identity == self.host.parsed.identity && self.host.pending_count() == 0),
+                focus_highlight,
                 base,
                 &theme,
                 cx.global::<ImageStore>(),

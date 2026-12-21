@@ -322,6 +322,133 @@ mod review_tests {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum FocusHighlight {
+    None,
+    DimAll,
+    Block { source: Range<usize>, y: Option<Range<f32>> },
+}
+
+fn fade_toward(base: Hsla, ink: Hsla, amount: f32) -> Hsla {
+    crate::ui::motion::color(base, ink, amount)
+}
+
+fn dimmed_theme(theme: &Theme) -> Theme {
+    let mut dimmed = theme.clone();
+    let surface = theme.surface;
+    let text_factor = if theme.dark { 0.30 } else { 0.28 };
+    let border_factor = if theme.dark { 0.42 } else { 0.38 };
+    dimmed.fg = fade_toward(surface, theme.fg, text_factor);
+    dimmed.heading = fade_toward(surface, theme.heading, text_factor);
+    dimmed.muted = fade_toward(surface, theme.muted, text_factor);
+    dimmed.quote_fg = fade_toward(surface, theme.quote_fg, text_factor);
+    dimmed.link = fade_toward(surface, theme.link, text_factor);
+    dimmed.accent = fade_toward(surface, theme.accent, text_factor);
+    dimmed.accent_strong = fade_toward(surface, theme.accent_strong, text_factor);
+    dimmed.code_fg = fade_toward(surface, theme.code_fg, text_factor);
+    dimmed.code_keyword = fade_toward(surface, theme.code_keyword, text_factor);
+    dimmed.code_string = fade_toward(surface, theme.code_string, text_factor);
+    dimmed.code_number = fade_toward(surface, theme.code_number, text_factor);
+    dimmed.code_comment = fade_toward(surface, theme.code_comment, text_factor);
+    dimmed.code_punct = fade_toward(surface, theme.code_punct, text_factor);
+    dimmed.code_function = fade_toward(surface, theme.code_function, text_factor);
+    dimmed.code_tag = fade_toward(surface, theme.code_tag, text_factor);
+    dimmed.code_parameter = fade_toward(surface, theme.code_parameter, text_factor);
+    dimmed.code_inserted = fade_toward(surface, theme.code_inserted, text_factor);
+    dimmed.code_deleted = fade_toward(surface, theme.code_deleted, text_factor);
+    dimmed.inline_code_fg = fade_toward(surface, theme.inline_code_fg, text_factor);
+    dimmed.inline_code_bg = fade_toward(surface, theme.inline_code_bg, border_factor);
+    dimmed.code_bg = fade_toward(surface, theme.code_bg, border_factor);
+    dimmed.code_border = fade_toward(surface, theme.code_border, border_factor);
+    dimmed.border = fade_toward(surface, theme.border, border_factor);
+    dimmed.quote_border = fade_toward(surface, theme.quote_border, border_factor);
+    dimmed.table_border = fade_toward(surface, theme.table_border, border_factor);
+    dimmed.table_header_bg = fade_toward(surface, theme.table_header_bg, border_factor);
+    dimmed.marker = fade_toward(surface, theme.marker, text_factor);
+    dimmed.mark_bg = fade_toward(surface, theme.mark_bg, border_factor);
+    dimmed.callout_note = fade_toward(surface, theme.callout_note, border_factor);
+    dimmed.callout_tip = fade_toward(surface, theme.callout_tip, border_factor);
+    dimmed.callout_important = fade_toward(surface, theme.callout_important, border_factor);
+    dimmed.callout_warning = fade_toward(surface, theme.callout_warning, border_factor);
+    dimmed.callout_caution = fade_toward(surface, theme.callout_caution, border_factor);
+    dimmed.callout_note_fg = fade_toward(surface, theme.callout_note_fg, text_factor);
+    dimmed.callout_tip_fg = fade_toward(surface, theme.callout_tip_fg, text_factor);
+    dimmed.callout_important_fg = fade_toward(surface, theme.callout_important_fg, text_factor);
+    dimmed.callout_warning_fg = fade_toward(surface, theme.callout_warning_fg, text_factor);
+    dimmed.callout_caution_fg = fade_toward(surface, theme.callout_caution_fg, text_factor);
+    for color in &mut dimmed.palette_fg { *color = fade_toward(surface, *color, text_factor); }
+    for color in &mut dimmed.palette_bg { *color = fade_toward(surface, *color, border_factor); }
+    dimmed
+}
+
+fn ranges_touch(a: &Range<usize>, b: &Range<usize>) -> bool {
+    if a.is_empty() && b.is_empty() { return a.start == b.start; }
+    if a.is_empty() { return b.start <= a.start && a.start <= b.end; }
+    if b.is_empty() { return a.start <= b.start && b.start <= a.end; }
+    a.start < b.end && b.start < a.end
+}
+
+fn focus_vertical_bounds(layout: &BlockLayout, active: &Range<usize>) -> Option<Range<f32>> {
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    let mut include = |y: f32, h: f32| {
+        top = top.min(y);
+        bottom = bottom.max(y + h);
+    };
+    for item in &layout.items {
+        match item {
+            DisplayItem::Text { y, layout: text, map, .. } if !map.is_empty() => {
+                let start = map.first().unwrap().source;
+                let end = map.last().unwrap().source_end;
+                if ranges_touch(&(start..end), active) { include(*y, text.height()); }
+            }
+            DisplayItem::CodeBody { y, h, source, .. }
+            | DisplayItem::Horizontal { y, h, source, .. }
+            | DisplayItem::Image { y, h, source, .. }
+            | DisplayItem::BlockControls { y, h, source, .. }
+            | DisplayItem::TableCell { y, h, source, .. } => {
+                if ranges_touch(source, active) { include(*y, *h); }
+            }
+            DisplayItem::Checkbox { y, size, source, .. }
+            | DisplayItem::Disclosure { y, size, source, .. }
+            | DisplayItem::CalloutHeader { y, size, source, .. } => {
+                if active.start <= *source && *source <= active.end { include(*y, *size); }
+            }
+            DisplayItem::Embed { y, h, source, .. } => {
+                if active.start <= *source && *source <= active.end { include(*y, *h); }
+            }
+            _ => {}
+        }
+    }
+    (top < bottom).then_some((top - 12.0)..(bottom + 12.0))
+}
+
+fn item_is_focused(item: &DisplayItem, focus: &FocusHighlight) -> bool {
+    match focus {
+        FocusHighlight::None => true,
+        FocusHighlight::DimAll => false,
+        FocusHighlight::Block { source: active, y: active_y } => match item {
+            DisplayItem::Text { map, y, layout, .. } => {
+                if let (Some(first), Some(last)) = (map.first(), map.last()) {
+                    ranges_touch(&(first.source..last.source_end), active)
+                } else {
+                    active_y.as_ref().is_some_and(|band| *y < band.end && *y + layout.height() > band.start)
+                }
+            }
+            DisplayItem::CodeBody { source, .. }
+            | DisplayItem::Horizontal { source, .. }
+            | DisplayItem::Image { source, .. } => ranges_touch(source, active),
+            DisplayItem::Checkbox { source, .. }
+            | DisplayItem::Disclosure { source, .. }
+            | DisplayItem::CalloutHeader { source, .. }
+            | DisplayItem::Embed { source, .. } => active.start <= *source && *source <= active.end,
+            DisplayItem::Rect { y, h, .. } => active_y.as_ref().is_some_and(|band| *y < band.end && *y + *h > band.start),
+            DisplayItem::CopyButton { y, size, .. } => active_y.as_ref().is_some_and(|band| *y < band.end && *y + *size > band.start),
+            _ => true,
+        },
+    }
+}
+
 pub(super) fn paint_block(
     layout: &BlockLayout,
     bounds: Bounds<Pixels>,
@@ -331,15 +458,24 @@ pub(super) fn paint_block(
     hit: Option<Range<u64>>,
     search: Option<&super::view::search_highlights::VisibleMatches>,
     reviews: Option<&super::view::ReviewMarks>,
+    focus: FocusHighlight,
     base: u64,
     theme: &Theme,
     store: &ImageStore,
     window: &mut Window,
     cx: &App,
 ) {
+    let focus = match focus {
+        FocusHighlight::Block { source, y: None } => {
+            let y = focus_vertical_bounds(layout, &source);
+            FocusHighlight::Block { source, y }
+        }
+        other => other,
+    };
+    let dimmed = (!matches!(focus, FocusHighlight::None)).then(|| dimmed_theme(theme));
     let origin = bounds.origin;
     // 选区叠在块与行内底色上，字形随后绘制。
-    paint_layer(layout, origin, clip.clone(), true, theme, store, window, cx);
+    paint_layer(layout, origin, clip.clone(), true, &focus, theme, dimmed.as_ref(), store, window, cx);
     let hit_rects = hit.map_or_else(Vec::new, |range| layout.source_ranges_rects(&[range], base, clip.clone()));
     // 行内格式可将同一视觉行的命中拆成多个矩形；底色只画一次。
     let mut previous_row = None;
@@ -392,7 +528,7 @@ pub(super) fn paint_block(
     for (x, y, w, h) in hit_rects {
         paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.accent.opacity(0.20), 2.0, Some((theme.accent_strong, 1.0)), window);
     }
-    paint_layer(layout, origin, clip, false, theme, store, window, cx);
+    paint_layer(layout, origin, clip, false, &focus, theme, dimmed.as_ref(), store, window, cx);
 }
 
 fn paint_layer(
@@ -400,13 +536,15 @@ fn paint_layer(
     origin: Point<Pixels>,
     clip: Range<f32>,
     background: bool,
-    theme: &Theme,
+    focus: &FocusHighlight,
+    base_theme: &Theme,
+    dimmed: Option<&Theme>,
     store: &ImageStore,
     window: &mut Window,
     cx: &App,
 ) {
     let embeds = cx.global::<EmbedStore>();
-    let resolve = |paint: Paint| -> Hsla {
+    let resolve = |theme: &Theme, paint: Paint| -> Hsla {
         match paint {
             Paint::Border => theme.border,
             Paint::SubtleBorder => theme.border.opacity(0.55),
@@ -431,6 +569,9 @@ fn paint_layer(
     for item in &layout.items {
         if !matches!(item, DisplayItem::Text { .. } | DisplayItem::Horizontal { .. } | DisplayItem::CodeBody { .. })
             && matches!(item, DisplayItem::Rect { .. } | DisplayItem::Image { path: None, .. }) != background { continue; }
+        let focused = item_is_focused(item, focus);
+        let theme = if focused { base_theme } else { dimmed.unwrap_or(base_theme) };
+        let sub_focus = if focused { &FocusHighlight::None } else { &FocusHighlight::DimAll };
         match item {
             DisplayItem::CalloutHeader { x, y, size: side, kind, role, .. } => {
                 let path = match kind {
@@ -452,12 +593,12 @@ fn paint_layer(
                 let left = origin + point(px(*x), px(*y));
                 if body.gutter > 0.0 {
                     window.with_content_mask(Some(gpui::ContentMask { bounds: Bounds::new(left, size(px(body.gutter), px(height))) }), |window| {
-                        paint_layer(&body.numbers, left-point(px(0.0), px(dy)), local_clip.clone(), background, theme, store, window, cx);
+                        paint_layer(&body.numbers, left-point(px(0.0), px(dy)), local_clip.clone(), background, sub_focus, base_theme, dimmed, store, window, cx);
                     });
                 }
                 let content = left + point(px(body.gutter), px(0.0));
                 window.with_content_mask(Some(gpui::ContentMask { bounds: Bounds::new(content, size(px(width), px(height))) }), |window| {
-                    paint_layer(&body.code, content-point(px(dx), px(dy)), local_clip, background, theme, store, window, cx);
+                    paint_layer(&body.code, content-point(px(dx), px(dy)), local_clip, background, sub_focus, base_theme, dimmed, store, window, cx);
                 });
                 if background {
                     let inset = body.scrollbar*0.25;
@@ -492,7 +633,9 @@ fn paint_layer(
                         origin + point(px(x - offset.get()), px(*y)),
                         (clip.start - y)..(clip.end - y).min(*h - 8.0),
                         background,
-                        theme,
+                        sub_focus,
+                        base_theme,
+                        dimmed,
                         store,
                         window,
                         cx,
@@ -569,9 +712,9 @@ fn paint_layer(
                 }
                 paint_box(
                     bounds,
-                    resolve(*paint),
+                    resolve(theme, *paint),
                     *radius,
-                    border.map(|border| (resolve(border), 1.0)),
+                    border.map(|border| (resolve(theme, border), 1.0)),
                     window,
                 );
             }
@@ -634,7 +777,10 @@ fn paint_layer(
                 let bounds = Bounds::new(origin + point(px(*x), px(*y)), size(px(*w), px(*h)));
                 if bounds.intersect(&window.content_mask().bounds).is_empty() { continue; }
                 match embeds.visible_raster(*key, cx) {
-                    Some(raster) => raster.paint(bounds, window),
+                    Some(raster) => {
+                        raster.paint(bounds, window);
+                        if !focused { paint_box(bounds, base_theme.surface.opacity(0.66), 4.0, None, window); }
+                    }
                     None => {
                         paint_box(bounds, theme.code_bg, 6.0, None, window);
                         let visible = bounds.intersect(&window.content_mask().bounds);
@@ -659,6 +805,7 @@ fn paint_layer(
                         if bounds.right() <= mask.left() || bounds.left() >= mask.right() { continue; }
                         store.paint_frame(path, image, bounds, Corners::all(px(6.0)), window, cx);
                         paint_image_notice(store, path, bounds, theme, window, cx);
+                        if !focused { paint_box(bounds, base_theme.surface.opacity(0.66), 6.0, None, window); }
                     }
                     None => paint_box(bounds, theme.code_bg, 6.0, None, window),
                 }

@@ -1,8 +1,9 @@
 //! 编辑区右键菜单：只记录当前窗口身份、选区和局部目标；动作复用现有宿主事务。
 use super::*;
 use crate::nomo_mark::{link_edit::LinkDraft, table::{Table, TableIntent, Alignment}, widgets::{ObjectKind, BlockFrame}};
+use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toolbar_i18n::ToolbarLocale;
-use gpui::{ScrollHandle, SharedString};
+use gpui::{Entity, ScrollHandle, SharedString, Subscription};
 use pulldown_cmark::{Event, Tag, CodeBlockKind};
 
 #[derive(Clone)]
@@ -21,6 +22,11 @@ pub(super) struct ContextMenu {
     pub pointer: Point<Pixels>,
     pub hit: usize,
     pub focus: FocusHandle,
+    pub search_field: Entity<TextField>,
+    pub _search_subscription: Subscription,
+    pub query: String,
+    pub sample: String,
+    pub target_detail: String,
     pub selected: Option<usize>,
     pub submenu: Option<usize>,
     pub subselected: Option<usize>,
@@ -28,11 +34,15 @@ pub(super) struct ContextMenu {
     pub scroll: ScrollHandle,
     pub subscroll: ScrollHandle,
     pub row_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub panel_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub subpanel_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl ContextMenu {
     pub(super) fn estimated_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.identity.document_id.capacity() + self.identity.window_id.capacity()
+        std::mem::size_of::<Self>() + std::mem::size_of::<TextField>()
+            + self.identity.document_id.capacity() + self.identity.window_id.capacity()
+            + self.query.capacity() + self.sample.capacity() + self.target_detail.capacity()
     }
 }
 
@@ -46,8 +56,9 @@ pub(super) enum MenuAction {
 }
 
 pub(super) struct Item {
-    key: &'static str,
+    pub key: &'static str,
     pub label: SharedString,
+    pub group: Option<SharedString>,
     pub icon: &'static str,
     pub shortcut: String,
     pub action: MenuAction,
@@ -59,7 +70,7 @@ pub(super) struct Item {
 }
 impl Item {
     fn new(locale: ToolbarLocale, key: &'static str, icon: &'static str, action: MenuAction) -> Self {
-        Self { key, label: locale.context_text(key).into(), icon, shortcut: String::new(), action,
+        Self { key, label: locale.context_text(key).into(), group: None, icon, shortcut: String::new(), action,
             children: Vec::new(), enabled: true, checked: false, danger: false, separator: false }
     }
     fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
@@ -67,6 +78,131 @@ impl Item {
     fn children(mut self, children: Vec<Item>) -> Self { self.children = children; self }
     fn danger(mut self) -> Self { self.danger = true; self }
     fn separator(locale: ToolbarLocale) -> Self { Self { separator: true, ..Self::new(locale, "", "", MenuAction::None) } }
+}
+
+fn item_keywords(key: &str, action: &MenuAction) -> &'static str {
+    if let MenuAction::Edit(EditIntent::Heading(level)) = action {
+        return match level {
+            1 => "h1 # heading title 标题 一级 biaoti",
+            2 => "h2 ## heading title 标题 二级 biaoti",
+            3 => "h3 ### heading title 标题 三级 biaoti",
+            4 => "h4 #### heading title 标题 四级 biaoti",
+            5 => "h5 ##### heading title 标题 五级 biaoti",
+            6 => "h6 ###### heading title 标题 六级 biaoti",
+            _ => "paragraph body text p 段落 正文 duanluo",
+        };
+    }
+    match key {
+        "undo" => "undo back 撤销 chexiao",
+        "redo" => "redo forward 重做 chongzuo",
+        "cut" => "cut 剪切 jianqie",
+        "copy" => "copy 复制 fuzhi",
+        "copyAsMarkdown" => "copy markdown md 复制 源码",
+        "paste" => "paste 粘贴 zhantie",
+        "pasteAsPlainText" => "paste plain text 纯文本 粘贴",
+        "selectAll" => "select all 全选 quanxuan",
+        "find" => "find search 查找 搜索 chazhao sousuo",
+        "bold" => "bold strong ** 加粗 粗体 cuti",
+        "italic" => "italic em * 斜体 xieti",
+        "underline" => "underline u 下划线 xiahuaxian",
+        "strikethrough" => "strike del ~~ 删除线 shanchuxian",
+        "inlineCode" => "code inline ` 行内代码 行代码 daima",
+        "highlight" => "highlight mark == 高亮 标记 gaoliang",
+        "clearStyle" => "clear format style 清除 格式 样式 qingchu",
+        "createLink" | "editLink" => "link url href 链接 lianjie",
+        "openLink" => "open link browser 打开 链接",
+        "copyLinkAddress" => "copy url href 复制 链接 地址",
+        "removeLink" => "unlink remove link 移除 取消 链接",
+        "addReview" => "review comment 批注 审阅 pizhu",
+        "insertInlineComment" => "comment note 行内注释 注释 zhushi",
+        "unorderedList" => "ul bullet list - 无序 列表 liebiao",
+        "orderedList" => "ol number list 1. 有序 列表 liebiao",
+        "taskList" => "task todo check checkbox - [ ] 任务 待办 列表 renwu",
+        "quote" => "blockquote quote > 引用 yinyong",
+        "callout" => "callout alert note tip warning > [!note] 提示块 警示 tishikuai",
+        "details" | "detailsDefaultOpen" | "unwrapDetails" => "details collapse fold toggle 折叠块 zhedie",
+        "codeBlock" | "editCode" | "copyCode" | "selectLanguage" | "convertToParagraph" => "code fence block ``` 代码块 语言 daimakuai",
+        "table" | "addRowBefore" | "addRowAfter" | "addColumnBefore" | "addColumnAfter" | "toggleTableHeader" | "fitTableWidths" | "deleteRow" | "deleteColumn" | "deleteTable" => "table grid row col cell 表格 行 列 biaoge",
+        "alignLeft" | "alignCenter" | "alignRight" => "align left center right 对齐 左 中 右 duiqi",
+        "image" | "originalSize" | "setSize" | "editImageAlt" | "reloadImage" | "openImageLocation" | "copyImage" | "copyImageData" | "saveImageAs" | "extractImage" | "embedImage" | "copyImagePath" => "image img photo pic alt 图片 tupian",
+        "mathInline" | "mathBlock" | "editFormulaSource" | "copyFormulaSource" => "math latex tex formula $$ 公式 gongshi",
+        "mermaidDiagram" | "editDiagramSource" | "copyDiagramSource" => "mermaid diagram flowchart chart 图表 流程图 tubiao",
+        "horizontalRule" => "hr divider rule --- 分割线 fengexian",
+        "liftHeading" => "promote lift heading 提升 标题",
+        "sinkHeading" => "demote sink heading 降低 标题",
+        "deleteAction" => "delete remove trash 删除 shanchu",
+        _ => "",
+    }
+}
+
+fn truncate_preview(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (index, ch) in clean.chars().enumerate() {
+        if index >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn filter_context_items(items: Vec<Item>, query: &str) -> Vec<Item> {
+    let tokens: Vec<String> = query.split_whitespace().map(|token| token.to_ascii_lowercase()).collect();
+    if tokens.is_empty() {
+        return items;
+    }
+    let mut flat = Vec::new();
+    fn collect(items: Vec<Item>, parent: Option<SharedString>, out: &mut Vec<Item>) {
+        for mut item in items {
+            if item.separator { continue; }
+            if !item.children.is_empty() {
+                let children = std::mem::take(&mut item.children);
+                collect(children, Some(item.label), out);
+            } else {
+                item.group = parent.clone();
+                out.push(item);
+            }
+        }
+    }
+    collect(items, None, &mut flat);
+
+    let mut scored: Vec<(u32, usize, Item)> = Vec::new();
+    for (order, item) in flat.into_iter().enumerate() {
+        let label_lower = item.label.to_ascii_lowercase();
+        let group_lower = item.group.as_ref().map(|g| g.to_ascii_lowercase()).unwrap_or_default();
+        let shortcut_lower = item.shortcut.to_ascii_lowercase();
+        let keywords = item_keywords(item.key, &item.action);
+        let mut total = 0u32;
+        let mut matched = true;
+        for token in &tokens {
+            let score = if label_lower.starts_with(token.as_str()) {
+                120
+            } else if label_lower.contains(token.as_str()) {
+                90
+            } else if keywords.contains(token.as_str()) {
+                60
+            } else if !group_lower.is_empty() && group_lower.contains(token.as_str()) {
+                40
+            } else if !shortcut_lower.is_empty() && shortcut_lower.contains(token.as_str()) {
+                30
+            } else {
+                0
+            };
+            if score == 0 {
+                matched = false;
+                break;
+            }
+            total += score;
+        }
+        if matched {
+            if item.enabled { total += 10; }
+            scored.push((total, order, item));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
 fn insert_review_item(items: &mut Vec<Item>, locale: ToolbarLocale, settings: &Settings, hosted: bool, editable: bool) {
@@ -121,15 +257,113 @@ impl NomoMark {
         self.table_size_picker = false;
         self.context_form = None;
         let target = self.context_target(at);
+        let (sample, target_detail) = self.extract_context_sample(&target, self.host.selection, at);
+        let locale = ToolbarLocale::current(cx);
+        let search_field = cx.new(|cx| {
+            let mut field = TextField::new(locale.context_text("searchPlaceholder"), cx);
+            field.set_emoji_search_style(cx);
+            field
+        });
+        let subscription = cx.subscribe_in(&search_field, window, |view, field, event: &FieldEvent, window, cx| {
+            match event {
+                FieldEvent::Changed => {
+                    let next = field.read(cx).content.clone();
+                    if let Some(menu) = &mut view.context_menu {
+                        if menu.query != next {
+                            menu.query = next;
+                            menu.submenu = None;
+                            menu.subselected = None;
+                            menu.keyboard = true;
+                            menu.scroll.set_offset(point(px(0.0), px(0.0)));
+                            menu.selected = if menu.query.trim().is_empty() { None } else { Some(0) };
+                            cx.notify();
+                        }
+                    }
+                }
+                FieldEvent::Submit { .. } => {
+                    if !field.read(cx).is_composing() {
+                        view.context_key("enter", window, cx);
+                    }
+                }
+                FieldEvent::Cancel => {
+                    if !field.read(cx).is_composing() {
+                        view.context_escape(window, cx);
+                    }
+                }
+            }
+        });
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        window.focus(&search_field.focus_handle(cx), cx);
         self.context_menu = Some(ContextMenu {
             identity: self.host.parsed.identity.clone(), selection: self.host.selection, target, position, pointer: position, hit: at, focus,
+            search_field, _search_subscription: subscription, query: String::new(), sample, target_detail,
             selected: None, submenu: None, subselected: None, keyboard: false,
-            scroll: ScrollHandle::new(), subscroll: ScrollHandle::new(), row_bounds: Default::default(),
+            scroll: ScrollHandle::new(), subscroll: ScrollHandle::new(),
+            row_bounds: Default::default(), panel_bounds: Default::default(), subpanel_bounds: Default::default(),
         });
         cx.emit(ControlEvent::ContextMenuOpened);
         cx.notify();
+    }
+
+    fn extract_context_sample(&self, target: &Target, selection: DocumentSelection, at: usize) -> (String, String) {
+        let source = &self.host.parsed.source;
+        let from_byte = self.host.parsed.identity.from_byte;
+        let selected_sample = local_range(source, from_byte, selection.range())
+            .ok()
+            .filter(|range| !range.is_empty())
+            .and_then(|range| source.get(range))
+            .map(|text| truncate_preview(text, 36))
+            .unwrap_or_default();
+        match target {
+            Target::Link(link_at) => {
+                if let Ok(link) = LinkDraft::begin(&self.host.parsed, DocumentSelection::caret(from_byte + *link_at as u64)) {
+                    return (truncate_preview(&link.text, 36), truncate_preview(&link.href, 42));
+                }
+                (selected_sample, String::new())
+            }
+            Target::Image(range) => {
+                if let Some(props) = self.context_image_properties(range) {
+                    let label = if !props.alt.is_empty() { props.alt } else { props.src.clone() };
+                    return (truncate_preview(&label, 36), truncate_preview(&props.src, 42));
+                }
+                (selected_sample, String::new())
+            }
+            Target::Heading(_) => {
+                let line_start = source[..at.min(source.len())].rfind('\n').map_or(0, |i| i + 1);
+                let line_end = source[at.min(source.len())..].find('\n').map_or(source.len(), |o| at.min(source.len()) + o);
+                let heading = source[line_start..line_end].trim().trim_start_matches('#').trim();
+                (truncate_preview(heading, 36), String::new())
+            }
+            Target::Block(range, _) => {
+                let snippet = source.get(range.clone()).map(|text| truncate_preview(text, 40)).unwrap_or_default();
+                (selected_sample, snippet)
+            }
+            _ => (selected_sample, String::new()),
+        }
+    }
+
+    pub(super) fn context_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_query = self.context_menu.as_ref().is_some_and(|menu| !menu.query.is_empty());
+        if has_query {
+            if let Some(menu) = &mut self.context_menu {
+                menu.query.clear();
+                menu.selected = None;
+                menu.submenu = None;
+                menu.subselected = None;
+                let field = menu.search_field.clone();
+                field.update(cx, |field, cx| field.set_text("", cx));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(menu) = &mut self.context_menu {
+            if menu.submenu.take().is_some() {
+                menu.subselected = None;
+                cx.notify();
+                return;
+            }
+        }
+        self.dismiss_context_menu(window, cx);
     }
 
     fn context_target(&self, at: usize) -> Target {
@@ -349,19 +583,27 @@ impl NomoMark {
 
     pub(super) fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.context_menu.take() {
-            if menu.focus.contains_focused(window, cx) { window.focus(&self.focus, cx); }
+            if menu.focus.contains_focused(window, cx) || menu.search_field.focus_handle(cx).is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
             cx.notify();
         }
     }
 
     pub(super) fn run_context_item(&mut self, index: usize, nested: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.context_items(cx);
+        let raw_items = self.context_items(cx);
+        let query = self.context_menu.as_ref().map(|m| m.query.clone()).unwrap_or_default();
+        let searching = !query.trim().is_empty();
+        let items = if searching { filter_context_items(raw_items, &query) } else { raw_items };
         let Some(menu) = &self.context_menu else { return; };
-        let item = if nested { menu.submenu.and_then(|i| items.get(i)).and_then(|item| item.children.get(index)) } else { items.get(index) };
+        let item = if nested && !searching {
+            menu.submenu.and_then(|i| items.get(i)).and_then(|item| item.children.get(index))
+        } else {
+            items.get(index)
+        };
         let Some(item) = item.filter(|item| item.enabled && !item.separator) else { return; };
-        if !item.children.is_empty() {
+        if !searching && !item.children.is_empty() {
             let menu = self.context_menu.as_mut().unwrap();
-            window.focus(&menu.focus, cx);
             menu.submenu = Some(index);
             menu.subselected = menu.keyboard.then(|| item.children.iter().position(|i| i.enabled && !i.separator)).flatten();
             menu.subscroll.set_offset(point(px(0.0), px(0.0))); cx.notify(); return;

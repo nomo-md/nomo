@@ -67,6 +67,9 @@ impl StatusUi {
     }
 
     pub(super) fn controls_bounds(&self, settings: &Settings) -> Option<Bounds<Pixels>> {
+        if settings.compact_mode {
+            return None;
+        }
         if settings.zoom_control_visible || settings.stats_visible || settings.lint_indicator_visible || settings.edit_lock_button_visible {
             self.controls_bounds.get()
         } else {

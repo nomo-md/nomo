@@ -15,6 +15,7 @@ impl Workspace {
 
     fn begin_explorer_drag(&mut self, item: &PathDrag) {
         if self.explorer.drag.active() { return; }
+        self.explorer.preview.clear();
         if let Some(tree) = &self.tree {
             self.explorer.drag_rows = Some(tree.rows());
             let revision = std::sync::Arc::as_ptr(&tree.rows()) as *const () as usize;
@@ -51,11 +52,31 @@ impl Workspace {
         if self.explorer.drag.active() && !self.explorer.drag.committing && !cx.has_active_drag() { self.explorer.drag.release(self.explorer.reduce_motion); }
         let (root_name, root_path, root_loading, rows) = match &self.tree {
             Some(tree) => (tree.root_name(), Some(tree.root.clone()), tree.loading(&tree.root), tree.rows()),
-            None => return div().id("tree-viewport").relative().w(px(width)).h_full().min_h(px(0.0)).flex_none()
-                .bg(theme.rail_bg).p(px(10.0))
-                .child(button("navigation-open-folder", ToolbarLocale::current(cx).app_text("home.openFolder"), Some(IconName::FolderOpen), ButtonKind::Ghost, theme)
-                    .on_click(cx.listener(|workspace, _, window, cx| workspace.prompt_open(true, window, cx))))
-                .into_any_element(),
+            None => {
+                let locale = ToolbarLocale::current(cx);
+                if cx.global::<Settings>().compact_mode {
+                    return div().id("tree-viewport").relative().w(px(width)).h_full().min_h(px(0.0)).flex_none()
+                        .bg(theme.rail_bg).flex().flex_col().items_center().justify_center().pb(px(48.0))
+                        .child(div().id("compact-open-folder").group("compact-open-folder")
+                            .flex().flex_col().items_center().gap(px(12.0)).px(px(20.0)).py(px(16.0))
+                            .rounded(px(12.0)).cursor_pointer()
+                            .hover(|style| style.bg(theme.hover.opacity(0.65)))
+                            .on_click(cx.listener(|workspace, _, window, cx| workspace.prompt_open(true, window, cx)))
+                            .child(div().size(px(44.0)).rounded(px(10.0)).bg(theme.surface)
+                                .border_1().border_color(theme.border.opacity(0.75))
+                                .flex().items_center().justify_center()
+                                .shadow(vec![theme.raised_shadow.clone()])
+                                .child(icon(IconName::Folder, 20.0, theme.muted)))
+                            .child(div().text_size(px(13.0)).text_color(theme.muted)
+                                .child(locale.app_text("chrome.noOpenFolder"))))
+                        .into_any_element();
+                }
+                return div().id("tree-viewport").relative().w(px(width)).h_full().min_h(px(0.0)).flex_none()
+                    .bg(theme.rail_bg).p(px(10.0))
+                    .child(button("navigation-open-folder", locale.app_text("home.openFolder"), Some(IconName::FolderOpen), ButtonKind::Ghost, theme)
+                        .on_click(cx.listener(|workspace, _, window, cx| workspace.prompt_open(true, window, cx))))
+                    .into_any_element();
+            }
         };
         let active_path = self.tab().and_then(|tab| tab.document.read(cx).path());
         let revision = std::sync::Arc::as_ptr(&rows) as *const () as usize;

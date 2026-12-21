@@ -10,7 +10,7 @@
 | 旧版记录兼容 | `src-gpui/src/legacy_records.rs`、`legacy_records/workspace_cleanup.rs`、`text_document/markdown_session/legacy.rs`、`ui/workspace/comparison_legacy.rs` | 按标签结构导入旧布局，清理坏记录前保留可恢复的草稿；读取失败静默重试，已导入的布局与已处理的草稿按标记去重 |
 | 旧派生缓存回收 | `src-gpui/src/text_document/markdown_session/{recovery,cache_cleanup}.rs`、`ui/updates/installer.rs` | 后台扫描已退出且可独占租约的旧会话，只回收结构／统计索引；保留正文、历史和草稿，拒绝链接目录；更新缓存租约覆盖下载至安装准备，启动清理超过 24 小时且未占用的残留安装包 |
 | 应用数据清理 | `src-gpui/src/app_data.rs`、`main.rs`、`ui/settings_window.rs`、`scripts/packaging/windows.nsi` | 设置分别恢复偏好／清除使用数据，卸载可全清；共享／独占锁、退出后按原范围清理和失败重试，不删除外部文档 |
-| 默认应用外壳 | `src-gpui/src/ui/workspace.rs`、`workspace/toolbar.rs`、`workspace/search.rs`、`workspace/navigation.rs`、`workspace_surface.rs` | 多标签、连体边框与阴影、三种文档导航布局和显隐生命周期、主页往返、模式、工具栏、搜索、自动保存；仅工作区左侧栏顶部显示主页入口，主页隐藏文档标签栏；侧栏宽度、左栏标签、分区比例与大纲显隐独立持久化 |
+| 默认应用外壳 | `src-gpui/src/ui/workspace.rs`、`workspace/toolbar.rs`、`workspace/search.rs`、`workspace/navigation.rs`、`workspace/zen.rs`、`workspace_surface.rs` | 多标签、连体边框与阴影、精简模式与沉浸写作禅模式、三种文档导航布局和显隐生命周期、主页往返、模式、工具栏、搜索、自动保存；仅工作区左侧栏顶部显示主页入口，主页隐藏文档标签栏；侧栏宽度、左栏标签、分区比例与大纲显隐独立持久化 |
 | Windows 组合标签 | `src-gpui/src/ui/workspace/comparison.rs`、`comparison_ui.rs`、`comparison_close.rs`、`comparison_drag.rs`、`comparison_layout.rs` | 展示项与文档会话分离；双文档焦点、标签/成员拖放、批量关闭、跨窗归属移交及按需恢复 |
 | 普通工作区恢复 | `src-gpui/src/ui/workspace/comparison_layout.rs`、`comparison_close.rs`、`folder_workspace.rs`、`workspace.rs` | 三平台记录标签顺序、活动文档、模式、选区、阅读位置及文件夹；关闭时保留草稿，未命名草稿随目录切换，已有文件的修改随原目录恢复；默认启动恢复上次一起退出的窗口和布局，可在文件与窗口设置关闭，文件启动复用或追加并激活指定标签；macOS／Linux 将组合记录展开，沿用有界清单与按需恢复 |
 | 编辑收尾与文档切换 | `src-gpui/src/ui/workspace/document_transition.rs`、`nomo_mark/workspace_host.rs`、`nomo_mark/object_ui.rs` | 组字和对象草稿收尾、确认后继续切换或关闭；单个待执行意图、临时订阅，无正文镜像或轮询 |
@@ -56,7 +56,7 @@
 | NomoMark 解析与编辑命令 | `src-gpui/src/nomo_mark/parse.rs`、`dialect.rs`、`commands.rs`、`editing_rules.rs`、`inline_commands.rs`、`list_commands.rs` | 语义结构、原文坐标、尾部输入落点、Details／标题键盘规则和局部补丁 |
 | NomoMark 视图与对象 | `src-gpui/src/nomo_mark/view.rs`、`composition.rs`、`source_view.rs`、`paint.rs`、`object_ui.rs`、`table.rs`、`html_table.rs`、`table_inline.rs` | 键鼠、IME、跨窗口临时组字、两种表格共用对象边界、图像与对象交互 |
 | 表格交互与结构控件 | `src-gpui/src/nomo_mark/table_insert.rs`、`table_controls.rs`、`table_clipboard.rs`、`node_controls.rs` | 工具栏与快捷菜单共用容器内插表；基于实际单元格几何的行列按钮、尺寸选择、矩形选区；标题、代码语言、Callout、Details、脚注及卡片控件；不创建第二套编辑模型 |
-| 编辑区右键菜单与图片控件 | `src-gpui/src/nomo_mark/context_menu.rs`、`context_menu_ui.rs`、`context_image.rs`、`image_controls.rs` | 按正文、选区、链接及对象生成菜单。图片悬浮宽度按钮复用可见位图几何、局部属性事务和撤销历史 |
+| 编辑区右键菜单与图片控件 | `src-gpui/src/nomo_mark/context_menu.rs`、`context_menu_ui.rs`、`context_image.rs`、`image_controls.rs` | 按正文、选区、链接及对象生成菜单，支持内置搜索过滤与侧边实时预览卡；关闭即释放输入框与状态。图片悬浮宽度按钮复用可见位图几何、局部属性事务和撤销历史 |
 | 正文行号与左侧选段 | `src-gpui/src/nomo_mark/line_numbers.rs`、`window_panes.rs`、`viewport_ui.rs`、`view.rs`、`gutter_selection.rs` | 正文行号默认关闭，按结构索引和窗口内源码映射显示，与代码块行号独立。易读模式单击左侧选段，源码模式单击行号选行，拖选复用正文事件 |
 | 链接编辑与导航 | `src-gpui/src/nomo_mark/link_edit.rs`、`link_selection.rs`、`link_display.rs`、`link_target.rs`、`document_host.rs`、`src-gpui/src/ui/workspace.rs` | 局部链接弹层、按选区拆分／合并链接、可读地址与源码映射、本地 Markdown 标签／锚点导航、白名单附件后台预检及系统打开，正文仍按窗口加载 |
 | 脚注悬停预览 | `src-gpui/src/nomo_mark/footnote_preview.rs`、`workspace_queries.rs` | 共享结构索引定位，最多读取 8 KiB／显示 360 字；提示关闭、文档隐藏和后续悬停取消旧请求 |

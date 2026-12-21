@@ -7,12 +7,20 @@ use std::{sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}};
 
 fn mini_paper_gutter(width: f32) -> f32 { (width * 0.05).clamp(18.0, 30.0) }
 
-fn paper_bottom_padding(padding: Edges<Pixels>, body_height: Pixels, viewport_height: Pixels) -> Pixels {
+fn paper_bottom_padding(padding: Edges<Pixels>, body_height: Pixels, viewport_height: Pixels, typewriter: bool) -> Pixels {
+    if typewriter && viewport_height > px(0.0) {
+        return padding.bottom.max(viewport_height * 0.48);
+    }
     if padding.top + body_height + padding.bottom >= viewport_height {
         padding.bottom.max(viewport_height * 0.5)
     } else {
         padding.bottom
     }
+}
+
+fn paper_top_padding(padding: Edges<Pixels>, _viewport_height: Pixels, _typewriter: bool) -> Pixels {
+    // 顶部始终保留正常纸面留白，避免打开文档或滚回文首时出现半屏空白。
+    padding.top
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,10 +311,10 @@ impl Pane {
         self.scrollbar_activity = ScrollbarActivity::default();
     }
 
-    fn measured_bottom_padding(&self, padding: Edges<Pixels>) -> Pixels {
+    fn measured_bottom_padding(&self, padding: Edges<Pixels>, typewriter: bool) -> Pixels {
         // 滚动容器唯一的子元素是正文，自然高度不含纸面留白。
         let body_height = self.scroll.bounds_for_item(0).map_or(px(0.0), |body| body.size.height);
-        paper_bottom_padding(padding, body_height, self.scroll.bounds().size.height)
+        paper_bottom_padding(padding, body_height, self.scroll.bounds().size.height, typewriter)
     }
 }
 
@@ -601,6 +609,19 @@ impl DocumentHost {
         }
         self.mini_paper_padding = padding;
         cx.notify();
+    }
+
+    pub(super) fn pane_top_padding(&self, pane: usize, cx: &gpui::App) -> Pixels {
+        let width = self.panes[pane].layout_width.unwrap_or_else(|| f32::from(self.panes[pane].scroll.bounds().size.width));
+        let padding = self.paper_padding(width);
+        paper_top_padding(padding, self.panes[pane].scroll.bounds().size.height, cx.global::<Settings>().typewriter_mode)
+    }
+
+    pub(crate) fn reveal_active_caret(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.panes.get_mut(self.active_pane) {
+            pane.reveal_selection = true;
+            cx.notify();
+        }
     }
 
     fn paper_padding(&self, width: f32) -> gpui::Edges<gpui::Pixels> {
@@ -1319,8 +1340,10 @@ impl DocumentHost {
         let width=self.panes[pane].layout_width.unwrap_or_else(||f32::from(self.panes[pane].scroll.bounds().size.width));
         let settings=cx.global::<Settings>();
         let padding = self.paper_padding(width);
+        let typewriter = settings.typewriter_mode;
+        let top_padding = paper_top_padding(padding, self.panes[pane].scroll.bounds().size.height, typewriter);
         let inset = self.number_inset(width, padding, settings);
-        let bottom_padding = self.panes[pane].measured_bottom_padding(padding);
+        let bottom_padding = self.panes[pane].measured_bottom_padding(padding, typewriter);
         let single_column = !self.mini_layout && self.panes.len() == 1;
         let scroll_host = host.clone();
         let scroll = self.panes[pane].scroll.clone();
@@ -1383,7 +1406,10 @@ impl DocumentHost {
                     cx.notify();
                     return;
                 }
-                if host.panes[pane].measured_bottom_padding(padding) != bottom_padding {
+                let cur_typewriter = cx.global::<Settings>().typewriter_mode;
+                if host.panes[pane].measured_bottom_padding(padding, cur_typewriter) != bottom_padding
+                    || paper_top_padding(padding, host.panes[pane].scroll.bounds().size.height, cur_typewriter) != top_padding
+                {
                     cx.notify();
                     return;
                 }
@@ -1393,7 +1419,7 @@ impl DocumentHost {
         });})
             .id(("document-pane",id)).size_full().min_w_0().min_h_0().overflow_y_scroll()
             .track_scroll(&self.panes[pane].scroll)
-            .pt(padding.top).pb(bottom_padding).pl(padding.left).pr(padding.right)
+            .pt(top_padding).pb(bottom_padding).pl(padding.left).pr(padding.right)
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |host, event, window, cx| {
                 host.paper_mouse_down(pane, event, window, cx);
             }))
@@ -1429,6 +1455,7 @@ impl DocumentHost {
             if height<=0.0 {continue;}
             let width=width.or_else(|| (bounds.size.width>px(0.0)).then_some(f32::from(bounds.size.width)));
             let settings=cx.global::<Settings>();
+            let typewriter = settings.typewriter_mode;
             let padding=self.paper_padding(width.unwrap_or_default());
             let content_width=width.map(|width| {
                 let content=if self.mini_layout || self.panes.len()==2 {width-f32::from(padding.left+padding.right)}
@@ -1452,8 +1479,8 @@ impl DocumentHost {
             if anchor.motion.is_some() {continue;}
             let total=if self.panes[pane].viewport.groups.is_empty() {self.panes[pane].viewport.mounts.first().map_or(0.0,|mount|mount.height)}
                 else {self.panes[pane].viewport.heights.total()};
-            let padding_top=f32::from(padding.top);
-            let padding_bottom=f32::from(paper_bottom_padding(padding, px(total), px(height)));
+            let padding_top=f32::from(paper_top_padding(padding, px(height), typewriter));
+            let padding_bottom=f32::from(paper_bottom_padding(padding, px(total), px(height), typewriter));
             let max=(total+padding_top+padding_bottom-height).max(0.0);
             let top=match anchor.edge {
                 Some(ReadingEdge::Top)=>0.0,

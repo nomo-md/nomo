@@ -95,6 +95,13 @@ pub fn default_value(key: &str) -> Value {
         "externalFileChangeBehavior" => json!("reload-external"),
         "homeSidebarHidden" | "sidebarHidden" => json!(false),
         "toolbarHidden" => json!(false),
+        "compactMode" => json!(false),
+        "focusMode" => json!(false),
+        "typewriterMode" => json!(false),
+        "zenFullscreen" => json!(true),
+        "zenHideChrome" => json!(true),
+        "zenAutoFocus" => json!(true),
+        "zenAutoTypewriter" => json!(true),
         "outlineVisible" => json!(false),
         "documentNavigationLayout" => json!("right-outline"),
         "documentNavigationTab" => json!("files"),
@@ -151,6 +158,13 @@ pub struct Settings {
     pub show_home_sidebar: bool,
     pub show_sidebar: bool,
     pub show_toolbar: bool,
+    pub compact_mode: bool,
+    pub focus_mode: bool,
+    pub typewriter_mode: bool,
+    pub zen_fullscreen: bool,
+    pub zen_hide_chrome: bool,
+    pub zen_auto_focus: bool,
+    pub zen_auto_typewriter: bool,
     pub autosave: Option<Duration>,
     pub snapshot_before_save: bool,
     pub ctrl_wheel_zoom: bool,
@@ -194,6 +208,13 @@ impl Default for Settings {
             show_home_sidebar: true,
             show_sidebar: true,
             show_toolbar: true,
+            compact_mode: false,
+            focus_mode: false,
+            typewriter_mode: false,
+            zen_fullscreen: true,
+            zen_hide_chrome: true,
+            zen_auto_focus: true,
+            zen_auto_typewriter: true,
             autosave: None,
             snapshot_before_save: true,
             ctrl_wheel_zoom: true,
@@ -397,6 +418,13 @@ impl Settings {
         self.show_home_sidebar = !self.bool("homeSidebarHidden");
         self.show_sidebar = !self.bool("sidebarHidden");
         self.show_toolbar = !self.bool("toolbarHidden");
+        self.compact_mode = self.bool("compactMode");
+        self.focus_mode = self.bool("focusMode");
+        self.typewriter_mode = self.bool("typewriterMode");
+        self.zen_fullscreen = self.bool("zenFullscreen");
+        self.zen_hide_chrome = self.bool("zenHideChrome");
+        self.zen_auto_focus = self.bool("zenAutoFocus");
+        self.zen_auto_typewriter = self.bool("zenAutoTypewriter");
         self.autosave = self.bool("autoSaveEnabled").then(|| Duration::from_millis(self.number("autoSaveDelayMs").clamp(300.0, 60_000.0) as u64));
         self.snapshot_before_save = self.bool("createSnapshotBeforeSave");
         self.ctrl_wheel_zoom = self.bool("ctrlWheelZoomEnabled");

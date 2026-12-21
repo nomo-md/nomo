@@ -73,6 +73,15 @@ pub const CATEGORIES: &[Category] = &[
             group("settings.group.typography", &[
                 item("typographyEnabled", "settings.typographyEnabled.label", "settings.typographyEnabled.description", Control::Toggle, Support::Full),
             ]),
+            group("settings.group.writingModes", &[
+                item("compactMode", "settings.compactMode.label", "settings.compactMode.description", Control::Toggle, Support::Full),
+                item("focusMode", "settings.focusMode.label", "settings.focusMode.description", Control::Toggle, Support::Full),
+                item("typewriterMode", "settings.typewriterMode.label", "settings.typewriterMode.description", Control::Toggle, Support::Full),
+                item("zenFullscreen", "settings.zenFullscreen.label", "settings.zenFullscreen.description", Control::Toggle, Support::Full),
+                item("zenHideChrome", "settings.zenHideChrome.label", "settings.zenHideChrome.description", Control::Toggle, Support::Full),
+                item("zenAutoFocus", "settings.zenAutoFocus.label", "settings.zenAutoFocus.description", Control::Toggle, Support::Full),
+                item("zenAutoTypewriter", "settings.zenAutoTypewriter.label", "settings.zenAutoTypewriter.description", Control::Toggle, Support::Full),
+            ]),
             group("settings.group.editor", &[
                 item("fontSize", "settings.fontSize.label", "settings.fontSize.description", Control::Range { min: 14.0, max: 22.0, step: 1.0, unit: "px" }, Support::Full),
                 item("lineHeight", "settings.lineHeight.label", "settings.lineHeight.description", Control::Range { min: 1.4, max: 2.1, step: 0.05, unit: "" }, Support::Full),

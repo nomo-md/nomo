@@ -74,7 +74,7 @@ fn split_heights(height: f32, ratio: f32) -> (f32, f32) {
 
 impl Workspace {
     pub(super) fn tree_panel_visible(&self, settings: &Settings) -> bool {
-        !self.home_visible && !self.mini.active() && self.explorer.sidebar_visible(settings)
+        !self.home_visible && !self.mini.active() && !self.zen.active() && self.explorer.sidebar_visible(settings)
             && match settings.document_navigation_layout {
                 DocumentNavigationLayout::RightOutline => true,
                 DocumentNavigationLayout::LeftTabs => settings.string("documentNavigationTab") != "outline",
@@ -228,11 +228,15 @@ impl Workspace {
                 });
             }).absolute().size_full()
         };
-        let home = crate::ui::home::nav_home_row(false, theme, cx)
-            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| workspace.show_home(window, cx)));
+        let compact = settings.compact_mode && !self.home_visible;
+        let home = (!compact).then(|| {
+            let home = crate::ui::home::nav_home_row(false, theme, cx)
+                .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| workspace.show_home(window, cx)));
+            div().w_full().h(px(TAB_RAIL_HEIGHT)).flex_none().px(px(8.0)).flex().items_center().child(home)
+        });
         div().relative().w(px(width)).h_full().min_h_0().flex_none().flex().flex_col().bg(theme.rail_bg)
             .child(gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().size_full())
-            .child(div().w_full().h(px(TAB_RAIL_HEIGHT)).flex_none().px(px(8.0)).flex().items_center().child(home))
+            .children(home)
             .children(header).child(div().w_full().flex_1().min_h_0().overflow_hidden().child(content)).child(resize).child(tracking)
     }
 

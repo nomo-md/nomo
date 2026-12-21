@@ -51,6 +51,7 @@ mod status;
 mod application_dialogs;
 pub(crate) use application_dialogs::refresh_interface_locales;
 mod mini;
+mod zen;
 mod document_transition;
 mod open_requests;
 mod recovery_ui;
@@ -69,6 +70,7 @@ actions!(
         NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, ExportCleanMarkdown, PrintDocument,
         CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind,
         ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
+        ToggleCompactMode, ToggleFocusMode, ToggleTypewriterMode, ToggleZenMode,
         BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
         ResetOutlinePosition, ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
@@ -134,6 +136,14 @@ fn tree_root_row() -> gpui::Div {
 
 fn tree_chevron_slot() -> gpui::Div {
     div().w(px(TREE_CHEVRON_SLOT)).h_full().flex_none().flex().items_center()
+}
+
+#[derive(Clone, Copy)]
+struct TabRailLayout {
+    height: f32,
+    left_pad: f32,
+    right_pad: f32,
+    titlebar_drag: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -295,6 +305,7 @@ pub struct Workspace {
     surface: WorkspaceSurface,
     status_ui: status::StatusUi,
     mini: mini::MiniState,
+    zen: zen::ZenState,
     tree: Option<FileTree>,
     explorer: ExplorerState,
     pub(crate) search: Option<SearchPanel>,
@@ -500,6 +511,7 @@ impl Workspace {
             restore_layout_on_start: false,
             application_dialogs: Default::default(),
             mini: Default::default(),
+            zen: Default::default(),
         };
         workspace.refresh_system_motion(cx);
         workspace.init_layout_store(cx);
@@ -1667,7 +1679,7 @@ impl Workspace {
             PopupPlacement::BelowRight, menu, reduced)).with_priority(5).into_any_element())
     }
 
-    fn render_tabs(&mut self, theme: &Theme, page_title_opacity: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&mut self, theme: &Theme, page_title_opacity: f32, layout: TabRailLayout, cx: &mut Context<Self>) -> impl IntoElement {
         let rows=self.tab_rows(cx);
         let tab_count=rows.len();
         let reduced = self.explorer.reduce_motion;
@@ -1749,6 +1761,7 @@ impl Workspace {
                     .cursor_default()
                     .text_color(tab_text)
                     .bg(gpui::Hsla::from(gpui::rgba(0x8080800f)).opacity(hover * (1.0 - active_color)))
+                    .when(layout.titlebar_drag && cfg!(target_os = "windows"), |el| el.occlude())
                     .when(tab.is_none(), |el| el.hover(|style| style.text_color(theme.fg).bg(gpui::rgba(0x8080800f))))
                     .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .children(tab_id.filter(|_| active).map(|tab_id| surface.tab_marker(tab_id, index, tab_count, tab_scroll.clone())))
@@ -1768,8 +1781,29 @@ impl Workspace {
                         workspace.close_item(item, window, cx);
                     }))
                     .when(cfg!(windows), |el| el
-                        .on_mouse_down(MouseButton::Right,cx.listener(move |w,e:&gpui::MouseDownEvent,win,cx| w.open_tab_context(item,e.position,win,cx)))
-                        .on_mouse_down(MouseButton::Left,cx.listener(move |w,e:&gpui::MouseDownEvent,win,cx| w.arm_tab_drag(item,None,e.position,win,cx))))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |w, e: &gpui::MouseDownEvent, win, cx| {
+                            if layout.titlebar_drag {
+                                w.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(win, cx));
+                                cx.stop_propagation();
+                            }
+                            w.open_tab_context(item, e.position, win, cx);
+                        }))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |w, e: &gpui::MouseDownEvent, win, cx| {
+                            if layout.titlebar_drag {
+                                w.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(win, cx));
+                                cx.stop_propagation();
+                            }
+                            w.arm_tab_drag(item, None, e.position, win, cx);
+                        })))
+                    .when(!cfg!(windows) && layout.titlebar_drag, |el| el
+                        .on_mouse_down(MouseButton::Left, cx.listener(|w, _, win, cx| {
+                            w.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(win, cx));
+                            cx.stop_propagation();
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(|w, _, win, cx| {
+                            w.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(win, cx));
+                            cx.stop_propagation();
+                        })))
                     .children(dirty_indicator)
                     .child(close)
                     .on_hover(cx.listener(move |workspace, hovered: &bool, _, cx| {
@@ -1814,6 +1848,13 @@ impl Workspace {
         let action_button = |id, name| div().id(id).size(px(28.0)).flex().flex_none()
             .items_center().justify_center().rounded(px(5.0)).cursor_pointer()
             .bg(gpui::Hsla::from(gpui::rgba(0x8080801a)).opacity(action_hover))
+            .when(layout.titlebar_drag, |el| el
+                .when(cfg!(target_os = "windows"), |el| el.occlude())
+                .on_mouse_down(MouseButton::Left, cx.listener(|w, _, win, cx| {
+                    w.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(win, cx));
+                    cx.stop_propagation();
+                }))
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()))
             .child(icon(name, 14.0, motion::color(theme.muted, theme.fg, action_hover)))
             .on_hover(cx.listener(|workspace, hovered: &bool, _, cx| {
                 workspace.tab_action_hover.set(*hovered, workspace.explorer.reduce_motion, Duration::from_millis(150));
@@ -1852,7 +1893,7 @@ impl Workspace {
                 })
                     .id("tab-scroll")
                     .min_w(px(0.0))
-                    .h_full()
+                    .h(px(TAB_RAIL_HEIGHT))
                     .flex()
                     .items_end()
                     .overflow_x_scroll()
@@ -1861,16 +1902,53 @@ impl Workspace {
             )
             .child(div().ml(px(4.0)).mb(px(2.0)).size(px(28.0)).flex().flex_none()
                 .items_center().justify_center().child(action));
-        div()
+        let mut bar = div()
             .id("tabs")
             .relative()
-            .h(px(TAB_RAIL_HEIGHT))
+            .h(px(layout.height))
             .w_full()
             .flex()
             .flex_none()
             .items_end()
-            .pl(px(18.0))
-            .child(documents)
+            .pl(px(layout.left_pad))
+            .pr(px(layout.right_pad));
+        if layout.titlebar_drag {
+            #[cfg(target_os = "windows")]
+            {
+                bar = bar.child(crate::ui::window_chrome::drag_surface("compact-tabs-drag")
+                    .on_mouse_down(MouseButton::Left, cx.listener(|workspace, _, window, cx| {
+                        workspace.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(window, cx));
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|workspace, event: &gpui::MouseDownEvent, window, cx| {
+                        workspace.chrome.update(cx, |chrome, cx| chrome.open_window_menu(event.position, window, cx));
+                        cx.stop_propagation();
+                    })));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                bar = bar
+                    .on_mouse_down(MouseButton::Left, cx.listener(|workspace, event: &gpui::MouseDownEvent, window, cx| {
+                        workspace.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(window, cx));
+                        if event.click_count == 2 { window.titlebar_double_click(); } else { window.start_window_move(); }
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|workspace, event: &gpui::MouseDownEvent, window, cx| {
+                        workspace.chrome.update(cx, |chrome, cx| chrome.open_window_menu(event.position, window, cx));
+                        cx.stop_propagation();
+                    }));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                bar = self.chrome.read(cx).titlebar_drag(bar, true)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|workspace, _, window, cx| {
+                        workspace.chrome.update(cx, |chrome, cx| chrome.dismiss_if_open(window, cx));
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|workspace, event: &gpui::MouseDownEvent, window, cx| {
+                        workspace.chrome.update(cx, |chrome, cx| chrome.open_window_menu(event.position, window, cx));
+                        cx.stop_propagation();
+                    }));
+            }
+        }
+        bar.child(documents)
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1988,6 +2066,7 @@ impl Render for Workspace {
         }
         let mini = self.mini.active();
         let mini_frame = self.mini.shell_frame();
+        let zen_active = self.zen.active() && !mini;
         let shell_visible = !mini || mini_frame.is_some();
         let shell_visibility = mini_frame.map_or(if mini { 0.0 } else { 1.0 }, |frame| frame.visibility);
         // 确认框期间保留待显示消息，避免 Toast 在被遮挡时已经计时结束。
@@ -2057,7 +2136,12 @@ impl Render for Workspace {
         self.sync_navigation(window, cx);
         let outline_visible = self.outline_visible(cx);
         let status=self.document().map(|document|document.read(cx).status().clone());
-        let sidebar_visible = if self.home_visible {
+        let compact_doc = !self.home_visible && !mini && (settings.compact_mode || zen_active);
+        let zen_hide_chrome = zen_active && settings.zen_hide_chrome;
+        let chrome_visible = shell_visible && !zen_hide_chrome;
+        let sidebar_visible = if zen_active {
+            false
+        } else if self.home_visible {
             settings.show_home_sidebar
         } else {
             self.explorer.sidebar_visible(&settings)
@@ -2068,13 +2152,30 @@ impl Render for Workspace {
         view_menu.editing_locked = status.as_ref().is_some_and(|status| status.editing_locked);
         view_menu.split_available = self.active_pair().is_none();
         view_menu.outline_visible = outline_visible;
+        view_menu.zen_mode = zen_active;
         #[cfg(target_os = "macos")]
         if cx.try_global::<crate::LastActiveWorkspace>().is_some_and(|active| active.0 == window.window_handle()) {
             view_menu.sync_native(cx);
         }
-        // 编辑页始终保留标签栏，单个文档也通过标签显示名称与修改状态。
-        let show_tabs = !self.home_visible && shell_visible;
-        self.surface.set_rail_hidden(!show_tabs);
+        // 精简模式将文档标签栏上移至顶栏同一行，保留连体圆角卡片同时省去空标题行；
+        // 仅在禅模式收起标签栏与外框，呈现全出血纯白纸面。
+        let show_tabs = !self.home_visible && shell_visible && !zen_active;
+        let compact_unified_tabs = compact_doc && show_tabs && chrome_visible;
+        let show_surface_frame = shell_visible && !zen_active;
+        let tab_rail_height = if compact_unified_tabs { crate::ui::chrome::COMPACT_TITLEBAR_HEIGHT } else { TAB_RAIL_HEIGHT };
+        self.surface.set_rail_height(if show_tabs { tab_rail_height } else { 0.0 });
+        let viewport_width = f32::from(window.viewport_size().width);
+        let default_sidebar_width = if viewport_width < home::COMPACT_WINDOW_WIDTH { 208.0 } else { 250.0 };
+        let saved_sidebar_width = settings.value("documentSidebarWidth").as_f64().filter(|width| width.is_finite()).map(|width| (width as f32).clamp(180.0, 500.0));
+        let sidebar_width = self.explorer.sidebar_width.or(saved_sidebar_width).unwrap_or(default_sidebar_width).min((viewport_width - 420.0).max(180.0));
+        let sidebar_frame = if mini || zen_active {
+            motion::SidebarFrame::default()
+        } else {
+            self.sidebar_frame(sidebar_visible, sidebar_width, window)
+        };
+        let compact_title = (compact_doc && !show_tabs).then(|| self.active_document_title(cx)).flatten();
+        let compact_sidebar_width = if compact_doc && !zen_hide_chrome { sidebar_frame.occupied_width() } else { 0.0 };
+        let update_state = crate::ui::updates::chrome_state(cx);
         let snapshot = &self.library.read(cx).snapshot;
         let recent = snapshot.recent.iter().filter(|entry| !snapshot.catalog.is_archived(&entry.path)).take(10).map(|entry| crate::ui::chrome::ChromeRecentEntry {
             path: entry.path.clone(), label: home::entry_name(&entry.path), folder: false, missing: false,
@@ -2083,7 +2184,12 @@ impl Render for Workspace {
             view_menu,
             can_undo:status.as_ref().is_some_and(|s|s.can_undo && !s.editing_locked),
             can_redo:status.as_ref().is_some_and(|s|s.can_redo && !s.editing_locked),
-            recent, update:crate::ui::updates::chrome_state(cx),
+            recent, update: update_state,
+            document_title: compact_title,
+            compact_document: compact_doc,
+            compact_unified_tabs,
+            compact_sidebar_width,
+            tab_count: self.tabs.len(),
             capabilities:vec![ChromeCapability::Recent,ChromeCapability::NewWindow,ChromeCapability::HeadingLevels,ChromeCapability::HeadingAdjustment,ChromeCapability::ClearFormatting,ChromeCapability::LinkPicker,ChromeCapability::TablePicker,ChromeCapability::MathInline,ChromeCapability::Callout,ChromeCapability::Details,ChromeCapability::InlineComment,ChromeCapability::BlockComment,ChromeCapability::FrontMatter,ChromeCapability::Diagrams,ChromeCapability::Footnote,ChromeCapability::Toc]
                 .into_iter().chain([ChromeCapability::SoftwareUpdate])
                 .chain([
@@ -2093,24 +2199,42 @@ impl Render for Workspace {
                 .chain((self.active_pair().is_none() && status.is_some() && crate::ui::mini::unavailable_reason(window).is_none()).then_some(ChromeCapability::Mini)).collect(),
             ..Default::default()
         },cx));
-        let chrome = shell_visible.then(|| mini::shell_row(self.chrome.clone().into_any_element(), px(crate::ui::chrome::TITLEBAR_HEIGHT), shell_visibility));
-        let tabs = show_tabs.then(|| {
-            let tabs = self.render_tabs(&theme, page_title_opacity, cx).into_any_element();
-            mini::shell_row(tabs, px(TAB_RAIL_HEIGHT), shell_visibility)
+        let titlebar_height = if compact_doc { crate::ui::chrome::COMPACT_TITLEBAR_HEIGHT } else { crate::ui::chrome::TITLEBAR_HEIGHT };
+        let chrome = (chrome_visible && !compact_unified_tabs)
+            .then(|| mini::shell_row(self.chrome.clone().into_any_element(), px(titlebar_height), shell_visibility));
+        let chrome_overlay = compact_unified_tabs.then(|| {
+            div().absolute().top_0().left_0().right_0().h(px(crate::ui::chrome::COMPACT_TITLEBAR_HEIGHT))
+                .child(self.chrome.clone())
         });
-        let viewport_width = f32::from(window.viewport_size().width);
-        let default_sidebar_width = if viewport_width < home::COMPACT_WINDOW_WIDTH { 208.0 } else { 250.0 };
-        let saved_sidebar_width = settings.value("documentSidebarWidth").as_f64().filter(|width| width.is_finite()).map(|width| (width as f32).clamp(180.0, 500.0));
-        let sidebar_width = self.explorer.sidebar_width.or(saved_sidebar_width).unwrap_or(default_sidebar_width).min((viewport_width - 420.0).max(180.0));
-        let sidebar_frame = if mini {
-            motion::SidebarFrame::default()
+        let tab_layout = if compact_unified_tabs {
+            let left_inset = (Chrome::compact_left_width(compact_sidebar_width, window) - compact_sidebar_width).max(0.0);
+            let right_width = Chrome::compact_right_width(update_state.is_some(), mode.is_some(), window);
+            TabRailLayout {
+                height: crate::ui::chrome::COMPACT_TITLEBAR_HEIGHT,
+                left_pad: left_inset + 18.0,
+                right_pad: right_width + 24.0,
+                titlebar_drag: true,
+            }
         } else {
-            self.sidebar_frame(sidebar_visible, sidebar_width, window)
+            TabRailLayout { height: TAB_RAIL_HEIGHT, left_pad: 18.0, right_pad: 0.0, titlebar_drag: false }
         };
-        let sidebar = if self.home_visible || !shell_visible {
+        let tabs = show_tabs.then(|| {
+            let tabs = self.render_tabs(&theme, page_title_opacity, tab_layout, cx).into_any_element();
+            mini::shell_row(tabs, px(tab_layout.height), shell_visibility)
+        });
+        let sidebar = if self.home_visible || !shell_visible || zen_active {
             None
         } else {
-            self.render_workspace_sidebar(sidebar_frame, &theme, window, cx)
+            self.render_workspace_sidebar(sidebar_frame, &theme, window, cx).map(|sidebar| {
+                if compact_unified_tabs {
+                    div().w(px(sidebar_frame.occupied_width())).h_full().min_h_0().flex_none().flex().flex_col()
+                        .child(div().w_full().h(px(crate::ui::chrome::COMPACT_TITLEBAR_HEIGHT)).flex_none())
+                        .child(div().w_full().flex_1().min_h_0().child(sidebar))
+                        .into_any_element()
+                } else {
+                    sidebar
+                }
+            })
         };
         let mut floating_outline = None;
         let main: AnyElement = if self.home_visible {
@@ -2122,7 +2246,7 @@ impl Render for Workspace {
         } else { match mode {
             None => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),
             Some(mode) => {
-                let toolbar = if !shell_visible { None } else { self.render_toolbar_animated(settings.show_toolbar, &theme, mode, window, cx) };
+                let toolbar = if !shell_visible || compact_doc { None } else { self.render_toolbar_animated(settings.show_toolbar, &theme, mode, window, cx) };
                 let tab = self.tab().expect("active tab");
                 tab.document.update(cx, |host, _| host.set_save_directory(self.tree.as_ref().map(|tree|tree.root.as_path())));
                 let editors = if let Some(pair)=self.active_pair() { self.render_comparison(pair, &theme, window, cx) } else { div().size_full().child(tab.document.clone()).into_any_element() };
@@ -2144,7 +2268,7 @@ impl Render for Workspace {
                     self.render_review_list(floating_outline, &theme, cx)
                 } else { None };
                 let search = self.render_search(floating_outline, &theme, cx);
-                let reveal_toolbar = (shell_visible && !settings.show_toolbar && self.toolbar_motion.is_none()).then(|| {
+                let reveal_toolbar = (shell_visible && !compact_doc && !settings.show_toolbar && self.toolbar_motion.is_none()).then(|| {
                     div().id("reveal-toolbar").absolute().top_0().right(px(16.0)).w(px(32.0)).h(px(18.0))
                         .opacity(shell_visibility)
                         .flex().items_center().justify_center().rounded_b(px(4.0)).border_1()
@@ -2175,10 +2299,11 @@ impl Render for Workspace {
         let outline_drag_preview = self.render_outline_drag_preview(&theme);
         let toast = self.toast.clone().filter(|_|!window.has_active_prompt()).map(|toast| gpui::deferred(toast).with_priority(9));
         let update_notice=if window.has_active_prompt(){None}else{crate::ui::updates::render_notice(window,cx).map(|notice|gpui::deferred(notice).with_priority(10))};
-        let status = if !shell_visible { None } else { self.render_status_controls(&theme, window, cx)
+        let status = if !shell_visible || compact_doc { None } else { self.render_status_controls(&theme, window, cx)
             .map(|status| div().absolute().inset_0().opacity(shell_visibility).child(status).into_any_element()) };
-        let status_popup = self.render_status_popup(&theme, cx);
+        let status_popup = if compact_doc { None } else { self.render_status_popup(&theme, cx) };
         let mini_bar = self.render_mini_bar(cx);
+        let zen_bar = self.render_zen_bar(cx);
         let root = div().id("workspace");
         #[cfg(windows)]
         let root = root.capture_any_mouse_up(Self::remember_tab_release)
@@ -2277,6 +2402,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ToggleSidebar, window, cx| w.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|w, _: &GlobalFind, window, cx| w.open_global_search(None, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleToolbar, _, cx| w.toggle_toolbar(cx)))
+            .on_action(cx.listener(|w, _: &ToggleCompactMode, _, cx| w.toggle_compact_mode(cx)))
+            .on_action(cx.listener(|w, _: &ToggleFocusMode, _, cx| w.toggle_focus_mode(cx)))
+            .on_action(cx.listener(|w, _: &ToggleTypewriterMode, _, cx| w.toggle_typewriter_mode(cx)))
+            .on_action(cx.listener(|w, _: &ToggleZenMode, window, cx| w.toggle_zen_mode(window, cx)))
             .on_action(cx.listener(|w, _: &ResetOutlinePosition, _, cx| w.reset_outline_position(cx)))
             .on_action(cx.listener(|_, _: &ToggleDocumentLineNumbers, _, cx| Settings::toggle(cx, "documentLineNumbersVisible")))
             .on_action(cx.listener(|_, _: &ToggleCodeLineNumbers, _, cx| Settings::toggle(cx, "codeBlockLineNumbersVisible")))
@@ -2332,6 +2461,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &Quit, _, cx|cx.defer(crate::quit_workspaces)))
             .children(chrome)
             .children(mini_bar)
+            .children(zen_bar)
             .children(popover)
             .children(review_popup)
             .children(toolbar_popup)
@@ -2356,7 +2486,7 @@ impl Render for Workspace {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .when(shell_visible, |el| el.child(mini::surface_layer(self.surface.background(theme.clone(), animate_ui), shell_visibility)))
+                            .when(show_surface_frame, |el| el.child(mini::surface_layer(self.surface.background(theme.clone(), animate_ui), shell_visibility)))
                             .children(tabs)
                             .child(
                                 div()
@@ -2364,15 +2494,16 @@ impl Render for Workspace {
                                     .min_h(px(0.0))
                                     .min_w(px(0.0))
                                     .bg(theme.surface)
-                                    .rounded_tl(px(12.0 * shell_visibility))
+                                    .when(show_surface_frame, |el| el.rounded_tl(px(12.0 * shell_visibility)))
                                     .overflow_hidden()
                                     .child(main),
                             )
-                            .when(shell_visible, |el| el.child(mini::surface_layer(self.surface.outline(theme), shell_visibility)))
+                            .when(show_surface_frame, |el| el.child(mini::surface_layer(self.surface.outline(theme), shell_visibility)))
                             .children(status),
                     ).into_any_element()
                 },
-            );
+            )
+            .children(chrome_overlay);
         #[cfg(target_os = "linux")]
         let root = root.when(!mini, |root| root.children(super::window_chrome::resize_edges(window)));
         // 帧采样终点：作为根节点最后一个子元素在常规绘制末尾执行（延迟弹层除外）。
