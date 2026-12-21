@@ -114,6 +114,9 @@ pub enum Query {
         view_id: String,
     },
     Progress,
+    /// 仅由本机视口使用，每页的末字节是下一页的起点。
+    #[serde(skip_deserializing)]
+    ViewportBlocks { from_byte: u64, to_byte: u64 },
     LocateOutline { view_id: String, heading_id: String, byte: u64, parent: bool },
     OutlineAtByte { view_id: String, view_generation: u64, byte: u64 },
     /// 阅读锚点对应的真实标题；不把折叠后可见的父项误认为活动标题。
@@ -164,6 +167,8 @@ pub struct Response {
     pub semantic_complete: bool,
     pub failure: Option<String>,
     pub items: Vec<Value>,
+    #[serde(skip)]
+    pub summaries: Vec<super::parser::BlockSummary>,
     pub next: Option<Cursor>,
     /// 超长单项按 UTF-8 边界续取 JSON；没有静默裁剪标题或定义。
     pub fragment: Option<String>,
@@ -456,7 +461,13 @@ impl Store {
             .map_err(sql)?;
         // 每批复用热路径语句，避免对每个正文块重复编译相同 SQL。
         let mut find_block = db.prepare_cached("SELECT ordinal FROM blocks WHERE generation=?1 AND id=?2").map_err(sql)?;
-        let mut write_block = db.prepare_cached("INSERT OR REPLACE INTO blocks VALUES(?1,?2,?3,?4,?5,?6)").map_err(sql)?;
+        // 短段密集时每行重复空元数据会耗尽派生库页数，目录校准也需要空间。
+        // 只省略可由默认值无损还原的字段，不改变对外 JSON 和页数上限。
+        let mut write_block = db.prepare_cached(
+            "INSERT OR REPLACE INTO blocks VALUES(?1,?2,?3,?4,?5,
+                CASE WHEN ?7 THEN json_remove(?6,'$.enhancements','$.headings',
+                    '$.references','$.definitions','$.footnotes') ELSE ?6 END)",
+        ).map_err(sql)?;
         let mut write_geometry = db.prepare_cached("INSERT OR REPLACE INTO geometry VALUES(?1,?2,?3,?4,?5,?6,?7)").map_err(sql)?;
         for block in blocks {
             let existing: Option<u64> = find_block
@@ -471,6 +482,8 @@ impl Store {
                 ordinal += 1;
             }
             let payload = serde_json::to_string(block).map_err(sql)?;
+            let counts = (block.enhancements != Enhancements::default())
+                .then(|| serde_json::to_string(&block.enhancements)).transpose().map_err(sql)?;
             write_block.execute(
                 params![
                     generation,
@@ -478,7 +491,9 @@ impl Store {
                     block.id,
                     block.from_byte,
                     block.to_byte,
-                    payload
+                    payload,
+                    counts.is_none() && block.headings.is_empty() && block.references.is_empty()
+                        && block.definitions.is_empty() && block.footnotes.is_empty()
                 ],
             )
             .map_err(sql)?;
@@ -489,7 +504,7 @@ impl Store {
                     block.from_byte,
                     block.to_byte,
                     block.layout_units,
-                    serde_json::to_string(&block.enhancements).map_err(sql)?,
+                    counts.as_deref().unwrap_or("{}"),
                     block.metrics_complete
                 ],
             )
@@ -608,6 +623,56 @@ impl Store {
         transaction.commit().map_err(sql)?;
         Ok(())
     }
+    /// 每页先用源坐标索引定位包含起点的块，再顺读这一段的物理页。
+    /// 遇到复用边界或本代的间隙就交回续读位置，下一页重新解析映射。
+    /// 这样不会在每个游标位置给所有投影后的块排序，也不持有完整文档的块列表。
+    fn viewport_page(&self, generation: u64, from: u64, to: u64) -> TextDocumentResult<Vec<super::parser::BlockSummary>> {
+        use super::parser::BlockSummary;
+        if from >= to { return Ok(Vec::new()); }
+        let db = self.db();
+        let mut lookup = db.prepare_cached(
+            "SELECT m.source_generation,b.start,m.source_to,m.byte_delta,m.line_delta
+             FROM mappings m JOIN blocks b ON b.rowid=(
+                 SELECT p.rowid FROM blocks p WHERE p.generation=m.source_generation
+                 AND p.start>=m.source_from AND p.start<=?2-m.byte_delta
+                 ORDER BY p.start DESC LIMIT 1)
+             WHERE m.generation=?1 AND ?2-m.byte_delta>=m.source_from AND ?2-m.byte_delta<m.source_to
+                 AND b.end<=m.source_to AND b.end>?2-m.byte_delta LIMIT 1",
+        ).map_err(sql)?;
+        let span: Option<(u64,u64,u64,i64,i64)> = lookup.query_row(params![generation, from], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        }).optional().map_err(sql)?;
+        let Some((source, start, end, bytes, lines)) = span else { return Ok(Vec::new()); };
+        let mut page = db.prepare_cached(
+            "SELECT payload FROM blocks WHERE generation=?1 AND start>=?2 AND start<MIN(?3,?4-?5)
+             AND end<=?3 ORDER BY start LIMIT ?6",
+        ).map_err(sql)?;
+        let mut rows = page.query(params![source, start, end, to, bytes, PAGE_ITEMS]).map_err(sql)?;
+        let mut result = Vec::with_capacity(PAGE_ITEMS);
+        let mut expected = start;
+        let mut used = 0;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let payload = row.get_ref(0).map_err(sql)?.as_str().map_err(sql)?;
+            let mut block: BlockSummary = serde_json::from_str(payload).map_err(sql)?;
+            if block.from_byte != expected { break; }
+            let size = std::mem::size_of::<BlockSummary>() + block.id.len() + block.kind.len()
+                + block.mode.len() + block.code_slice.as_ref().map_or(0, |code| code.language.len());
+            if used + size > PAGE_BYTES {
+                if result.is_empty() {
+                    return Err(TextDocumentError::new("structure-page-limit", "单项分组信息超过分页预算"));
+                }
+                break;
+            }
+            used += size;
+            expected = block.to_byte;
+            block.from_byte = block.from_byte.saturating_add_signed(bytes);
+            block.to_byte = block.to_byte.saturating_add_signed(bytes);
+            block.from_line = block.from_line.saturating_add_signed(lines);
+            block.to_line = block.to_line.saturating_add_signed(lines);
+            result.push(block);
+        }
+        Ok(result)
+    }
     pub fn query(&self, identity: &Identity, query: Query) -> TextDocumentResult<Response> {
         if self.connection.is_none() {
             return Err(TextDocumentError::new(
@@ -618,7 +683,7 @@ impl Store {
         let db = self.db();
         let generation = identity.index_generation;
         let mut response = db.query_row("SELECT document,revision,state,indexed,total,semantic,failure FROM generations WHERE generation=?1", [generation], |r| {
-            Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,Response { identity: identity.clone(),state:r.get(2)?,indexed_bytes:r.get(3)?,total_bytes:r.get(4)?,semantic_complete:r.get(5)?,failure:r.get(6)?,items:vec![],next:None,fragment:None }))
+            Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,Response { identity: identity.clone(),state:r.get(2)?,indexed_bytes:r.get(3)?,total_bytes:r.get(4)?,semantic_complete:r.get(5)?,failure:r.get(6)?,items:vec![],summaries:vec![],next:None,fragment:None }))
         }).optional().map_err(sql)?.ok_or_else(|| TextDocumentError::new("structure-generation-expired", "结构生成版本已释放"))?;
         if response.0 != identity.document_id
             || response.1 != identity.revision
@@ -687,6 +752,9 @@ impl Store {
             }
             Query::Changes { observed_generation } => {
                 if response.state == "ready" { response.items.push(self.changes(generation, observed_generation)?); }
+            }
+            Query::ViewportBlocks { from_byte, to_byte } => {
+                response.summaries = self.viewport_page(generation, from_byte, to_byte)?;
             }
             query @ (Query::Blocks { .. } | Query::TocBlocks { .. }) => {
                 let (from_byte, to_byte, toc) = match query {
@@ -800,6 +868,7 @@ impl Store {
                             semantic_complete: false,
                             failure: None,
                             items: vec![],
+                            summaries: vec![],
                             next: None,
                             fragment: None,
                         },
@@ -860,9 +929,9 @@ impl Store {
                     current.2 = to;
                     current.3 += 1;
                     current.4 += layout;
-                    current
-                        .5
-                        .add(&serde_json::from_str(&enhancements).map_err(sql)?);
+                    if enhancements != "{}" {
+                        current.5.add(&serde_json::from_str(&enhancements).map_err(sql)?);
+                    }
                     current.6 &= complete;
                     response.next = Some(Cursor {
                         generation,
@@ -945,6 +1014,7 @@ impl Store {
                 semantic_complete: false,
                 failure: None,
                 items: vec![],
+                summaries: vec![],
                 next: None,
                 fragment: None,
             },
@@ -979,6 +1049,63 @@ mod tests {
                 .as_nanos()
         ));
         Store::open(path).unwrap()
+    }
+    #[test]
+    fn dense_paragraphs_keep_the_same_block_and_geometry_queries() {
+        let mut store = store();
+        let identity = Identity::new("dense".into(), 4, 1);
+        let source = "普通 **段落**\n\n一段含 `code` 与 $x$ 的正文\n\n结尾";
+        let blocks = parse_fragment(source, identity.revision, true).unwrap();
+        let end = source.len() as u64;
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].enhancements, Enhancements::default());
+        assert!(blocks[1].enhancements.total() > 0);
+        store.create(&identity, end).unwrap();
+        store.publish(&identity, &blocks, end, true).unwrap();
+
+        let payloads: (String, String) = store.db().query_row(
+            "SELECT b.payload,g.enhancements FROM blocks b JOIN geometry g USING(generation,ordinal) WHERE b.ordinal=0",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let stored: Value = serde_json::from_str(&payloads.0).unwrap();
+        for key in ["enhancements", "headings", "references", "definitions", "footnotes"] {
+            assert!(stored.get(key).is_none(), "{key}");
+        }
+        assert_eq!(payloads.1, "{}");
+        let page = store.query(&identity, Query::Blocks { from_byte: 0, to_byte: end, cursor: None }).unwrap();
+        assert_eq!(json!(page.items), json!(blocks));
+        for block in &blocks {
+            let found = store.block_at(&identity, block.from_byte).unwrap().unwrap();
+            assert_eq!(&found, block);
+        }
+        for size in [1, 3] {
+            let page = store.query(&identity, Query::Geometry {
+                from_byte: 0, to_byte: end, group_size: size, cursor: None,
+            }).unwrap();
+            assert_eq!(page.items.len(), blocks.len() / size as usize);
+            for (item, group) in page.items.iter().zip(blocks.chunks(size as usize)) {
+                let mut counts = Enhancements::default();
+                for block in group { counts.add(&block.enhancements); }
+                assert_eq!(item["enhancements"], json!(counts));
+            }
+        }
+    }
+    #[test]
+    fn compact_storage_preserves_nonempty_metadata_even_without_enhancements() {
+        let mut store = store();
+        let identity = Identity::new("metadata".into(), 1, 1);
+        let source = "# A\n\n正文 [ref][id] 和 [^note]\n\n[id]: /a\n\n[^note]: 说明\n";
+        let batch = Scanner::new(1, 0, 1).push(source, true).unwrap();
+        assert!(batch.blocks.iter().any(|b| !b.headings.is_empty()));
+        assert!(batch.blocks.iter().any(|b| !b.references.is_empty()));
+        assert!(batch.blocks.iter().any(|b| !b.definitions.is_empty()));
+        assert!(batch.blocks.iter().any(|b| !b.footnotes.is_empty()));
+        store.create(&identity, source.len() as u64).unwrap();
+        store.publish(&identity, &batch.blocks, batch.consumed_bytes, true).unwrap();
+        let page = store.query(&identity, Query::Blocks {
+            from_byte: 0, to_byte: source.len() as u64, cursor: None,
+        }).unwrap();
+        assert_eq!(json!(page.items), json!(batch.blocks));
     }
     #[test]
     fn sql_cancellation_interrupts_inside_statement_and_releases_callback() {
@@ -1016,7 +1143,29 @@ mod tests {
                 let started=std::time::Instant::now();let batch=scanner.push(std::str::from_utf8(&source[at..end]).unwrap(),end==source.len()).unwrap();parse+=started.elapsed();
                 let started=std::time::Instant::now();store.publish(&identity,&batch.blocks,batch.consumed_bytes,false).unwrap();publish+=started.elapsed();at=end;
             }
-            eprintln!("derived-store sync={sync} bytes={} parse_ms={} publish_ms={}",source.len(),parse.as_millis(),publish.as_millis());
+            // 正文落库后，实际会话还要写入标题定位表，需在同一页数上限内完成。
+            let started = std::time::Instant::now();
+            let mut from = 0;
+            while let Some(next) = store.calibrate(&identity, from).unwrap() { from = next; }
+            store.publish(&identity, &[], source.len() as u64, true).unwrap();
+            let pages: u64 = store.db().query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+            let finalize = started.elapsed();
+            let started = std::time::Instant::now();
+            let mut at = 0;
+            let mut blocks = 0;
+            while at < source.len() as u64 {
+                let batch = store.query(&identity, Query::ViewportBlocks { from_byte: at, to_byte: source.len() as u64 }).unwrap();
+                assert!(!batch.summaries.is_empty() && batch.summaries.len() <= PAGE_ITEMS);
+                for summary in batch.summaries {
+                    assert_eq!(summary.from_byte, at);
+                    assert!(summary.to_byte > at);
+                    at = summary.to_byte;
+                    blocks += 1;
+                }
+            }
+            assert_eq!(at, source.len() as u64);
+            eprintln!("derived-store sync={sync} bytes={} parse_ms={} publish_ms={} finalize_ms={} pages={pages} viewport_ms={} blocks={blocks}",
+                source.len(),parse.as_millis(),publish.as_millis(),finalize.as_millis(),started.elapsed().as_millis());
         }
     }
     #[test]
@@ -1158,6 +1307,76 @@ mod tests {
         store.remove(new.index_generation).unwrap();
         assert_eq!(store.db().query_row("SELECT COUNT(*) FROM heading_slugs",[],|r|r.get::<_,u64>(0)).unwrap(),0);
     }
+    #[test]
+    fn retiring_a_revision_reclaims_in_batches_without_losing_shared_pages_or_views() {
+        let mut store = store();
+        let text = format!("# A\n\n{}", "body\n\n".repeat(1200));
+        let first = Identity::new("doc".into(), 0, 1);
+        let second = Identity::new("doc".into(), 1, 2);
+        let len = text.len() as u64;
+        let blocks = parse_fragment(&text, 0, true).unwrap();
+        assert!(blocks.len() > 1024);
+        store.create(&first, len).unwrap();
+        store.publish(&first, &blocks, len, true).unwrap();
+        store.calibrate(&first, 0).unwrap();
+        store.toc_baseline("doc", Some("test")).unwrap();
+        store.query(&first, Query::OpenOutline { default_level: 6 }).unwrap();
+        store.create(&second, len).unwrap();
+        store.reuse_range(&second, &first, 0, len, 0, 0).unwrap();
+        store.publish(&second, &[], len, true).unwrap();
+        assert!(store.retire(None, &[1]).unwrap());
+        while store.reclaim_batch().unwrap() {}
+        assert!(store.block_at(&second, len - 1).unwrap().is_some());
+        assert_eq!(store.toc_baseline("doc", None).unwrap().as_deref(), Some("test"));
+        let rows = |table: &str| store.db().query_row(
+            &format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, usize>(0),
+        ).unwrap();
+        assert_eq!(rows("outline_views"), 1);
+        assert!(store.retire(None, &[2]).unwrap());
+        assert!(store.reclaim_batch().unwrap());
+        assert!(rows("blocks") > 0);
+        while store.reclaim_batch().unwrap() {}
+        for table in ["blocks", "geometry", "headings", "retired_sources"] {
+            assert_eq!(rows(table), 0, "{table}");
+        }
+        assert!(store.retire(Some("doc"), &[]).unwrap());
+        while store.reclaim_batch().unwrap() {}
+        assert_eq!(rows("outline_views"), 0);
+        assert!(store.toc_baseline("doc", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn replacing_the_entire_selection_and_undo_skip_deleted_heading_names() {
+        let mut store = store();
+        let text = (0..300).map(|i| format!("# Section {}\n\n", i % 150)).collect::<String>();
+        let mut old = Identity::new("doc".into(), 0, 1);
+        let mut old_len = text.len() as u64;
+        store.create(&old, old_len).unwrap();
+        store.publish(&old, &parse_fragment(&text, 0, true).unwrap(), old_len, true).unwrap();
+        let mut cursor = 0;
+        while let Some(next) = store.calibrate(&old, cursor).unwrap() { cursor = next; }
+        assert!(SlugScan::for_rescan(&old, 1, old_len, 2, old_len).is_some());
+        assert!(SlugScan::for_rescan(&old, 0, old_len - 1, 1, old_len).is_some());
+        for (revision, content, count) in [(1, "alpha", 0), (2, text.as_str(), 300)] {
+            let id = Identity::new("doc".into(), revision, revision + 1);
+            let len = content.len() as u64;
+            store.create(&id, len).unwrap();
+            store.publish(&id, &parse_fragment(content, revision, true).unwrap(), len, false).unwrap();
+            assert!(SlugScan::for_rescan(&old, 0, old_len, len, old_len).is_none());
+            let mut cursor = 0;
+            while let Some(next) = store.calibrate(&id, cursor).unwrap() { cursor = next; }
+            store.publish(&id, &[], len, true).unwrap();
+            store.remove(old.index_generation).unwrap();
+            let (rows, distinct): (u64, u64) = store.db().query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT slug) FROM projected_headings WHERE generation=?1",
+                [id.index_generation], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!((rows, distinct), (count, count));
+            old = id;
+            old_len = len;
+        }
+    }
+
     #[test]
     fn incremental_slug_collisions_empty_ordinals_and_sections_match_rebuild() {
       for prefix in ["", "# prefix\n\n## a\n\n", "# a\n\n"] {

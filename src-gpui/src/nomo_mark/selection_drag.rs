@@ -342,6 +342,13 @@ impl NomoMark {
     }
 
     #[cfg(all(test, windows))]
+    pub(in crate::nomo_mark) fn test_shift_click(&mut self, byte: u64, cx: &mut Context<Self>) {
+        let at = byte.checked_sub(self.host.parsed.identity.from_byte).unwrap() as usize;
+        assert!(self.host.parsed.source.is_char_boundary(at));
+        self.move_to_row(at, 0., true, cx);
+    }
+
+    #[cfg(all(test, windows))]
     pub(in crate::nomo_mark) fn test_drag_to(&mut self, target: u64, cx: &mut Context<Self>) {
         self.begin_selection_drag(point(px(0.), px(0.)), None);
         let hit = DragHit { byte: target, line: None, unit: None, upstream: false };

@@ -129,6 +129,29 @@ impl BodyRows {
     fn single(&self) -> bool { *self == Self::default() }
 }
 
+/// 视口只读分组要用的字段。大标题、引用和增强项不进入临时分页。
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockSummary {
+    pub id: String,
+    pub from_byte: u64,
+    pub to_byte: u64,
+    pub from_line: u64,
+    pub to_line: u64,
+    #[serde(default)]
+    pub body_rows: BodyRows,
+    /// 大对象内按字节切出的页只能估算高度，实际行号在挂载时按需补齐。
+    #[serde(skip)]
+    pub estimated_lines: Option<u64>,
+    pub mode: String,
+    pub kind: String,
+    pub semantic_complete: bool,
+    #[serde(default)] pub table_slice: Option<TableSlice>,
+    #[serde(default)] pub code_slice: Option<CodeSlice>,
+    #[serde(default)] pub list_start: Option<u64>,
+    pub layout_units: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Block {
@@ -145,14 +168,19 @@ pub struct Block {
     pub mode: String,
     pub layout_units: usize,
     pub enhancement_objects: usize,
+    // 临时索引可省略全零计数和空集合。查询恢复 Block 后仍序列化完整字段。
+    #[serde(default)]
     pub enhancements: Enhancements,
     pub metrics_complete: bool,
     pub semantic_complete: bool,
     /// HTML 中独占一行的目录起始标记。普通 HTML 不参与每次编辑后的目录读取。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_toc: bool,
+    #[serde(default)]
     pub headings: Vec<Heading>,
+    #[serde(default)]
     pub references: Vec<String>,
+    #[serde(default)]
     pub definitions: BTreeMap<String, Reference>,
     pub source_hash: Option<u32>,
     #[serde(default)]

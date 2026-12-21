@@ -162,89 +162,79 @@ impl NativeWindowPort {
         request.check()?;
         if self.status()?.revision != revision { return Err(ControlError::Stale); }
         if range.is_empty() { return Ok(Vec::new()); }
-        let mut cursor = None;
-        let mut blocks = Vec::new();
-        let mut bytes = 0usize;
-        loop {
+        use super::viewport_model::push_group;
+        let chunk_bytes = policy().group_bytes.saturating_sub(8).max(8);
+        let mut result = Vec::new();
+        let mut at = range.start;
+        // 一页处理完立即释放。相邻页共享末组，不能让 SQL 分页成为新的断段边界。
+        while at < range.end {
             request.check()?;
-            let page = self.block_page(&index, range.clone(), cursor, request)?;
-            for value in page.items {
-                let block: super::viewport_model::BlockSummary = serde_json::from_value(value).map_err(host_error)?;
-                bytes += std::mem::size_of_val(&block) + block.id.len() + block.kind.len() + block.mode.len();
-                if bytes > 32 * 1024 * 1024 { return Err(ControlError::NeedsContext("结构元数据超过宿主临时预算，保留当前窗口并等待分页几何适配".into())); }
-                blocks.push(block);
+            let page = self.manager.query_structure(&self.owner, index.clone(), StructureQuery::ViewportBlocks {
+                from_byte: at, to_byte: range.end,
+            }).map_err(structure_error)?;
+            let next = page.summaries.last().map_or(at, |block| block.to_byte);
+            if next <= at {
+                return Err(ControlError::NeedsContext("索引未提供连续窗口范围".into()));
             }
-            cursor = page.next;
-            if cursor.is_none() { break; }
+            at = next;
+            for mut block in page.summaries {
+                if block.mode == "object" {
+                    block.mode = "semantic".into();
+                    if block.kind != "embedded_image" { block.kind = "node_slice".into(); }
+                    block.semantic_complete = true;
+                }
+                if block.mode == "semantic" && block.semantic_complete && block.kind != "native_region" {
+                    if block.from_byte < range.start || block.to_byte > range.end { return Err(ControlError::Stale); }
+                    push_group(&mut result, block, retained)?;
+                    continue;
+                }
+                let mut from = block.from_byte.max(range.start);
+                let end = block.to_byte.min(range.end);
+                while from < end {
+                    request.check()?;
+                    let mut nominal = (block.from_byte + ((from - block.from_byte) / chunk_bytes + 1) * chunk_bytes).min(block.to_byte);
+                    // 正在增长的超大结构只发布完整原文分片，不能把暂时的尾端固定成窗口边界。
+                    if building && block.to_byte >= range.end && nominal >= end
+                        && end - from < chunk_bytes { break; }
+                    nominal = nominal.min(end);
+                    let mut to = self.source_boundary(revision, nominal)?;
+                    if to <= from {
+                        nominal = nominal.saturating_add(chunk_bytes).min(end);
+                        to = self.source_boundary(revision, nominal)?;
+                    }
+                    for &(start, end) in retained {
+                        if end.saturating_sub(start) > policy().group_bytes { continue; }
+                        for boundary in [start, end] {
+                            if boundary > from && boundary < to { to = boundary; }
+                        }
+                    }
+                    if to <= from { return Err(ControlError::InvalidRange); }
+                    let id = format!("{}:source:{from}", block.id);
+                    let span = block.to_byte - block.from_byte;
+                    let lines = block.to_line.saturating_sub(block.from_line);
+                    let estimate = |byte| lines.saturating_mul(byte - block.from_byte) / span;
+                    let object = block.mode == "object_pages";
+                    // 超大对象按字节分页，卡片只在首页占一个正文编号。原文页沿用换行数。
+                    let fixed = if object {
+                        u32::from(from == block.from_byte && !matches!(block.kind.as_str(), "math_display" | "fence"))
+                    } else { (estimate(to) - estimate(from)) as u32 };
+                    push_group(&mut result, super::viewport_model::BlockSummary {
+                        id, from_byte: from, to_byte: to,
+                        body_rows: crate::text_document::BodyRows { fixed, soft: 0 },
+                        from_line: if from == block.from_byte || lines == 0 { block.from_line } else { 0 },
+                        to_line: if to == block.to_byte || lines == 0 { block.to_line } else { 0 },
+                        estimated_lines: Some(estimate(to) - estimate(from)),
+                        mode: if object { "semantic" } else { "raw" }.into(),
+                        kind: if object { "node_slice" } else { "source_window" }.into(), semantic_complete: object,
+                        layout_units: 1, table_slice: None, code_slice: None, list_start: None,
+                    }, retained)?;
+                    from = to;
+                }
+            }
         }
         request.check()?;
         if self.status()?.revision != revision { return Err(ControlError::Stale); }
-        let mut bounded = Vec::new();
-        let chunk_bytes = policy().group_bytes.saturating_sub(8).max(8);
-        let mut source_bytes = 0usize;
-        for mut block in blocks {
-            if block.mode == "object" {
-                block.mode = "semantic".into();
-                if block.kind != "embedded_image" { block.kind = "node_slice".into(); }
-                block.semantic_complete = true;
-            }
-            if block.mode == "semantic" && block.semantic_complete && block.kind != "native_region" {
-                if block.from_byte < range.start || block.to_byte > range.end { return Err(ControlError::Stale); }
-                source_bytes += std::mem::size_of_val(&block) + block.id.len() + block.kind.len() + block.mode.len();
-                if source_bytes > 32 * 1024 * 1024 {
-                    return Err(ControlError::NeedsContext("窗口元数据超过宿主预算".into()));
-                }
-                bounded.push(block);
-                continue;
-            }
-            let mut from = block.from_byte.max(range.start);
-            let end = block.to_byte.min(range.end);
-            while from < end {
-                request.check()?;
-                let mut nominal = (block.from_byte + ((from - block.from_byte) / chunk_bytes + 1) * chunk_bytes).min(block.to_byte);
-                // 正在增长的超大结构只发布完整原文分片，不能把暂时的尾端固定成窗口边界。
-                if building && block.to_byte >= range.end && nominal >= end
-                    && end - from < chunk_bytes { break; }
-                nominal = nominal.min(end);
-                let mut to = self.source_boundary(revision, nominal)?;
-                if to <= from {
-                    nominal = nominal.saturating_add(chunk_bytes).min(end);
-                    to = self.source_boundary(revision, nominal)?;
-                }
-                for &(start, end) in retained {
-                    if end.saturating_sub(start) > policy().group_bytes { continue; }
-                    for boundary in [start, end] {
-                        if boundary > from && boundary < to { to = boundary; }
-                    }
-                }
-                if to <= from { return Err(ControlError::InvalidRange); }
-                let id = format!("{}:source:{from}", block.id);
-                source_bytes += std::mem::size_of::<super::viewport_model::BlockSummary>() + id.len() + "source_window".len() + 3;
-                if source_bytes > 32 * 1024 * 1024 {
-                    return Err(ControlError::NeedsContext("原文窗口元数据超过宿主预算".into()));
-                }
-                let span = block.to_byte - block.from_byte;
-                let lines = block.to_line.saturating_sub(block.from_line);
-                let estimate = |byte| lines.saturating_mul(byte - block.from_byte) / span;
-                let object = block.mode == "object_pages";
-                // 超大对象按字节分页，卡片只在首页占一个正文编号。原文页沿用换行数。
-                let fixed = if object {
-                    u32::from(from == block.from_byte && !matches!(block.kind.as_str(), "math_display" | "fence"))
-                } else { (estimate(to) - estimate(from)) as u32 };
-                bounded.push(super::viewport_model::BlockSummary {
-                    id, from_byte: from, to_byte: to,
-                    body_rows: crate::text_document::BodyRows { fixed, soft: 0 },
-                    from_line: if from == block.from_byte || lines == 0 { block.from_line } else { 0 },
-                    to_line: if to == block.to_byte || lines == 0 { block.to_line } else { 0 },
-                    estimated_lines: Some(estimate(to) - estimate(from)),
-                    mode: if object { "semantic" } else { "raw" }.into(),
-                    kind: if object { "node_slice" } else { "source_window" }.into(), semantic_complete: object,
-                    layout_units: 1, table_slice: None, code_slice: None, list_start: None,
-                });
-                from = to;
-            }
-        }
-        super::viewport_model::groups(bounded, retained)
+        Ok(result)
     }
     /// 仅探测切分点所在的 UTF-8/CRLF 边界，不读取或扫描整块正文。
     fn source_boundary(&self, revision: u64, byte: u64) -> Result<u64, ControlError> {
@@ -935,6 +925,43 @@ mod tests {
                 let _ = std::fs::remove_dir_all(root);
             }
         }
+    }
+    #[test]
+    fn viewport_pages_keep_a_selection_window_intact_across_edit_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = "每段 text\r\n\r\n";
+        let n = row.len() as u64;
+        let source = row.repeat(583);
+        let port = NativeWindowPort::open(dir.path().into(), "paged-history".into(), None, Some(source.clone())).unwrap();
+        let request = WindowRequest::default();
+        // 保留的输入窗口跨过第 256 个结构块，且同一修订可能有多段不同的源映射。
+        let kept = (247 * n, 303 * n);
+        let original = port.window_groups(0, &[kept], &request).unwrap();
+        let view = original.iter().find(|g| (g.from, g.to) == kept).unwrap();
+        assert_eq!(view.lines, 495..607);
+        let start = 254 * n + "每段 ".len() as u64;
+        let before = DocumentSelection { anchor_byte: start + 4, head_byte: start };
+        let inserted = "中\r\n\r\n文";
+        let change = inserted.len() as u64 - 4;
+        let revision = port.submit(DocumentTransaction {
+            base_revision: 0, operation_id: "page-edit".into(), history_group_id: "page-edit".into(),
+            edits: vec![SourceEdit { from_byte: start, to_byte: start + 4, inserted_text: inserted.into() }],
+            selection_before: before, selection_after: DocumentSelection::caret(start + inserted.len() as u64),
+            template_update: None,
+        }).unwrap();
+        let edited = port.window_groups(revision, &[(kept.0, kept.1 + change)], &request).unwrap();
+        let after = edited.iter().find(|g| (g.from, g.to) == (kept.0, kept.1 + change)).unwrap();
+        assert_eq!(after.lines, 495..609);
+        assert_eq!(edited.last().unwrap().to, source.len() as u64 + change);
+        assert!(edited.windows(2).all(|pair| pair[0].to == pair[1].from && pair[0].lines.end == pair[1].lines.start));
+        let (revision, restored) = port.history(revision, false).unwrap();
+        assert_eq!(restored, Some(before));
+        let undone = port.window_groups(revision, &[kept], &request).unwrap();
+        let ranges = |groups: &[super::super::viewport_model::Group]| groups.iter()
+            .map(|g| (g.from, g.to, g.lines.clone(), g.body_rows, g.semantic)).collect::<Vec<_>>();
+        assert_eq!(ranges(&undone), ranges(&original));
+        assert_eq!(port.copy_range(revision, before.range()).unwrap(), "text");
+        port.close(true).unwrap();
     }
     #[test]
     fn published_groups_cover_real_session_and_retain_changed_window() {

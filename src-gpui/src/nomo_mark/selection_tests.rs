@@ -93,6 +93,24 @@ fn selection_follows_the_current_fragment_in_both_directions() {
                 assert_eq!(h.port.copy_range(0, span.clone()).unwrap(), source[span.start as usize..span.end as usize]);
             });
         }
+        // 先交接输入片段，再走 Shift 点击实际使用的定位逻辑，沿用原始起点。
+        for (from, to, source_view, target_view) in
+            [("Row 01", "Row 70", &first, &second), ("Row 70", "Row 01", &second, &first)]
+        {
+            let anchor_byte = fragment(from).anchor_byte;
+            let head_byte = fragment(to).head_byte;
+            let expected = DocumentSelection { anchor_byte, head_byte };
+            select(source_view, DocumentSelection::caret(anchor_byte), cx);
+            host.update(cx, |h, cx| {
+                assert!(h.promote(target_view, cx));
+                target_view.update(cx, |v, cx| v.test_shift_click(head_byte, cx));
+                h.sync_selection(cx);
+                assert_eq!(h.selection(cx), expected);
+                assert_eq!(source_view.read(cx).host.selection, expected);
+                let span = expected.range();
+                assert_eq!(h.port.copy_range(0, span.clone()).unwrap(), source[span.start as usize..span.end as usize]);
+            });
+        }
         host.update(cx, |h, cx| {
             h.event(first.clone(), &ControlEvent::SelectAll, cx);
             h.sync_selection(cx);
@@ -115,6 +133,11 @@ fn selection_follows_the_current_fragment_in_both_directions() {
             assert!(!origin.accept(h, &request, cx));
             assert!(h.navigating, "cancelled request must not release newer navigation");
             h.navigating = false;
+            let initial = h.port.load_initial_group(0, &WindowRequest::default()).unwrap();
+            assert_eq!(initial.input.to_byte, split);
+            let full = DocumentSelection { anchor_byte: 0, head_byte: source.len() as u64 };
+            h.install(initial, Some(full), cx).unwrap();
+            assert_eq!(h.selection(cx), full, "restoring a full selection must not clip to the first group");
         });
         cx.quit();
     });

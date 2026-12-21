@@ -225,7 +225,7 @@ impl StructureService {
             state
                 .queue
                 .retain(|job| job.identity.index_generation != old);
-            lock(&self.owner.inner.store)?.remove(old)?;
+            state.reclaim_pending |= lock(&self.owner.inner.store)?.retire(None, &[old])?;
         }
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         let identity = Identity::new(document_id.into(), snapshot.revision, generation);
@@ -387,8 +387,9 @@ impl StructureService {
                 .queue
                 .retain(|job| job.identity.index_generation != generation);
         }
-        if release {
-            match lock(&self.owner.inner.store).and_then(|store| store.retire_document(document_id, &generations)) {
+        if release || !generations.is_empty() {
+            let closing = release.then_some(document_id);
+            match lock(&self.owner.inner.store).and_then(|store| store.retire(closing, &generations)) {
                 Ok(false) => return,
                 Ok(true) => {
                     state.reclaim_pending = true;
@@ -411,7 +412,7 @@ impl StructureService {
                 Err(error) => {
                     // 登记失败时事务已回滚，仍由原删除路径释放派生页。
                     crate::app_logger::warn("StructureIndex", &error.message);
-                    if let Ok(store) = lock(&self.owner.inner.store) {
+                    if release && let Ok(store) = lock(&self.owner.inner.store) {
                         if let Err(error) = store.release_views(document_id) {
                             crate::app_logger::warn("StructureIndex", &error.message);
                         }
@@ -693,10 +694,15 @@ fn worker(weak: std::sync::Weak<Inner>) {
                 store.publish(&job.identity, &batch.blocks, batch.consumed_bytes, false)?;
                 if batch.complete {
                     let mut scan=lock(&job.scan)?;
-                    if let Some(reuse)=&scan.reuse {
-                        let old_end=tail.as_ref().map_or(reuse.previous.snapshot.len(),|tail|tail.from);
-                        let new_end=tail.as_ref().map_or(job.snapshot.len(),|tail|tail.from.saturating_add_signed(tail.bytes));
-                        scan.slugs=Some(SlugScan::new(reuse.previous.identity.clone(),reuse.checkpoint.from_byte,old_end,new_end));
+                    if let Some(reuse) = &scan.reuse {
+                        let total = reuse.previous.snapshot.len();
+                        let old_end = tail.as_ref().map_or(total, |tail| tail.from);
+                        let new_end = tail.as_ref().map_or(job.snapshot.len(), |tail| {
+                            tail.from.saturating_add_signed(tail.bytes)
+                        });
+                        scan.slugs = SlugScan::for_rescan(
+                            &reuse.previous.identity, reuse.checkpoint.from_byte, old_end, new_end, total,
+                        );
                     }
                 }
                 if let Some(tail) = tail {
@@ -749,8 +755,9 @@ fn worker(weak: std::sync::Weak<Inner>) {
                     job.identity.index_generation,
                 ) {
                     state.jobs.remove(&old);
-                    if let Err(error) = store.remove(old) {
-                        crate::app_logger::warn("StructureIndex", &error.message);
+                    match store.retire(None, &[old]) {
+                        Ok(pending) => state.reclaim_pending |= pending,
+                        Err(error) => crate::app_logger::warn("StructureIndex", &error.message),
                     }
                 }
             }

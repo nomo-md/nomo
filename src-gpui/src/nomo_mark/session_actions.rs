@@ -73,7 +73,11 @@ impl DocumentHost {
         let generation = self.control.read(cx).host.parsed.identity.view_generation + 1;
         let at = loaded.input.from_byte;
         let selection = selection.map(|mut selection| {
-            // 全局锚点可留在屏外；活动端必须在新窗口的真实 UTF-8 / CRLF 边界。
+            // 全选的两个端点已知，撤销整篇替换时允许文末仍在尚未装载的片段。
+            if loaded.total_bytes > 0 && selection.range() == (0..loaded.total_bytes) {
+                return selection;
+            }
+            // 其他全局锚点可留在屏外；活动端必须在新窗口的真实 UTF-8 / CRLF 边界。
             let raw = selection.head_byte.clamp(at, loaded.input.to_byte).saturating_sub(at) as usize;
             let head = crate::text_boundary::floor(&loaded.input.text, raw);
             if selection.anchor_byte == selection.head_byte {
@@ -251,7 +255,12 @@ impl DocumentHost {
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let revision = port.status()?.revision;
-            port.load_group(revision, byte, None, &request)
+            // Ctrl+Home 只需要已发布的首屏，无须阻塞输入直至文末的标题校准完成。
+            if byte == 0 {
+                port.load_initial_group(revision, &request)
+            } else {
+                port.load_group(revision, byte, None, &request)
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -417,6 +426,14 @@ impl DocumentHost {
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let (revision, selection) = port.history(port.status()?.revision, redo)?;
+            // 全选替换后仍在首屏时，撤销只等首屏。和 Ctrl+A 一样，后续窗口按需投影全文选区。
+            if retained.start == 0 && let Some(range) = selection.map(DocumentSelection::range)
+                && range.start == 0 && range.end > crate::nomo_mark::session_window::policy().group_bytes
+                && range.end == port.status()?.byte_length
+            {
+                let loaded = port.load_initial_group(revision, &request)?;
+                return Ok((loaded, selection, None));
+            }
             let byte = selection.map_or(fallback, |s| s.head_byte);
             // 撤销仍落在当前窗口时先保留原结构起点；直接从光标加载会裁掉前面的可见内容。
             // 重做文末输入或撤销末尾删除时，恢复的光标可能已经超过旧文末。
@@ -426,13 +443,18 @@ impl DocumentHost {
                 else {port.load_group(revision,byte,None,&request)?};
             // 在发布历史窗口前准备整份有界分组几何，不能让视口先按局部片段高度夹回顶部。
             let groups=port.window_groups(revision,&[(loaded.input.from_byte,loaded.input.to_byte)],&request)?;
-            Ok::<_, ControlError>((loaded, selection, groups))
+            Ok::<_, ControlError>((loaded, selection, Some(groups)))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
                 let result=result.and_then(|(loaded, selection, groups)| {
+                    let Some(groups) = groups else {
+                        host.install(loaded, selection, cx)?;
+                        host.panes[host.active_pane].reveal_selection = false;
+                        return Ok(());
+                    };
                     let anchor=host.history_reading_anchor(&loaded,selection,cx);
                     let pane=host.active_pane;
                     let scroll=host.panes[pane].scroll.offset();

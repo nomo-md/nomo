@@ -2,30 +2,9 @@
 //! 不扫描正文、不建立语法索引。高度树只服务 GPUI 占位与阅读锚点。
 use super::{protocol::*, session_window::policy};
 use crate::text_document::BodyRows;
-use serde::Deserialize;
+pub(super) use crate::text_document::BlockSummary;
 use std::collections::VecDeque;
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlockSummary {
-    pub id: String,
-    pub from_byte: u64,
-    pub to_byte: u64,
-    pub from_line: u64,
-    pub to_line: u64,
-    #[serde(default)]
-    pub body_rows: BodyRows,
-    /// 大对象内按字节切出的页只能估算高度，实际行号在挂载时按需补齐。
-    #[serde(skip)]
-    pub estimated_lines: Option<u64>,
-    pub mode: String,
-    pub kind: String,
-    pub semantic_complete: bool,
-    #[serde(default)] pub table_slice: Option<crate::text_document::TableSlice>,
-    #[serde(default)] pub code_slice: Option<crate::text_document::CodeSlice>,
-    #[serde(default)] pub list_start: Option<u64>,
-    pub layout_units: usize,
-}
 #[derive(Clone, Debug)]
 pub struct Group {
     pub id: String,
@@ -101,49 +80,53 @@ impl Group {
 
 /// 与 MarkdownStableGroups 相同的 32 KiB / 64 块封口规则。
 /// 已挂载窗口由宿主提供 retained 边界；编辑后不强制重建活动输入控件。
-pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, u64)]) -> Result<Vec<Group>, ControlError> {
-    let mut result: Vec<Group> = Vec::new();
-    for block in blocks {
-        if block.to_byte <= block.from_byte { return Err(ControlError::InvalidRange); }
-        let semantic = block.mode == "semantic" && block.semantic_complete && block.kind != "native_region";
-        let heading = crate::text_document::continued_heading_level(&block.kind);
-        let isolated = heading.is_some() || matches!(block.kind.as_str(), "table_slice" | "code_slice" | "node_slice" | "embedded_image" | "ordered_list_slice");
-        let lines = block.estimated_lines.unwrap_or_else(|| block.to_line.saturating_sub(block.from_line)).max(1);
-        let wrapped = (block.to_byte - block.from_byte).div_ceil(160);
-        let height = if block.kind == "embedded_image" { 180.0 } else if block.kind == "native_region" {
-            (block.layout_units.max(1) * 32) as f32
-        } else {
-            lines.max(wrapped) as f32 * 24.0 + block.layout_units.max(1) as f32 * 8.0
-        };
-        let keep = retained.iter().find(|&&(from, to)| from <= block.from_byte && block.to_byte <= to);
-        if let Some(previous) = result.last_mut() {
-            if previous.to != block.from_byte { return Err(ControlError::NeedsContext("原版索引尚未提供连续结构范围".into())); }
-            let same_retained = keep.is_some_and(|&(from, _)| previous.from == from);
-            let retained_boundary = retained.iter().any(|&(from, to)| from == block.from_byte || to == block.from_byte);
-            if !isolated && !previous.isolated && (same_retained || (!retained_boundary && previous.semantic && semantic && previous.blocks < policy().group_blocks && policy().extends_group(previous.to - previous.from, block.to_byte - previous.from))) {
-                previous.to = block.to_byte;
-                previous.lines.end = block.to_line;
-                previous.body_rows.fixed += block.body_rows.fixed;
-                previous.body_rows.soft += block.body_rows.soft;
-                previous.estimate += height;
-                previous.semantic &= semantic;
-                previous.blocks += 1;
-                continue;
-            }
-        }
-        let code_part = block.code_slice.as_ref().map(|s| CodePart {
-            preceding_bytes: s.preceding_bytes, line_offset: s.line_offset, continues: s.continues,
-            starts_mid_line: s.starts_mid_line, body_bytes: s.body_end.saturating_sub(s.body_start),
-            rows: if s.body_end > s.body_start { block.layout_units.max(1) as u64 } else { 0 },
-        });
-        result.push(Group { id: block.id, isolated, code_part, projection: projection(&block.table_slice, &block.code_slice, block.list_start, heading),
-            from: block.from_byte, to: block.to_byte, lines: block.from_line..block.to_line, body_rows: block.body_rows,
-            estimate: height, semantic, blocks: 1 });
-        // 派生元数据也计字节；此预算限制适配器缓存，不限制文件打开尺寸。
-        if result.len() * (std::mem::size_of::<Group>() + 64) > 32 * 1024 * 1024 {
-            return Err(ControlError::NeedsContext("窗口元数据超过宿主缓存预算，需要原版索引提供更粗粒度的分页几何".into()));
+pub(super) fn push_group(result: &mut Vec<Group>, block: BlockSummary, retained: &[(u64, u64)]) -> Result<(), ControlError> {
+    if block.to_byte <= block.from_byte { return Err(ControlError::InvalidRange); }
+    let semantic = block.mode == "semantic" && block.semantic_complete && block.kind != "native_region";
+    let heading = crate::text_document::continued_heading_level(&block.kind);
+    let isolated = heading.is_some() || matches!(block.kind.as_str(), "table_slice" | "code_slice" | "node_slice" | "embedded_image" | "ordered_list_slice");
+    let lines = block.estimated_lines.unwrap_or_else(|| block.to_line.saturating_sub(block.from_line)).max(1);
+    let wrapped = (block.to_byte - block.from_byte).div_ceil(160);
+    let height = if block.kind == "embedded_image" { 180.0 } else if block.kind == "native_region" {
+        (block.layout_units.max(1) * 32) as f32
+    } else {
+        lines.max(wrapped) as f32 * 24.0 + block.layout_units.max(1) as f32 * 8.0
+    };
+    let keep = retained.iter().find(|&&(from, to)| from <= block.from_byte && block.to_byte <= to);
+    if let Some(previous) = result.last_mut() {
+        if previous.to != block.from_byte { return Err(ControlError::NeedsContext("原版索引尚未提供连续结构范围".into())); }
+        let same_retained = keep.is_some_and(|&(from, _)| previous.from == from);
+        let retained_boundary = retained.iter().any(|&(from, to)| from == block.from_byte || to == block.from_byte);
+        if !isolated && !previous.isolated && (same_retained || (!retained_boundary && previous.semantic && semantic && previous.blocks < policy().group_blocks && policy().extends_group(previous.to - previous.from, block.to_byte - previous.from))) {
+            previous.to = block.to_byte;
+            previous.lines.end = block.to_line;
+            previous.body_rows.fixed += block.body_rows.fixed;
+            previous.body_rows.soft += block.body_rows.soft;
+            previous.estimate += height;
+            previous.semantic &= semantic;
+            previous.blocks += 1;
+            return Ok(());
         }
     }
+    let code_part = block.code_slice.as_ref().map(|s| CodePart {
+        preceding_bytes: s.preceding_bytes, line_offset: s.line_offset, continues: s.continues,
+        starts_mid_line: s.starts_mid_line, body_bytes: s.body_end.saturating_sub(s.body_start),
+        rows: if s.body_end > s.body_start { block.layout_units.max(1) as u64 } else { 0 },
+    });
+    result.push(Group { id: block.id, isolated, code_part, projection: projection(&block.table_slice, &block.code_slice, block.list_start, heading),
+        from: block.from_byte, to: block.to_byte, lines: block.from_line..block.to_line, body_rows: block.body_rows,
+        estimate: height, semantic, blocks: 1 });
+    // 派生元数据也计字节；此预算限制适配器缓存，不限制文件打开尺寸。
+    if result.len() * (std::mem::size_of::<Group>() + 64) > 32 * 1024 * 1024 {
+        return Err(ControlError::NeedsContext("窗口元数据超过宿主缓存预算，需要原版索引提供更粗粒度的分页几何".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn groups(blocks: impl IntoIterator<Item = BlockSummary>, retained: &[(u64, u64)]) -> Result<Vec<Group>, ControlError> {
+    let mut result = Vec::new();
+    for block in blocks { push_group(&mut result, block, retained)?; }
     Ok(result)
 }
 

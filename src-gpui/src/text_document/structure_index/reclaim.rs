@@ -23,19 +23,22 @@ fn reclaim_rows(
 }
 
 impl Store {
-    /// 关闭/移交必须立即使旧大纲、TOC 和代数不可见。只摘除身份和映射，
-    /// 将实际页的来源登记在派生库里；新 owner 或重新打开的标签不会被迟到的清理误删。
-    pub fn retire_document(&self, document: &str, generations: &[u64]) -> TextDocumentResult<bool> {
+    /// 发布新修订或取消构建时只摘除旧代数及映射。关闭/移交文档时才撤销大纲和 TOC。
+    /// 同步删除整篇旧块会在 SQLite 的内存上限内失败，留下不可用的页并阻塞后续撤销。
+    pub fn retire(&self, closing: Option<&str>, generations: &[u64]) -> TextDocumentResult<bool> {
         if self.connection.is_none() {
             return Ok(false);
         }
         let tx = self.db().unchecked_transaction().map_err(sql)?;
-        let views = tx.execute(
-            "INSERT OR IGNORE INTO retired_views SELECT view_id FROM outline_views WHERE document=?1",
-            [document],
-        ).map_err(sql)?;
-        tx.execute("DELETE FROM outline_views WHERE document=?1", [document]).map_err(sql)?;
-        tx.execute("DELETE FROM toc_baselines WHERE document=?1", [document]).map_err(sql)?;
+        let mut views = 0;
+        if let Some(document) = closing {
+            views = tx.execute(
+                "INSERT OR IGNORE INTO retired_views SELECT view_id FROM outline_views WHERE document=?1",
+                [document],
+            ).map_err(sql)?;
+            tx.execute("DELETE FROM outline_views WHERE document=?1", [document]).map_err(sql)?;
+            tx.execute("DELETE FROM toc_baselines WHERE document=?1", [document]).map_err(sql)?;
+        }
         for &generation in generations {
             tx.execute("INSERT OR IGNORE INTO retired_sources VALUES(?1)", [generation]).map_err(sql)?;
             for table in ["reuse", "slug_reuse"] {
