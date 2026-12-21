@@ -131,6 +131,9 @@ pub struct Block {
     pub enhancements: Enhancements,
     pub metrics_complete: bool,
     pub semantic_complete: bool,
+    /// HTML 中独占一行的目录起始标记。普通 HTML 不参与每次编辑后的目录读取。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_toc: bool,
     pub headings: Vec<Heading>,
     pub references: Vec<String>,
     pub definitions: BTreeMap<String, Reference>,
@@ -547,6 +550,8 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
         enhancements: Enhancements::default(),
         metrics_complete: true,
         semantic_complete: true,
+        has_toc: span.kind == "html_block"
+            && part.split(['\r', '\n']).any(|line| line.trim() == "<!-- toc -->"),
         headings: vec![],
         references: vec![],
         definitions: BTreeMap::new(),

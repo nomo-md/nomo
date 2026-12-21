@@ -13,7 +13,28 @@ struct OpenObject {
     math_end: Option<&'static str>,
     details: Option<DetailsBoundary>,
     html_end: Option<String>,
+    images: Option<ImageContainer>,
     block: Option<Block>,
+}
+
+impl OpenObject {
+    fn classify(block: &mut Block, images: Option<&ImageContainer>, finished: bool) {
+        if let Some(images) = images {
+            // 分页一旦发布，就会把整个修订标为结构不完整。先确认整个 HTML 块的内容。
+            if !finished { return; }
+            if images.complete() {
+                block.kind = "embedded_image".into();
+                block.semantic_complete = true;
+                block.source_hash = Some(images.hash);
+                block.enhancements.html_details = 1;
+                block.enhancement_objects = 1;
+                return;
+            }
+        }
+        if block.to_byte - block.from_byte > parser::object_budget(&block.kind) as u64 {
+            block.mode = "object_pages".into();
+        }
+    }
 }
 
 /// 只有块边界明确后才发布完整对象。排除注释、围栏内的伪闭合标签。
@@ -103,6 +124,9 @@ pub(crate) use table_scan::{projection_header, table_projection};
 #[path = "code_scan.rs"]
 mod code_scan;
 use code_scan::LongCode;
+#[path = "image_scan.rs"]
+mod image_scan;
+use image_scan::ImageContainer;
 
 /// 仅保存超长图片所在行的语法外壳。每页消耗编码，原字节始终由文档会话拥有。
 #[derive(Default)]
@@ -230,7 +254,8 @@ impl Scanner {
                     id: parser::new_block_id(), version: self.revision, content_version: self.revision,
                     from_byte: self.from, to_byte: self.from + end as u64, from_line: self.line, to_line: self.line + lines,
                     kind: format!("heading_continuation_{level}"), mode: "semantic".into(), layout_units: 1,
-                    metrics_complete: false, semantic_complete: true, enhancements: Enhancements::default(), enhancement_objects: 0,
+                    metrics_complete: false, semantic_complete: true, has_toc: false,
+                    enhancements: Enhancements::default(), enhancement_objects: 0,
                     headings: vec![], references: vec![], definitions: BTreeMap::new(), footnotes: vec![],
                     source_hash: Some(parser::source_hash(text)), table_slice: None, code_slice: None, list_start: None,
                 });
@@ -240,7 +265,8 @@ impl Scanner {
             }
             let extended = self.limit * 2;
             let oversized = self.pending.len() > extended;
-            if self.image.is_some() || (oversized && fence(&self.pending).is_none()
+            let container = oversized && ImageContainer::starts(&self.pending);
+            if self.image.is_some() || (oversized && !container && fence(&self.pending).is_none()
                 && !self.pending[..prefix(&self.pending, extended)].contains(['\r','\n'])) {
                 let mut end = line_end(&self.pending, eof).unwrap_or(self.pending.len());
                 let line = &self.pending[..end];
@@ -410,6 +436,7 @@ impl Scanner {
             let front = self.from == 0
                 && (candidate.starts_with("---\n") || candidate.starts_with("---\r\n"));
             self.object = Some(OpenObject {
+                images: (container && kind == "html_block").then(ImageContainer::new),
                 fence: if kind == "fence" {
                     fence(candidate.lines().next().unwrap_or(""))
                         .map(|(marker, length, _)| (marker, length))
@@ -436,7 +463,10 @@ impl Scanner {
         }
         self.finished = eof && self.pending.is_empty();
         if self.finished && let Some(raw) = self.object.take()
-            && let Some(block) = raw.block { blocks.push(block); }
+            && let Some(mut block) = raw.block {
+            OpenObject::classify(&mut block, raw.images.as_ref(), true);
+            blocks.push(block);
+        }
         Ok(Batch {
             blocks,
             references,
@@ -513,6 +543,7 @@ impl Scanner {
             enhancements: Enhancements::default(),
             metrics_complete: false,
             semantic_complete: false,
+            has_toc: false,
             headings: vec![],
             references: vec![],
             definitions: BTreeMap::new(),
@@ -524,10 +555,13 @@ impl Scanner {
         });
         block.to_byte = self.from + length as u64;
         block.to_line = self.line + parser::line_count(line);
-        if block.to_byte - block.from_byte > parser::object_budget(&block.kind) as u64 {
-            block.mode = "object_pages".into();
+        if raw.kind == "html_block" && whole_line && line.trim() == "<!-- toc -->" {
+            block.has_toc = true;
         }
+        if let Some(images) = &mut raw.images
+            && !images.push(line, block.to_byte - block.from_byte) { raw.images = None; }
         let finished_object = ends || (eof && length == self.pending.len());
+        OpenObject::classify(block, raw.images.as_ref(), finished_object);
         if finished_object || block.mode == "object_pages" {
             if output.last().is_some_and(|last| last.id == block.id) {
                 *output.last_mut().unwrap() = block.clone();
@@ -621,6 +655,70 @@ mod tests {
         }
         let code = format!("~~~\r\n![x]({url})\r\n~~~\r\n");
         assert!(!scan(&code,16384,MAX_SEMANTIC_BYTES).iter().any(|b| b.kind == "embedded_image"));
+    }
+    #[test]
+    fn base64_html_container_keeps_source_and_following_heading() {
+        let url = format!("data:image/gif;base64,{}AA==", "R0lG".repeat(199_440));
+        for eol in ["\n", "\r\n"] {
+            let before = format!("# 前文{eol}{eol}");
+            let html = format!("<p align=\"center\">{eol}  <img src=\"{url}\" alt=\"打拳🙂\">{eol}</p>{eol}{eol}");
+            let source = format!("{before}{html}## 后续{eol}");
+            for page in [4093, 16384] {
+                let blocks = scan(&source, page, MAX_SEMANTIC_BYTES);
+                assert!(blocks.iter().all(|b| b.semantic_complete));
+                let image = blocks.iter().find(|b| b.kind == "embedded_image").unwrap();
+                assert_eq!(image.mode, "object");
+                assert!(!image.has_toc);
+                assert_eq!(image.from_byte, before.len() as u64);
+                assert_eq!(image.to_byte, (before.len() + html.len()) as u64);
+                assert_eq!((image.from_line, image.to_line), (3, 7));
+                assert_eq!(image.source_hash, Some(parser::source_hash(&html)));
+                assert!(serde_json::to_vec(&blocks).unwrap().len() < 10_000);
+                let after = &blocks.last().unwrap().headings[0];
+                assert_eq!((after.byte, after.line), (image.to_byte, image.to_line));
+                assert_eq!(after.title, "后续");
+            }
+        }
+    }
+    #[test]
+    fn base64_html_container_waits_for_block_end_past_page_budget() {
+        let url = format!("data:image/png;base64,{}", "Abcd".repeat(280_000));
+        let html = format!("<div>\n<img src='{url}'/>\n<img src='{url}'/>\n</div>\n");
+        let mut scanner = Scanner::new(2, 0, 1);
+        for part in html.as_bytes().chunks(16384) {
+            let batch = scanner.push(std::str::from_utf8(part).unwrap(), false).unwrap();
+            assert!(batch.blocks.is_empty());
+            assert_eq!(batch.consumed_bytes, 0);
+            assert!(scanner.pending_bytes() <= parser::MAX_EXTENDED_BYTES + 16384);
+        }
+        let batch = scanner.push("", true).unwrap();
+        assert_eq!(batch.blocks.len(), 1);
+        let block = &batch.blocks[0];
+        assert_eq!(block.kind, "embedded_image");
+        assert_eq!(block.mode, "object");
+        assert!(block.semantic_complete);
+        assert_eq!(block.source_hash, Some(parser::source_hash(&html)));
+        assert_eq!(batch.consumed_bytes, html.len() as u64);
+    }
+    #[test]
+    fn base64_html_container_rejects_mixed_or_unclosed_html() {
+        let img = format!("<img src=\"data:image/png;base64,{}\">", "Abcd".repeat(20_000));
+        for html in [
+            format!("<p>\n{img}"),
+            format!("<p>\n{img}\n</div>"),
+            format!("<p>\n{img}\n标题</p>"),
+            format!("<p>{img}</p>\n<h2>标题</h2>"),
+            format!("<p>\n{img}\n</p>\n<!-- toc -->\n<!-- /toc -->"),
+            format!("<p>\n{img}\n<img src='local.png'>\n</p>"),
+            format!("<p>\n<img src='local.png' alt='data:image/gif;base64,{}'>\n</p>", "Abcd".repeat(20_000)),
+        ] {
+            let source = format!("{html}\n\n# 后续\n");
+            let blocks = scan(&source, 16384, MAX_SEMANTIC_BYTES);
+            assert_eq!(blocks[0].kind, "html_block");
+            assert!(!blocks[0].semantic_complete);
+            assert_eq!(blocks[0].has_toc, html.contains("<!-- toc -->"));
+            assert_eq!(blocks.last().unwrap().headings[0].title, "后续");
+        }
     }
     #[test]
     fn giant_fence_is_bounded_and_resumes_after_real_closing_fence() {

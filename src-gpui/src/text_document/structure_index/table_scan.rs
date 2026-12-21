@@ -202,7 +202,7 @@ impl Scanner {
         blocks.push(Block { id: parser::new_block_id(), version: self.revision, content_version: self.revision,
             from_byte: self.from, to_byte: self.from + end as u64, from_line: self.line, to_line: self.line + lines,
             kind: "table_slice".into(), mode: "semantic".into(), layout_units: committed_rows.max(1) as usize,
-            metrics_complete: false, semantic_complete: true, enhancements: Default::default(), enhancement_objects: 0,
+            metrics_complete: false, semantic_complete: true, has_toc: false, enhancements: Default::default(), enhancement_objects: 0,
             definitions: Default::default(), references: Vec::new(), headings: Vec::new(), footnotes: Vec::new(),
             source_hash: Some(parser::source_hash(real)), table_slice: Some(slice), list_start: None, code_slice: None });
         if continues { self.table.as_mut().unwrap().first_body_row += committed_rows; } else { self.table = None; }

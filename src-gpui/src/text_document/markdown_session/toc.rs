@@ -34,11 +34,15 @@ fn signature(hash: &mut Sha256, level: u8, title: &str) {
     hash.update((title.len() as u64).to_le_bytes());
     hash.update(title.as_bytes());
 }
+// 当前索引和原文基线都只检查带目录标记的 HTML，避免把大图片当作未完成的目录。
+fn toc_candidate(block: &Block) -> bool {
+    block.kind == "toc_block" || (block.kind == "html_block" && block.has_toc)
+}
 fn ranges(snapshot: &DocumentSnapshot, block: &Block, limit: usize) -> TextDocumentResult<Vec<Range>> {
-    if block.kind != "toc_block" && block.kind != "html_block" {
+    if !toc_candidate(block) {
         return Ok(vec![]);
     }
-    if block.mode != "semantic" {
+    if block.mode != "semantic" || !block.semantic_complete {
         return Err(fail("目录所在语法块不完整，不能生成部分目录。"));
     }
     let length = block.to_byte.checked_sub(block.from_byte).ok_or_else(|| fail("目录结构范围无效。"))?;
@@ -73,6 +77,9 @@ fn ranges(snapshot: &DocumentSnapshot, block: &Block, limit: usize) -> TextDocum
             _ => {}
         }
         offset = end;
+    }
+    if start.is_some() {
+        return Err(fail("目录所在语法块不完整，不能生成部分目录。"));
     }
     Ok(result)
 }
@@ -158,6 +165,7 @@ impl MarkdownDocumentSessionManager {
             for item in page.items {
                 let block: Block =
                     serde_json::from_value(item).map_err(|_| fail("目录结构记录无效。"))?;
+                if !toc_candidate(&block) { continue; }
                 scanned_bytes = scanned_bytes.saturating_add(block.to_byte.saturating_sub(block.from_byte));
                 if scanned_bytes > limit as u64 { return Err(fail("目录候选块超过派生扫描预算。")); }
                 for range in ranges(&snapshot, &block, limit)? {
@@ -428,6 +436,58 @@ mod tests {
         }
         identity
     }
+    fn rename_heading(body: &str, budget: usize) -> TextDocumentResult<Vec<MarkdownEdit>> {
+        let root = std::env::temp_dir().join(id("nomo-toc-html"));
+        let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
+        let initial = manager.open("main", None, Some(format!("# A\n\n{body}"))).unwrap();
+        let renamed = manager.apply("main", MarkdownTransaction {
+            template_update: None,
+            derived: false,
+            document_id: initial.document_id.clone(),
+            base_revision: 0,
+            operation_id: "rename".into(),
+            history_group_id: "rename".into(),
+            edits: vec![MarkdownEdit { from_byte: 2, to_byte: 3, inserted_text: "B".into() }],
+            selection_before: None,
+            selection_after: None,
+        }).unwrap();
+        let result = manager.prepare_structure_toc("main", indexed(&manager, &renamed), budget, || false);
+        manager.close("main", &initial.document_id, true).unwrap();
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
+    #[test]
+    fn native_toc_ignores_unrelated_html_but_keeps_nested_markers() {
+        let long = format!("<div>\n{}\n</div>\n\n", "x".repeat(80_000));
+        assert!(rename_heading(&long, 1024).unwrap().is_empty());
+        let image = format!("<p align=\"center\">\n  <img src=\"data:image/gif;base64,{}\">\n</p>\n\n", "R0lG".repeat(20_000));
+        assert!(rename_heading(&image, 1024).unwrap().is_empty());
+
+        let other = format!("<p>{}</p>\n\n", "x".repeat(2048));
+        let nested = "<div>\n<!-- toc -->\nold\n<!-- /toc -->\n</div>\n";
+        let edits = rename_heading(&format!("{image}{other}{nested}"), 1024).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].from_byte, ("# A\n\n".len() + image.len() + other.len() + "<div>\n".len()) as u64);
+        assert_eq!(edits[0].inserted_text, "<!-- toc -->\n- [B](#b)\n<!-- /toc -->");
+    }
+
+    #[test]
+    fn native_toc_rejects_incomplete_markers_and_incomplete_heading_index() {
+        let toc = "<!-- toc -->\nold\n<!-- /toc -->\n\n";
+        let large = "x".repeat(80_000);
+        for body in [
+            format!("  <!-- toc -->\r\n{large}\r\n<!-- /toc -->\r\n"),
+            format!("<div>\n{large}\n<!-- toc -->\nold\n<!-- /toc -->\n</div>\n"),
+            format!("{toc}<!-- toc -->\nunfinished\n"),
+            format!("{toc}<div>\n{large}\n</div>\n\n"),
+        ] {
+            let error = rename_heading(&body, 1024 * 1024).expect_err("不能写入部分目录");
+            assert_eq!(error.code, "automatic-toc-incomplete");
+        }
+    }
+
     #[test]
     fn native_toc_preserves_original_restores_history_and_retries_idempotently() {
         let root = std::env::temp_dir().join(id("nomo-native-toc"));

@@ -76,7 +76,7 @@ impl Scanner {
             from_byte: self.from, to_byte: self.from + end as u64, from_line: self.line, to_line: self.line + newlines,
             kind: "code_slice".into(), mode: "semantic".into(), layout_units: rows.max(1) as usize,
             enhancement_objects: usize::from(first), enhancements: Enhancements { code_blocks: usize::from(first), ..Default::default() },
-            metrics_complete: true, semantic_complete: true, headings: vec![], references: vec![], definitions: Default::default(),
+            metrics_complete: true, semantic_complete: true, has_toc: false, headings: vec![], references: vec![], definitions: Default::default(),
             source_hash: Some(parser::source_hash(text)), footnotes: vec![], list_start: None, table_slice: None, code_slice: Some(slice) });
         state.offset += lines;
         state.partial_line = partial;

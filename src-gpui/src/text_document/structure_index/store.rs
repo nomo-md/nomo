@@ -695,7 +695,7 @@ impl Store {
                     } => (from_byte, to_byte, false),
                     _ => (0, response.total_bytes, true),
                 };
-                let mut statement = db.prepare("SELECT start,payload,byte_delta,line_delta FROM projected_blocks WHERE generation=?1 AND start>=?2 AND end>?3 AND start<?4 AND (?5=0 OR json_extract(payload,'$.kind') IN ('toc_block','html_block')) ORDER BY start LIMIT 257").map_err(sql)?;
+                let mut statement = db.prepare("SELECT start,payload,byte_delta,line_delta FROM projected_blocks WHERE generation=?1 AND start>=?2 AND end>?3 AND start<?4 AND (?5=0 OR json_extract(payload,'$.kind')='toc_block' OR json_extract(payload,'$.hasToc')=1) ORDER BY start LIMIT 257").map_err(sql)?;
                 let rows = statement
                     .query_map(params![generation, ordinal, from_byte, to_byte, toc], |r| {
                         Ok((
