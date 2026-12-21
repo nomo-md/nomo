@@ -113,8 +113,7 @@ pub struct NomoMark {
     pub(crate) context_history: (bool, bool),
     cell_selection: Option<table_clipboard::CellSelection>,
     table_drag_anchor: Option<(usize, usize, usize)>,
-    last_drag_position: Option<Point<Pixels>>,
-    multi_click_drag_pending: bool,
+    selection_drag: Option<selection_drag::Drag>,
     gutter_drag: Option<gutter_selection::GutterDrag>,
     implicit_cell: Option<(WindowIdentity, ImplicitCell)>,
     pub(super) search_hit: Option<DocumentSelection>,
@@ -212,8 +211,7 @@ impl NomoMark {
             context_history: (false, false),
             cell_selection: None,
             table_drag_anchor: None,
-            last_drag_position: None,
-            multi_click_drag_pending: false,
+            selection_drag: None,
             gutter_drag: None,
             implicit_cell: None,
             host,
@@ -1717,46 +1715,19 @@ impl NomoMark {
                 }
             }
         }
-        if event.click_count >= 2 {
-            let selected = self.content_bounds().and_then(|bounds| {
-                let local = event.position - bounds.origin;
-                self.layout.as_ref()?.pointer_selection_at(
-                    f32::from(local.x), f32::from(local.y), event.click_count >= 3,
-                )
-            }).unwrap_or(at..at);
-            let selected = self.snap_edit_boundary(selected.start)..self.snap_edit_boundary(selected.end);
-            let source_mode = self.effective_mode() == ViewMode::Source;
-            let selected = if event.click_count >= 3 {
-                super::editing_rules::triple_selection(&self.host.parsed, selected, source_mode)
-            } else { selected };
-            let (before, after) = if event.click_count >= 3 && self.windowed_navigation {
-                super::editing_rules::logical_line_continuations(&self.host.parsed, &selected, source_mode)
-            } else { (false, false) };
-            let base = self.host.parsed.identity.from_byte;
-            let selection = DocumentSelection {
-                anchor_byte: base + self.snap_edit_boundary(selected.start) as u64,
-                head_byte: base + self.snap_edit_boundary(selected.end) as u64,
-            };
-            self.select_with_reveal(
-                selection,
-                false,
-                None,
-                cx,
-            );
-            if before || after {
-                self.end_drag();
-                self.preferred_x = None;
-                cx.emit(ControlEvent::CompleteLogicalLine {
-                    identity: self.host.parsed.identity.clone(), selection, before, after, include_ending: source_mode,
-                });
-                return;
-            }
+        if event.click_count >= 2 && !event.modifiers.shift {
+            use selection_drag::Granularity;
+            let kind = if event.click_count >= 3 { Granularity::Paragraph } else { Granularity::Word };
+            let mut unit = self.pointer_unit(event.position, kind, at);
+            self.select_with_reveal(unit.selection, false, None, cx);
+            unit.selection = self.host.selection;
+            self.begin_selection_drag(event.position, Some(at));
+            if let Some(drag) = &mut self.selection_drag { drag.set_unit(kind, unit); }
         } else {
             if let Some(bounds) = self.bounds { self.move_to_row(at, f32::from(event.position.y - bounds.top()), event.modifiers.shift, cx); }
+            self.begin_selection_drag(event.position, Some(at));
         }
         self.cell_selection = None;
-        self.begin_selection_drag(event.position, Some(at));
-        self.multi_click_drag_pending = event.click_count >= 2;
         self.preferred_x = None;
     }
     fn begin_selection_drag(&mut self, position: Point<Pixels>, at: Option<usize>) {
@@ -1764,8 +1735,7 @@ impl NomoMark {
             .and_then(|at| self.table_cell_at(at));
         self.host.interaction.table_drag = None;
         self.gutter_drag = None;
-        self.last_drag_position = Some(position);
-        self.multi_click_drag_pending = false;
+        self.selection_drag = Some(selection_drag::Drag::new(position, self.host.selection));
         self.host.interaction.dragging = true;
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1802,7 +1772,7 @@ impl NomoMark {
         self.extend_drag_selection(event.position, cx);
         self.finish_selection_drag(event, cx);
     }
-    pub(super) fn finish_selection_drag(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+    pub(super) fn finish_selection_drag(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
         if self.gutter_drag.is_none() && self.host.interaction.dragging && self.horizontal_drag.is_none() && self.code_scroll_drag.is_none()
             && self.host.selection.range().is_empty() && !event.modifiers.modified()
             && self.host.pending_count() == 0 && let Some(marks) = &self.review_marks
@@ -1815,15 +1785,22 @@ impl NomoMark {
             }
         }
         self.finish_gutter_click(cx);
+        let continuation = self.selection_drag.as_ref().and_then(selection_drag::Drag::completion);
         self.end_drag();
         cx.notify();
+        if let Some((before, after)) = continuation {
+            cx.emit(ControlEvent::CompleteLogicalLine {
+                identity: self.host.parsed.identity.clone(), selection: self.host.selection, before, after,
+                include_ending: self.effective_mode() == ViewMode::Source,
+            });
+        }
+        continuation.is_some()
     }
     pub(super) fn end_drag(&mut self) {
         if self.host.interaction.dragging { self.blink.reset(); }
         self.image_link_press = None;
         self.gutter_drag = None;
-        self.last_drag_position = None;
-        self.multi_click_drag_pending = false;
+        self.selection_drag = None;
         self.table_drag_anchor = None;
         self.host.interaction.table_drag = None;
         self.horizontal_drag = None;
@@ -1976,11 +1953,7 @@ impl NomoMark {
     }
 
     fn snap_edit_boundary(&self, at: usize) -> usize {
-        let mut at = at.min(self.host.parsed.source.len());
-        while !super::mapping::edit_boundary(&self.host.parsed.source, at) {
-            at -= 1;
-        }
-        at
+        crate::text_boundary::floor(&self.host.parsed.source, at)
     }
     pub(crate) fn content_bounds(&self) -> Option<Bounds<Pixels>> {
         (self.layout_key.as_ref()?.0.identity == self.host.parsed.identity).then_some(self.bounds).flatten()
@@ -2049,21 +2022,21 @@ impl NomoMark {
         }
     }
     /// 纸面留白沿用正文命中及选区事件，不创建文档补丁或历史记录。
-    pub(crate) fn start_paper_selection(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.place_caret_at(position, window, cx) {
+    pub(crate) fn start_paper_selection(&mut self, position: Point<Pixels>, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place_caret_at(position, extend, window, cx) {
             // 留白不在编辑器的焦点区域内，防止工作区默认聚焦覆盖刚设置的正文焦点。
             window.prevent_default();
             self.begin_selection_drag(position, None);
         }
     }
-    fn place_caret_at(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn place_caret_at(&mut self, position: Point<Pixels>, extend: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.host.interaction.protected() || self.host.presentation != Presentation::Editable { return false; }
-        if let Some(cell) = self.implicit_cell_at(position) {
+        if !extend && let Some(cell) = self.implicit_cell_at(position) {
             window.focus(&self.focus, cx);
             self.select_implicit_cell(cell, cx);
         } else if let (Some(at), Some(bounds)) = (self.hit(position), self.bounds) {
             window.focus(&self.focus, cx);
-            self.move_to_row(at, f32::from(position.y - bounds.top()), false, cx);
+            self.move_to_row(at, f32::from(position.y - bounds.top()), extend, cx);
             self.preferred_x = None;
         } else {
             return false;
@@ -3301,7 +3274,7 @@ impl Render for NomoMark {
                     .map(crate::image_import::ImageInput::File).collect();
                 if inputs.is_empty() { cx.propagate(); return; }
                 if let Err(error) = v.prepare_unmount() { v.error(error, cx); return; }
-                v.place_caret_at(window.mouse_position(), window, cx);
+                v.place_caret_at(window.mouse_position(), false, window, cx);
                 cx.emit(ControlEvent::InsertImages { identity: v.host.parsed.identity.clone(), selection: v.host.selection, inputs });
                 cx.stop_propagation();
             }))

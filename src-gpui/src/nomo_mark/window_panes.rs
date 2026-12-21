@@ -1118,7 +1118,7 @@ impl DocumentHost {
     }
 
     fn paper_mouse_down(&mut self, pane: usize, event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.modifiers.shift || event.modifiers.control || event.modifiers.platform || event.modifiers.alt
+        if event.modifiers.control || event.modifiers.platform || event.modifiers.alt
             || !self.paper_input_ready(pane, cx)
         { return; }
         let active = &self.control.read(cx).host;
@@ -1156,7 +1156,7 @@ impl DocumentHost {
             if self.promote(&view, cx) {
                 view.update(cx, |view, cx| {
                     if event.button == gpui::MouseButton::Right { view.open_context_menu(event.position, window, cx); }
-                    else { view.start_paper_selection(event.position, window, cx); }
+                    else { view.start_paper_selection(event.position, event.modifiers.shift, window, cx); }
                 });
             }
         }

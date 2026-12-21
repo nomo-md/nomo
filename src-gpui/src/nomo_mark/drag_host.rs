@@ -50,7 +50,7 @@ impl DocumentHost {
                 });
                 motion.position = event.position;
                 let target = host.update_drag_hit(pane, &mut motion, false, cx);
-                host.control.update(cx, |v, cx| v.finish_selection_drag(event, cx));
+                if host.control.update(cx, |v, cx| v.finish_selection_drag(event, cx)) { return; }
                 if let Some(target) = target && target != host.control {
                     let head = host.selection(cx).head_byte;
                     let id = &target.read(cx).host.parsed.identity;
@@ -109,7 +109,7 @@ impl DocumentHost {
             self.schedule_pane(pane, 16, cx);
             return None;
         };
-        let hit = target.read(cx).drag_hit(point, self.control.read(cx).dragging_lines())?;
+        let hit = target.read(cx).drag_hit(point, self.control.read(cx).drag_kind())?;
         motion.rehit = false;
         self.control.update(cx, |v, cx| v.extend_drag_at(motion.position, hit, scrolled, cx));
         Some(target)

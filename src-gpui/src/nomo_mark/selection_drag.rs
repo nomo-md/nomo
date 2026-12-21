@@ -2,17 +2,129 @@
 use super::*;
 use crate::ui::text_drag::travel;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Granularity { Character, Word, Paragraph, Gutter }
+
+#[derive(Clone, Copy)]
+pub(super) struct Unit {
+    pub selection: DocumentSelection,
+    // 只在窗口截断逻辑行时，松手后用会话补全首尾。
+    pub before: bool,
+    pub after: bool,
+}
+
+impl Unit {
+    fn through(self, target: Self) -> Self {
+        let initial = self.selection.range();
+        let other = target.selection.range();
+        if other.start < initial.start {
+            Self {
+                selection: DocumentSelection { anchor_byte: initial.end, head_byte: other.start },
+                before: target.before, after: self.after,
+            }
+        } else if other.end > initial.end {
+            Self {
+                selection: DocumentSelection { anchor_byte: initial.start, head_byte: other.end },
+                before: self.before, after: target.after,
+            }
+        } else { self }
+    }
+}
+
+pub(super) struct Drag {
+    last: Point<Pixels>,
+    threshold: bool,
+    kind: Granularity,
+    initial: Unit,
+    current: Unit,
+}
+
+impl Drag {
+    pub(super) fn new(position: Point<Pixels>, selection: DocumentSelection) -> Self {
+        let initial = Unit { selection, before: false, after: false };
+        Self { last: position, threshold: false, kind: Granularity::Character, initial, current: initial }
+    }
+
+    pub(super) fn set_unit(&mut self, kind: Granularity, initial: Unit) {
+        self.kind = kind;
+        self.initial = initial;
+        self.current = initial;
+        self.threshold = true;
+    }
+
+    pub(super) fn completion(&self) -> Option<(bool, bool)> {
+        (self.current.before || self.current.after).then_some((self.current.before, self.current.after))
+    }
+
+    fn extend(&mut self, position: Point<Pixels>, hit: &DragHit, scrolled: bool) -> Option<DocumentSelection> {
+        if !scrolled && self.last == position { return None; }
+        if self.threshold {
+            let delta = position - self.last;
+            if delta.x.abs().max(delta.y.abs()) < px(4.0) { return None; }
+            self.threshold = false;
+        }
+        self.last = position;
+        self.current = if let Some(unit) = hit.unit {
+            self.initial.through(unit)
+        } else {
+            Unit { selection: DocumentSelection { anchor_byte: self.initial.selection.anchor_byte, head_byte: hit.byte },
+                before: false, after: false }
+        };
+        Some(self.current.selection)
+    }
+}
+
 pub(crate) struct DragHit {
     pub byte: u64,
     pub line: Option<Range<u64>>,
+    unit: Option<Unit>,
     pub upstream: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(start: u64, end: u64) -> Unit {
+        Unit { selection: DocumentSelection { anchor_byte: start, head_byte: end }, before: false, after: false }
+    }
+
+    #[test]
+    fn multi_click_drag_retains_the_starting_unit_and_reverses_across_fragments() {
+        for kind in [Granularity::Word, Granularity::Paragraph] {
+            let start = unit(120, 130);
+            let mut drag = Drag::new(point(px(20.), px(20.)), start.selection);
+            drag.set_unit(kind, start);
+            let mut extend = |x: f32, unit: Unit| {
+                let hit = DragHit { byte: unit.selection.anchor_byte, unit: Some(unit), line: None, upstream: false };
+                drag.extend(point(px(x),px(20.)), &hit, false)
+            };
+            assert_eq!(extend(22., unit(130, 132)), None);
+            assert_eq!(extend(35., unit(135, 144)), Some(unit(120, 144).selection));
+            assert_eq!(extend(5., unit(6, 9)), Some(unit(130, 6).selection));
+            assert_eq!(extend(20., start), Some(start.selection));
+            assert_eq!(extend(55., unit(1 << 35, (1 << 35)+10)), Some(unit(120, (1 << 35)+10).selection));
+        }
+    }
+
+    #[test]
+    fn paragraph_completion_keeps_only_outer_continuations() {
+        let start = Unit { before: true, ..unit(100,120) };
+        let end = Unit { after: true, ..unit(180,200) };
+        let reverse = end.through(start);
+        assert_eq!(reverse.selection, unit(200,100).selection);
+        assert!(reverse.before && reverse.after);
+        let middle = unit(125,150);
+        assert!(!middle.through(end).before);
+        assert!(!middle.through(start).after);
+    }
 }
 
 impl NomoMark {
     #[cfg(all(test, windows))]
     pub(in crate::nomo_mark) fn test_drag_to(&mut self, target: u64, cx: &mut Context<Self>) {
         self.begin_selection_drag(point(px(0.), px(0.)), None);
-        let hit = DragHit { byte: target, line: None, upstream: false };
+        let hit = DragHit { byte: target, line: None, unit: None, upstream: false };
         self.extend_drag_at(point(px(0.), px(30.)), hit, false, cx);
         self.end_drag();
     }
@@ -22,9 +134,36 @@ impl NomoMark {
     pub(in crate::nomo_mark) fn pane_dragging(&self) -> bool {
         self.windowed_navigation && self.dragging_selection()
     }
-    pub(in crate::nomo_mark) fn dragging_lines(&self) -> bool { self.gutter_drag.is_some() }
+    pub(in crate::nomo_mark) fn drag_kind(&self) -> Granularity {
+        if self.gutter_drag.is_some() { Granularity::Gutter }
+        else { self.selection_drag.as_ref().map_or(Granularity::Character, |d| d.kind) }
+    }
 
-    pub(in crate::nomo_mark) fn drag_hit(&self, position: Point<Pixels>, lines: bool) -> Option<DragHit> {
+    pub(super) fn pointer_unit(&self, position: Point<Pixels>, kind: Granularity, at: usize) -> Unit {
+        let paragraph = kind == Granularity::Paragraph;
+        let selected = self.content_bounds().and_then(|bounds| {
+            let local = position - bounds.origin;
+            self.layout.as_ref()?.pointer_selection_at(f32::from(local.x), f32::from(local.y), paragraph)
+        }).unwrap_or(at..at);
+        let selected = self.snap_edit_boundary(selected.start)..self.snap_edit_boundary(selected.end);
+        let source_mode = self.effective_mode() == ViewMode::Source;
+        let selected = if paragraph {
+            crate::nomo_mark::editing_rules::triple_selection(&self.host.parsed, selected, source_mode)
+        } else { selected };
+        let (before, after) = if paragraph && self.windowed_navigation {
+            crate::nomo_mark::editing_rules::logical_line_continuations(&self.host.parsed, &selected, source_mode)
+        } else { (false, false) };
+        let base = self.host.parsed.identity.from_byte;
+        Unit {
+            selection: DocumentSelection {
+                anchor_byte: base + self.snap_edit_boundary(selected.start) as u64,
+                head_byte: base + self.snap_edit_boundary(selected.end) as u64,
+            },
+            before, after,
+        }
+    }
+
+    pub(in crate::nomo_mark) fn drag_hit(&self, position: Point<Pixels>, kind: Granularity) -> Option<DragHit> {
         let mut at = self.hit(position)?;
         let layout = self.layout.as_ref()?;
         if self.effective_mode() == ViewMode::Semantic {
@@ -33,14 +172,16 @@ impl NomoMark {
         let y = f32::from(position.y - self.bounds?.top());
         let upstream = layout.caret_at(at).is_some_and(|(_, top, _)| y < top);
         let base = self.host.parsed.identity.from_byte;
-        let line = if lines {
+        let line = if kind == Granularity::Gutter {
             self.gutter_line(position.y).map(|r| base + r.start as u64..base + r.end as u64)
         } else { None };
-        Some(DragHit { byte: base + at as u64, line, upstream })
+        let unit = matches!(kind, Granularity::Word | Granularity::Paragraph)
+            .then(|| self.pointer_unit(position, kind, at));
+        Some(DragHit { byte: base + at as u64, line, unit, upstream })
     }
 
     pub(super) fn extend_drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.dragging_selection() && let Some(hit) = self.drag_hit(position, self.dragging_lines()) {
+        if self.dragging_selection() && let Some(hit) = self.drag_hit(position, self.drag_kind()) {
             self.extend_drag_at(position, hit, false, cx);
         }
     }
@@ -48,27 +189,21 @@ impl NomoMark {
     pub(in crate::nomo_mark) fn extend_drag_at(
         &mut self, position: Point<Pixels>, hit: DragHit, scrolled: bool, cx: &mut Context<Self>,
     ) {
-        if !self.dragging_selection() || (!scrolled && self.last_drag_position == Some(position)) { return; }
-        if self.multi_click_drag_pending && let Some(origin) = self.last_drag_position {
-            let delta = position - origin;
-            if delta.x.abs().max(delta.y.abs()) < px(4.0) { return; }
-            self.multi_click_drag_pending = false;
-        }
-        self.last_drag_position = Some(position);
+        if !self.dragging_selection() { return; }
+        let Some(selection) = self.selection_drag.as_mut().and_then(|d| d.extend(position, &hit, scrolled)) else { return; };
         if self.gutter_drag.is_some() {
             self.extend_gutter_selection(position, &hit, cx);
             return;
         }
         let implicit = self.active_implicit_cell();
         if implicit.is_some() && implicit == self.implicit_cell_at(position) { return; }
-        let selection = DocumentSelection { anchor_byte: self.host.selection.anchor_byte, head_byte: hit.byte };
         if selection == self.host.selection && implicit.is_none() { return; }
         if let Some(table_at) = self.table_drag_anchor.map(|(table, ..)| table)
             .or_else(|| implicit.map(|cell| cell.anchor(&self.host.parsed.source))) {
             self.host.interaction.begin_table_drag(&self.host.parsed, table_at);
         }
         self.select_with_reveal(selection, false, None, cx);
-        self.upstream_caret = hit.upstream.then_some(hit.byte);
+        self.upstream_caret = (hit.upstream && hit.byte == selection.head_byte).then_some(hit.byte);
         let id = &self.host.parsed.identity;
         if let Some((table, row, column)) = self.table_drag_anchor
             && (id.from_byte..=id.to_byte).contains(&hit.byte)

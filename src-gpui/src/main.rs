@@ -39,6 +39,7 @@ mod ui;
 mod window_placement;
 
 #[allow(dead_code)] // 仅接入现有会话 API，其余原版服务保留原实现。
+mod text_boundary;
 mod text_document;
 mod models;
 mod file_system;

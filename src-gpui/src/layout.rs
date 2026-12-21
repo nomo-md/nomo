@@ -432,8 +432,7 @@ impl TextLayout {
         let offset = self.offset_in_line(x, line);
         // 点击字符右半边时，最近的插入点可能在下一个词或行首。
         let at = if offset == line.end || x < self.x_in_line(line, offset) {
-            self.text[line.start..offset].char_indices().next_back()
-                .map_or(offset, |(previous, _)| line.start + previous)
+            crate::text_boundary::previous(&self.text, offset).max(line.start)
         } else {
             offset
         };
@@ -450,20 +449,17 @@ impl TextLayout {
             let right = self.x_in_line(line, line.end);
             if x >= right - hyphen.width { return line.end; }
         }
-        let from = self.glyphs.partition_point(|glyph| glyph.index < line.start);
-        let mut best = (line.start, f32::INFINITY);
-        let candidates = self.glyphs[from..]
-            .iter()
-            .take_while(|glyph| glyph.index < line.end)
-            .map(|glyph| glyph.index)
-            .chain(std::iter::once(line.end));
-        for offset in candidates {
-            let distance = (self.x_in_line(line, offset) - x).abs();
-            if distance < best.1 {
-                best = (offset, distance);
-            }
-        }
-        best.0
+        if x <= 0.0 { return line.start; }
+        if x >= self.x_in_line(line, line.end) { return line.end; }
+        let from = self.glyphs.partition_point(|g| g.index < line.start);
+        let to = self.glyphs.partition_point(|g| g.index < line.end);
+        let glyphs = &self.glyphs[from..to];
+        // 平台可能为同一个字素返回多个字形。先找左右相邻的字形，再按完整字素的中点落位。
+        let cut = glyphs.partition_point(|g| self.x_in_line(line, g.index) <= x);
+        let left = cut.checked_sub(1).map_or(line.start, |n| crate::text_boundary::floor(&self.text, glyphs[n].index)).max(line.start);
+        let right = glyphs.get(cut).map_or(line.end, |g| crate::text_boundary::ceil(&self.text, g.index)).min(line.end);
+        let midway = (self.x_in_line(line, left) + self.x_in_line(line, right)) * 0.5;
+        if x < midway { left } else { right }
     }
 
     /// 区间在各视觉行上的覆盖：(行号, x0, x1)。
@@ -1132,6 +1128,21 @@ mod pointer_hit_tests {
             line_height: 20.0, ..TextLayout::default()
         });
         BlockLayout { height: layout.height(), items: vec![DisplayItem::Text { x: 0.0, y: 0.0, layout, map }] }
+    }
+
+    #[test]
+    fn pointer_uses_cluster_midpoints_and_clamps_to_visual_line() {
+        for cluster in ["a", "中", "e\u{301}", "👨‍👩‍👧‍👦", "🇨🇳"] {
+            let text = format!("X{cluster}Z");
+            let layout = text_fixture(&text, &[0..text.len()], vec![
+                MapSeg { text: 0..text.len(), source: 0, source_end: text.len(), exact: true },
+            ]);
+            let middle = 10. + cluster.chars().count() as f32 * 5.;
+            assert_eq!(layout.pointer_source_at(middle-0.1, 10.), Some(1), "{text}");
+            assert_eq!(layout.pointer_source_at(middle+0.1, 10.), Some(1 + cluster.len()), "{text}");
+            assert_eq!(layout.pointer_source_at(-200., 10.), Some(0));
+            assert_eq!(layout.pointer_source_at(400., 10.), Some(text.len()));
+        }
     }
 
     #[test]

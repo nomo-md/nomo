@@ -24,7 +24,9 @@ impl NativeWindowPort {
         let status = self.status()?;
         if status.revision != revision { return Err(ControlError::Stale); }
         let total = status.byte_length;
-        if selection.anchor_byte > selection.head_byte || selection.head_byte > total { return Err(ControlError::InvalidRange); }
+        let reverse = selection.anchor_byte > selection.head_byte;
+        if reverse { std::mem::swap(&mut selection.anchor_byte, &mut selection.head_byte); }
+        if selection.head_byte > total { return Err(ControlError::InvalidRange); }
         let limit = 64 * 1024;
         while before && selection.anchor_byte > 0 {
             request.check()?;
@@ -50,6 +52,7 @@ impl NativeWindowPort {
             selection.head_byte = window.to_byte;
         }
         request.check()?;
+        if reverse { std::mem::swap(&mut selection.anchor_byte, &mut selection.head_byte); }
         Ok(selection)
     }
 
@@ -90,6 +93,9 @@ mod multi_click_tests {
         for (include_ending, expected_end) in [(true, end + 2), (false, end)] {
             assert_eq!(port.complete_logical_line(revision, selection, true, true, include_ending, &request).unwrap(),
                 DocumentSelection { anchor_byte: start, head_byte: expected_end });
+            let reversed = DocumentSelection { anchor_byte: selection.head_byte, head_byte: selection.anchor_byte };
+            assert_eq!(port.complete_logical_line(revision, reversed, true, true, include_ending, &request).unwrap(),
+                DocumentSelection { anchor_byte: expected_end, head_byte: start });
         }
         request.cancel();
         assert!(port.complete_logical_line(revision, selection, true, true, true, &request).is_err());
