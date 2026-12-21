@@ -1044,9 +1044,31 @@ impl DocumentHost {
             }
         }
     }
+    /// 输入法在第一次预编辑回调前也会查询位置，故在纸面排好后就记录可见的跨片段起点。
+    fn sync_replacement_start(&self, pane: usize, cx: &mut Context<Self>) {
+        if pane != self.active_pane { return; }
+        let view = self.control.read(cx);
+        let range = view.host.selection.range();
+        let origin = if !range.is_empty() && range.start < view.host.parsed.identity.from_byte {
+            let clip = self.panes[pane].scroll.bounds();
+            self.panes[pane].viewport.mounts.iter().find_map(|mount| {
+                if mount.view == self.control { return None; }
+                let other = mount.view.read(cx);
+                let id = &other.host.parsed.identity;
+                if id.revision != self.status().revision || !(id.from_byte..id.to_byte).contains(&range.start) { return None; }
+                let (_, caret) = other.caret_bounds(range.start)?;
+                (!clip.intersect(&caret).is_empty()).then_some((range.start, caret))
+            })
+        } else { None };
+        if origin != view.foreign_caret {
+            self.control.update(cx, |view, _| view.foreign_caret = origin);
+        }
+    }
+
     fn pane_prepainted(&mut self, pane:usize, cx:&mut Context<Self>) {
         if self.hidden || self.closed || pane>=self.panes.len() {return;}
         self.panes[pane].layout_width=None;
+        self.sync_replacement_start(pane, cx);
         // 滚轮和滚动条以当前帧的正文阅读位置为准，编辑动作恢复光标跟随。
         if self.outline_follows_reading(self.panes[pane].id) { self.follow_outline(cx); }
         // 输入法与拖选只暂停跨栏跟随；活动输入区仍须保持候选位置/光标可见。
@@ -1413,7 +1435,14 @@ impl DocumentHost {
                 });
             },
         ).absolute().size_0();
-        let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx))
+        let owner = self.panes[pane].control.downgrade();
+        // 跨片段预编辑要在同一栏的正文上方绘制，不能被活动片段自己的边界裁掉。
+        let preedit = gpui::canvas(|_,_,_| (), move |_, _, window, cx| {
+            if let Some(view) = owner.upgrade() && view.read(cx).host.interaction.composing {
+                view.read(cx).paint_pane_composition(&Theme::ui(cx), window);
+            }
+        }).absolute().size_0();
+        let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx)).child(preedit)
             .w(gpui::relative(if single_column { settings.content_width_percent } else { 1.0 })).mx_auto();
         if inset > 0.0 { document_body = document_body.pl(px(inset)); }
         let shift = self.outline_column_shift(settings);

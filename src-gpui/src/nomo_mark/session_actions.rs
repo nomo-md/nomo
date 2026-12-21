@@ -157,19 +157,29 @@ impl DocumentHost {
         self.production = true;
         let request = self.begin_session_action(cx);
         let operation = transaction.operation_id.clone();
-        let selection = transaction.selection_after;
+        let view = source.read(cx);
+        let id = &view.host.parsed.identity;
+        let range = transaction.selection_before.range();
+        let repair = view.effective_mode() == ViewMode::Semantic && transaction.template_update.is_none()
+            && (range.start < id.from_byte || range.end > id.to_byte);
+        let total = self.total_bytes;
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
-            let revision = port.submit(transaction)?;
+            let mut tx = transaction;
+            if repair && let [edit] = tx.edits.as_mut_slice() && edit.from_byte == range.start && edit.to_byte == range.end {
+                super::super::semantic_selection::balance_session_cut(&port, tx.base_revision, total, &request, edit, &mut tx.selection_after)?;
+            }
+            let selection = tx.selection_after;
+            let revision = port.submit(tx)?;
             let loaded = port.load_group(revision, selection.head_byte, None, &request);
-            Ok::<_, ControlError>((revision, loaded))
+            Ok::<_, ControlError>((revision, selection, loaded))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
                 match result {
-                    Ok((revision, loaded)) => {
+                    Ok((revision, selection, loaded)) => {
                         if let Err(error) = source.update(cx, |view, cx| view.acknowledge(&operation, revision, cx)) {
                             source.update(cx, |view, cx| view.fail(error.to_string(), cx));
                             return;
@@ -529,11 +539,18 @@ impl DocumentHost {
             self.queries.search.replacing = true;
             cx.emit(DocumentEvent::Status);
         }
+        let repair = search_follow.is_none() && self.control.read(cx).effective_mode() == ViewMode::Semantic;
+        let total = self.total_bytes;
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
+            let mut tx = tx;
+            if repair {
+                super::super::semantic_selection::balance_session_cut(&port, revision, total, &request, &mut tx.edits[0], &mut tx.selection_after)?;
+            }
+            let after = tx.selection_after;
             let revision = port.submit(tx)?;
-            port.load_group(revision, after.head_byte, None, &request)
+            port.load_group(revision, after.head_byte, None, &request).map(|loaded| (loaded, after))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -545,7 +562,7 @@ impl DocumentHost {
                         host.queries.search.after_replace = Some((selection.range().start, after.head_byte, wrap));
                     }
                 }
-                match result.and_then(|loaded| host.install(loaded, Some(after), cx)) {
+                match result.and_then(|(loaded, after)| host.install(loaded, Some(after), cx)) {
                     Ok(()) if search_follow.is_some() => host.focus_pending = false,
                     Ok(()) => {}
                     Err(e) => host.action_failed(e, cx),

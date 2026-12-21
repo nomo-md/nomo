@@ -19,6 +19,24 @@ impl ExternalComposition {
 }
 
 impl NomoMark {
+    #[cfg(all(test, windows))]
+    pub(in crate::nomo_mark) fn test_cancel_composition(&mut self, cx: &mut Context<Self>) {
+        let before = self.host.selection;
+        let at = before.range().start;
+        let rect = Bounds::new(point(px(101.),px(45.)), size(px(1.),px(21.)));
+        self.foreign_caret = Some((at, rect));
+        self.replace_ime(None, "n", Some(1..1), true, cx);
+        assert!(self.host.interaction.composing);
+        assert_eq!(self.external_caret_bounds(1).unwrap().1, rect);
+        self.replace_ime(None, "ni", Some(2..2), true, cx);
+        assert_eq!(self.input_text(), "ni");
+        self.replace_ime(None, "", None, true, cx);
+        assert_eq!(self.host.selection, before);
+        assert!(!self.host.interaction.composing);
+        assert_eq!(self.host.pending_count(), 0);
+        self.foreign_caret = None;
+    }
+
     pub(super) fn replace_external_composition(
         &mut self, range: Option<Range<usize>>, text: &str,
         selected: Option<Range<usize>>, mark: bool, cx: &mut Context<Self>,
@@ -62,8 +80,8 @@ impl NomoMark {
             }
             #[cfg(target_os = "macos")]
             {
-                self.ime_geometry.caret = self.document_caret_bounds(anchor)
-                    .map(|(_, bounds)| bounds);
+                self.ime_geometry.caret = self.replacement_start()
+                    .or_else(|| self.document_caret_bounds(anchor).map(|(_, bounds)| bounds));
             }
             self.external_composition = Some(ExternalComposition {
                 selection, text: String::new(), selected: 0..0, anchor,
@@ -140,6 +158,7 @@ impl NomoMark {
             self.cell_selection = None;
             self.implicit_cell = None;
         }
+        self.blink.reset();
         self.external_composition = None;
         self.composition_templates.clear();
         self.host.interaction.end_composition();
@@ -171,16 +190,32 @@ impl NomoMark {
             pending_bytes: self.host.pending_bytes(),
         });
     }
+    /// 正向跨片段选择时，替换位置可能在上一个仍可见的片段内。
+    /// 只从宿主借用本帧的几何，不在输入控件中保存相邻视图。
+    pub(super) fn replacement_start(&self) -> Option<Bounds<Pixels>> {
+        let start = self.host.selection.range().start;
+        self.foreign_caret.filter(|(at, _)| *at == start).map(|(_, rect)| rect)
+    }
+
+    pub(in crate::nomo_mark) fn paint_pane_composition(&self, theme: &Theme, window: &mut Window) {
+        if self.replacement_start().is_some() { self.paint_external_composition(theme, window); }
+    }
+
     fn external_preview(&self) -> Option<(Point<Pixels>, &TextLayout)> {
         let composition = self.external_composition.as_ref()?;
         let layout = composition.preview.as_ref()?;
-        let (_, caret) = self.document_caret_bounds(composition.anchor)?;
+        let caret = self.replacement_start().or_else(|| self.document_caret_bounds(composition.anchor).map(|(_, b)| b))?;
         let bounds = self.bounds?;
         let x = caret.origin.x.min(bounds.origin.x + (bounds.size.width - px(layout.max_line_width())).max(px(0.0)));
         Some((point(x, caret.origin.y), layout))
     }
     pub(super) fn external_caret_bounds(&self, at: usize) -> Option<(WindowIdentity, Bounds<Pixels>)> {
-        let (origin, layout) = self.external_preview()?;
+        let Some((origin, layout)) = self.external_preview() else {
+            // 首个预编辑回调可能早于下一帧的排版。
+            let anchor = self.external_composition.as_ref()?.anchor;
+            let caret = self.replacement_start().or_else(|| self.document_caret_bounds(anchor).map(|(_, b)| b))?;
+            return Some((self.host.parsed.identity.clone(), caret));
+        };
         let (line, x) = layout.caret(at.min(layout.text.len()));
         Some((self.host.parsed.identity.clone(), Bounds::new(origin + point(px(x), px(line as f32 * layout.line_height)),
             size(px(1.5), px(layout.line_height)))))

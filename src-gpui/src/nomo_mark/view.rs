@@ -110,7 +110,6 @@ pub struct NomoMark {
     context_menu: Option<context_menu::ContextMenu>,
     context_form: Option<context_image::ImageForm>,
     image_width_hover: Option<image_controls::ImageWidthHover>,
-    image_link_press: Option<(Point<Pixels>, String)>,
     pub(crate) context_history: (bool, bool),
     cell_selection: Option<table_clipboard::CellSelection>,
     table_drag_anchor: Option<(usize, usize, usize)>,
@@ -139,6 +138,7 @@ pub struct NomoMark {
     visible_bounds: Option<Bounds<Pixels>>,
     composition_templates: super::template_projection::CompositionTemplates,
     external_composition: Option<composition::ExternalComposition>,
+    pub(super) foreign_caret: Option<(u64, Bounds<Pixels>)>,
     #[cfg(target_os = "macos")]
     ime_geometry: ImeGeometry,
     preferred_x: Option<f32>,
@@ -208,7 +208,6 @@ impl NomoMark {
             context_menu: None,
             context_form: None,
             image_width_hover: None,
-            image_link_press: None,
             context_history: (false, false),
             cell_selection: None,
             table_drag_anchor: None,
@@ -230,6 +229,7 @@ impl NomoMark {
             visible_bounds: None,
             composition_templates: Default::default(),
             external_composition: None,
+            foreign_caret: None,
             #[cfg(target_os = "macos")]
             ime_geometry: ImeGeometry::default(),
             preferred_x: None,
@@ -476,6 +476,7 @@ impl NomoMark {
         self.object = None;
         self.pending_comment_history = None;
         self.external_composition = None;
+        self.foreign_caret = None;
         #[cfg(target_os = "macos")]
         self.clear_ime_geometry();
         self.menu_open = false;
@@ -1470,7 +1471,7 @@ impl NomoMark {
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        self.image_link_press = None;
+        if self.host.interaction.dragging { self.end_drag(); }
         if self.finish_external_composition(true, cx) { return; }
         if self.host.interaction.draft {
             let identity = self.host.parsed.identity.clone();
@@ -1509,6 +1510,7 @@ impl NomoMark {
                 }
             }
         }
+        use selection_drag::Press;
         if self.code_scroll_down(event, cx) { return; }
         if let (Some(layout), Some(bounds)) = (&self.layout, self.bounds) {
             let x = f32::from(event.position.x - bounds.origin.x);
@@ -1518,21 +1520,17 @@ impl NomoMark {
                     DisplayItem::BlockControls { x: ix, y: iy, w, h, source, kind, .. }
                         if !matches!(*kind, "toc" | "diagram-toolbar") && x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => {
                         let range = source.clone();
-                        if *kind == "rule" {
-                            let base = self.host.parsed.identity.from_byte;
-                            self.host.selection = DocumentSelection { anchor_byte: base + range.start as u64, head_byte: base + range.end as u64 };
-                            self.invalidate();
-                            cx.notify();
-                            return;
-                        }
-                        if !self.host.editing_locked() {
-                            self.begin_object(range, super::widgets::ObjectKind::Html, window, cx);
-                        }
+                        if event.modifiers.shift { continue; }
+                        let action = (*kind != "rule" && !self.host.editing_locked()).then(|| Press::Object(range.clone(), super::widgets::ObjectKind::Html));
+                        self.begin_node_press(event.position, range, action, cx);
                         return;
                     }
                     DisplayItem::TocLink { x: ix, y: iy, w, h, target, .. }
                         if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => {
-                        cx.emit(ControlEvent::OpenLink(target.clone()));
+                        if event.modifiers.shift { continue; }
+                        let rect = Bounds::new(bounds.origin + point(px(*ix), px(*iy)), size(px(*w), px(*h)));
+                        let at = self.hit(event.position).unwrap_or(self.local_cursor());
+                        self.begin_node_press(event.position, at..at, Some(Press::Link { target: target.clone(), rect, modifier: false }), cx);
                         return;
                     }
                     DisplayItem::Horizontal {
@@ -1565,33 +1563,25 @@ impl NomoMark {
                         source,
                         open,
                     } if x >= *ix && x <= ix + size && y >= *iy && y <= iy + size => {
+                        if event.modifiers.shift { continue; }
                         if self.host.interaction.protected() {
                             self.error(ControlError::Busy, cx);
                             return;
                         }
                         let base = self.host.parsed.identity.from_byte;
-                        self.host
-                            .interaction
-                            .details_open
-                            .insert(base + *source as u64, !open);
+                        let at = *source;
+                        self.host.interaction.details_open.insert(base + at as u64, !open);
                         if *open {
-                            if let Some(node) = self.host.parsed.nodes.iter().find(|n| n.kind == "code" && n.source.start == *source) {
-                                self.host.selection = DocumentSelection::caret(base + node.source.end as u64);
-                            }
-                            if let Some(block) = self
-                                .host
-                                .parsed
-                                .details
-                                .iter()
-                                .find(|b| b.source.start == *source)
-                            {
-                                if self.host.selection.range().start < base + block.body.end as u64
-                                    && base + (block.body.start as u64)
-                                        < self.host.selection.range().end
-                                {
-                                    self.host.selection =
-                                        DocumentSelection::caret(base + block.title(&self.host.parsed.source).start as u64);
-                                }
+                            let selected = self.host.selection.range();
+                            let hidden = |range: &Range<usize>| selected.start < base + range.end as u64
+                                && base + (range.start as u64) < selected.end;
+                            let next = self.host.parsed.nodes.iter()
+                                .find(|n| n.kind == "code" && n.source.start == at && hidden(&n.source))
+                                .map(|n| n.source.end)
+                                .or_else(|| self.host.parsed.details.iter().find(|b| b.source.start == at && hidden(&b.body))
+                                    .map(|b| b.title(&self.host.parsed.source).start));
+                            if let Some(next) = next {
+                                self.select_with_reveal(DocumentSelection::caret(base + next as u64), false, None, cx);
                             }
                         }
                         self.invalidate();
@@ -1605,27 +1595,10 @@ impl NomoMark {
                         checked,
                         source,
                     } if x >= *ix && x <= ix + size && y >= *iy && y <= iy + size => {
-                        if self.host.editing_locked() { return; }
-                        let base = self.host.parsed.identity.from_byte;
-                        let from = base + *source as u64 + 1;
-                        let text = if *checked { " " } else { "x" }.to_owned();
-                        let result = self.host.queue_edit(
-                            vec![SourceEdit {
-                                from_byte: from,
-                                to_byte: from + 1,
-                                inserted_text: text,
-                            }],
-                            self.host.selection,
-                            "task-toggle",
-                        );
-                        match result {
-                            Ok(()) => {
-                                self.invalidate();
-                                self.submit(cx);
-                                cx.notify();
-                            }
-                            Err(error) => self.error(error, cx),
-                        }
+                        if event.modifiers.shift || self.host.editing_locked() { continue; }
+                        let from = self.host.parsed.identity.from_byte + *source as u64 + 1;
+                        let rect = Bounds::new(bounds.origin + point(px(*ix), px(*iy)), gpui::size(px(*size), px(*size)));
+                        self.begin_node_press(event.position, *source..*source, Some(Press::Task { from, checked: *checked, rect }), cx);
                         return;
                     }
                     DisplayItem::CopyButton {
@@ -1644,17 +1617,13 @@ impl NomoMark {
             }
         }
         let link_modifier = event.modifiers.control || event.modifiers.platform;
-        if link_modifier || (event.click_count == 1 && !event.modifiers.modified()) {
+        if !event.modifiers.shift && (link_modifier || (event.click_count == 1 && !event.modifiers.modified())) {
             let mut target = None;
             self.visit_visible_links(link_modifier, |rect, url| {
-                if rect.contains(&event.position) { target = Some(url.to_owned()); }
+                if rect.contains(&event.position) { target = Some((rect, url.to_owned())); }
             });
-            if let Some(target) = target {
-                if link_modifier {
-                    cx.emit(ControlEvent::OpenLink(target));
-                } else {
-                    self.image_link_press = Some((event.position, target));
-                }
+            if let Some((rect, target)) = target && let Some(at) = self.hit(event.position) {
+                self.begin_node_press(event.position, at..at, Some(Press::Link { target, rect, modifier: link_modifier }), cx);
                 return;
             }
         }
@@ -1663,7 +1632,7 @@ impl NomoMark {
             self.begin_selection_drag(event.position, None);
             return;
         }
-        let object_at = (self.effective_mode() == ViewMode::Semantic && event.click_count == 2)
+        let object_at = (self.effective_mode() == ViewMode::Semantic && event.click_count <= 2 && !event.modifiers.shift)
             .then(|| {
                 let bounds = self.content_bounds()?;
                 self.layout.as_ref()?.object_source_at(
@@ -1674,13 +1643,22 @@ impl NomoMark {
         let Some(at) = object_at.or_else(|| self.hit(event.position)) else {
             return;
         };
-        if event.click_count == 1 && !event.modifiers.shift && self.enter_block_at(at, false, window, cx) { return; }
-        if event.click_count == 2 && !self.host.editing_locked() && self.effective_mode() == ViewMode::Semantic
+        if event.click_count == 1 && !event.modifiers.shift {
+            if object_at.is_some() && let Some(range) = self.image_range_at(at) {
+                self.begin_node_press(event.position, range, None, cx);
+                return;
+            }
+            if let Some((range, _)) = self.block_target(at) {
+                self.begin_node_press(event.position, range, Some(Press::Enter(at)), cx);
+                return;
+            }
+        }
+        if event.click_count == 2 && !event.modifiers.shift && !self.host.editing_locked() && self.effective_mode() == ViewMode::Semantic
             && !self.host.parsed.context.reference_pending(&(at..at))
         {
             // 带链接的图片先按命中的位图定位，避免外层链接截走双击。
             if object_at.is_some() && let Some(range) = self.image_range_at(at) {
-                self.begin_object(range, super::widgets::ObjectKind::Image, window, cx);
+                self.begin_node_press(event.position, range.clone(), Some(Press::Object(range, super::widgets::ObjectKind::Image)), cx);
                 return;
             }
             if let Some((range, kind)) = super::table_inline::atom_at(&self.host.parsed, at).and_then(|run| {
@@ -1690,13 +1668,13 @@ impl NomoMark {
                         InlineAtom::Comment(_) | InlineAtom::Footnote(_) => super::widgets::ObjectKind::Html };
                     Some((run.source.clone(), kind))
                 }) {
-                    self.begin_object(range, kind, window, cx); return;
+                    self.begin_node_press(event.position, range.clone(), Some(Press::Object(range, kind)), cx); return;
                 }
-            for (event, range) in &self.host.parsed.events {
+            for (node, range) in &self.host.parsed.events {
                 if !range.contains(&at) {
                     continue;
                 }
-                let kind = match event {
+                let kind = match node {
                     pulldown_cmark::Event::Html(html) | pulldown_cmark::Event::InlineHtml(html)
                         if html.to_ascii_lowercase().contains("<img") => Some(super::widgets::ObjectKind::Image),
                     pulldown_cmark::Event::Html(html) | pulldown_cmark::Event::InlineHtml(html)
@@ -1719,7 +1697,7 @@ impl NomoMark {
                 };
                 if let Some(kind) = kind {
                     let range = range.clone();
-                    self.begin_object(range, kind, window, cx);
+                    self.begin_node_press(event.position, range.clone(), Some(Press::Object(range, kind)), cx);
                     return;
                 }
             }
@@ -1766,22 +1744,13 @@ impl NomoMark {
         }
         self.extend_drag_selection(event.position, cx);
     }
-    fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        if let Some((pressed_at, target)) = self.image_link_press.take() {
-            let mut released_on_link = false;
-            if !event.modifiers.modified() {
-                self.visit_visible_links(false, |rect, url| {
-                    released_on_link |= url == target && rect.contains(&pressed_at) && rect.contains(&event.position);
-                });
-            }
-            if released_on_link { cx.emit(ControlEvent::OpenLink(target)); }
-            return;
-        }
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 补收快速松手的最后一点。同一点不重复命中，避免标记展开后选区跳动。
         self.extend_drag_selection(event.position, cx);
-        self.finish_selection_drag(event, cx);
+        self.finish_selection_drag(event, window, cx);
     }
-    pub(super) fn finish_selection_drag(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn finish_selection_drag(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.finish_node_press(event, window, cx) { return true; }
         if self.gutter_drag.is_none() && self.host.interaction.dragging && self.horizontal_drag.is_none() && self.code_scroll_drag.is_none()
             && self.host.selection.range().is_empty() && !event.modifiers.modified()
             && self.host.pending_count() == 0 && let Some(marks) = &self.review_marks
@@ -1807,7 +1776,6 @@ impl NomoMark {
     }
     pub(super) fn end_drag(&mut self) {
         if self.host.interaction.dragging { self.blink.reset(); }
-        self.image_link_press = None;
         self.gutter_drag = None;
         self.selection_drag = None;
         self.table_drag_anchor = None;
@@ -2327,10 +2295,16 @@ impl NomoMark {
         let local = (selection.start.saturating_sub(base) as usize)
             ..(selection.end.saturating_sub(base) as usize);
         let revealed = if self.effective_mode() == ViewMode::Semantic && self.focus.is_focused(window) {
-            self.host
-                .interaction
-                .markers(&self.host.parsed, local)
-                .to_vec()
+            // 拖选期间沿用按下时看到的标记几何。松手再按最终两端展开，避免命中反复横跳。
+            if self.dragging_selection() && let Some((stamp, mode, visible, _)) = &self.layout_key
+                && stamp.identity == self.host.parsed.identity && *mode == self.mode {
+                visible.clone()
+            } else if self.cell_selection.is_some() {
+                // 选整格时不进入行内编辑，避免 ** 等标记撑高选中的行。
+                Vec::new()
+            } else {
+                self.host.interaction.markers(&self.host.parsed, local).to_vec()
+            }
         } else {
             Vec::new()
         };
@@ -2687,7 +2661,7 @@ impl NomoMark {
             {
                 paint_box(caret, if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
             }
-            self.paint_external_composition(&theme, window);
+            if self.replacement_start().is_none() { self.paint_external_composition(&theme, window); }
         });
         // 角标位于正文左侧留白，沿用外层编辑区裁切，不能套用正文矩形的裁切。
         if let Some(numbers) = &self.line_numbers {
@@ -2745,6 +2719,7 @@ impl EntityInputHandler for NomoMark {
         Some(utf8_to_utf16(text, marked.start)..utf8_to_utf16(text, marked.end))
     }
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.blink.reset();
         if self.finish_external_composition(true, cx) { return; }
         self.composition_templates.clear();
         self.host.interaction.end_composition();
@@ -2797,9 +2772,9 @@ impl EntityInputHandler for NomoMark {
         .is_err()
         {
             let identity = &self.host.parsed.identity;
-            self.document_caret_bounds(
+            self.replacement_start().map(|rect| (identity.clone(), rect)).or_else(|| self.document_caret_bounds(
                 self.host.selection.range().start.clamp(identity.from_byte, identity.to_byte),
-            )
+            ))
         } else {
             self.document_caret_bounds(
                 self.host.parsed.identity.from_byte
@@ -2877,6 +2852,7 @@ impl NomoMark {
         cx: &mut Context<Self>,
     ) {
         if self.host.editing_locked() { return; }
+        self.blink.reset();
         self.fresh_code_fence = false;
         if self.active_implicit_cell().is_some() {
             if mark || self.external_composition.is_some() {
@@ -3026,12 +3002,17 @@ impl NomoMark {
                 return;
             }
         }
+        // 预编辑的每次更新和最终上屏合并，前后的普通输入各自独立。
+        if mark && !self.host.interaction.composing { self.history_serial += 1; }
         let group = format!(
             "{}:typing:{}",
             self.host.parsed.identity.window_id, self.history_serial
         );
         let mut result = commands::EditResult { edits: vec![edit], selection: after, template_update };
         if self.effective_mode() == ViewMode::Semantic {
+            if !mark && !self.host.interaction.composing && !range.is_empty() && result.template_update.is_none() {
+                super::semantic_selection::balance_cut(&self.host.parsed, &mut result.edits[0], &mut result.selection);
+            }
             let shift = super::code_blocks::protect_input(&self.host.parsed, &mut result);
             start += shift;
             end += shift;
@@ -3055,6 +3036,7 @@ impl NomoMark {
                     self.host.interaction.end_composition();
                 }
                 if was_composing != self.host.interaction.composing {
+                    if was_composing { self.history_serial += 1; }
                     cx.emit(ControlEvent::CompositionChanged {
                         identity: self.host.parsed.identity.clone(),
                         active: self.host.interaction.composing,
@@ -3568,12 +3550,12 @@ impl Element for ControlElement {
             }
         });
         let view = self.control.downgrade();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left
                 && let Some(view) = view.upgrade()
-                && ((view.read(cx).host.interaction.dragging && !view.read(cx).pane_dragging()) || view.read(cx).image_link_press.is_some())
+                && view.read(cx).host.interaction.dragging && !view.read(cx).pane_dragging()
             {
-                view.update(cx, |view, cx| view.mouse_up(event, cx));
+                view.update(cx, |view, cx| view.mouse_up(event, window, cx));
             }
         });
         if control.host.presentation == Presentation::Editable {

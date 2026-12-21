@@ -274,7 +274,7 @@ fn collect(layout: &BlockLayout, top: f32, body_height: f32, out: &mut Vec<(Rang
             DisplayItem::CalloutHeader { y, size, source, .. } => (*source..*source, y + size / 2.0),
             DisplayItem::Image { y, h, source, .. } | DisplayItem::BlockControls { y, h, source, .. } =>
                 (source.clone(), y + h.min(body_height) / 2.0),
-            DisplayItem::Embed { y, h, source, .. } => (*source..*source, y + h.min(body_height) / 2.0),
+            DisplayItem::Embed { y, h, source, .. } => (source.clone(), y + h.min(body_height) / 2.0),
             _ => continue,
         };
         out.push((range, top + center));

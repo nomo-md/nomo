@@ -50,7 +50,7 @@ impl DocumentHost {
                 });
                 motion.position = event.position;
                 let target = host.update_drag_hit(pane, &mut motion, false, cx);
-                if host.control.update(cx, |v, cx| v.finish_selection_drag(event, cx)) { return; }
+                if host.control.update(cx, |v, cx| v.finish_selection_drag(event, window, cx)) { return; }
                 if let Some(target) = target && target != host.control {
                     let head = host.selection(cx).head_byte;
                     let id = &target.read(cx).host.parsed.identity;

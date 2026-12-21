@@ -77,7 +77,7 @@ pub enum DisplayItem {
     CopyButton { x: f32, y: f32, size: f32, text: Rc<str> },
     Disclosure { x:f32,y:f32,size:f32,source:usize,open:bool },
     /// 已渲染的公式或 Mermaid 图（位图在 `EmbedStore` 中，以 `key` 查找）；`source` 为块内源码偏移。
-    Embed { x: f32, y: f32, w: f32, h: f32, key: u64, source: usize },
+    Embed { x: f32, y: f32, w: f32, h: f32, key: u64, source: Range<usize> },
 }
 
 pub struct BlockLayout {
@@ -111,7 +111,7 @@ impl PointHit<'_> {
                 if whole_text && let Some(next) = next_code_line { range.end = range.end.max(next); }
                 Some(range)
             }
-            Self::Object { caret, source } => Some(if whole_text { source } else { caret..caret }),
+            Self::Object { source, .. } => Some(source),
         }
     }
 }
@@ -268,7 +268,7 @@ impl BlockLayout {
             DisplayItem::BlockControls { x: ix, y: iy, w, h, source, .. }
                 if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => Some(source.start),
             DisplayItem::Embed { x: ix, y: iy, w, h, source, .. }
-                if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => Some(*source),
+                if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => Some(source.start),
             DisplayItem::Text { x: ix, y: iy, layout, map } => {
                 let at = layout.object_at_point(x - ix, y - iy)?;
                 map.iter().find(|segment| segment.text.contains(&at)).map(|segment| segment.source)
@@ -293,10 +293,9 @@ impl BlockLayout {
                         else { accept(segment.source); accept(segment.source_end); }
                     }
                 }
-                DisplayItem::Image { source, .. } | DisplayItem::BlockControls { source, .. } => {
+                DisplayItem::Image { source, .. } | DisplayItem::Embed { source, .. } | DisplayItem::BlockControls { source, .. } => {
                     accept(source.start); accept(source.end);
                 }
-                DisplayItem::Embed { source, .. } => accept(*source),
                 _ => {}
             }
         }
@@ -312,8 +311,8 @@ impl BlockLayout {
             match item {
                 DisplayItem::CodeBody { body, .. } => { if let Some(next) = body.code.horizontal_caret(at, unit, forward) { accept(next); } }
                 DisplayItem::Horizontal { layout, .. } => { if let Some(next) = layout.horizontal_caret(at, unit, forward) { accept(next); } }
-                DisplayItem::Image { source, .. } => accept(if forward { if at < source.start { source.start } else { source.end } } else if at > source.end { source.end } else { source.start }),
-                DisplayItem::Embed { source, .. } => accept(*source),
+                DisplayItem::Image { source, .. } | DisplayItem::Embed { source, .. }
+                | DisplayItem::BlockControls { source, kind: "rule", .. } => accept(if forward { if at < source.start { source.start } else { source.end } } else if at > source.end { source.end } else { source.start }),
                 DisplayItem::Text { layout, map, .. } => {
                     let Some(first) = map.iter().map(|segment| segment.source).min() else { continue; };
                     let last = map.iter().map(|segment| segment.source_end).max().unwrap_or(first);
@@ -353,7 +352,8 @@ impl BlockLayout {
             match item {
                 DisplayItem::CodeBody { source, body, .. } if source.contains(&at) => return body.code.line_boundary_with_affinity(at, end, upstream),
                 DisplayItem::Horizontal { source, layout, .. } if source.start <= at && at <= source.end => return layout.line_boundary_with_affinity(at, end, upstream),
-                DisplayItem::Image { source, .. } if source.start <= at && at <= source.end => {
+                DisplayItem::Image { source, .. } | DisplayItem::Embed { source, .. }
+                | DisplayItem::BlockControls { source, kind: "rule", .. } if source.start <= at && at <= source.end => {
                     let boundary = if end { source.end } else { source.start };
                     if at < source.end || upstream { return Some(boundary); }
                     image_boundary = Some(boundary);
@@ -433,11 +433,12 @@ impl BlockLayout {
                     let Some(at) = body.code.source_at((x-left-body.gutter).clamp(0.0, width)+sx, local_y+sy) else { continue; };
                     (at, y + local_y, *left, left + w)
                 }
-                DisplayItem::Image { x: left, y, w, h, source, .. } => {
+                DisplayItem::Image { x: left, y, w, h, source, .. }
+                | DisplayItem::Embed { x: left, y, w, h, source, .. }
+                | DisplayItem::BlockControls { x: left, y, w, h, source, kind: "rule", .. } => {
                     let at = if x < left + w / 2.0 { source.start } else { source.end };
                     (at, y + h / 2.0, *left, left + w)
                 }
-                DisplayItem::Embed { x: left, y, w, h, source, .. } => (*source, y + h / 2.0, *left, left + w),
                 _ => continue,
             };
             let distance = if down { center - edge } else { edge - center };
@@ -506,19 +507,15 @@ impl BlockLayout {
                 }
                 continue;
             }
-            if let DisplayItem::Image { x: ix, y: iy, w, h, source, .. } = item {
+            if let DisplayItem::Image { x: ix, y: iy, w, h, source, .. }
+                | DisplayItem::Embed { x: ix, y: iy, w, h, source, .. }
+                | DisplayItem::BlockControls { x: ix, y: iy, w, h, source, kind: "rule", .. } = item {
                 if y >= *iy && y <= iy + h {
                     let distance = (0.0, (ix - x).max(x - (ix + w)).max(0.0));
                     if best.as_ref().is_none_or(|(current, _)| distance < *current) {
                         let edge = if x < ix + w / 2.0 { source.start } else { source.end };
                         best = Some((distance, PointHit::Object { caret: edge, source: source.clone() }));
                     }
-                }
-                continue;
-            }
-            if let DisplayItem::Embed { x: ix, y: iy, w, h, source, .. } = item {
-                if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h {
-                    return Some(PointHit::Object { caret: *source, source: *source..*source });
                 }
                 continue;
             }
@@ -576,7 +573,7 @@ impl BlockLayout {
                 for (sx,sy,sw,sh) in layout.source_ranges_rects(ranges,base,(clip.start-y)..(clip.end-y)) {let left=(sx-offset.get()).max(0.0);let right=(sx+sw-offset.get()).min(*w);if right>left{rects.push((x+left,y+sy,right-left,sh));}}
                 continue;
             }
-            if let DisplayItem::Image{x,y,w,h,source,..}=item{
+            if let DisplayItem::Image{x,y,w,h,source,..} | DisplayItem::Embed{x,y,w,h,source,..}=item{
                 if y + h < clip.start || *y > clip.end { continue; }
                 if !overlaps(source.start,source.end).is_empty(){rects.push((*x,*y,*w,*h));}continue;
             }
@@ -644,7 +641,9 @@ impl BlockLayout {
                 }
                 continue;
             }
-            if let DisplayItem::Image { x, y, w, h, source: range, .. } = item {
+            if let DisplayItem::Image { x, y, w, h, source: range, .. }
+                | DisplayItem::Embed { x, y, w, h, source: range, .. }
+                | DisplayItem::BlockControls { x, y, w, h, source: range, kind: "rule", .. } = item {
                 if range.start <= source && source <= range.end {
                     let caret_x = if source == range.start { *x } else { x + w };
                     let caret = (caret_x, *y, *h);
@@ -1254,7 +1253,7 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                         && text_map.last().is_some_and(|seg| seg.source_end == range.end)
                         && source[..range.end].ends_with('\n');
                     let body = if open_tail { text.as_str() } else { text.strip_suffix('\n').unwrap_or(&text) };
-                    builder.code_block(&lang, body, text_start.unwrap_or(empty_start), &text_map, range.start);
+                    builder.code_block(&lang, body, text_start.unwrap_or(empty_start), &text_map, range.clone());
                 }
                 Tag::List(start) => {
                     builder.flush_paragraph();
@@ -1476,7 +1475,7 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                     if let Some(map) = builder.para.map.last_mut() { map.source_end = range.end; }
                 }
             }
-            Event::DisplayMath(tex) => builder.display_math(&tex, range.start + 2),
+            Event::DisplayMath(tex) => builder.display_math(&tex, range.clone()),
             Event::InlineHtml(html) if crate::nomo_mark::comments::is_lint_directive(&html) => {},
             Event::InlineHtml(html) if builder.controlled && crate::nomo_mark::comments::content(&html).is_some() => {
                 let content = crate::nomo_mark::comments::content(&html).unwrap();
@@ -2015,13 +2014,14 @@ impl Builder<'_> {
         self.gap(18.0 * self.env.metrics.zoom);
     }
 
-    fn code_block(&mut self, lang: &str, text: &str, text_start: usize, text_map:&[MapSeg], block_start: usize) {
+    fn code_block(&mut self, lang: &str, text: &str, text_start: usize, text_map:&[MapSeg], span: Range<usize>) {
+        let block_start = span.start;
         self.flush_paragraph();
         if self.controlled && self.code_slice.is_none_or(|(_, bytes, _)| bytes == 0) { self.gap(18.0 * self.env.metrics.zoom); }
         self.apply_gap();
         let mut failure = None;
         if lang == "mermaid" && !text.trim().is_empty() {
-            match self.mermaid(text, text_start, block_start) {
+            match self.mermaid(text, span) {
                 Ok(()) => {
                     self.gap(self.env.metrics.paragraph_gap());
                     return;
@@ -2129,7 +2129,7 @@ impl Builder<'_> {
     }
 
     /// 块级公式：就绪时居中显示位图（过宽时等比缩小到可用宽度）；渲染中或失败时显示源码框，失败另附原因。
-    fn display_math(&mut self, tex: &str, source: usize) {
+    fn display_math(&mut self, tex: &str, span: Range<usize>) {
         self.flush_paragraph();
         self.apply_gap();
         let metrics = self.env.metrics;
@@ -2141,7 +2141,7 @@ impl Builder<'_> {
             let h = note.height();
             self.items.push(DisplayItem::Text { x: self.indent + (width - note.max_line_width()) / 2.0,
                 y: self.y + 8.0 * metrics.zoom, layout: note,
-                map: vec![MapSeg { text: 0..placeholder.len(), source, source_end: source + tex.len(), exact: false }] });
+                map: vec![MapSeg { text: 0..placeholder.len(), source: span.start, source_end: span.end, exact: false }] });
             self.y += h + 16.0 * metrics.zoom;
             self.gap(metrics.paragraph_gap());
             return;
@@ -2152,9 +2152,9 @@ impl Builder<'_> {
             let top = self.y;
             let first = self.items.len();
             let (x, w, h) = self.fit_wide(info.width, info.height);
-            self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source });
+            self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source: span.clone() });
             self.y += h + pad * 2.0;
-            self.wrap_horizontal(first, source..source + tex.len(), top, width, w);
+            self.wrap_horizontal(first, span, top, width, w);
             self.gap(metrics.paragraph_gap());
             return;
         }
@@ -2169,7 +2169,7 @@ impl Builder<'_> {
         let note_height = note.as_ref().map_or(0.0, |note| note.height());
         let height = layout.height() + note_height + 20.0 * metrics.zoom;
         self.items.push(DisplayItem::Rect { x: self.indent, y: self.y, w: width, h: height, paint: Paint::CodeBg, radius: 8.0, border: None });
-        let map = vec![MapSeg { text: 0..spec.text.len(), source, source_end: source + 1, exact: false }];
+        let map = vec![MapSeg { text: 0..spec.text.len(), source: span.start, source_end: span.end, exact: false }];
         self.items.push(DisplayItem::Text { x: self.indent + (width - text_width) / 2.0, y: self.y + 10.0 * metrics.zoom, layout: layout.clone(), map });
         if let Some(note) = note {
             self.items.push(DisplayItem::Text { x: self.indent + 16.0, y: self.y + 10.0 * metrics.zoom + layout.height(), layout: note, map: Vec::new() });
@@ -2197,7 +2197,7 @@ impl Builder<'_> {
 
     /// Mermaid 代码块：就绪时居中显示，过宽时在本节点内滚动；渲染中显示占位框。
     /// 返回 Ok 表示已按图表处理；Err 携带失败原因，调用方退回代码块并在标签中显示原因。
-    fn mermaid(&mut self, text: &str, source: usize, block_start: usize) -> Result<(), String> {
+    fn mermaid(&mut self, text: &str, span: Range<usize>) -> Result<(), String> {
         let metrics = self.env.metrics;
         let width = self.width - self.indent;
         let (key, state) = (self.env.embed)(EmbedKind::Mermaid, text);
@@ -2205,7 +2205,7 @@ impl Builder<'_> {
             // 工具栏属于节点容器，不随位图居中或横向滚动移动，也不遮住图表内容。
             let height = 32.0 * metrics.zoom;
             self.items.push(DisplayItem::BlockControls { x: self.indent, y: self.y, w: width, h: height,
-                source: block_start..source + text.len(), kind: "diagram-toolbar" });
+                source: span.clone(), kind: "diagram-toolbar" });
             self.y += height;
         }
         match state {
@@ -2214,9 +2214,9 @@ impl Builder<'_> {
                 let top = self.y;
                 let first = self.items.len();
                 let (x, w, h) = self.fit_wide(info.width, info.height);
-                self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source });
+                self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source: span.clone() });
                 self.y += h + pad * 2.0;
-                self.wrap_horizontal(first, source..source + text.len(), top, width, w);
+                self.wrap_horizontal(first, span, top, width, w);
                 Ok(())
             }
             EmbedState::Pending | EmbedState::Failed(_) if self.controlled || matches!(&state, EmbedState::Pending) => {
@@ -2228,7 +2228,8 @@ impl Builder<'_> {
                 self.items.push(DisplayItem::Rect { x: self.indent, y: self.y, w: width, h, paint: Paint::CodeBg, radius: 8.0, border: Some(Paint::CodeBorder) });
                 let note = Rc::new(self.note_layout(label, color, width - 32.0));
                 let note_width = note.max_line_width();
-                self.items.push(DisplayItem::Text { x: self.indent + (width - note_width) / 2.0, y: self.y + (h - note.height()) / 2.0, layout: note, map: Vec::new() });
+                self.items.push(DisplayItem::Text { x: self.indent + (width - note_width) / 2.0, y: self.y + (h - note.height()) / 2.0,
+                    map: vec![MapSeg { text: 0..note.text.len(), source: span.start, source_end: span.end, exact: false }], layout: note });
                 self.y += h;
                 Ok(())
             }
@@ -2995,6 +2996,27 @@ pub(crate) fn percent_decode(url: &str) -> String {
 mod tests {
     use super::{Container, ParaBuilder, map_to_source, paragraph_end_gap};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    #[test]
+    fn selection_covers_both_edges_of_block_objects() {
+        use super::{BlockLayout, DisplayItem};
+        use crate::nomo_mark::navigation::CursorUnit::Grapheme;
+        for item in [
+            DisplayItem::Embed { x: 4., y: 0., w: 60., h: 25., key: 1, source: 12..32 },
+            DisplayItem::BlockControls { x: 4., y: 0., w: 60., h: 25., source: 12..32, kind: "rule" },
+            DisplayItem::Image { x: 4., y: 0., w: 60., h: 25., source: 12..32, path: None },
+        ] {
+            let layout = BlockLayout { height: 25., items: vec![item] };
+            assert_eq!(layout.pointer_source_at(5., 4.), Some(12));
+            assert_eq!(layout.pointer_source_at(63., 4.), Some(32));
+            assert_eq!(layout.pointer_selection_at(55., 4., false), Some(12..32));
+            assert_eq!(layout.horizontal_caret(12, Grapheme, true), Some(32));
+            assert_eq!(layout.horizontal_caret(32, Grapheme, false), Some(12));
+            assert_eq!(layout.caret_at(32), Some((64.,0.,25.)));
+            assert_eq!(layout.source_rects_clipped(8..32, 0.0..30.), vec![(4.,0.,60.,25.)]);
+            assert!(layout.source_rects_clipped(32..36, 0.0..30.).is_empty());
+        }
+    }
 
     #[test]
     fn html_alignment_requires_complete_markdown_wrapper_in_window() {

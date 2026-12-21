@@ -13,8 +13,18 @@ fn selection_follows_the_current_fragment_in_both_directions() {
     let split = source.find("Row 65").unwrap() as u64;
     assert_eq!(first.input.to_byte, split);
     let second = port.load_group(0, split, None, &request).unwrap();
-    let a = WindowHostAdapter::new(first.input, "first", 0, first.context).unwrap();
+    let mut a = WindowHostAdapter::new(first.input, "first", 0, first.context).unwrap();
     let mut b = WindowHostAdapter::new(second.input, "second", 0, second.context).unwrap();
+    for view in [&mut a, &mut b] {
+        let stamp = LayoutStamp {
+            identity: view.parsed.identity.clone(),
+            width: 600.,
+            font_generation: 0,
+            resource_generation: 0,
+            zoom: 1.,
+        };
+        view.mark_layout_ready(stamp, 32.).unwrap();
+    }
     b.set_readonly(true);
     let status = port.status().unwrap();
     let offset_source = source.clone();
@@ -36,7 +46,9 @@ fn selection_follows_the_current_fragment_in_both_directions() {
             let viewport = &mut h.panes[0].viewport;
             viewport.dirty = false;
             viewport.mounts.push(viewport_ui::Mounted {
-                view: second.clone(), _subscription: cx.subscribe(&second, DocumentHost::event), height: 32.0,
+                view: second.clone(),
+                _subscription: cx.subscribe(&second, DocumentHost::event),
+                height: 32.0,
             });
         });
         let select = |view: &Entity<NomoMark>, selection: DocumentSelection, cx: &mut gpui::App| {
@@ -52,6 +64,9 @@ fn selection_follows_the_current_fragment_in_both_directions() {
         assert_eq!(host.read(cx).port.copy_range(0, host.read(cx).selection(cx).range()).unwrap(), "Row 65");
         let old = first.read(cx).host.selection.range();
         assert!(old.is_empty() || old.start >= split, "first fragment kept {old:?}");
+        select(&second, DocumentSelection { anchor_byte: left.anchor_byte, head_byte: right.head_byte }, cx);
+        second.update(cx, |v, cx| v.test_cancel_composition(cx));
+        assert_eq!(host.read(cx).port.copy_range(0, 0..source.len() as u64).unwrap(), source);
         select(&first, left, cx);
         let old = second.read(cx).host.selection.range();
         assert!(old.is_empty() || old.end <= split, "second fragment kept {old:?}");
@@ -61,10 +76,9 @@ fn selection_follows_the_current_fragment_in_both_directions() {
         assert_eq!(host.read(cx).port.copy_range(0, reverse.range()).unwrap(), "Row 64 alpha beta gamma\n\nRow 65");
         select(&first, DocumentSelection::caret(left.anchor_byte), cx);
         assert!(second.read(cx).host.selection.range().is_empty());
-        for (from, to, source_view, target_view) in [
-            ("Row 60", "Row 70", &first, &second),
-            ("Row 70", "Row 50", &second, &first),
-        ] {
+        for (from, to, source_view, target_view) in
+            [("Row 60", "Row 70", &first, &second), ("Row 70", "Row 50", &second, &first)]
+        {
             let from = fragment(from).anchor_byte;
             let to = fragment(to).head_byte;
             let selection = DocumentSelection { anchor_byte: from, head_byte: to };

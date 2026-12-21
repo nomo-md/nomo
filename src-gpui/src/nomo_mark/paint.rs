@@ -339,7 +339,7 @@ pub(super) fn paint_block(
 ) {
     let origin = bounds.origin;
     // 选区叠在块与行内底色上，字形随后绘制。
-    paint_layer(layout, origin, clip.clone(), true, theme, store, window, cx);
+    paint_layer(layout, origin, clip.clone(), true, None, theme, store, window, cx);
     let hit_rects = hit.map_or_else(Vec::new, |range| layout.source_ranges_rects(&[range], base, clip.clone()));
     // 行内格式可将同一视觉行的命中拆成多个矩形；底色只画一次。
     let mut previous_row = None;
@@ -380,8 +380,8 @@ pub(super) fn paint_block(
             paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.callout_warning.opacity(0.28), 2.0, None, window);
         }
     }
-    if let Some(selection) = selection {
-        for (x, y, w, h) in layout.source_rects_clipped(selection, clip.clone()) {
+    if let Some(selection) = &selection {
+        for (x, y, w, h) in layout.source_rects_clipped(selection.clone(), clip.clone()) {
             paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.selection, 0.0, None, window);
         }
     }
@@ -392,7 +392,7 @@ pub(super) fn paint_block(
     for (x, y, w, h) in hit_rects {
         paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.accent.opacity(0.20), 2.0, Some((theme.accent_strong, 1.0)), window);
     }
-    paint_layer(layout, origin, clip, false, theme, store, window, cx);
+    paint_layer(layout, origin, clip, false, selection.as_ref(), theme, store, window, cx);
 }
 
 fn paint_layer(
@@ -400,12 +400,18 @@ fn paint_layer(
     origin: Point<Pixels>,
     clip: Range<f32>,
     background: bool,
+    selection: Option<&Range<usize>>,
     theme: &Theme,
     store: &ImageStore,
     window: &mut Window,
     cx: &App,
 ) {
     let embeds = cx.global::<EmbedStore>();
+    // 不透明的位图会完全盖住下方的文字选区，最后叠加一层可辨识的轮廓。
+    let selected = |range: &Range<usize>| selection.is_some_and(|r| r.start < range.end && range.start < r.end);
+    let overlay = |bounds, window: &mut Window| {
+        paint_box(bounds, theme.accent.opacity(0.18), 2., Some((theme.accent.opacity(0.8), 1.)), window);
+    };
     let resolve = |paint: Paint| -> Hsla {
         match paint {
             Paint::Border => theme.border,
@@ -452,12 +458,12 @@ fn paint_layer(
                 let left = origin + point(px(*x), px(*y));
                 if body.gutter > 0.0 {
                     window.with_content_mask(Some(gpui::ContentMask { bounds: Bounds::new(left, size(px(body.gutter), px(height))) }), |window| {
-                        paint_layer(&body.numbers, left-point(px(0.0), px(dy)), local_clip.clone(), background, theme, store, window, cx);
+                        paint_layer(&body.numbers, left-point(px(0.0), px(dy)), local_clip.clone(), background, None, theme, store, window, cx);
                     });
                 }
                 let content = left + point(px(body.gutter), px(0.0));
                 window.with_content_mask(Some(gpui::ContentMask { bounds: Bounds::new(content, size(px(width), px(height))) }), |window| {
-                    paint_layer(&body.code, content-point(px(dx), px(dy)), local_clip, background, theme, store, window, cx);
+                    paint_layer(&body.code, content-point(px(dx), px(dy)), local_clip, background, selection, theme, store, window, cx);
                 });
                 if background {
                     let inset = body.scrollbar*0.25;
@@ -492,6 +498,7 @@ fn paint_layer(
                         origin + point(px(x - offset.get()), px(*y)),
                         (clip.start - y)..(clip.end - y).min(*h - 8.0),
                         background,
+                        selection,
                         theme,
                         store,
                         window,
@@ -575,7 +582,7 @@ fn paint_layer(
                     window,
                 );
             }
-            DisplayItem::Text { x, y, layout, .. } => {
+            DisplayItem::Text { x, y, layout, map } => {
                 if y + layout.height() < clip.start || *y > clip.end {
                     continue;
                 }
@@ -587,7 +594,7 @@ fn paint_layer(
                 }
                 layout.paint_foreground(text_origin, text_clip.clone(), theme, window);
                 // 行内公式位图按基线贴到占位位置。
-                for (key, ox, oy, w, h) in layout.object_rects_clipped(text_clip) {
+                for (at, key, ox, oy, w, h) in layout.object_rects_with_offsets(text_clip) {
                     let image = match key {
                         crate::layout::InlineAsset::MathInput => {
                             let bounds = Bounds::new(origin + point(px(x + ox), px(y + oy)), size(px(w), px(h)));
@@ -623,10 +630,13 @@ fn paint_layer(
                             let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
                         }
                     }
+                    if selection.is_some() && map.iter().any(|seg| seg.text.contains(&at) && selected(&(seg.source..seg.source_end))) {
+                        overlay(Bounds::new(origin + point(px(x + ox), px(y + oy)), size(px(w), px(h))), window);
+                    }
                 }
             }
             DisplayItem::Embed {
-                x, y, w, h, key, ..
+                x, y, w, h, key, source
             } => {
                 if y + h < clip.start || *y > clip.end {
                     continue;
@@ -641,9 +651,10 @@ fn paint_layer(
                         if !visible.is_empty() { paint_resource_notice(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text(embeds.notice_key(*key)), visible, theme, window); }
                     },
                 }
+                if selected(source) { overlay(bounds, window); }
             }
             DisplayItem::Image {
-                x, y, w, h, path, ..
+                x, y, w, h, path, source
             } => {
                 if y + h < clip.start || *y > clip.end {
                     continue;
@@ -662,6 +673,7 @@ fn paint_layer(
                     }
                     None => paint_box(bounds, theme.code_bg, 6.0, None, window),
                 }
+                if selected(source) { overlay(bounds, window); }
             }
             DisplayItem::CopyButton {
                 x, y, size: side, ..
