@@ -411,13 +411,15 @@ impl DocumentHost {
         let view=self.control.read(cx);
         let fallback=view.host.selection.head_byte;
         let retained=view.host.parsed.identity.from_byte..view.host.parsed.identity.to_byte;
+        let includes_end = retained.end == self.total_bytes;
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let (revision, selection) = port.history(port.status()?.revision, redo)?;
             let byte = selection.map_or(fallback, |s| s.head_byte);
             // 撤销仍落在当前窗口时先保留原结构起点；直接从光标加载会裁掉前面的可见内容。
-            let at=if retained.start<=byte && byte<=retained.end {retained.start}else{byte};
+            // 重做文末输入或撤销末尾删除时，恢复的光标可能已经超过旧文末。
+            let at = if byte >= retained.start && (byte <= retained.end || includes_end) { retained.start } else { byte };
             let loaded=port.load_group(revision,at,None,&request)?;
             let loaded=if loaded.input.from_byte<=byte && byte<=loaded.input.to_byte {loaded}
                 else {port.load_group(revision,byte,None,&request)?};

@@ -95,6 +95,128 @@ const WHEEL_EASE_DURATION: Duration = Duration::from_millis(80);
 #[derive(Clone, Copy)]
 pub(super) struct ReadingAnchor { byte: u64, fraction: f32, revision: Option<u64>, view_only: bool, edge: Option<ReadingEdge>, motion: Option<OutlineScrollMotion> }
 
+impl ReadingAnchor {
+    fn belongs_to(self, id: &WindowIdentity, total: u64) -> bool {
+        // 连续撤销时旧修订可能仍在显示。交界处的光标归后一片段，文末除外。
+        self.revision.is_none_or(|rev| rev == id.revision) && id.from_byte <= self.byte
+            && (self.byte < id.to_byte || self.byte == total && self.byte == id.to_byte)
+    }
+}
+
+// 只比较历史切换前后已加载的同起点片段，不读取全文或保留历史视图。
+fn history_anchor(
+    before: &str, after: &DocumentWindow, (old_total, new_total): (u64, u64), head: u64,
+    edge: Option<ReadingAnchor>, visible_fraction: impl Fn(u64) -> Option<f32>,
+    sample: impl Fn(f32) -> Option<u64>,
+) -> Option<ReadingAnchor> {
+    let base = after.from_byte;
+    let restored = usize::try_from(head.checked_sub(base)?).ok()?;
+    let text = after.text.as_str();
+    if !text.is_char_boundary(restored) { return None; }
+    let mut prefix = before.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+    while !before.is_char_boundary(prefix) || !text.is_char_boundary(prefix) { prefix -= 1; }
+    let mut suffix = before.as_bytes()[prefix..].iter().rev().zip(text.as_bytes()[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b).count();
+    while !before.is_char_boundary(before.len() - suffix) || !text.is_char_boundary(text.len() - suffix) { suffix -= 1; }
+    let target = if restored <= prefix { restored }
+        else if restored >= text.len() - suffix { before.len() - (text.len() - restored) }
+        else { prefix };
+    // 屏外修改仍导航到历史选区，不能用阅读位置把修改藏起来。
+    let target_fraction = visible_fraction(base + target as u64)?;
+    let revision = Some(after.revision);
+    let at = |byte, fraction| ReadingAnchor { byte, fraction, revision, view_only: false, edge: None, motion: None };
+    // 短文档重做多段输入时原文首仍可见，固定它会让新的文末光标落到屏外。
+    if head > old_total && head == new_total && !matches!(edge.and_then(|a| a.edge), Some(ReadingEdge::Bottom)) {
+        return Some(at(head, target_fraction));
+    }
+    if let Some(mut anchor) = edge {
+        if matches!(anchor.edge, Some(ReadingEdge::Bottom)) { anchor.byte = new_total; }
+        anchor.revision = revision;
+        return Some(anchor);
+    }
+
+    // 优先固定上方未变化的可见文字，避免恢复公式等对象高度时带动整页。
+    for fraction in [0.0, 0.08, 0.3] {
+        let Some(byte) = sample(fraction) else { continue; };
+        let Some(local) = byte.checked_sub(base).map(|v| v as usize) else { continue; };
+        if local > before.len() { continue; }
+        let mapped = if local <= prefix { byte }
+            else if fraction == 0.3 && local >= before.len() - suffix
+                && text.len() as i128 - before.len() as i128 == new_total as i128 - old_total as i128 {
+                base + (text.len() - (before.len() - local)) as u64
+            } else { continue; };
+        if let Some(y) = visible_fraction(byte) { return Some(at(mapped, y)); }
+    }
+    // 取样处为裁切的图片、空白或邻窗时，沿用已确认可见的编辑行高度。
+    (head < after.to_byte || head == new_total).then(|| at(head, target_fraction))
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn window(text: &str) -> DocumentWindow {
+        DocumentWindow {
+            document_id: "history".into(), revision: 4, from_byte: 899_900, to_byte: 899_900 + text.len() as u64,
+            text: text.into(), inline_templates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn history_keeps_visible_last_line_below_image_on_undo_and_redo() {
+        for (old, new) in [("图\n末行。1", "图\n末行。"), ("图\n末行。", "图\n末行。1")] {
+            let after = window(new);
+            let end = after.from_byte + old.len() as u64;
+            let point = after.from_byte + old.len().min(new.len()) as u64;
+            for sample in [None, Some(after.from_byte - 1), Some(after.from_byte)] {
+                // 采样点分别为空白、邻窗和顶边被裁掉的图片，只有修改行可见。
+                let anchor = history_anchor(old, &after, (end, after.to_byte), after.to_byte, None,
+                    |byte| (byte == point).then_some(0.53), |_| sample).unwrap();
+                assert_eq!((anchor.byte, anchor.fraction, anchor.revision), (after.to_byte, 0.53, Some(4)));
+                let mut id = WindowIdentity::from_window(&after, "current", 0);
+                assert!(anchor.belongs_to(&id, after.to_byte));
+                assert!(!anchor.belongs_to(&id, after.to_byte + 1));
+                id.revision -= 1;
+                assert!(!anchor.belongs_to(&id, after.to_byte));
+            }
+        }
+    }
+
+    #[test]
+    fn history_reveals_extended_end_when_redo_outgrows_short_document() {
+        let mut after = window(&format!("甲{}", "\n\n恢复的段落".repeat(40)));
+        after.from_byte = 0;
+        after.to_byte = after.text.len() as u64;
+        let base = after.from_byte;
+        let old_end = base + "甲".len() as u64;
+        let top = ReadingAnchor { byte: 0, fraction: 0.0, revision: None, view_only: false,
+            edge: Some(ReadingEdge::Top), motion: None };
+        let anchor = history_anchor("甲", &after, (old_end, after.to_byte), after.to_byte, Some(top),
+            |byte| (byte == old_end).then_some(0.05), |_| Some(base)).unwrap();
+        assert!(anchor.edge.is_none());
+        assert_eq!((anchor.byte, anchor.fraction), (after.to_byte, 0.05));
+    }
+
+    #[test]
+    fn history_prefers_stable_text_but_reveals_offscreen_changes() {
+        let after = window("标题\n正文");
+        let base = after.from_byte;
+        let old = "标题\n正文1";
+        let totals = (after.to_byte + 1, after.to_byte);
+        let sample = |_| Some(base);
+        let anchor = history_anchor(old, &after, totals, after.to_byte, None,
+            |byte| Some(if byte == base { 0.08 } else { 0.62 }), sample).unwrap();
+        assert_eq!((anchor.byte, anchor.fraction), (base, 0.08));
+        assert!(history_anchor(old, &after, totals, after.to_byte, None,
+            |byte| (byte == base).then_some(0.08), sample).is_none());
+        let edge = ReadingAnchor { byte: totals.0, fraction: 1.0, revision: None, view_only: false,
+            edge: Some(ReadingEdge::Bottom), motion: None };
+        let anchor = history_anchor(old, &after, totals, after.to_byte, Some(edge), |_| Some(0.48), sample).unwrap();
+        assert!(matches!(anchor.edge, Some(ReadingEdge::Bottom)));
+        assert_eq!(anchor.byte, totals.1);
+    }
+}
+
 const SCROLLBAR_EDGE_WIDTH: f32 = 20.0;
 const SCROLLBAR_IDLE: Duration = Duration::from_millis(900);
 
@@ -329,10 +451,7 @@ impl DocumentHost {
         }
         self.schedule_viewport(16, cx);
     }
-    fn reading_anchor(&self, pane:usize, cx:&gpui::App) -> Option<ReadingAnchor> {
-        let bounds=self.panes[pane].scroll.bounds();
-        let height=f32::from(bounds.size.height);
-        if height<=0.0 {return None;}
+    fn reading_edge(&self, pane:usize, cx:&gpui::App) -> Option<ReadingAnchor> {
         // 位于真正的文首/文末时跟随边缘，不能用中部锚点把尾行挤出视口。
         if self.panes[pane].scroll.offset().y>=px(-0.5) && self.visible_source_bounds(pane,0,cx).is_some() {
             return Some(ReadingAnchor {byte:0,fraction:0.0,revision:None,view_only:false,edge:Some(ReadingEdge::Top),motion:None});
@@ -341,6 +460,13 @@ impl DocumentHost {
         if -scroll.offset().y >= scroll.max_offset().y - px(0.5) && self.visible_source_bounds(pane,self.total_bytes,cx).is_some() {
             return Some(ReadingAnchor {byte:self.total_bytes,fraction:1.0,revision:None,view_only:false,edge:Some(ReadingEdge::Bottom),motion:None});
         }
+        None
+    }
+    fn reading_anchor(&self, pane:usize, cx:&gpui::App) -> Option<ReadingAnchor> {
+        let bounds=self.panes[pane].scroll.bounds();
+        let height=f32::from(bounds.size.height);
+        if height<=0.0 {return None;}
+        if let Some(edge) = self.reading_edge(pane, cx) { return Some(edge); }
         let y=f32::from(bounds.origin.y)+height*0.3;
         self.panes[pane].viewport.mounts.iter().find_map(|mount| {
             mount.view.read(cx).source_at_screen_y(y).map(|(byte,line_y)|ReadingAnchor {
@@ -367,55 +493,27 @@ impl DocumentHost {
             (bounds.top()>=viewport.top()-px(0.5) && bounds.bottom()<=viewport.bottom()+px(0.5)).then_some(bounds)
         })
     }
-    /// 只比较撤销前后已经加载的片段；不复制正文，也不猜测跨窗口的字节映射。
+    /// 只用当前输入窗口的几何，避免把相邻片段的末端或旧修订当作当前光标。
     pub(super) fn history_reading_anchor(&self, loaded:&super::super::session_window::LoadedWindow, selection:Option<DocumentSelection>, cx:&Context<Self>) -> Option<ReadingAnchor> {
-        let pane=self.active_pane;
-        let mut anchor=self.reading_anchor(pane,cx)?;
-        let before=self.control.read(cx);
-        let old=&before.host.parsed;
-        if old.identity.from_byte!=loaded.input.from_byte {return None;}
-        let a=old.source.as_ref();
-        let b=loaded.input.text.as_str();
-        let mut prefix=a.bytes().zip(b.bytes()).take_while(|(a,b)|a==b).count();
-        while !a.is_char_boundary(prefix) || !b.is_char_boundary(prefix) {prefix-=1;}
-        let mut suffix=a.as_bytes()[prefix..].iter().rev().zip(b.as_bytes()[prefix..].iter().rev()).take_while(|(a,b)|a==b).count();
-        while !a.is_char_boundary(a.len()-suffix) || !b.is_char_boundary(b.len()-suffix) {suffix-=1;}
-        let restored=selection?.head_byte.checked_sub(loaded.input.from_byte)? as usize;
-        if restored>b.len() {return None;}
-        let target=if restored<=prefix {restored} else if restored>=b.len()-suffix {a.len()-(b.len()-restored)} else {prefix};
-        // 撤销目标原本不可见时仍沿用文档导航，不能为了保留阅读位置隐藏实际修改。
-        self.visible_source_bounds(pane,old.identity.from_byte+target as u64,cx)?;
-        if anchor.edge.is_none() {
-            // 公式等对象恢复高度时优先固定上方未改动的可见文字，避免跟随对象下方内容挪动画面。
-            let viewport=self.panes[pane].scroll.bounds();
-            let height=f32::from(viewport.size.height);
-            for fraction in [0.0,0.08] {
-                let y=f32::from(viewport.top())+height*fraction;
-                let located=self.panes[pane].viewport.mounts.iter().find_map(|mount|mount.view.read(cx).source_at_screen_y(y));
-                if let Some((byte,line_y))=located {
-                    if old.identity.from_byte<=byte && byte<=old.identity.from_byte+prefix as u64
-                        && self.visible_source_bounds(pane,byte,cx).is_some() {
-                        anchor.byte=byte;
-                        anchor.fraction=((line_y-f32::from(viewport.top()))/height).clamp(0.0,1.0);
-                        break;
-                    }
-                }
+        let pane = self.active_pane;
+        let before = self.control.read(cx);
+        let old = &before.host.parsed;
+        if old.identity.from_byte != loaded.input.from_byte { return None; }
+        let viewport = self.panes[pane].scroll.bounds();
+        let height = f32::from(viewport.size.height);
+        if height <= 0.0 { return None; }
+        let visible_fraction = |byte| {
+            let (_, bounds) = before.caret_bounds(byte)?;
+            if bounds.top() < viewport.top() - px(0.5) || bounds.bottom() > viewport.bottom() + px(0.5) {
+                return None;
             }
-        }
-        anchor.byte=match anchor.edge {
-            Some(ReadingEdge::Top)=>0,
-            Some(ReadingEdge::Bottom)=>loaded.total_bytes,
-            None=> {
-                let local=anchor.byte.checked_sub(old.identity.from_byte)? as usize;
-                if local<=prefix {anchor.byte}
-                else if local>=a.len()-suffix && local<=a.len()
-                    && b.len() as i128-a.len() as i128==loaded.total_bytes as i128-self.total_bytes as i128 {
-                    loaded.input.from_byte+(b.len()-(a.len()-local)) as u64
-                } else {return None;}
-            }
+            Some((f32::from(bounds.top() - viewport.top()) / height).clamp(0.0, 1.0))
         };
-        anchor.revision=Some(loaded.input.revision);
-        Some(anchor)
+        history_anchor(
+            &old.source, &loaded.input, (self.total_bytes, loaded.total_bytes), selection?.head_byte,
+            self.reading_edge(pane, cx), visible_fraction,
+            |fraction| before.source_at_screen_y(f32::from(viewport.top()) + height * fraction).map(|(byte, _)| byte),
+        )
     }
     pub(super) fn restore_history_reading(&mut self, anchor:ReadingAnchor) {
         self.panes[self.active_pane].reading_restore=Some(anchor);
@@ -838,7 +936,7 @@ impl DocumentHost {
             let ready=self.panes[pane].viewport.mounts.iter().any(|mount| {
                 let view=mount.view.read(cx);
                 let id=&view.host.parsed.identity;
-                (match edge {ReadingEdge::Top=>id.from_byte==0,ReadingEdge::Bottom=>id.to_byte==self.total_bytes})
+                anchor.revision.is_none_or(|rev| rev == id.revision) && (match edge {ReadingEdge::Top=>id.from_byte==0,ReadingEdge::Bottom=>id.to_byte==self.total_bytes})
                     && view.measured_height().is_some_and(|height|(height-mount.height).abs()<0.5)
             });
             if !ready {
@@ -860,7 +958,7 @@ impl DocumentHost {
             let view=mount.view.read(cx);
             let id=&view.host.parsed.identity;
             // 分组交界属于后一片段；前一片段的 EOF 光标不是该标题的屏幕位置。
-            if anchor.byte<id.from_byte || anchor.byte>=id.to_byte && !(anchor.byte==self.total_bytes && anchor.byte==id.to_byte) { return None; }
+            if !anchor.belongs_to(id, self.total_bytes) { return None; }
             view.caret_bounds(anchor.byte).map(|(_,caret)|(caret,view.measured_height().is_some()))
         });
         if let Some((caret,measured))=located {
@@ -1344,7 +1442,7 @@ impl DocumentHost {
                 if let Some((stamp,content_height,y))=view.update(cx,|view,cx|view.prepare_reading_layout(content_width,anchor.byte,window,cx)) {
                     self.pane_height(pane,&view,&stamp,content_height,cx);
                     let id=&stamp.identity;
-                    if id.from_byte<=anchor.byte && (anchor.byte<id.to_byte || anchor.byte==self.total_bytes && anchor.byte==id.to_byte) {
+                    if anchor.belongs_to(id, self.total_bytes) {
                         if let Some(y)=y {located=Some((id.from_byte,y));}
                     }
                 }
