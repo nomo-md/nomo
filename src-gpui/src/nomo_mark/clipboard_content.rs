@@ -22,6 +22,11 @@ const CLIPBOARD_MARKDOWN: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_TASKLISTS)
     .union(Options::ENABLE_MATH);
 
+/// 源码和整篇复制都要保留原文。局部语义选区可能去掉边界标记，仍以实际生成的内容为准。
+pub(super) fn exceeds_budget_before_read(range: Range<u64>, semantic: bool, total: u64) -> bool {
+    (!semantic || range == (0..total)) && range.end.saturating_sub(range.start) > super::clipboard_fragment::MAX_BYTES as u64
+}
+
 pub(super) fn from_session(port: &super::native_port::NativeWindowPort, revision: u64, range: Range<u64>, format: CopyFormat, request: &super::session_window::WindowRequest) -> Result<Payload, ControlError> {
     let mut payload = Payload { text: String::new(), html: String::new(), source: String::new() };
     let mut at = range.start;
@@ -37,7 +42,7 @@ pub(super) fn from_session(port: &super::native_port::NativeWindowPort, revision
         payload.text.push_str(&part.text);
         payload.html.push_str(&part.html);
         payload.source.push_str(&part.source);
-        if payload.text.len().saturating_add(payload.html.len()).saturating_add(payload.source.len()) > 64 * 1024 * 1024 {
+        if payload.text.len().saturating_add(payload.html.len()).saturating_add(payload.source.len()) > super::clipboard_fragment::MAX_BYTES {
             return Err(ControlError::Unsupported("复制内容超过 64 MiB 剪贴板预算；原文已保留".into()));
         }
         if format == CopyFormat::Readable && end < range.end && !payload.text.ends_with('\n') { payload.text.push('\n'); }

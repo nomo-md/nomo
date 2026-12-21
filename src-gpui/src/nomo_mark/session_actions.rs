@@ -618,6 +618,12 @@ impl DocumentHost {
             });
         }).detach();
     }
+    fn clipboard_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        // 复制被拒绝不影响文档读取，不能把当前片段标成加载失败。
+        self.message = message;
+        cx.emit(DocumentEvent::Failure(self.message.clone()));
+        cx.notify();
+    }
     pub(super) fn clipboard(
         &mut self,
         selection: DocumentSelection,
@@ -628,10 +634,18 @@ impl DocumentHost {
         if (cut && self.editing_locked()) || !self.ready_for_session_action(cx) {
             return;
         }
-        let revision = self.control.read(cx).host.parsed.identity.revision;
+        let view = self.control.read(cx);
+        let revision = view.host.parsed.identity.revision;
+        let semantic = view.mode == ViewMode::Semantic && !view.host.parsed.context.source_only;
+        if super::super::clipboard_content::exceeds_budget_before_read(selection.range(), semantic, self.total_bytes) {
+            let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
+            self.clipboard_failure(locale.app_text("host.clipboardLimit").into(), cx);
+            return;
+        }
         let port = self.port.clone();
-        let semantic = self.control.read(cx).mode == ViewMode::Semantic && !self.control.read(cx).host.parsed.context.source_only;
+        let origin = keyboard_session::NavigationOrigin::capture(self, cx);
         let request = self.begin_session_action(cx);
+        let pending = request.clone();
         let task = cx
             .background_executor()
             .spawn(async move {
@@ -641,8 +655,10 @@ impl DocumentHost {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
-                host.navigating = false;
+                if !origin.accept(host, &pending, cx) { return; }
                 host.control.update(cx, |v, _| v.host.set_readonly(false));
+                // begin_session_action 暂停了两栏的增量加载。复制不换窗，需在此恢复。
+                host.schedule_viewport(0, cx);
                 match result {
                     Ok(payload) => {
                         let written = if semantic { payload.write(format, cx) }
@@ -650,9 +666,10 @@ impl DocumentHost {
                         match written {
                             Ok(()) if cut => host.global_edit(selection, EditIntent::Replace(String::new()), cx),
                             Ok(()) => host.message = "完整选区已复制".into(),
-                            Err(error) => host.action_failed(ControlError::HostFailure(error), cx),
+                            Err(error) => host.clipboard_failure(error, cx),
                         }
                     }
+                    Err(ControlError::Unsupported(message)) => host.clipboard_failure(message, cx),
                     Err(error) => host.action_failed(error, cx),
                 }
                 cx.notify();
