@@ -41,7 +41,7 @@ struct Index {
     // 增量按原文差异计算，必须保留未扣除图片编码的 UTF-16 总数。
     raw_chars: u64,
     bytes: u64,
-    body_length: u64,
+    checkpoints_only: bool,
 }
 struct Job {
     owner: String,
@@ -218,12 +218,12 @@ impl WritingStatsService {
                 });
                 job
             };
-            let result = self.run(&job);
+            let result = self.run(&job, DISK_BUDGET);
             let _ = job.reply.send(result);
             self.state.lock().unwrap().active = None;
         }
     }
-    fn run(&self, job: &Job) -> TextDocumentResult<StatsResult> {
+    fn run(&self, job: &Job, budget: u64) -> TextDocumentResult<StatsResult> {
         check(&job.cancel)?;
         let started = Instant::now();
         let cached = {
@@ -263,16 +263,17 @@ impl WritingStatsService {
             let directory = Arc::new(Directory(path));
             #[cfg(test)]
             super::tests::pause_scratch_scan(&job.root);
-            let (body_length, headings, reused, image_bytes) = scan::build(
+            let scan::Build { length, headings, reused, image_bytes, checkpoints_only } = scan::build(
                 &mut source,
                 &directory.0,
-                previous
-                    .as_ref()
-                    .map(|index| (index.directory.0.as_path(), &index.snapshot)),
+                previous.as_ref().map(|index| scan::Previous {
+                    root: &index.directory.0,
+                    snapshot: &index.snapshot,
+                    checkpoints_only: index.checkpoints_only,
+                }),
             )?;
             reused_blocks = reused;
-            let (words, visible_chars) =
-                scan::summarize(&directory.0, body_length, reused, job.cancel.clone())?;
+            let (words, visible_chars) = scan::summarize(&directory.0, length, reused, job.cancel.clone())?;
             let (raw_chars, lines) = if let Some(previous) = &previous {
                 source.incremental_raw_counts(&previous.snapshot, previous.raw_chars, previous.full.lines - 1)?
             } else {
@@ -289,9 +290,18 @@ impl WritingStatsService {
                 reading_minutes: 0,
             }
             .finish();
-            let mut bytes = 0;
-            for file in fs::read_dir(&directory.0)? {
-                bytes += file?.metadata()?.len();
+            let mut bytes = index_size(&directory.0)?;
+            let checkpoints_only = checkpoints_only || bytes > budget;
+            if checkpoints_only {
+                // 保留段计数、全局引用和图片范围。释放可见正文与映射，仍按原预算淘汰。
+                scan::save_checkpoints(&directory.0, &job.cancel)?;
+                for name in ["blocks", "body", "spans", "lookup", "reference-signature"] {
+                    let path = directory.0.join(name);
+                    if path.try_exists()? {
+                        fs::remove_file(path)?;
+                    }
+                }
+                bytes = index_size(&directory.0)?;
             }
             let index = Arc::new(Index {
                 directory,
@@ -301,15 +311,15 @@ impl WritingStatsService {
                 full,
                 raw_chars,
                 bytes,
-                body_length,
+                checkpoints_only,
             });
             check(&job.cancel)?;
             let mut state = self.state.lock().unwrap();
             check(&job.cancel)?;
             state.cache.retain(|old| old.document != index.document);
-            if bytes <= DISK_BUDGET {
+            if bytes <= budget {
                 while state.cache.len() >= 128
-                    || state.cache.iter().map(|i| i.bytes).sum::<u64>() + bytes > DISK_BUDGET
+                    || state.cache.iter().map(|i| i.bytes).sum::<u64>() + bytes > budget
                 {
                     state.cache.pop_front();
                 }
@@ -328,13 +338,8 @@ impl WritingStatsService {
             } else {
                 // Binary search the on-disk block checkpoints; only intersecting
                 // paragraphs are read, preserving context around partial words.
-                let (from, to) = query_blocks(&index.directory.0, range, index.body_length)?;
-                let (_, _, words, visible_chars) = count::count(
-                    &index.directory.0,
-                    from,
-                    to,
-                    Some(range),
-                    job.cancel.clone(),
+                let (words, visible_chars) = selection_counts(
+                    &mut source, &index.directory.0, range, index.checkpoints_only,
                 )?;
                 let (chars, lines) = images::selected_counts(
                     &mut source, &index.directory.0, range, index.raw_chars - index.full.chars,
@@ -372,16 +377,33 @@ impl WritingStatsService {
         })
     }
 }
-fn query_blocks(root: &Path, range: ByteRange, body_length: u64) -> TextDocumentResult<(u64, u64)> {
-    let mut file = File::open(root.join("blocks"))?;
-    let count = file.metadata()?.len() / Block::SIZE;
+fn index_size(root: &Path) -> TextDocumentResult<u64> {
+    let mut bytes = 0;
+    for file in fs::read_dir(root)? {
+        bytes += file?.metadata()?.len();
+    }
+    Ok(bytes)
+}
+
+pub(super) fn selection_counts(
+    source: &mut Source,
+    root: &Path,
+    range: ByteRange,
+    checkpoints_only: bool,
+) -> TextDocumentResult<(u64, u64)> {
+    let (name, width) = if checkpoints_only {
+        ("checkpoints", Block::CHECKPOINT_SIZE)
+    } else {
+        ("blocks", Block::SIZE)
+    };
+    let mut file = File::open(root.join(name))?;
+    let count = file.metadata()?.len() / width;
     let mut find = |offset: u64| -> TextDocumentResult<u64> {
         let (mut lo, mut hi) = (0, count);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            file.seek(SeekFrom::Start(mid * Block::SIZE))?;
-            let block = Block::read(&mut file)?;
-            if block.to <= offset {
+            file.seek(SeekFrom::Start(mid * width))?;
+            if Block::read_checkpoint(&mut file)?.to <= offset {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -390,13 +412,117 @@ fn query_blocks(root: &Path, range: ByteRange, body_length: u64) -> TextDocument
         Ok(lo)
     };
     let first = find(range.from)?;
-    let last = find(range.to.saturating_sub(1))?;
     if first >= count {
-        return Ok((body_length, body_length));
+        return Ok((0, 0));
     }
-    file.seek(SeekFrom::Start(first * Block::SIZE))?;
-    let from = Block::read(&mut file)?.body;
-    file.seek(SeekFrom::Start(last.min(count - 1) * Block::SIZE))?;
-    let to = Block::read(&mut file)?.body_end;
-    Ok((from, to))
+    let last = find(range.to.saturating_sub(1))?.min(count - 1);
+    file.seek(SeekFrom::Start(first * width))?;
+    if !checkpoints_only {
+        let from = Block::read(&mut file)?.body;
+        file.seek(SeekFrom::Start(last * width))?;
+        let to = Block::read(&mut file)?.body_end;
+        let (_, _, words, visible) = count::count(root, from, to, Some(range), source.cancel.clone())?;
+        return Ok((words, visible));
+    }
+
+    let mut input = std::io::BufReader::with_capacity(super::CHUNK, file);
+    let (mut words, mut visible) = (0, 0);
+    for ordinal in first..=last {
+        check(&source.cancel)?;
+        let block = Block::read_checkpoint(&mut input)?;
+        let part = ByteRange { from: range.from.max(block.from), to: range.to.min(block.to) };
+        if part.from >= part.to {
+            continue;
+        }
+        if part.from == block.from && part.to == block.to {
+            words += block.words;
+            visible += block.visible;
+        } else {
+            let path = root.join(format!("selection-{}", NEXT_WORK.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&path)?;
+            let work = Directory(path);
+            let (w, v) = scan::count_partial(source, root, &work.0, ordinal, part)?;
+            words += w;
+            visible += v;
+        }
+    }
+    Ok((words, visible))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_document::{
+        chunk_reader::{AddedStore, OriginalFile},
+        piece_tree::{Piece, PieceTree},
+    };
+
+    #[test]
+    fn selection_and_local_edits_reuse_checkpoints_when_the_visible_text_exceeds_the_budget() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let line = format!("hello **world** [中][ref] {}\r\n\r\n", "x".repeat(256));
+        let mut markdown = line.repeat(1200);
+        markdown.push_str("- [x] [link][ref] ![pic](data:image/png;base64,QUJD)\r\n\r\n[ref]: /ok\r\n");
+        let path = root.join("input.md");
+        fs::write(&path, &markdown).unwrap();
+        let mut snapshot = DocumentSnapshot {
+            revision: 0,
+            tree: PieceTree::from_original(markdown.len() as u64),
+            original: Arc::new(OriginalFile::open(&path, 0).unwrap()),
+            added: Arc::new(AddedStore::create(root.join("added")).unwrap()),
+        };
+        let compact = WritingStatsService::default();
+        let full = WritingStatsService::default();
+        // Force the real fallback with a small fixture, without changing the production budget.
+        let budget = 768 * 1024;
+        let compare = |snapshot: &DocumentSnapshot, selection: Option<ByteRange>| {
+            let job = Job {
+                owner: "main".into(),
+                query: StatsQuery {
+                    document_id: "compact".into(),
+                    revision: snapshot.revision,
+                    request_id: 1,
+                    selection_version: 1,
+                    selection,
+                },
+                snapshot: snapshot.clone(),
+                root: root.to_path_buf(),
+                _lifetime: Box::new(()),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: oneshot::channel().0,
+            };
+            let expected = full.run(&job, DISK_BUDGET).unwrap();
+            let result = compact.run(&job, budget).unwrap();
+            assert_eq!(result.full, expected.full);
+            assert_eq!(result.selected, expected.selected);
+            assert!(result.metrics.index_bytes <= budget);
+            result
+        };
+        let original = compare(&snapshot, None);
+        let from = (line.len() * 800 + 3) as u64;
+        let to = from + 2 * line.len() as u64 + 8;
+        let selected = compare(&snapshot, Some(ByteRange { from: to, to: from }));
+        assert!(selected.metrics.cache_hit);
+        assert!(selected.metrics.snapshot_bytes_read <= 2 * super::super::CHUNK as u64);
+        let at = (line.len() * 20 + 2) as u64;
+        let inserted = "家";
+        let offset = snapshot.added.append(inserted.as_bytes()).unwrap();
+        snapshot.tree = snapshot.tree.replace_range(at, at, Some(Piece::added(offset, 3, 0))).unwrap();
+        snapshot.revision += 1;
+        let edited = compare(&snapshot, Some(ByteRange { from: at, to: at + 3 }));
+        // hello 变为 he、家、llo，原来的一个词变成三个。
+        assert_eq!(original.full.words, 4 * 1200 + 1);
+        assert_eq!(edited.full.words, original.full.words + 2);
+        assert_eq!(edited.selected.as_ref().unwrap().words, 1);
+        assert!(edited.metrics.reused_blocks >= 1199);
+        assert!(edited.metrics.snapshot_bytes_read < snapshot.len());
+        let shifted = compare(&snapshot, Some(ByteRange { from: from + 3, to: to + 3 }));
+        assert_eq!(shifted.selected, selected.selected);
+        let tail = compare(&snapshot, Some(ByteRange { from: snapshot.len() - 63, to: snapshot.len() - 1 }));
+        assert!(tail.metrics.cache_hit);
+        let all = compare(&snapshot, Some(ByteRange { from: snapshot.len(), to: 0 }));
+        assert_eq!(all.metrics.snapshot_bytes_read, 0);
+        assert_eq!(all.selected, Some(all.full));
+    }
 }

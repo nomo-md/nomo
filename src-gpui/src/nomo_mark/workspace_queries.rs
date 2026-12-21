@@ -85,6 +85,16 @@ pub(super) struct Queries {
     metadata_task: Option<gpui::Task<()>>,
     serial: u64,
 }
+impl Queries {
+    fn awaiting_stats(&self, revision: u64, selection: Option<DocumentSelection>) -> bool {
+        // 首次扫描计算整篇，移动选区不会使同一修订的全文结果失效。
+        // 已有全文结果后，按最新范围取消过期的局部查询。
+        self.stats_requested_revision == Some(revision)
+            && (self.stats_requested_selection == selection
+                || (self.stats_revision != Some(revision) && !self.stats_failed))
+    }
+}
+
 impl Drop for Queries {
     fn drop(&mut self) {
         self.footnote_request.cancel();
@@ -203,7 +213,10 @@ impl DocumentHost {
         let selection = self.selection(cx);
         let selection = (!selection.range().is_empty()).then_some(selection);
         // 拖选和编辑期间保留最近一次选区结果，只有取消选择才立即恢复全文统计。
-        if selection.is_none() { self.queries.selected_stats = None; }
+        if selection.is_none() {
+            self.queries.selected_stats = None;
+            self.queries.stats_selection = None;
+        }
         if self.queries.stats_revision == Some(revision) && self.queries.stats_selection == selection
             && (selection.is_none() || self.queries.selected_stats.is_some()) {
             // 快速回到已缓存的范围时，也必须取消中途发出的请求，避免迟到结果覆盖当前范围。
@@ -213,7 +226,7 @@ impl DocumentHost {
             }
             return;
         }
-        if self.queries.stats_requested_revision == Some(revision) && self.queries.stats_requested_selection == selection { return; }
+        if self.queries.awaiting_stats(revision, selection) { return; }
         // 首屏先让引用上下文恢复；已有统计刷新不再依赖局部窗口的引用查询。
         if self.queries.stats.is_none() && self.control.read(cx).host.parsed.context.pending_references { return; }
         self.queries.metadata_request.cancel();
@@ -262,7 +275,7 @@ impl DocumentHost {
                 let current_selection = host.selection(cx);
                 let current_selection = (!current_selection.range().is_empty()).then_some(current_selection);
                 if host.hidden || host.closed || !host.queries.stats_enabled || host.queries.serial != serial { return; }
-                if host.status().revision != revision || current_selection != selection {
+                if host.status().revision != revision {
                     host.queries.stats_requested_revision = None;
                     host.schedule_stats(cx);
                     return;
@@ -270,10 +283,18 @@ impl DocumentHost {
                 match result {
                     Ok(stats) => {
                         host.queries.stats = Some(stats.full);
-                        host.queries.selected_stats = stats.selected;
-                        host.queries.stats_selection = selection;
                         host.queries.stats_revision = Some(revision);
+                        host.queries.stats_requested_revision = None;
                         host.queries.stats_dirty_since = None;
+                        if current_selection == selection {
+                            host.queries.selected_stats = stats.selected;
+                            host.queries.stats_selection = selection;
+                        } else {
+                            // 旧范围不能覆盖新高亮。保留全文计数，用已建好的索引取当前范围。
+                            host.queries.selected_stats = None;
+                            host.queries.stats_selection = None;
+                            host.schedule_stats(cx);
+                        }
                     }
                     Err(ControlError::Stale) => {
                         host.queries.stats_requested_revision = None;
@@ -865,6 +886,21 @@ impl DocumentHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_selection_preserves_the_initial_scan_but_supersedes_a_range_query() {
+        let selection = Some(DocumentSelection { anchor_byte: 40, head_byte: 21 });
+        let mut state = Queries::default();
+        state.stats_requested_revision = Some(2);
+        assert!(state.awaiting_stats(2, selection));
+        assert!(!state.awaiting_stats(3, selection));
+        state.stats_revision = Some(2);
+        assert!(!state.awaiting_stats(2, selection));
+        state.stats_requested_selection = selection;
+        assert!(state.awaiting_stats(2, selection));
+        assert!(!state.awaiting_stats(2, None));
+        assert!(!state.awaiting_stats(2, Some(DocumentSelection { anchor_byte: 40, head_byte: 50 })));
+    }
 
     #[test]
     fn review_navigation_at_fragment_start_differs_from_search_at_previous_end() {

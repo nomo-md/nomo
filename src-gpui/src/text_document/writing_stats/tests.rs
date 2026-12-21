@@ -51,7 +51,7 @@ fn measure(
     let file = File::open(path)?;
     let mut source =
         source::Source::file(file.try_clone()?, file.metadata()?.len(), cancel.clone());
-    let (len, headings, reused, image_bytes) = scan::build(&mut source, root, None)?;
+    let scan::Build { length: len, headings, reused, image_bytes, .. } = scan::build(&mut source, root, None)?;
     let totals = scan::summarize(root, len, reused, cancel.clone())?;
     let (words, visible_chars) = totals;
     let (sw, sc) = if range.is_some() {
@@ -107,6 +107,7 @@ fn source_semantics_match_typescript_oracle() {
             ));
         }
         let length = fs::metadata(fixture.0.join("body")).unwrap().len();
+        scan::save_checkpoints(&fixture.0, &AtomicBool::new(false)).unwrap();
         for selection in case["selections"].as_array().into_iter().flatten() {
             let range = ByteRange {
                 from: selection["from"].as_u64().unwrap(),
@@ -117,6 +118,8 @@ fn source_semantics_match_typescript_oracle() {
                 count::count(&fixture.0, 0, length, Some(range), cancel.clone()).unwrap();
             let mut source =
                 source::Source::file(File::open(&path).unwrap(), markdown.len() as u64, cancel);
+            let compact = service::selection_counts(&mut source, &fixture.0, range, true).unwrap();
+            assert_eq!(compact, (words, visible_chars), "checkpoint selection {range:?} in {markdown:?}");
             let (chars, lines) = source.raw_counts(range.from, range.to).unwrap();
             let selected = DocumentStats {
                 words,
