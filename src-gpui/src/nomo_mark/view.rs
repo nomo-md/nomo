@@ -1981,6 +1981,11 @@ impl NomoMark {
     pub(crate) fn content_bounds(&self) -> Option<Bounds<Pixels>> {
         (self.layout_key.as_ref()?.0.identity == self.host.parsed.identity).then_some(self.bounds).flatten()
     }
+    pub(super) fn measured_body_rows(&self) -> Option<u64> {
+        let (stamp, mode, ..) = self.layout_key.as_ref()?;
+        if stamp.identity != self.host.parsed.identity || *mode != self.mode { return None; }
+        Some(self.line_numbers.as_ref()?.body_count(self.host.parsed.context.starts_mid_line))
+    }
     pub(super) fn projected_line_breaks(&self) -> u64 {
         if let Some(numbers) = &self.line_numbers
             && self.layout_key.as_ref().is_some_and(|key| key.0.identity == self.host.parsed.identity) {

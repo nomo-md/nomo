@@ -492,11 +492,13 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
     if let Some(cursor) = scan.calibration {
         return Ok(Work::Calibrate(cursor));
     }
-    let mut bytes = job.snapshot.read_range(
-        scan.read,
-        16384.min((job.snapshot.len() - scan.read) as usize),
-    )?;
-    let valid = match std::str::from_utf8(&bytes) {
+    // 从编辑检查点恢复时同页带回前一个字节，识别超长正文的续行，不把它交给 UTF-8 解析器。
+    let previous = usize::from(scan.read > 0 && scan.scanned_bytes == 0);
+    let from = scan.read - previous as u64;
+    let page = job.snapshot.read_range(from, 16384.min((job.snapshot.len() - from) as usize))?;
+    if previous > 0 { scan.scanner.starts_mid_line = !matches!(page[0], b'\r' | b'\n'); }
+    let bytes = &page[previous..];
+    let valid = match std::str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
         Err(error) if error.error_len().is_none() => error.valid_up_to(),
         Err(_) => {
@@ -506,7 +508,6 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
             ))
         }
     };
-    bytes.truncate(valid);
     if valid == 0 && scan.read < job.snapshot.len() {
         return Err(TextDocumentError::new("structure-read", "结构扫描未推进"));
     }
@@ -515,7 +516,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
     let eof = scan.read == job.snapshot.len();
     let mut batch = scan
         .scanner
-        .push(std::str::from_utf8(&bytes).unwrap(), eof)
+        .push(std::str::from_utf8(&bytes[..valid]).unwrap(), eof)
         .map_err(|message| TextDocumentError::new("structure-parse", message))?;
     let mut tail = None;
     if let Some(reuse) = &scan.reuse {
@@ -583,6 +584,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
             };
             if old.mode != "semantic"
                 || old.kind != block.kind
+                || old.body_rows != block.body_rows
                 || old.table_slice != block.table_slice || old.code_slice != block.code_slice || old.list_start != block.list_start
                 || old.source_hash != block.source_hash
                 || old.from_byte != old_byte

@@ -581,9 +581,8 @@ impl ParsedWindow {
     ) -> Vec<(Event<'static>, Range<usize>)> {
         let mut output = Vec::with_capacity(input.len() + self.blank_paragraphs.len() * 3);
         let mut blanks = self.blank_paragraphs.iter().copied().peekable();
-        let mut depth = 0usize;
         let mut covered = 0usize;
-        let mut quotes: Vec<QuoteProjection> = Vec::new();
+        let mut quotes = QuoteGaps::default();
         let append = |at: usize, output: &mut Vec<_>| {
             output.push((Event::Start(Tag::Paragraph), at..at));
             let end = at + self.source[at..].bytes().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
@@ -600,18 +599,8 @@ impl ParsedWindow {
                 let line = self.source[range.clone()].split(['\r', '\n']).next().unwrap_or_default();
                 append(range.start + line.len(), &mut output);
             }
-            if matches!(event, Event::End(TagEnd::BlockQuote(_))) {
-                if let Some(quote) = quotes.pop() {
-                    quote.blank_anchors(&self.source, range.end, true, |at| append(at, &mut output));
-                }
-            } else if let Some(quote) = quotes.last_mut().filter(|quote| quote.depth == depth) {
-                quote.blank_anchors(&self.source, range.start, false, |at| append(at, &mut output));
-                quote.tail = range.end;
-                quote.has_child = true;
-            }
-            if let Event::Start(Tag::BlockQuote(kind)) = &event {
-                quotes.push(QuoteProjection { depth: depth + 1, tail: range.start, has_child: false, callout: kind.is_some() });
-            }
+            let depth = quotes.depth;
+            quotes.observe(&self.source, &event, &range, |at| append(at, &mut output));
             // 同类列表即使隔着多个空行也只有一个 List。在下一个 Item 开始前，
             // 上一项的缩进和标记已退出，正好可放置与列表同层的空段落。
             if depth == 0 || matches!(event, Event::Start(Tag::Item)) {
@@ -632,11 +621,6 @@ impl ParsedWindow {
                 }
             }
             covered = covered.max(if matches!(event, Event::Start(_)) { range.start } else { range.end });
-            match event {
-                Event::Start(_) => depth += 1,
-                Event::End(_) => depth = depth.saturating_sub(1),
-                _ => {}
-            }
             let empty_body = if matches!(event, Event::Html(_)) {
                 self.details.binary_search_by_key(&range.start, |block| block.summary.start).ok()
                     .and_then(|index| self.details[index].empty_body_caret(&self.source))
@@ -648,6 +632,35 @@ impl ParsedWindow {
             append(at, &mut output);
         }
         output
+    }
+}
+
+/// 结构索引与编辑布局共用同一套引用空段规则。
+#[derive(Default)]
+pub(crate) struct QuoteGaps {
+    depth: usize,
+    stack: Vec<QuoteProjection>,
+}
+
+impl QuoteGaps {
+    pub(crate) fn observe(&mut self, source: &str, event: &Event<'_>, range: &Range<usize>, append: impl FnMut(usize)) {
+        if matches!(event, Event::End(TagEnd::BlockQuote(_))) {
+            if let Some(quote) = self.stack.pop() {
+                quote.blank_anchors(source, range.end, true, append);
+            }
+        } else if let Some(quote) = self.stack.last_mut().filter(|quote| quote.depth == self.depth) {
+            quote.blank_anchors(source, range.start, false, append);
+            quote.tail = range.end;
+            quote.has_child = true;
+        }
+        if let Event::Start(Tag::BlockQuote(kind)) = event {
+            self.stack.push(QuoteProjection { depth: self.depth + 1, tail: range.start, has_child: false, callout: kind.is_some() });
+        }
+        match event {
+            Event::Start(_) => self.depth += 1,
+            Event::End(_) => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
     }
 }
 

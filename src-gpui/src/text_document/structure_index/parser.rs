@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::nomo_mark::html_table::{HtmlFragment, InlineAtom};
+use crate::nomo_mark::html_table::{HtmlFragment, HtmlTable, InlineAtom, raw_block};
 
 pub const SYNTAX_VERSION: &str = "nomo-markdown-v4";
 pub const MAX_SEMANTIC_BYTES: usize = 32 * 1024;
@@ -114,6 +114,21 @@ pub struct TableSlice {
     pub sample_hash: u32,
 }
 
+/// 仅记录块自身的正文行数，复用后续块时无需重写行号。精细排版合并普通软换行。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BodyRows {
+    pub fixed: u32,
+    pub soft: u32,
+}
+
+impl Default for BodyRows {
+    fn default() -> Self { Self { fixed: 1, soft: 0 } }
+}
+
+impl BodyRows {
+    fn single(&self) -> bool { *self == Self::default() }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Block {
@@ -124,6 +139,8 @@ pub struct Block {
     pub to_byte: u64,
     pub from_line: u64,
     pub to_line: u64,
+    #[serde(default, skip_serializing_if = "BodyRows::single")]
+    pub body_rows: BodyRows,
     pub kind: String,
     pub mode: String,
     pub layout_units: usize,
@@ -533,8 +550,30 @@ fn raw_heading(source: &str, range: Range<usize>, level: u8) -> String {
     lines.join("\n").trim().into()
 }
 
+/// 与编辑投影的 blank_paragraphs 一致。块间第一空行分段，之后每两行才是一个空段。
+/// 文档末尾的输入位置由最后一个窗口的实际布局提供，不计入后续窗口的起始行。
+fn blank_rows(gap: &str, leading: bool) -> u32 {
+    let mut lines = gap.lines().enumerate().peekable();
+    let mut rows = 0;
+    while let Some((i, text)) = lines.next() {
+        if !text.is_empty() || (i % 2 == usize::from(!leading) && lines.peek().is_some()) {
+            rows += 1;
+        }
+    }
+    rows
+}
+
+fn trailing_blanks(part: &str) -> u32 {
+    let end = part.trim_end_matches([' ', '\t', '\r', '\n']).len();
+    if end == 0 { return 0; }
+    let tail = &part[end..];
+    let Some((_, gap)) = tail.split_once('\n') else { return 0; };
+    blank_rows(gap, false)
+}
+
 fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
     let part = &source[span.from..span.to];
+    let leading = part.len() - part.trim_start_matches([' ', '\t', '\r', '\n']).len();
     let mut block = Block {
         id: new_block_id(),
         version: revision,
@@ -543,6 +582,12 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
         to_byte: span.to as u64,
         from_line: line_count(&source[..span.from]) + 1,
         to_line: line_count(&source[..span.to]) + 1,
+        body_rows: BodyRows {
+            fixed: 1 + if depth == 0 {
+                blank_rows(&part[..line_start(part, leading)], true) + trailing_blanks(part)
+            } else { 0 },
+            soft: 0,
+        },
         kind: span.kind.clone(),
         mode: "semantic".into(),
         layout_units: 0,
@@ -561,13 +606,23 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
         table_slice: None,
         code_slice: None,
     };
-    if span.kind == "front_matter" || span.kind == "toc_block" {
+    if span.kind == "toc_block" {
+        block.body_rows.fixed += Parser::new(part).filter(|e| matches!(e, Event::Start(Tag::Link { .. }))).count() as u32;
+        return block;
+    }
+    if span.kind == "front_matter" {
         return block;
     }
     if let Some(body) = &span.body {
         block.enhancements.html_details = 1;
+        let open = syntax::html_tag(part, leading).is_some_and(|tag| tag.attrs.contains_key("open"));
         if depth < 100 {
             for child in parse_inner(&source[body.clone()], revision, false, depth + 1) {
+                // 折叠时只显示摘要，标题和引用仍要继续索引。
+                if open {
+                    block.body_rows.fixed += child.body_rows.fixed;
+                    block.body_rows.soft += child.body_rows.soft;
+                }
                 block.layout_units += child.layout_units;
                 block.enhancements.add(&child.enhancements);
                 block.metrics_complete &= child.metrics_complete;
@@ -620,10 +675,34 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
     }
     let mut text_ranges = vec![];
     let mut skip_until = 0;
+    let mut last_row = None;
+    let mut previous_item = None;
+    let mut quotes = crate::nomo_mark::parse::QuoteGaps::default();
     for (event, range) in parser.into_offset_iter() {
         let event = syntax::restore_inline_comment(part, math.restore(event), &range);
+        quotes.observe(part, &event, &range, |_| block.body_rows.fixed += 1);
         if range.start < skip_until {
             continue;
+        }
+        if let Some(start) = previous_item.take() && matches!(event, Event::Start(Tag::Item))
+            && let Some(item) = part.get(start..line_start(part, range.start)) {
+            block.body_rows.fixed += trailing_blanks(item);
+        }
+        // 紧列表没有 Paragraph 事件，松列表的 Item 与首段又可能在同一行。
+        // 按行首去重，同时避开表格单元格、围栏正文和行内格式标记。
+        match &event {
+            Event::SoftBreak => block.body_rows.soft += 1,
+            Event::HardBreak => block.body_rows.fixed += 1,
+            Event::End(TagEnd::Item) => previous_item = Some(range.start),
+            Event::Start(Tag::Heading { .. } | Tag::Paragraph | Tag::Item | Tag::CodeBlock(_)
+                | Tag::TableHead | Tag::TableRow | Tag::FootnoteDefinition(_) | Tag::BlockQuote(Some(_)))
+            | Event::Rule | Event::DisplayMath(_) | Event::Start(Tag::HtmlBlock) => {
+                if let Some(previous) = last_row.replace(range.start)
+                    && part.get(previous..range.start).is_some_and(|gap| gap.contains(['\r', '\n'])) {
+                    block.body_rows.fixed += 1;
+                }
+            }
+            _ => {}
         }
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
@@ -693,11 +772,17 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
             Event::Start(Tag::HtmlBlock) => {
                 block.enhancements.html_details += 1;
                 block.metrics_complete = false;
-                // 仅为可能含标题的 HTML 块运行与编辑视图相同的白名单解析。
-                if part[range.clone()].as_bytes().windows(3).any(|tag| matches!(tag, [b'<', b'h' | b'H', b'1'..=b'6']))
-                    && let Some(fragments) = HtmlFragment::parse_all(part, range)
-                {
+                // HTML 的多个段落可能共用一行源码。沿用编辑器的块划分，避免按标签的换行计数。
+                let html = &part[range.clone()];
+                if raw_block(html) { continue; }
+                if let Some(table) = HtmlTable::parse(part, range.clone()) {
+                    block.body_rows.fixed += table.rows.saturating_sub(1) as u32;
+                } else if let Some(fragments) = HtmlFragment::parse_all(part, range) {
+                    let mut rows = 0;
                     for fragment in fragments {
+                        rows += fragment.cells.len() + fragment.tables.iter().map(|t| t.rows).sum::<usize>();
+                        rows += fragment.cells.iter().flat_map(|c| &c.runs)
+                            .filter(|run| run.atom.is_none() && run.text == "\n" && part[run.source.clone()] != *"\n").count();
                         let Some(level) = fragment.heading_level else { continue; };
                         let cell = &fragment.cells[0];
                         let title: String = cell.runs.iter().map(|run| match &run.atom {
@@ -715,6 +800,7 @@ fn metadata(source: &str, span: &Span, revision: u64, depth: usize) -> Block {
                         });
                         block.layout_units += 1;
                     }
+                    block.body_rows.fixed += rows.saturating_sub(1) as u32;
                 }
             }
             Event::InlineHtml(_) => {
@@ -903,6 +989,34 @@ impl HeadingIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn body_rows_skip_separators_and_count_real_breaks_and_blank_paragraphs() {
+        for newline in ["\n", "\r\n"] {
+            for (text, fixed, soft) in [
+                ("123\n\n456\n\n789", 3, 0),
+                ("123\n\n\n\n456\n\n789", 4, 0),
+                ("\n\n# 标题\n\nA\nB  \nC", 4, 1),
+                ("- a\n- b\n  - c", 3, 0),
+                ("- a\n\n- b\n\n- c", 3, 0),
+                ("> A\n> \n> \n> \n> B", 3, 0),
+                ("<p>A</p><p>B<br>C</p>\n\n尾段", 4, 0),
+                ("<table><tr><td>A</td></tr><tr><td>B</td></tr></table>", 2, 0),
+                ("<!-- toc -->\n- [一](#a)\n- [二](#b)\n<!-- /toc -->\n\n尾段", 4, 0),
+                ("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |", 3, 0),
+                ("~~~text\n1\n\n2\n~~~\n\n尾段", 2, 0),
+                ("<details>\n<summary>摘要</summary>\n\n甲\n\n乙\n</details>\n\n尾段", 2, 0),
+                ("<details open>\n<summary>摘要</summary>\n\n甲\n\n乙\n</details>\n\n尾段", 4, 0),
+            ] {
+                let blocks = parse_fragment(&text.replace('\n', newline), 0, true).unwrap();
+                assert_eq!(blocks.iter().map(|b| b.body_rows.fixed).sum::<u32>(), fixed, "{text:?}");
+                assert_eq!(blocks.iter().map(|b| b.body_rows.soft).sum::<u32>(), soft, "{text:?}");
+            }
+        }
+        let block = parse_fragment("正文", 0, true).unwrap().pop().unwrap();
+        let json = serde_json::to_value(&block).unwrap();
+        assert!(json.get("bodyRows").is_none());
+        assert_eq!(serde_json::from_value::<Block>(json).unwrap().body_rows, BodyRows::default());
+    }
     #[test]
     fn latex_delimiters_share_editor_and_index_boundaries() {
         let source = "中文 \\(x_1\\)。\n\n\\[\nx\n=\ny\n\\]\n\n末段\n";

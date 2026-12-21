@@ -227,8 +227,13 @@ impl NativeWindowPort {
                 let lines = block.to_line.saturating_sub(block.from_line);
                 let estimate = |byte| lines.saturating_mul(byte - block.from_byte) / span;
                 let object = block.mode == "object_pages";
+                // 超大对象按字节分页，卡片只在首页占一个正文编号。原文页沿用换行数。
+                let fixed = if object {
+                    u32::from(from == block.from_byte && !matches!(block.kind.as_str(), "math_display" | "fence"))
+                } else { (estimate(to) - estimate(from)) as u32 };
                 bounded.push(super::viewport_model::BlockSummary {
                     id, from_byte: from, to_byte: to,
+                    body_rows: crate::text_document::BodyRows { fixed, soft: 0 },
                     from_line: if from == block.from_byte || lines == 0 { block.from_line } else { 0 },
                     to_line: if to == block.to_byte || lines == 0 { block.to_line } else { 0 },
                     estimated_lines: Some(estimate(to) - estimate(from)),

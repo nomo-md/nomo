@@ -16,7 +16,7 @@ mod writing_stats;
 pub(crate) use markdown_history::MarkdownSelection;
 pub(crate) use structure_index::scanner::{projection_header, table_projection};
 pub(crate) use structure_index::{Cursor as StructureCursor, Identity as StructureIdentity, Query as StructureQuery, Response as StructureResponse};
-pub(crate) use structure_index::parser::{MAX_EXTENDED_BYTES, MAX_OBJECT_BYTES, object_budget, continued_heading_level, line_count, MAX_SEMANTIC_BYTES, CodeSlice, TableSlice, normalize_label as normalize_reference_label};
+pub(crate) use structure_index::parser::{MAX_EXTENDED_BYTES, MAX_OBJECT_BYTES, object_budget, continued_heading_level, line_count, MAX_SEMANTIC_BYTES, BodyRows, CodeSlice, TableSlice, normalize_label as normalize_reference_label};
 pub(crate) use markdown_search::{SearchQuery, SearchMatch, ReplaceQuery};
 pub(crate) use writing_stats::{StatsQuery, DocumentStats, ByteRange};
 

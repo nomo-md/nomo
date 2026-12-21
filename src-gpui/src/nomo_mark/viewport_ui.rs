@@ -24,6 +24,7 @@ pub(super) struct Mounted {
 pub(super) struct Viewport {
     pub mounts: Vec<Mounted>,
     pub groups: Vec<Group>,
+    pub(super) body_index: Option<crate::nomo_mark::line_numbers::BodyIndex>,
     pub heights: Heights,
     pub(super) code: crate::nomo_mark::code_projection::CodeProjection,
     pub(super) code_drag: Option<(u64, bool, f32)>,
@@ -49,7 +50,7 @@ pub(super) struct Viewport {
 }
 impl Viewport {
     pub fn new(view: Entity<NomoMark>, subscription: Subscription) -> Self {
-        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), heights:Heights::default(), code:Default::default(), code_drag:None, budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, line_lookup:None, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
+        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), body_index:None, heights:Heights::default(), code:Default::default(), code_drag:None, budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, line_lookup:None, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
     }
 }
 impl Drop for Viewport { fn drop(&mut self) { self.request.cancel(); } }
@@ -212,6 +213,7 @@ impl DocumentHost {
             group.estimate
         }));
         viewport.groups=groups;
+        viewport.body_index = None;
         viewport.code.dirty=true;
         viewport.dirty=false;
         viewport.groups_complete=true;
@@ -262,6 +264,7 @@ impl DocumentHost {
         self.panes[pane].viewport.groups_timer = None;
         self.panes[pane].viewport.failed.clear();
         self.panes[pane].viewport.groups.clear();
+        self.panes[pane].viewport.body_index = None;
         self.panes[pane].viewport.heights = Heights::default();
         self.panes[pane].viewport.code = Default::default();
         self.panes[pane].viewport.code_drag = None;

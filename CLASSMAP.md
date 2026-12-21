@@ -57,7 +57,7 @@
 | NomoMark 视图与对象 | `src-gpui/src/nomo_mark/view.rs`、`composition.rs`、`source_view.rs`、`paint.rs`、`object_ui.rs`、`table.rs`、`html_table.rs`、`table_inline.rs` | 键鼠、IME、跨窗口临时组字、两种表格共用对象边界、图像与对象交互 |
 | 表格交互与结构控件 | `src-gpui/src/nomo_mark/table_insert.rs`、`table_controls.rs`、`table_clipboard.rs`、`node_controls.rs` | 工具栏与快捷菜单共用容器内插表；基于实际单元格几何的行列按钮、尺寸选择、矩形选区；标题、代码语言、Callout、Details、脚注及卡片控件；不创建第二套编辑模型 |
 | 编辑区右键菜单与图片控件 | `src-gpui/src/nomo_mark/context_menu.rs`、`context_menu_ui.rs`、`context_image.rs`、`image_controls.rs` | 按正文、选区、链接及对象生成菜单。图片悬浮宽度按钮复用可见位图几何、局部属性事务和撤销历史 |
-| 正文行号与左侧选段 | `src-gpui/src/nomo_mark/line_numbers.rs`、`window_panes.rs`、`viewport_ui.rs`、`view.rs`、`gutter_selection.rs` | 正文行号默认关闭，按结构索引和窗口内源码映射显示，与代码块行号独立。易读模式单击左侧选段，源码模式单击行号选行，拖选复用正文事件 |
+| 正文行号与左侧选段 | `src-gpui/src/nomo_mark/line_numbers.rs`、`window_panes.rs`、`viewport_ui.rs`、`view.rs`、`gutter_selection.rs`、`src-gpui/src/text_document/structure_index/parser.rs` | 正文行号默认关闭，与代码块行号独立。单栏语义编辑结合结构索引和排版结果连续编号，计入主动空段，跳过段间分隔和自动折行。源码及双栏两侧均显示 Markdown 源码行号。语义编辑单击左侧选段，源码模式单击行号选行，拖选复用正文事件 |
 | 链接编辑与导航 | `src-gpui/src/nomo_mark/link_edit.rs`、`link_selection.rs`、`link_display.rs`、`link_target.rs`、`document_host.rs`、`src-gpui/src/ui/workspace.rs` | 局部链接弹层、按选区拆分／合并链接、可读地址与源码映射、本地 Markdown 标签／锚点导航、白名单附件后台预检及系统打开，正文仍按窗口加载 |
 | 脚注悬停预览 | `src-gpui/src/nomo_mark/footnote_preview.rs`、`workspace_queries.rs` | 共享结构索引定位，最多读取 8 KiB／显示 360 字；提示关闭、文档隐藏和后续悬停取消旧请求 |
 | 键盘与局部资源失效 | `src-gpui/src/nomo_mark/keyboard.rs`、`keyboard_session.rs`、`navigation.rs`、`resources.rs` | 按词、行、文档与翻页动作；有界跨窗查询；按资源依赖失效，无全文镜像 |

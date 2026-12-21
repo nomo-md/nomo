@@ -624,6 +624,7 @@ impl DocumentHost {
     fn sync_line_numbers(&mut self, cx: &mut Context<Self>) {
         let settings = cx.global::<Settings>();
         if !settings.document_line_numbers && self.number_gutter == 0.0 { return; }
+        let typography = settings.typography;
         let gutter = if settings.document_line_numbers {
             let last = self.panes.iter().filter_map(|pane| pane.viewport.groups.iter().rev()
                 .find(|g| !g.is_pending()).map(|g| g.lines.end)).max().unwrap_or(1);
@@ -635,13 +636,33 @@ impl DocumentHost {
             }
             self.number_gutter = gutter;
         }
+        let revision = self.status().revision;
         for index in 0..self.panes.len() {
-            let pane = &self.panes[index];
+            let single = self.panes.len() == 1;
+            let pane = &mut self.panes[index];
             let groups = &pane.viewport.groups;
+            let continuous = gutter > 0.0 && single && pane.mode == ViewMode::Semantic;
+            if continuous {
+                let body = pane.viewport.body_index.get_or_insert_default();
+                body.sync(groups, typography);
+                // 挂载次序与文档次序无关。先按当前布局校准，再分配所有窗口的首号。
+                for mount in &pane.viewport.mounts {
+                    let view = mount.view.read(cx);
+                    let id = &view.host.parsed.identity;
+                    if id.revision != revision { continue; }
+                    let Ok(i) = groups.binary_search_by_key(&id.from_byte, |g| g.from) else { continue; };
+                    let group = &groups[i];
+                    if group.is_pending() || group.code_part.is_some()
+                        || !group.matches_mount(id, mount.view == pane.control) { continue; }
+                    if let Some(rows) = view.measured_body_rows() { body.measure(i, rows); }
+                }
+            } else {
+                pane.viewport.body_index = None;
+            }
             let mut missing = None::<usize>;
             let active = pane.control.read(cx);
             let start = active.host.parsed.identity.from_byte;
-            let shift = if gutter > 0.0 && (pane.viewport.dirty || active.host.pending_count() != 0) {
+            let shift = if !continuous && gutter > 0.0 && (pane.viewport.dirty || active.host.pending_count() != 0) {
                 groups.binary_search_by_key(&start, |g| g.from).ok().and_then(|i| {
                     let lines = &groups[i].lines;
                     if i + 1 == groups.len() || lines.start == 0 || lines.end == 0 { return None; }
@@ -656,14 +677,19 @@ impl DocumentHost {
                 let mut origin = line_numbers::Origin::default();
                 if gutter > 0.0 {
                     origin.gutter = gutter;
+                    origin.continuous = continuous;
                     origin.continuation = parsed.context.starts_mid_line;
                     origin.last_window = !parsed.context.has_following_block;
                     origin.first = u64::from(from == 0);
-                    if let Ok(i) = groups.binary_search_by_key(&from, |g| g.from) {
-                        if groups[i].lines.start == 0 || groups[i].lines.end == 0 {
-                            missing = Some(missing.map_or(i, |previous| previous.max(i)));
-                        }
-                        origin.first = groups[i].lines.start;
+                    if let Ok(i) = groups.binary_search_by_key(&from, |g| g.from) && !groups[i].is_pending() {
+                        origin.first = if let Some(body) = &pane.viewport.body_index {
+                            body.first(i)
+                        } else {
+                            if groups[i].lines.start == 0 || groups[i].lines.end == 0 {
+                                missing = Some(missing.map_or(i, |previous| previous.max(i)));
+                            }
+                            groups[i].lines.start
+                        };
                         origin.last_window = i + 1 == groups.len() && groups[i].to == self.total_bytes;
                         if let Some((index, old, new, continued)) = shift && i > index {
                             origin.first = line_numbers::shifted(origin.first, old, new);
