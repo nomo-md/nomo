@@ -247,7 +247,7 @@ impl NomoMark {
         Some(self.selection_drag.as_ref()?.transfer?.target?.1)
     }
 
-    pub(in crate::nomo_mark) fn finish_transfer(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+    pub(in crate::nomo_mark) fn finish_transfer(&mut self, cx: &mut Context<Self>) -> Option<(u64, Bounds<Pixels>)> {
         let drag = self.selection_drag.as_ref()?;
         let transfer = drag.transfer?;
         let valid = self.host.selection == drag.initial.selection
@@ -266,7 +266,7 @@ impl NomoMark {
             self.move_to_row(transfer.pressed, f32::from(position.y - bounds.top()), false, cx);
             self.preferred_x = None;
         }
-        transfer.target.map(|(at, _)| at)
+        transfer.target
     }
 
     pub(super) fn begin_node_press(

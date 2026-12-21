@@ -86,10 +86,14 @@ impl DocumentHost {
                 }
                 let target = host.update_drag_hit(pane, &mut motion, false, cx);
                 if host.control.read(cx).transferring() {
-                    if let Some(at) = host.control.update(cx, |v, cx| v.finish_transfer(cx)) {
+                    let drop = host.control.update(cx, |v, cx| v.finish_transfer(cx));
+                    if let (Some((at, rect)), Some(target)) = (drop, target) {
                         let copy =
                             if cfg!(target_os = "macos") { event.modifiers.alt } else { event.modifiers.control };
-                        host.transfer_selection(at, copy, cx);
+                        let viewport = host.panes[pane].scroll.bounds();
+                        let fraction = f32::from(rect.top() - viewport.top()) / f32::from(viewport.size.height);
+                        let start = target.read(cx).host.parsed.identity.from_byte;
+                        host.transfer_selection(at, copy, start, fraction.clamp(0., 1.), cx);
                     }
                     cx.notify();
                     return;

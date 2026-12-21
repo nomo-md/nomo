@@ -4,7 +4,23 @@ use super::*;
 use crate::nomo_mark::commands;
 use crate::nomo_mark::parse::{ParsedWindow, PreparedWindow};
 use crate::nomo_mark::session_window::{LoadedWindow, WindowRequest};
+use crate::nomo_mark::viewport_model::Group;
 use std::path::PathBuf;
+
+impl NativeWindowPort {
+    /// 拖放和撤销都优先保留原窗口起点。内容变长把活动端挤出窗口时，才从活动端重取。
+    pub(super) fn load_edit_group(
+        &self, revision: u64, start: u64, head: u64, request: &WindowRequest,
+    ) -> Result<(LoadedWindow, Vec<Group>), ControlError> {
+        let mut loaded = self.load_group(revision, start, None, request)?;
+        if !(loaded.input.from_byte..=loaded.input.to_byte).contains(&head) {
+            loaded = self.load_group(revision, head, None, request)?;
+        }
+        // 先准备分组几何，避免视口按单个片段的高度夹回顶部。
+        let groups = self.window_groups(revision, &[(loaded.input.from_byte, loaded.input.to_byte)], request)?;
+        Ok((loaded, groups))
+    }
+}
 
 pub(super) fn outline_heading_caret(mode: ViewMode, parsed: &ParsedWindow, byte: u64, total: u64) -> Option<DocumentSelection> {
     use pulldown_cmark::{Event, Tag, TagEnd};
@@ -414,6 +430,50 @@ impl DocumentHost {
         })
         .detach();
     }
+    pub(super) fn install_edit_group(
+        &mut self,
+        loaded: LoadedWindow,
+        selection: Option<DocumentSelection>,
+        groups: Vec<Group>,
+        anchor: Option<window_panes::ReadingAnchor>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ControlError> {
+        let pane = self.active_pane;
+        let scroll = self.panes[pane].scroll.offset();
+        // 移交现有元数据所有权，保留未改动窗口的实测高度，不复制正文或新建缓存。
+        let viewport = &mut self.panes[pane].viewport;
+        let previous_groups = std::mem::take(&mut viewport.groups);
+        let previous_heights = std::mem::take(&mut viewport.heights);
+        let previous_code = std::mem::take(&mut viewport.code);
+        let mut previous_mounts = std::mem::take(&mut viewport.mounts);
+        // 每个范围最多暂留一份已就绪的旧显示，未完成交互仍受原门禁保护。
+        let mut kept = std::collections::BTreeSet::new();
+        previous_mounts.reverse();
+        previous_mounts.retain(|mount| {
+            if mount.view == self.control { return true; }
+            let view = mount.view.read(cx);
+            if view.measured_height().is_some() && kept.insert(view.host.parsed.identity.from_byte) { return true; }
+            mount.view.update(cx, |view, cx| view.detach(false, cx)).is_err()
+        });
+        previous_mounts.reverse();
+        let installed = self.install(loaded, selection, cx);
+        let viewport = &mut self.panes[pane].viewport;
+        viewport.groups = previous_groups;
+        viewport.heights = previous_heights;
+        viewport.code = previous_code;
+        // 邻窗在当前修订排版就绪前继续只读显示，旧修订不能被提升为输入控件。
+        viewport.mounts = previous_mounts;
+        installed?;
+        self.replace_pane_groups(pane, groups, cx);
+        self.sync_selection_projections(cx);
+        self.update_pane_cost(pane, cx);
+        if let Some(anchor) = anchor {
+            self.panes[pane].scroll.set_offset(scroll);
+            self.restore_edit_reading(anchor);
+        }
+        Ok(())
+    }
+
     pub(super) fn session_history(&mut self, redo: bool, cx: &mut Context<Self>) {
         if self.editing_locked() || !self.ready_for_session_action(cx) {
             return;
@@ -438,11 +498,7 @@ impl DocumentHost {
             // 撤销仍落在当前窗口时先保留原结构起点；直接从光标加载会裁掉前面的可见内容。
             // 重做文末输入或撤销末尾删除时，恢复的光标可能已经超过旧文末。
             let at = if byte >= retained.start && (byte <= retained.end || includes_end) { retained.start } else { byte };
-            let loaded=port.load_group(revision,at,None,&request)?;
-            let loaded=if loaded.input.from_byte<=byte && byte<=loaded.input.to_byte {loaded}
-                else {port.load_group(revision,byte,None,&request)?};
-            // 在发布历史窗口前准备整份有界分组几何，不能让视口先按局部片段高度夹回顶部。
-            let groups=port.window_groups(revision,&[(loaded.input.from_byte,loaded.input.to_byte)],&request)?;
+            let (loaded, groups) = port.load_edit_group(revision, at, byte, &request)?;
             Ok::<_, ControlError>((loaded, selection, Some(groups)))
         });
         cx.spawn(async move |this, cx| {
@@ -456,35 +512,7 @@ impl DocumentHost {
                         return Ok(());
                     };
                     let anchor=host.history_reading_anchor(&loaded,selection,cx);
-                    let pane=host.active_pane;
-                    let scroll=host.panes[pane].scroll.offset();
-                    // 移交现有元数据所有权，保留未改动窗口的实测高度，不复制正文或新建缓存。
-                    let previous_groups=std::mem::take(&mut host.panes[pane].viewport.groups);
-                    let previous_heights=std::mem::take(&mut host.panes[pane].viewport.heights);
-                    let previous_code=std::mem::take(&mut host.panes[pane].viewport.code);
-                    let mut previous_mounts=std::mem::take(&mut host.panes[pane].viewport.mounts);
-                    // 连续撤销期间每个范围最多暂留一份已就绪的旧显示，未完成交互仍受原门禁保护。
-                    let mut kept=std::collections::BTreeSet::new();
-                    previous_mounts.reverse();
-                    previous_mounts.retain(|mount| {
-                        if mount.view==host.control {return true;}
-                        let view=mount.view.read(cx);
-                        if view.measured_height().is_some() && kept.insert(view.host.parsed.identity.from_byte) {return true;}
-                        mount.view.update(cx,|view,cx|view.detach(false,cx)).is_err()
-                    });
-                    previous_mounts.reverse();
-                    let installed=host.install(loaded,selection,cx);
-                    host.panes[pane].viewport.groups=previous_groups;
-                    host.panes[pane].viewport.heights=previous_heights;
-                    host.panes[pane].viewport.code=previous_code;
-                    // 邻窗在当前修订排版就绪前继续只读显示；旧修订不能被提升为输入控件。
-                    host.panes[pane].viewport.mounts=previous_mounts;
-                    installed?;
-                    host.replace_pane_groups(pane,groups,cx);
-                    host.update_pane_cost(pane,cx);
-                    if anchor.is_some() {host.panes[pane].scroll.set_offset(scroll);}
-                    if let Some(anchor)=anchor {host.restore_history_reading(anchor);}
-                    Ok(())
+                    host.install_edit_group(loaded, selection, groups, anchor, cx)
                 });
                 if let Err(error)=result {host.action_failed(error,cx);}
                 cx.notify();

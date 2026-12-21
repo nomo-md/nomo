@@ -14,7 +14,14 @@ struct Transfer {
 }
 
 impl DocumentHost {
-    pub(super) fn transfer_selection(&mut self, at: u64, copy: bool, cx: &mut Context<Self>) {
+    pub(super) fn transfer_selection(
+        &mut self,
+        at: u64,
+        copy: bool,
+        target_start: u64,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
         let control = self.control.read(cx);
         let transfer = Transfer {
             selection: control.host.selection,
@@ -35,15 +42,23 @@ impl DocumentHost {
         let task = cx.background_executor().spawn(async move {
             let tx = transfer.transaction(&port, &request)?;
             let after = tx.selection_after;
+            let start = retained_start(&tx, target_start);
             request.check()?;
             let revision = port.submit(tx)?;
-            port.load_group(revision, after.head_byte, None, &request).map(|loaded| (loaded, after))
+            let (loaded, groups) = port.load_edit_group(revision, start, after.head_byte, &request)?;
+            // 保持落点的屏幕高度。插入内容跨越多组时，仍让活动端可见。
+            let anchor = (loaded.input.from_byte <= after.anchor_byte)
+                .then(|| window_panes::ReadingAnchor::at_drop(after.anchor_byte, fraction, revision));
+            Ok::<_, ControlError>((loaded, after, groups, anchor))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
-                if let Err(error) = result.and_then(|(loaded, after)| host.install(loaded, Some(after), cx)) {
+                let result = result.and_then(|(loaded, after, groups, anchor)| {
+                    host.install_edit_group(loaded, Some(after), groups, anchor, cx)
+                });
+                if let Err(error) = result {
                     host.action_failed(error, cx);
                 }
                 cx.notify();
@@ -51,6 +66,12 @@ impl DocumentHost {
         })
         .detach();
     }
+}
+
+/// 删除位于前面的原选区时，落点片段会前移。恰好插入在片段开头时应保留插入点左侧。
+fn retained_start(tx: &DocumentTransaction, start: u64) -> u64 {
+    let mapped = commands::map_selection(DocumentSelection::caret(start), &tx.edits);
+    mapped.head_byte.min(tx.selection_after.anchor_byte)
 }
 
 impl Transfer {
@@ -282,6 +303,34 @@ mod tests {
         let source = format!("left **alpha**\n\n{many}end ");
         let expected = format!("left \n\n{many}end **alpha**");
         run(&source, "alpha", source.len(), true, false, &expected, "**alpha**");
+    }
+
+    #[test]
+    fn drop_keeps_the_visible_rows_before_the_target_even_after_a_cut_in_a_previous_group() {
+        let source = (1..=70).map(|i| format!("Row {i:02} alpha beta gamma\n\n")).collect::<String>();
+        let split = source.find("Row 65").unwrap() as u64;
+        for (copy, at, start, expected) in [
+            (true, 73, 0, 0),
+            (false, 73, 0, 0),
+            (true, split, split, split),
+            (false, split + 23, split, split - 5),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let port = NativeWindowPort::open(dir.path().into(), "drop".into(), None, Some(source.clone())).unwrap();
+            let selection = DocumentSelection { anchor_byte: 7, head_byte: 12 };
+            let transfer = Transfer { selection, revision: 0, at, copy, semantic: true };
+            let request = WindowRequest::default();
+            let tx = transfer.transaction(&port, &request).unwrap();
+            let after = tx.selection_after;
+            let retained = retained_start(&tx, start);
+            assert_eq!(retained, expected);
+            let revision = port.submit(tx).unwrap();
+            let (loaded, groups) = port.load_edit_group(revision, retained, after.head_byte, &request).unwrap();
+            assert_eq!(loaded.input.from_byte, expected);
+            assert!(groups.iter().any(|g| g.from == expected && g.to == loaded.input.to_byte));
+            assert!(loaded.input.to_byte >= after.head_byte);
+            assert_eq!(port.copy_range(revision, after.range()).unwrap(), "alpha");
+        }
     }
 
     #[test]

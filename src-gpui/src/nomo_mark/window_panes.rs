@@ -96,6 +96,10 @@ const WHEEL_EASE_DURATION: Duration = Duration::from_millis(80);
 pub(super) struct ReadingAnchor { byte: u64, fraction: f32, revision: Option<u64>, view_only: bool, edge: Option<ReadingEdge>, motion: Option<OutlineScrollMotion> }
 
 impl ReadingAnchor {
+    pub(super) fn at_drop(byte: u64, fraction: f32, revision: u64) -> Self {
+        Self { byte, fraction, revision: Some(revision), view_only: false, edge: None, motion: None }
+    }
+
     fn belongs_to(self, id: &WindowIdentity, total: u64) -> bool {
         // 连续撤销时旧修订可能仍在显示。交界处的光标归后一片段，文末除外。
         self.revision.is_none_or(|rev| rev == id.revision) && id.from_byte <= self.byte
@@ -534,7 +538,7 @@ impl DocumentHost {
             |fraction| before.source_at_screen_y(f32::from(viewport.top()) + height * fraction).map(|(byte, _)| byte),
         )
     }
-    pub(super) fn restore_history_reading(&mut self, anchor:ReadingAnchor) {
+    pub(super) fn restore_edit_reading(&mut self, anchor:ReadingAnchor) {
         self.panes[self.active_pane].reading_restore=Some(anchor);
         self.panes[self.active_pane].reveal_selection=false;
     }
