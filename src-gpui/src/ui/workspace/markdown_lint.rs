@@ -223,7 +223,8 @@ impl Workspace {
                 .gap(px(5.0))
                 .text_color(theme.muted)
                 .child(mode)
-                .child(coverage)
+                .when(!pending && error.is_none() && report.as_ref().is_some_and(|r| r.skipped.is_none()),
+                    |panel| panel.child(coverage))
                 .child(text(locale, "boundary")),
         );
         if self.status_ui.lint_hint {
@@ -248,14 +249,6 @@ impl Workspace {
                     .child(error),
             );
         } else if let Some(report) = report {
-            let seconds = report.checked_at.elapsed().unwrap_or_default().as_secs();
-            panel = panel.child(
-                div()
-                    .px(px(12.0))
-                    .pb(px(8.0))
-                    .text_color(theme.muted)
-                    .child(text(locale, "checked").replace("{seconds}", &seconds.to_string())),
-            );
             if let Some(reason) = report.skipped {
                 let key = match reason {
                     SkipReason::SourceBudget => "source_budget",
@@ -265,6 +258,14 @@ impl Workspace {
                 };
                 panel = panel.child(div().p(px(12.0)).child(text(locale, key)));
             } else {
+                let seconds = report.checked_at.elapsed().unwrap_or_default().as_secs();
+                panel = panel.child(
+                    div()
+                        .px(px(12.0))
+                        .pb(px(8.0))
+                        .text_color(theme.muted)
+                        .child(text(locale, "checked").replace("{seconds}", &seconds.to_string())),
+                );
                 if report.total == 0 {
                     panel =
                         panel.child(div().p(px(12.0)).child(text(locale, "no_supported_issues")));

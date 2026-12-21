@@ -1,5 +1,6 @@
 use super::*;
 use crate::text_document::chunk_reader::DocumentSnapshot;
+use crate::text_document::markdown_search::matcher::ImageScan;
 use pulldown_cmark::{BrokenLink, Event, LinkType, Options, Parser, Tag};
 use std::time::{Duration, Instant};
 
@@ -36,22 +37,96 @@ impl Syntax<'_> {
     }
 }
 
+/// 只保留检查需要的文本。每张图记录一个省略点和到该点为止的累计编码长度，
+/// 即使编码跨越很多读取页，也不会复制进规则解析器。
+struct LintSource {
+    text: String,
+    omissions: Vec<(usize, u64)>,
+}
+
+impl LintSource {
+    fn read(
+        snapshot: &DocumentSnapshot,
+        request: &Request,
+        started: Instant,
+    ) -> TextDocumentResult<Option<Self>> {
+        const PAGE: usize = 16 * 1024;
+        const CONTEXT: usize = 64;
+        let mut text = String::with_capacity(snapshot.len().min(MAX_SOURCE_BYTES as u64) as usize);
+        let mut omissions = Vec::new();
+        let mut images = ImageScan::default();
+        let mut offset = 0u64;
+        while offset < snapshot.len() {
+            checkpoint(request, started)?;
+            // 前后各留出少量上下文，识别跨页的 src=、Markdown 链接和 data: 头。
+            let base = offset.saturating_sub(CONTEXT as u64);
+            let bytes = snapshot.read_range(base, PAGE)?;
+            let skip = bytes.iter().take_while(|&&b| b & 0xc0 == 0x80).count();
+            let bytes = &bytes[skip..];
+            let base = base + skip as u64;
+            let last = base + bytes.len() as u64 == snapshot.len();
+            let page = match std::str::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) if !last && e.error_len().is_none() => {
+                    std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("validated UTF-8")
+                }
+                Err(_) => return Err(TextDocumentError::new("lint-utf8", "检查快照不是有效 UTF-8")),
+            };
+            let end = if last { page.len() } else { page.floor_char_boundary(page.len() - CONTEXT) };
+            let mut at = (offset - base) as usize;
+            for range in images.scan(page, at, end) {
+                if text.len() + range.start - at > MAX_SOURCE_BYTES {
+                    return Ok(None);
+                }
+                text.push_str(&page[at..range.start]);
+                at = range.end.min(end);
+                let omitted = base + at as u64 - text.len() as u64;
+                if let Some((_, total)) = omissions.last_mut().filter(|(pos, _)| *pos == text.len()) {
+                    *total = omitted;
+                } else {
+                    omissions.push((text.len(), omitted));
+                }
+            }
+            if text.len() + end - at > MAX_SOURCE_BYTES {
+                return Ok(None);
+            }
+            text.push_str(&page[at..end]);
+            offset = base + end as u64;
+        }
+        Ok(Some(Self { text, omissions }))
+    }
+
+    fn restore_positions(&self, report: &mut Report, lines: &[Range<usize>]) {
+        if self.omissions.is_empty() {
+            return;
+        }
+        let omitted = |byte: u64| {
+            let n = self.omissions.partition_point(|&(at, _)| at as u64 <= byte);
+            if n == 0 { 0 } else { self.omissions[n - 1].1 }
+        };
+        for issue in &mut report.issues {
+            let before = omitted(issue.range.start);
+            // Base64 全是 ASCII，不含换行，省略的字节数也正好是省略的 UTF-16 单位数。
+            issue.column += before - omitted(lines[issue.line as usize - 1].start as u64);
+            issue.range.start += before;
+            issue.range.end += omitted(issue.range.end);
+            if issue.range.end - issue.range.start > MAX_SELECTION_BYTES as u64 {
+                issue.range.end = issue.range.start;
+            }
+        }
+    }
+}
+
 pub(in crate::text_document) fn scan(
     snapshot: &DocumentSnapshot,
     report: Report,
     request: &Request,
 ) -> TextDocumentResult<Report> {
     let started = Instant::now();
-    let mut bytes = Vec::with_capacity(snapshot.len() as usize);
-    while (bytes.len() as u64) < snapshot.len() {
-        checkpoint(request, started)?;
-        bytes.extend(snapshot.read_range(
-            bytes.len() as u64,
-            (16 * 1024).min(snapshot.len() as usize - bytes.len()),
-        )?);
-    }
-    let source = String::from_utf8(bytes)
-        .map_err(|_| TextDocumentError::new("lint-utf8", "检查快照不是有效 UTF-8"))?;
+    let Some(input) = LintSource::read(snapshot, request, started)? else {
+        return Ok(report.skip(SkipReason::SourceBudget));
+    };
+    let source = input.text.as_str();
     let mut lines = Vec::new();
     let mut start = 0;
     let mut at = 0;
@@ -139,7 +214,7 @@ pub(in crate::text_document) fn scan(
         return Ok(report.skip(SkipReason::SyntaxBudget));
     }
     let mut syntax = Syntax {
-        source: &source,
+        source,
         code: vec![false; lines.len()],
         html: vec![false; lines.len()],
         tables: vec![false; lines.len()],
@@ -166,10 +241,12 @@ pub(in crate::text_document) fn scan(
         }
     }
     syntax.config = super::directives::read(&syntax, report.rule_set, request, started)?;
-    let mut sink = Sink::new(&source, &syntax.lines, &syntax.config.lines, report);
+    let mut sink = Sink::new(source, &syntax.lines, &syntax.config.lines, report);
     rules::check(&syntax, &mut sink, request, started)?;
     checkpoint(request, started)?;
-    Ok(sink.finish())
+    let mut report = sink.finish();
+    input.restore_positions(&mut report, &syntax.lines);
+    Ok(report)
 }
 
 pub(super) fn checkpoint(request: &Request, started: Instant) -> TextDocumentResult<()> {

@@ -55,9 +55,9 @@ pub(in crate::text_document) fn whole_match(text: &str, start: usize, end: usize
     !text[..start].chars().next_back().is_some_and(word) && !text[end..].chars().next().is_some_and(word)
 }
 
-// 搜索和替换共用扫描器。检查点记录跨页编码与代码围栏，不在每个结果页回扫文档。
+// 搜索、替换和格式检查共用扫描器。检查点记录跨页编码与代码围栏，不在每个结果页回扫文档。
 #[derive(Clone, Copy, Default, Debug)]
-struct ImageScan {
+pub(in crate::text_document) struct ImageScan {
     fence: Option<(u8, usize)>,
     inline_ticks: usize,
     line_started: bool,
@@ -68,7 +68,7 @@ struct ImageScan {
     header_remaining: usize,
 }
 impl ImageScan {
-    fn scan(&mut self, text: &str, mut at: usize, end: usize) -> Vec<std::ops::Range<usize>> {
+    pub(in crate::text_document) fn scan(&mut self, text: &str, mut at: usize, end: usize) -> Vec<std::ops::Range<usize>> {
         let mut hidden = Vec::new();
         let bytes = text.as_bytes();
         while at < end {

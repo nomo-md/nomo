@@ -53,7 +53,7 @@ pub(super) fn check(
             Event::Start(tag) => {
                 match tag {
                     Tag::List(ordered) => {
-                        if lists.is_empty() {
+                        if lists.is_empty() && !toc_list(s, first, last) {
                             super::rules::blank_around(32, s, range, out);
                         }
                         lists.push(List {
@@ -336,6 +336,23 @@ fn normalize(label: &str) -> String {
         .to_lowercase()
         .to_uppercase()
 }
+// 自动目录用一对独占行的注释界定列表，无需再用空行分隔。只豁免这次 MD032。
+fn toc_list(s: &Syntax<'_>, first: usize, mut last: usize) -> bool {
+    let content = |i| s.line(i).trim_start_matches('\u{feff}').trim();
+    let Some(open) = (s.body_line..first).rev().find(|&i| !content(i).is_empty()) else {
+        return false;
+    };
+    if !s.comments[open] || content(open) != "<!-- toc -->" {
+        return false;
+    }
+    // 有缩进的结束标记可能被解析为最后一个列表项的一部分。
+    while last > first && content(last).is_empty() {
+        last -= 1;
+    }
+    let closes = |i| s.comments[i] && content(i) == "<!-- /toc -->";
+    closes(last) || (last + 1..s.lines.len()).find(|&i| !content(i).is_empty()).is_some_and(closes)
+}
+
 fn list_item(s: &Syntax<'_>, range: &Range<usize>) -> Option<Item> {
     let first = s.line_at(range.start);
     let raw = &s.source[range.start..s.lines[first].end];

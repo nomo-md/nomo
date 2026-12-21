@@ -18,12 +18,13 @@ use std::{
     time::SystemTime,
 };
 
-// 原版默认大文件阈值为 500,000。原生按 UTF-8 字节限制，中文文档会更早跳过。
+// 按排除内嵌图片编码后的 UTF-8 字节数限制，仍保留图片语法、说明和换行。
 // 只在后台任务内暂存该范围；全局最多一个扫描，没有常驻正文或解析树缓存。
-pub(crate) const MAX_SOURCE_BYTES: usize = 500_000;
+const MAX_SOURCE_BYTES: usize = 500_000;
 pub(super) const MAX_LINES: usize = 16_384;
 pub(super) const MAX_EVENTS: usize = 32_768;
 const MAX_ISSUES: usize = 200;
+const MAX_SELECTION_BYTES: usize = 4096;
 const MAX_RESULT_BYTES: usize = 256 * 1024;
 const MAX_DETAIL_BYTES: usize = 512;
 
@@ -188,7 +189,7 @@ impl<'a> Sink<'a> {
         }
         // 无 errorRange 的块规则只定位首行；超长行只放置光标，避免为了诊断挂载巨型选区。
         to = to.min(self.lines[index].end.max(from));
-        if to.saturating_sub(from) > 4096 {
+        if to.saturating_sub(from) > MAX_SELECTION_BYTES {
             to = from;
         }
         // 最多保留 200 条，计数不因此停止。
