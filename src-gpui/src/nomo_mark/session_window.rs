@@ -55,6 +55,11 @@ struct Block {
     code_slice: Option<crate::text_document::CodeSlice>,
 }
 pub(super) enum SegmentContent { Table, CodeBody }
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedAnchor {
+    pub byte: u64,
+    pub is_heading: bool,
+}
 pub struct LoadedWindow {
     pub input: DocumentWindow,
     pub context: WindowContext,
@@ -550,7 +555,11 @@ impl NativeWindowPort {
         revision: u64,
         anchor: &str,
         request: &WindowRequest,
-    ) -> Result<u64, ControlError> {
+    ) -> Result<ResolvedAnchor, ControlError> {
+        request.check()?;
+        if anchor.is_empty() {
+            return Ok(ResolvedAnchor { byte: 0, is_heading: false });
+        }
         let index = self.ready_index(revision, request)?;
         let (namespace, key) = if let Some(key) = anchor.strip_prefix("fnref-") { ("footnoteReference", key) }
             else { anchor.strip_prefix("fn-").map_or(("slug", anchor), |key| ("footnote", key)) };
@@ -565,6 +574,7 @@ impl NativeWindowPort {
                 },
             )
             .map_err(structure_error)?;
+        request.check()?;
         response
             .items
             .first()
@@ -573,6 +583,7 @@ impl NativeWindowPort {
                     .as_u64()
                     .or_else(|| item["target"]["fromByte"].as_u64())
             })
+            .map(|byte| ResolvedAnchor { byte, is_heading: namespace == "slug" })
             .ok_or_else(|| ControlError::NeedsContext(format!("未找到锚点 {anchor}")))
     }
     pub(super) fn table_for_edit(&self, revision: u64, range: Range<u64>, semantic: bool) -> Result<super::parse::ParsedWindow, ControlError> {
@@ -670,6 +681,32 @@ impl NativeWindowPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn toc_anchor_targets_headings_after_large_images_but_not_footnotes() {
+        let data = "R0lG".repeat(200_000);
+        let text = format!("# 首节\n\n<p align=\"center\">\n  <img src=\"data:image/gif;base64,{data}\">\n</p>\n\n#### 格式检查方面\n\n正文[^a]\n\n#### 字符统计方面\n\n[^a]: 说明\n\n<!-- toc -->\n- [首节](#首节)\n  - [格式检查方面](#格式检查方面)\n  - [字符统计方面](#字符统计方面)\n<!-- /toc -->");
+        let root = std::env::temp_dir().join(format!("nomo-toc-anchor-{}", std::process::id()));
+        let port = NativeWindowPort::open(root.clone(), "toc-anchor".into(), None, Some(text.clone())).unwrap();
+        let request = WindowRequest::default();
+        for (anchor, source, is_heading) in [
+            ("首节", "# 首节", true),
+            ("格式检查方面", "#### 格式检查方面", true),
+            ("字符统计方面", "#### 字符统计方面", true),
+            ("", "", false),
+            ("fn-a", "[^a]:", false),
+            ("fnref-a", "[^a]", false),
+        ] {
+            let byte = text.find(source).unwrap() as u64;
+            assert_eq!(port.resolve_anchor(0, anchor, &request).unwrap(), ResolvedAnchor { byte, is_heading }, "{anchor}");
+        }
+        assert!(matches!(port.resolve_anchor(0, "无此标题", &request), Err(ControlError::NeedsContext(_))));
+        request.cancel();
+        assert_eq!(port.resolve_anchor(0, "首节", &request), Err(ControlError::Stale));
+        port.close(true).unwrap();
+        drop(port);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn semantic_keys_delete_heading_across_window_boundary() {
         let text = "上一段\r\n\r\n### \r\n下一段";

@@ -654,21 +654,35 @@ impl DocumentHost {
         if !self.ready_for_session_action(cx) {
             return;
         }
+        let revision = self.status().revision;
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
-            let revision = port.status()?.revision;
-            let byte = if anchor.is_empty() { 0 } else { port.resolve_anchor(revision, &anchor, &request)? };
-            Ok::<_, ControlError>((port.load_group(revision, byte, None, &request)?, byte))
+            let target = port.resolve_anchor(revision, &anchor, &request)?;
+            // 标题由大纲定位逻辑复用已测量的正文窗口，只有文首和脚注直接加载光标位置。
+            let loaded = if target.is_heading { None } else {
+                Some(port.load_group(revision, target.byte, None, &request)?)
+            };
+            Ok::<_, ControlError>((target.byte, loaded))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
-                if let Err(error) = result.and_then(|(loaded, byte)| {
-                    host.install(loaded, Some(DocumentSelection::caret(byte)), cx)
-                }) {
-                    host.action_failed(error, cx);
+                if host.closed { return; }
+                if host.status().revision != revision { host.action_failed(ControlError::Stale, cx); return; }
+                match result {
+                    Ok((byte, None)) => {
+                        host.control.update(cx, |v, _| v.host.set_readonly(false));
+                        host.message.clear();
+                        host.reveal_outline_heading(byte, revision, cx);
+                    }
+                    Ok((byte, Some(loaded))) => {
+                        if let Err(error) = host.install(loaded, Some(DocumentSelection::caret(byte)), cx) {
+                            host.action_failed(error, cx);
+                        }
+                    }
+                    Err(error) => host.action_failed(error, cx),
                 }
                 cx.notify();
             });

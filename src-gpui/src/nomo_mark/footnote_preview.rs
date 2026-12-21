@@ -29,7 +29,7 @@ impl Render for FootnotePreview {
     }
 }
 pub(crate) fn read(port: &NativeWindowPort, revision: u64, label: &str, request: &WindowRequest) -> Result<String, ControlError> {
-    let byte = port.resolve_anchor(revision, &format!("fn-{label}"), request)?;
+    let byte = port.resolve_anchor(revision, &format!("fn-{label}"), request)?.byte;
     request.check()?;
     let end = (byte + 8192).min(port.status()?.byte_length);
     let input = port.read_window(revision, byte..end)?;
