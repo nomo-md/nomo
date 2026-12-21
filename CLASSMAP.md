@@ -36,7 +36,7 @@
 | 文档审阅批注 | `src-gpui/src/reviews.rs`、`reviews/markdown.rs`、`review_action.rs`、`text_document/markdown_session/review.rs`、`nomo_mark/review_host.rs`、`ui/workspace/reviews.rs`、`ui/workspace/review_popup.rs`、`ui/workspace/review_list.rs`、`ui/text_field/multiline.rs`、`document_export/pdf_reviews.rs` | 编辑器设置 `reviewsEnabled` 默认关闭，隐藏批注界面，保留已有批注。文末用 Markdown 链接引用定义保存意见和定位摘要，不另存原文，选区随会话修订、撤销、保存和恢复。段旁气泡按可见片段绘制，和可拖动收起的批注列表共用草稿。点击外部确认，Esc 放弃。工具栏按当前文档显示批注入口，视图菜单按状态浏览。文件菜单可导出无批注 Markdown，导出 PDF 时仅勾选“包含批注”才写入原生便签与高亮 |
 | 行内注释标签与原位编辑 | `src-gpui/src/nomo_mark/comments.rs`、`object_ui.rs` | 跟随主题主色的完整注释，按正文或单元格宽度折行，支持原位输入；局部草稿按会话确认，IME 收尾后提交，关闭释放输入控件 |
 | HTML 容器与属性卡片 | `src-gpui/src/nomo_mark/html_table.rs`、`front_matter.rs`、`object_ui.rs` | 安全 HTML 文本及实体映射、Details 标题边界；Front Matter 字段摘要、块注释完整预览与原位草稿；仅解析当前窗口，不重写未知属性 |
-| 文字布局与 KP | `src-gpui/src/layout.rs`、`kp.rs`、`kp/hyphenation.rs`、`resources/hyph-en-us.tex` | GPUI 塑形、有界 KP 求解、按需英文 Liang 断词、悬挂标点与虚拟连字符几何；保留原文字节身份，字典不缓存用户词语 |
+| 文字布局与 KP | `src-gpui/src/layout.rs`、`layout/bidi.rs`、`kp.rs`、`kp/hyphenation.rs`、`resources/hyph-en-us.tex` | GPUI 塑形、混排文字的逐行视觉顺序与字素命中、有界 KP 求解、按需英文 Liang 断词、悬挂标点与虚拟连字符几何；保留原文字节身份，字典不缓存用户词语 |
 | 图片查看器 | `src-gpui/src/nomo_mark/object_ui.rs`、`nomo_mark/image_gallery.rs` | 双击后按当前版本分窗口收集图片位置和地址，按正文顺序翻图、缩放和平移；关闭即取消收集和释放列表 |
 | 图片／公式／图表 | `src-gpui/src/images.rs`、`embedded_images.rs`、`images/{gif,animation,animation_visibility_windows}.rs`、`embeds.rs`、`embeds_native.rs`、`nomo_mark/resource_lifecycle.rs` | 本地／HTTP(S)／内嵌 Base64 图片解码预检、有限任务队列、失败与位图预算、CPU／atlas 淘汰；GIF 首帧优先、流式合成与两帧预读、可见绘制驱动循环、Windows 全遮挡时暂停动图、静态降级提示；关闭文档按其他窗口与后台标签的有界资源键回收，旧异步请求失效；无视图 SVG 管线供编辑器、导出和 Quick Look 共用 |
 | macOS Quick Look | `src-gpui/macos-quick-look/`、`src-gpui/src/quick_look.rs`、`quick_look_model.rs`、`scripts/build-macos-quick-look.sh` | 按需沙箱预览扩展，AppKit 原生排版、内嵌图片和用户选定目录的相对图片；正文 1 MiB、可取消串行渲染、有限图片和增强结果，关闭释放；无编辑会话、网络或 WebView |
@@ -54,6 +54,7 @@
 | 图片导入与上传 | `src-gpui/src/image_import.rs`、`image_upload.rs`、`src-gpui/src/nomo_mark/image_properties.rs` | 文件选择、粘贴及拖放共用本地复制策略（含自定义路径）／内嵌 Base64／PicGo Server／Core；有界串行预检、SHA-256 短名及完整内容核对、无覆盖发布、临时文件清理、取消、超时及过期落点保护；沿用共享解码与缓存预算 |
 | NomoMark 协议与局部状态 | `src-gpui/src/nomo_mark/protocol.rs`、`host.rs`、`interaction.rs` | 窗口事务、乐观确认、组字和回收门禁 |
 | NomoMark 解析与编辑命令 | `src-gpui/src/nomo_mark/parse.rs`、`dialect.rs`、`commands.rs`、`editing_rules.rs`、`inline_commands.rs`、`list_commands.rs` | 语义结构、原文坐标、尾部输入落点、Details／标题键盘规则和局部补丁 |
+| 光标、选区与拖放 | `src-gpui/src/text_boundary.rs`、`ui/caret.rs`、`ui/text_drag.rs`、`ui/text_field/`、`nomo_mark/selection_drag.rs`、`drag_host.rs`、`text_transfer.rs`、`keyboard_session.rs` | 复用字素与词边界、光标闪烁和越界滚动。正文由宿主持有唯一活动选区，在已挂载片段同步高亮。文字搬移在同一版本提交一次事务，普通输入框只处理纯文本 |
 | NomoMark 视图与对象 | `src-gpui/src/nomo_mark/view.rs`、`composition.rs`、`source_view.rs`、`paint.rs`、`object_ui.rs`、`table.rs`、`html_table.rs`、`table_inline.rs` | 键鼠、IME、跨窗口临时组字、两种表格共用对象边界、图像与对象交互 |
 | 表格交互与结构控件 | `src-gpui/src/nomo_mark/table_insert.rs`、`table_controls.rs`、`table_clipboard.rs`、`node_controls.rs` | 工具栏与快捷菜单共用容器内插表；基于实际单元格几何的行列按钮、尺寸选择、矩形选区；标题、代码语言、Callout、Details、脚注及卡片控件；不创建第二套编辑模型 |
 | 编辑区右键菜单与图片控件 | `src-gpui/src/nomo_mark/context_menu.rs`、`context_menu_ui.rs`、`context_image.rs`、`image_controls.rs` | 按正文、选区、链接及对象生成菜单。图片悬浮宽度按钮复用可见位图几何、局部属性事务和撤销历史 |
@@ -61,7 +62,7 @@
 | 链接编辑与导航 | `src-gpui/src/nomo_mark/link_edit.rs`、`link_selection.rs`、`link_display.rs`、`link_target.rs`、`document_host.rs`、`src-gpui/src/ui/workspace.rs` | 局部链接弹层、按选区拆分／合并链接、可读地址与源码映射、本地 Markdown 标签／锚点导航、白名单附件后台预检及系统打开，正文仍按窗口加载 |
 | 脚注悬停预览 | `src-gpui/src/nomo_mark/footnote_preview.rs`、`workspace_queries.rs` | 共享结构索引定位，最多读取 8 KiB／显示 360 字；提示关闭、文档隐藏和后续悬停取消旧请求 |
 | 键盘与局部资源失效 | `src-gpui/src/nomo_mark/keyboard.rs`、`keyboard_session.rs`、`navigation.rs`、`resources.rs` | 按词、行、文档与翻页动作；有界跨窗查询；按资源依赖失效，无全文镜像 |
-| 连续窗口与预算 | `src-gpui/src/nomo_mark/native_port.rs`、`session_actions.rs`、`session_window.rs`、`viewport_ui.rs`、`viewport_model.rs`、`resident_budget.rs`、`src-gpui/src/text_document/structure_index/table_scan.rs`、`code_scan.rs` | 正式/开发共用会话连接、已发布索引前缀增量分组、未索引尾部估算占位与阅读锚点、大编辑重分配、表格和围栏的语义续页、对象窗口、失败重试、预取、回收和驻留预算 |
+| 连续窗口与预算 | `src-gpui/src/nomo_mark/native_port.rs`、`session_actions.rs`、`session_window.rs`、`viewport_ui.rs`、`viewport_model.rs`、`resident_budget.rs`、`src-gpui/src/text_document/structure_index/store.rs`、`table_scan.rs`、`code_scan.rs` | 正式/开发共用会话连接、按源映射分页读取块摘要并增量分组、未索引尾部估算占位与阅读锚点、大编辑重分配、表格和围栏的语义续页、对象窗口、失败重试、预取、回收和驻留预算 |
 | 同会话单栏/双栏 | `src-gpui/src/nomo_mark/window_panes.rs`、`src-gpui/src/ui/workspace/outline.rs` | 按需 Pane、唯一输入控件、全局导航、局部窗口同步、模式/历史阅读锚点与取消，不持有完整正文/历史。单栏按编辑区百分比排正文；右侧大纲随编辑区自动调宽，也可拖边并保存宽度。正文按实际宽度和留白避让，浮层按顶边到安全底边限高，左栏大纲不参与正文偏移；两种容器共用分页、折叠、定位和章节拖动 |
 | 页面全文查询 | `src-gpui/src/nomo_mark/workspace_queries.rs`、`search_highlights.rs` | 后台搜索分页、全文统计、大纲（`outline_queries.rs`）；隐藏大纲取消查询并保留有界标题分页，重新展开复用同修订缓存，过期时后台更新；按文档保留磁盘折叠投影，关闭会话释放；查找与批量替换独立调度，按文档校验请求身份与修订 |
 | 应用界面语言 | `src-gpui/src/ui/toolbar_i18n.rs`、`resources/app-locales.json`、`resources/markdown-lint-locales.json`、`main.rs`、`settings.rs` | 五种语言与系统语言、稳定消息键及延迟解析；菜单、托盘与已缓存提示跟随界面语言，用户内容及底层错误原文不翻译 |
@@ -71,7 +72,7 @@
 | 云端工作区 | `src-gpui/src/webdav.rs`、`webdav/{offline,sync}.rs`、`webdav/sync/names.rs`、`ui/settings_webdav.rs`、`ui/workspace/status.rs` | 稳定虚拟路径绑定凭据、草稿与本机文件夹；离线位置迁移、首次全量下载、SQLite 同步基线及变更、冲突副本、删除与右下角进度。正文保存到本机，网络操作由后台工作区任务负责。 |
 | 外部文件变更策略 | `src-gpui/src/ui/workspace/application_dialogs.rs`、`text_document/markdown_session/external.rs` | 干净文档按偏好自动重载／覆盖／忽略；本地修改和删除仍显式选择，忽略继续阻止普通保存，覆盖校验检测令牌；Mini 返回后处理延迟冲突 |
 | 文档会话与保存 | `src-gpui/src/text_document/mod.rs`、`markdown_session.rs`、`markdown_session/{paths,rename,external,recovery}.rs`、`markdown_history.rs` | PieceTree、磁盘正文与历史、快照、保存及重命名事务；Windows 虚拟卷无法返回标准路径时沿用绝对路径，文件身份不足时在覆盖前校验内容；会话编辑锁保护正文事务、历史、批量替换和章节移动；外部身份复核、进程租约和原会话按需恢复 |
-| 结构索引／搜索／统计 | `src-gpui/src/text_document/structure_index/`、`markdown_search/`、`writing_stats/` | 唯一结构索引、分页查询和有界统计；关闭时撤销索引归属，`structure_index/reclaim.rs` 分批回收派生页 |
+| 结构索引／搜索／统计 | `src-gpui/src/text_document/structure_index/`、`markdown_search/`、`writing_stats/` | 唯一结构索引、派生库空元数据压缩、分页查询和有界统计。统计映射超过预算时只保留段计数、引用和图片范围，改选按需重算端部。整篇替换直接按新内容校准标题，发布、取消和关闭时由 `structure_index/reclaim.rs` 分批回收不再共享的派生页 |
 | 编码、文件写入、格式模板 | `src-gpui/src/models.rs`、`file_system.rs`、`markdown_templates.rs` | 编码定义、原子替换、显式模板来源 |
 | Emoji 加载 | `src-gpui/src/nomo_mark/native_emoji.rs`、`ui/emoji_picker.rs` | 按需加载；固定版本 JSON、哈希、虚拟列表和原有缓存预算 |
 | 策略和既有语料 | `src-gpui/resources/` | 策略 JSON、搜索与结构样本 |
