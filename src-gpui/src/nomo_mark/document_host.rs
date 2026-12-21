@@ -13,6 +13,8 @@ use gpui::{
 mod selection_tests;
 #[path = "drag_host.rs"]
 mod drag_host;
+#[path = "text_transfer.rs"]
+mod text_transfer;
 #[path = "session_actions.rs"]
 mod session_actions;
 #[path = "keyboard_session.rs"]

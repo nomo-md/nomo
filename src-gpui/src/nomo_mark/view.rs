@@ -125,6 +125,7 @@ pub struct NomoMark {
     pub base_dir: Option<PathBuf>,
     pub(crate) workspace_hosted: bool,
     pub(crate) windowed_navigation: bool,
+    pub(super) pane_focused: std::cell::Cell<bool>,
     pub(crate) open_profile: Option<crate::open_profile::OpenProfile>,
     focus: FocusHandle,
     blink: crate::ui::caret::CaretBlink,
@@ -259,6 +260,7 @@ impl NomoMark {
             pending_block_navigation: None,
             workspace_hosted: false,
             windowed_navigation: false,
+            pane_focused: Default::default(),
             open_profile: None,
             table_settle: None,
             last_geometry: None,
@@ -1616,6 +1618,7 @@ impl NomoMark {
                 }
             }
         }
+        if self.try_press_selection(event) { cx.notify(); return; }
         let link_modifier = event.modifiers.control || event.modifiers.platform;
         if !event.modifiers.shift && (link_modifier || (event.click_count == 1 && !event.modifiers.modified())) {
             let mut target = None;
@@ -2615,7 +2618,9 @@ impl NomoMark {
         let Some(layout) = &self.layout else {
             return;
         };
-        let theme = Theme::ui(cx);
+        let mut theme = Theme::ui(cx);
+        let focused = self.focus.is_focused(window) || self.windowed_navigation && self.pane_focused.get();
+        theme.selection = crate::ui::caret::selection(theme.selection, focused && window.is_window_active());
         let base = self.host.parsed.identity.from_byte;
         let selected = self.host.selection.range();
         let clip = self.visible_bounds.map_or(0.0..f32::from(bounds.size.height), |visible| {
@@ -2627,6 +2632,7 @@ impl NomoMark {
                 bounds,
                 clip.clone(),
                 if self.cell_selection.is_none() { self.host.selection.highlight_in(&self.host.parsed.identity) } else { None },
+                &self.host.parsed.source,
                 &self.selected_cell_ranges(),
                 self.search_hit.filter(|_| self.host.pending_count() == 0).map(|s| s.range()),
                 self.find_marks.as_deref().filter(|marks| marks.revision == self.host.parsed.identity.revision && self.host.pending_count() == 0),
@@ -2659,7 +2665,7 @@ impl NomoMark {
             if self.blink.visible(caret.is_some(), steady, window, cx)
                 && let Some((_, caret)) = caret
             {
-                paint_box(caret, if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
+                paint_box(crate::ui::caret::snapped(caret, window.scale_factor()), if self.auxiliary_comment.is_some() && !self.auxiliary_math { theme.accent } else { theme.caret }, 0.0, None, window);
             }
             if self.replacement_start().is_none() { self.paint_external_composition(&theme, window); }
         });

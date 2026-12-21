@@ -235,7 +235,7 @@ impl NomoMark {
         }
         if self.focus.is_focused(window) && window.is_window_active()
             && let Some((_, caret)) = self.external_caret_bounds(composition.selected.end) {
-            paint_box(caret, theme.caret, 0.0, None, window);
+            paint_box(crate::ui::caret::snapped(caret, window.scale_factor()), theme.caret, 0.0, None, window);
         }
     }
 }

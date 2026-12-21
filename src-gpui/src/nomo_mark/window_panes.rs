@@ -1065,10 +1065,13 @@ impl DocumentHost {
         }
     }
 
-    fn pane_prepainted(&mut self, pane:usize, cx:&mut Context<Self>) {
+    fn pane_prepainted(&mut self, pane:usize, window:&Window, cx:&mut Context<Self>) {
         if self.hidden || self.closed || pane>=self.panes.len() {return;}
         self.panes[pane].layout_width=None;
         self.sync_replacement_start(pane, cx);
+        // 一个选区可以横跨多个控件，按整栏的输入焦点决定强度，不能只突出末段。
+        let focused = self.active_pane == pane && self.control.focus_handle(cx).is_focused(window);
+        for mount in &self.panes[pane].viewport.mounts { mount.view.read(cx).pane_focused.set(focused); }
         // 滚轮和滚动条以当前帧的正文阅读位置为准，编辑动作恢复光标跟随。
         if self.outline_follows_reading(self.panes[pane].id) { self.follow_outline(cx); }
         // 输入法与拖选只暂停跨栏跟随；活动输入区仍须保持候选位置/光标可见。
@@ -1438,8 +1441,13 @@ impl DocumentHost {
         let owner = self.panes[pane].control.downgrade();
         // 跨片段预编辑要在同一栏的正文上方绘制，不能被活动片段自己的边界裁掉。
         let preedit = gpui::canvas(|_,_,_| (), move |_, _, window, cx| {
-            if let Some(view) = owner.upgrade() && view.read(cx).host.interaction.composing {
-                view.read(cx).paint_pane_composition(&Theme::ui(cx), window);
+            if let Some(view) = owner.upgrade() {
+                let view = view.read(cx);
+                if view.host.interaction.composing {
+                    view.paint_pane_composition(&Theme::ui(cx), window);
+                } else if let Some(rect) = view.transfer_caret() {
+                    crate::layout::paint_box(crate::ui::caret::snapped(rect, window.scale_factor()), Theme::ui(cx).caret, 0., None, window);
+                }
             }
         }).absolute().size_0();
         let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx)).child(preedit)
@@ -1464,7 +1472,7 @@ impl DocumentHost {
                     cx.notify();
                     return;
                 }
-                host.pane_prepainted(pane,cx);
+                host.pane_prepainted(pane,window,cx);
                 host.advance_selection_drag(pane, window, cx);
                 if !host.hidden && !host.closed && host.animated_outline_byte(pane).is_some() { window.request_animation_frame(); }
             }

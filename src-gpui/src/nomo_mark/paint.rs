@@ -327,6 +327,7 @@ pub(super) fn paint_block(
     bounds: Bounds<Pixels>,
     clip: Range<f32>,
     selection: Option<Range<usize>>,
+    source: &str,
     cell_selections: &[Range<usize>],
     hit: Option<Range<u64>>,
     search: Option<&super::view::search_highlights::VisibleMatches>,
@@ -381,7 +382,7 @@ pub(super) fn paint_block(
         }
     }
     if let Some(selection) = &selection {
-        for (x, y, w, h) in layout.source_rects_clipped(selection.clone(), clip.clone()) {
+        for (x, y, w, h) in layout.selection_rects(selection.clone(), clip.clone(), source) {
             paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.selection, 0.0, None, window);
         }
     }

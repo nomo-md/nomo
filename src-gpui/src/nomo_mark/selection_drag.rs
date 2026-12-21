@@ -48,7 +48,16 @@ pub(super) enum Press {
     Object(Range<usize>, crate::nomo_mark::widgets::ObjectKind),
 }
 
+#[derive(Clone, Copy)]
+struct Transfer {
+    pressed: usize,
+    revision: u64,
+    moving: bool,
+    target: Option<(u64, Bounds<Pixels>)>,
+}
+
 pub(super) struct Drag {
+    transfer: Option<Transfer>,
     pending: Option<Press>,
     whole: bool,
     last: Point<Pixels>,
@@ -62,6 +71,7 @@ impl Drag {
     pub(super) fn new(position: Point<Pixels>, selection: DocumentSelection) -> Self {
         let initial = Unit { selection, before: false, after: false };
         Self {
+            transfer: None,
             pending: None,
             whole: false,
             last: position,
@@ -174,6 +184,91 @@ mod tests {
 }
 
 impl NomoMark {
+    pub(super) fn try_press_selection(&mut self, event: &MouseDownEvent) -> bool {
+        if !self.windowed_navigation
+            || event.click_count != 1
+            || event.modifiers.shift
+            || self.cell_selection.is_some()
+            || self.host.editing_locked()
+            || self.host.pending_count() != 0
+            || self.host.interaction.composing
+        {
+            return false;
+        }
+        let id = &self.host.parsed.identity;
+        let Some(range) = self.host.selection.highlight_in(id) else {
+            return false;
+        };
+        let (Some(bounds), Some(layout)) = (self.content_bounds(), &self.layout) else {
+            return false;
+        };
+        let position = event.position;
+        let x = f32::from(position.x - bounds.left());
+        let y = f32::from(position.y - bounds.top());
+        // 行尾空白可能命中选区的末字节，只有按在真实高亮上才允许搬移。
+        if layout.object_source_at(x, y).is_some()
+            || !layout
+                .selection_rects(range, y..y + 1., &self.host.parsed.source)
+                .iter()
+                .any(|&(l, t, w, h)| l <= x && x < l + w && t <= y && y < t + h)
+        {
+            return false;
+        }
+        let Some(pressed) = self.hit(position) else {
+            return false;
+        };
+        let mut drag = Drag::new(position, self.host.selection);
+        drag.transfer = Some(Transfer { pressed, revision: id.revision, moving: false, target: None });
+        self.begin_selection_drag(position, None);
+        self.selection_drag = Some(drag);
+        true
+    }
+
+    pub(in crate::nomo_mark) fn transferring(&self) -> bool {
+        self.selection_drag.as_ref().is_some_and(|d| d.transfer.is_some())
+    }
+
+    pub(in crate::nomo_mark) fn update_transfer(
+        &mut self,
+        position: Point<Pixels>,
+        hit: Option<(u64, Bounds<Pixels>)>,
+    ) {
+        if let Some(drag) = &mut self.selection_drag
+            && let Some(transfer) = &mut drag.transfer
+        {
+            let delta = position - drag.last;
+            transfer.moving |= delta.x.abs().max(delta.y.abs()) >= px(4.);
+            let source = drag.initial.selection.range();
+            transfer.target = hit.filter(|(at, _)| transfer.moving && (*at < source.start || *at > source.end));
+        }
+    }
+
+    pub(in crate::nomo_mark) fn transfer_caret(&self) -> Option<Bounds<Pixels>> {
+        Some(self.selection_drag.as_ref()?.transfer?.target?.1)
+    }
+
+    pub(in crate::nomo_mark) fn finish_transfer(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        let drag = self.selection_drag.as_ref()?;
+        let transfer = drag.transfer?;
+        let valid = self.host.selection == drag.initial.selection
+            && transfer.revision == self.host.parsed.identity.revision
+            && !self.host.editing_locked()
+            && self.host.pending_count() == 0;
+        let position = drag.last;
+        self.end_drag();
+        cx.notify();
+        if !valid {
+            return None;
+        }
+        if !transfer.moving
+            && let Some(bounds) = self.bounds
+        {
+            self.move_to_row(transfer.pressed, f32::from(position.y - bounds.top()), false, cx);
+            self.preferred_x = None;
+        }
+        transfer.target.map(|(at, _)| at)
+    }
+
     pub(super) fn begin_node_press(
         &mut self,
         position: Point<Pixels>,

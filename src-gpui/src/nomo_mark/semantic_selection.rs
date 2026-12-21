@@ -79,6 +79,35 @@ pub(super) fn balance_cut(parsed: &ParsedWindow, edit: &mut SourceEdit, after: &
     edit.inserted_text.push_str(&following);
     let shift = |at: u64| at.saturating_sub(original - edit.from_byte) + before.len() as u64;
     *after = DocumentSelection { anchor_byte: shift(after.anchor_byte), head_byte: shift(after.head_byte) };
+    // 删除粗体、斜体等的首词或末词后，不能让空格贴到定界符内侧，否则剩余文字会丢失格式。
+    if edit.inserted_text.is_empty() {
+        for span in markdown().rev().filter(|s| source[s.open.clone()].starts_with(['*', '_', '~'])) {
+            let start = base + span.content.start as u64;
+            let end = base + span.content.end as u64;
+            if edit.from_byte == start && edit.to_byte < end {
+                let rest = &source[(edit.to_byte - base) as usize..span.content.end];
+                let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                if spaces == 0 || spaces == rest.len() { continue; }
+                edit.from_byte = base + span.open.start as u64;
+                edit.to_byte += spaces as u64;
+                edit.inserted_text.push_str(&rest[..spaces]);
+                edit.inserted_text.push_str(&source[span.open.clone()]);
+                *after = DocumentSelection::caret(edit.from_byte);
+                break;
+            }
+            if edit.to_byte == end && start < edit.from_byte {
+                let rest = &source[span.content.start..(edit.from_byte - base) as usize];
+                let keep = rest.trim_end_matches([' ', '\t']).len();
+                if keep == 0 || keep == rest.len() { continue; }
+                edit.from_byte = start + keep as u64;
+                edit.to_byte = base + span.close.end as u64;
+                edit.inserted_text.push_str(&source[span.close.clone()]);
+                edit.inserted_text.push_str(&rest[keep..]);
+                *after = DocumentSelection::caret(edit.from_byte + edit.inserted_text.len() as u64);
+                break;
+            }
+        }
+    }
 }
 
 /// 跨片段替换只检查起点和终点所在的结构组。全选不需要解析任何额外片段。

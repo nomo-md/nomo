@@ -545,8 +545,17 @@ impl BlockLayout {
         self.source_ranges_rects(&[range.start as u64..range.end as u64], 0, clip)
     }
 
+    pub(crate) fn selection_rects(&self, range: Range<usize>, clip: Range<f32>, source: &str) -> Vec<(f32,f32,f32,f32)> {
+        if range.is_empty() { return Vec::new(); }
+        self.mapped_rects(&[range.start as u64..range.end as u64], 0, clip, Some(source.as_bytes()))
+    }
+
     /// 按可见显示项遍历一次，用源码有序区间定位覆盖它的搜索结果。
     pub(crate) fn source_ranges_rects(&self, ranges: &[Range<u64>], base: u64, clip: Range<f32>) -> Vec<(f32, f32, f32, f32)> {
+        self.mapped_rects(ranges, base, clip, None)
+    }
+
+    fn mapped_rects(&self, ranges: &[Range<u64>], base: u64, clip: Range<f32>, newlines: Option<&[u8]>) -> Vec<(f32, f32, f32, f32)> {
         let mut rects = Vec::new();
         if ranges.is_empty() { return rects; }
         let overlaps = |start: usize, end: usize| {
@@ -561,7 +570,7 @@ impl BlockLayout {
                 let (width, height) = body.viewport(*w, *h);
                 if y + height < clip.start || *y > clip.end { continue; }
                 let (dx, dy) = body.offset.get();
-                for (sx, sy, sw, sh) in body.code.source_ranges_rects(ranges, base, (clip.start-y+dy).max(dy)..(clip.end-y+dy).min(dy+height)) {
+                for (sx, sy, sw, sh) in body.code.mapped_rects(ranges, base, (clip.start-y+dy).max(dy)..(clip.end-y+dy).min(dy+height), newlines) {
                     let left = (sx-dx).max(0.0); let right = (sx+sw-dx).min(width);
                     let top = (sy-dy).max(0.0); let bottom = (sy+sh-dy).min(height);
                     if right > left && bottom > top { rects.push((x+body.gutter+left, y+top, right-left, bottom-top)); }
@@ -570,7 +579,7 @@ impl BlockLayout {
             }
             if let DisplayItem::Horizontal{x,y,w,h,offset,layout,..}=item{
                 if y + h < clip.start || *y > clip.end { continue; }
-                for (sx,sy,sw,sh) in layout.source_ranges_rects(ranges,base,(clip.start-y)..(clip.end-y)) {let left=(sx-offset.get()).max(0.0);let right=(sx+sw-offset.get()).min(*w);if right>left{rects.push((x+left,y+sy,right-left,sh));}}
+                for (sx,sy,sw,sh) in layout.mapped_rects(ranges,base,(clip.start-y)..(clip.end-y),newlines) {let left=(sx-offset.get()).max(0.0);let right=(sx+sw-offset.get()).min(*w);if right>left{rects.push((x+left,y+sy,right-left,sh));}}
                 continue;
             }
             if let DisplayItem::Image{x,y,w,h,source,..} | DisplayItem::Embed{x,y,w,h,source,..}=item{
@@ -589,6 +598,7 @@ impl BlockLayout {
             let first = rows.start.min(layout.lines.len());
             let last = rows.end.min(layout.lines.len());
             if first >= last { continue; }
+            let before = rects.len();
             for seg in map {
                 let mut source = seg.source..seg.source_end;
                 if seg.exact {
@@ -606,6 +616,32 @@ impl BlockLayout {
                     for (line, x0, x1) in layout.range_rects_in(text, rows.clone()) {
                         rects.push((x + x0, y + line as f32 * layout.line_height, x1 - x0, layout.line_height));
                     }
+                }
+            }
+            if let Some(source) = newlines {
+                // 空行只有一个零宽锚点。仅在确实选中行尾时画出换行格，折行和单元格边界不添格子。
+                if last == layout.lines.len() && let Some(seg) = map.last()
+                    && let Some(b'\r' | b'\n') = source.get(seg.source_end)
+                    && !overlaps(seg.source_end, seg.source_end + 1).is_empty() {
+                    let width = layout.line_width(&layout.lines[last-1]);
+                    rects.push((x + width, y + (last-1) as f32 * layout.line_height, layout.line_height * 0.22, layout.line_height));
+                }
+                // 一个视觉行可能被粗体、链接等映射切成多个片段。保留双向文字之间真实的空隙。
+                let row = &mut rects[before..];
+                if row.len() > 1 {
+                    row.sort_unstable_by(|a,b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
+                    let mut keep = 0;
+                    for i in 1..row.len() {
+                        let (x,y,w,h) = row[i];
+                        let prev = &mut row[keep];
+                        if prev.1 == y && prev.3 == h && x <= prev.0 + prev.2 + 0.01 {
+                            prev.2 = prev.2.max(x + w - prev.0);
+                        } else {
+                            keep += 1;
+                            row[keep] = (x,y,w,h);
+                        }
+                    }
+                    rects.truncate(before + keep + 1);
                 }
             }
         }

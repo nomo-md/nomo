@@ -47,6 +47,7 @@ impl GutterDrag {
 
 impl NomoMark {
     pub(super) fn selection_drag_cursor(&self) -> CursorStyle {
+        if self.transferring() { return CursorStyle::ClosedHand; }
         match &self.gutter_drag {
             Some(drag) if drag.gesture != Gesture::Text => GUTTER_CURSOR,
             _ => CursorStyle::IBeam,

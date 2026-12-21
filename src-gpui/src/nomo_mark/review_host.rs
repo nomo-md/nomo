@@ -123,8 +123,7 @@ fn collect_review_content(layout: &crate::markdown::render::BlockLayout, origin:
                 let end = (f32::from(bounds.bottom() - start.y) / h).ceil() as usize;
                 for i in first..end.min(layout.lines.len()) {
                     let line = &layout.lines[i];
-                    let left = layout.x_in_line(line, line.start);
-                    add(x + left, y + i as f32 * h, layout.x_in_line(line, line.end) - left, h);
+                    add(*x, y + i as f32 * h, layout.line_width(line), h);
                 }
             }
             Rect { x, y, w, h, .. } | Horizontal { x, y, w, h, .. } | Image { x, y, w, h, .. }

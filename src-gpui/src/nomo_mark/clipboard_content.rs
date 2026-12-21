@@ -128,7 +128,7 @@ fn html_scopes(parsed: &ParsedWindow, to: usize) -> Vec<(String, Range<usize>)> 
     scopes
 }
 
-fn plain(parsed: &ParsedWindow, range: &Range<usize>) -> Result<String, ControlError> {
+pub(super) fn plain(parsed: &ParsedWindow, range: &Range<usize>) -> Result<String, ControlError> {
     if super::code_blocks::FencedCode::at(parsed, range.start)
         .is_some_and(|code| code.body.start <= range.start && range.end <= code.body.end) {
         let prefix = super::code_blocks::input_prefix(parsed, range);
