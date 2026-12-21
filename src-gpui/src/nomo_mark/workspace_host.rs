@@ -115,6 +115,7 @@ impl DocumentHost {
             panes: vec![window_panes::Pane::new(control.clone(), subscription, mode)],
             active_pane: 0, split_ratio: 0.5, split_dragging: false, split_focus: cx.focus_handle(),
             focus_pending: false, accepts_workspace_focus:true, toolbar_marks: 0,
+            selection_motion: None,
             quick: Default::default(),
 
         };
@@ -268,6 +269,7 @@ impl DocumentHost {
     pub(crate) fn finish_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, ControlError> {
         if self.closed { return Err(ControlError::Detached); }
         if self.saving || self.navigating || self.close_prompt || self.deletion_pending { return Ok(false); }
+        self.selection_motion = None;
         if !self.control.update(cx, |view, cx| view.finish_input(window, cx))? { return Ok(false); }
         for mount in self.panes.iter().flat_map(|pane| &pane.viewport.mounts) {
             if mount.view != self.control && !mount.view.update(cx, |view, cx| view.finish_input(window, cx))? {

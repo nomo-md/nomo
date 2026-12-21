@@ -406,7 +406,7 @@ impl DocumentHost {
             }
         }
     }
-    fn request_pane_sync(&mut self, source:usize) {
+    pub(super) fn request_pane_sync(&mut self, source:usize) {
         // 同一帧内两栏都收到用户输入时，以最后的真实意图为准，防止互相回送旧锚点。
         for (index,pane) in self.panes.iter_mut().enumerate() {
             pane.sync_requested = index == source;
@@ -1376,6 +1376,7 @@ impl DocumentHost {
         let scroll_input = gpui::canvas(
             move |_, window, _| window.insert_hitbox(scroll.bounds(), gpui::HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
+                Self::install_selection_listeners(&scroll_host, pane, id, window);
                 let host = scroll_host.clone();
                 let line_height = window.line_height();
                 window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
@@ -1435,6 +1436,7 @@ impl DocumentHost {
                     return;
                 }
                 host.pane_prepainted(pane,cx);
+                host.advance_selection_drag(pane, window, cx);
                 if !host.hidden && !host.closed && host.animated_outline_byte(pane).is_some() { window.request_animation_frame(); }
             }
         });})

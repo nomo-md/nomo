@@ -17,8 +17,9 @@ fn selection_follows_the_current_fragment_in_both_directions() {
     let mut b = WindowHostAdapter::new(second.input, "second", 0, second.context).unwrap();
     b.set_readonly(true);
     let status = port.status().unwrap();
-    let fragment = |s: &str| {
-        let anchor_byte = source.find(s).unwrap() as u64;
+    let offset_source = source.clone();
+    let fragment = move |s: &str| {
+        let anchor_byte = offset_source.find(s).unwrap() as u64;
         DocumentSelection { anchor_byte, head_byte: anchor_byte + s.len() as u64 }
     };
     let left = fragment("Row 64");
@@ -60,6 +61,32 @@ fn selection_follows_the_current_fragment_in_both_directions() {
         assert_eq!(host.read(cx).port.copy_range(0, reverse.range()).unwrap(), "Row 64 alpha beta gamma\n\nRow 65");
         select(&first, DocumentSelection::caret(left.anchor_byte), cx);
         assert!(second.read(cx).host.selection.range().is_empty());
+        for (from, to, source_view, target_view) in [
+            ("Row 60", "Row 70", &first, &second),
+            ("Row 70", "Row 50", &second, &first),
+        ] {
+            let from = fragment(from).anchor_byte;
+            let to = fragment(to).head_byte;
+            let selection = DocumentSelection { anchor_byte: from, head_byte: to };
+            select(source_view, DocumentSelection::caret(from), cx);
+            source_view.update(cx, |v, cx| v.test_drag_to(to, cx));
+            host.update(cx, |h, cx| {
+                h.sync_selection(cx);
+                assert_eq!(target_view.read(cx).host.selection, selection);
+                assert!(h.promote(target_view, cx));
+                assert_eq!(h.selection(cx), selection);
+                let span = selection.range();
+                assert_eq!(h.port.copy_range(0, span.clone()).unwrap(), source[span.start as usize..span.end as usize]);
+            });
+        }
+        host.update(cx, |h, cx| {
+            h.event(first.clone(), &ControlEvent::SelectAll, cx);
+            h.sync_selection(cx);
+            let full = DocumentSelection { anchor_byte: 0, head_byte: source.len() as u64 };
+            assert_eq!(h.selection(cx), full);
+            assert_eq!(second.read(cx).host.selection, full);
+            assert_eq!(h.port.copy_range(0, full.range()).unwrap(), source);
+        });
         cx.quit();
     });
 }

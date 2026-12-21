@@ -28,6 +28,8 @@ use gpui::{
     relative, size,
 };
 use std::{cell::RefCell, ops::Range, path::PathBuf, rc::Rc};
+#[path = "selection_drag.rs"]
+mod selection_drag;
 #[path = "gutter_selection.rs"]
 mod gutter_selection;
 pub(crate) use gutter_selection::GUTTER_CURSOR;
@@ -1785,35 +1787,6 @@ impl NomoMark {
         }
         self.extend_drag_selection(event.position, cx);
     }
-    fn dragging_selection(&self) -> bool {
-        self.host.interaction.dragging && self.horizontal_drag.is_none() && self.code_scroll_drag.is_none()
-    }
-    fn extend_drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if !self.dragging_selection() || self.last_drag_position == Some(position) { return; }
-        if self.multi_click_drag_pending && let Some(origin) = self.last_drag_position {
-            let delta = position - origin;
-            if delta.x.abs().max(delta.y.abs()) < px(4.0) { return; }
-            self.multi_click_drag_pending = false;
-        }
-        self.last_drag_position = Some(position);
-        if self.gutter_drag.is_some() {
-            self.extend_gutter_selection(position, cx);
-            return;
-        }
-        let implicit = self.active_implicit_cell();
-        if implicit.is_some() && implicit == self.implicit_cell_at(position) { return; }
-        let (Some(at), Some(bounds)) = (self.hit(position), self.bounds) else { return; };
-        if let Some(table_at) = self.table_drag_anchor.map(|(table, ..)| table)
-            .or_else(|| implicit.map(|cell| cell.anchor(&self.host.parsed.source))) {
-            self.host.interaction.begin_table_drag(&self.host.parsed, table_at);
-        }
-        self.move_to_row(at, f32::from(position.y - bounds.top()), true, cx);
-        if let (Some((table, row, column)), Some((target, r, c))) = (self.table_drag_anchor, self.table_cell_at(at)) {
-            if table == target && (row, column) != (r, c) {
-                self.cell_selection = Some(table_clipboard::CellSelection { identity: self.host.parsed.identity.clone(), table, anchor: (row, column), head: (r, c) });
-            } else { self.cell_selection = None; }
-        }
-    }
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         if let Some((pressed_at, target)) = self.image_link_press.take() {
             let mut released_on_link = false;
@@ -1827,6 +1800,9 @@ impl NomoMark {
         }
         // 补收快速松手的最后一点。同一点不重复命中，避免标记展开后选区跳动。
         self.extend_drag_selection(event.position, cx);
+        self.finish_selection_drag(event, cx);
+    }
+    pub(super) fn finish_selection_drag(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         if self.gutter_drag.is_none() && self.host.interaction.dragging && self.horizontal_drag.is_none() && self.code_scroll_drag.is_none()
             && self.host.selection.range().is_empty() && !event.modifiers.modified()
             && self.host.pending_count() == 0 && let Some(marks) = &self.review_marks
@@ -1842,7 +1818,8 @@ impl NomoMark {
         self.end_drag();
         cx.notify();
     }
-    fn end_drag(&mut self) {
+    pub(super) fn end_drag(&mut self) {
+        if self.host.interaction.dragging { self.blink.reset(); }
         self.image_link_press = None;
         self.gutter_drag = None;
         self.last_drag_position = None;
@@ -1852,7 +1829,6 @@ impl NomoMark {
         self.horizontal_drag = None;
         self.code_scroll_drag = None;
         self.host.interaction.dragging = false;
-        self.blink.reset();
     }
     fn scroll_horizontal(
         &mut self,
@@ -1904,6 +1880,8 @@ impl NomoMark {
         }
     }
     fn ensure_horizontal_caret(&mut self) {
+        let id = &self.host.parsed.identity;
+        if self.dragging_selection() || !(id.from_byte..=id.to_byte).contains(&self.host.selection.head_byte) { return; }
         if self
             .layout_key
             .as_ref()
@@ -3282,6 +3260,7 @@ impl Render for NomoMark {
                 )
             }))
             .on_action(cx.listener(|v, _: &Dismiss, window, cx| {
+                if v.dragging_selection() { v.end_drag(); cx.notify(); return; }
                 if v.finish_external_composition(false, cx) { return; }
                 if v.object.is_some() {
                     if v.close_viewer(window, cx) { return; }
@@ -3589,11 +3568,11 @@ impl Element for ControlElement {
     ) {
         let control = self.control.read(cx);
         // 按下和首次移出可能在同一帧。按事件发生时的拖动状态分发，跨过留白、
-        // 选段条或其它控件都由原视图处理，不依赖悬停，也不重复处理正文内事件。
+        // 分栏正文拖选由宿主接管，独立控件、滚动条和链接保留本地捕获。
         let view = self.control.downgrade();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
             if phase == gpui::DispatchPhase::Capture && let Some(view) = view.upgrade()
-                && view.read(cx).host.interaction.dragging
+                && view.read(cx).host.interaction.dragging && !view.read(cx).pane_dragging()
             {
                 view.update(cx, |view, cx| view.mouse_move(event, cx));
             }
@@ -3602,7 +3581,7 @@ impl Element for ControlElement {
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left
                 && let Some(view) = view.upgrade()
-                && (view.read(cx).host.interaction.dragging || view.read(cx).image_link_press.is_some())
+                && ((view.read(cx).host.interaction.dragging && !view.read(cx).pane_dragging()) || view.read(cx).image_link_press.is_some())
             {
                 view.update(cx, |view, cx| view.mouse_up(event, cx));
             }

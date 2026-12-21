@@ -66,7 +66,7 @@ impl DocumentHost {
         }
     }
 
-    fn move_code(&mut self, pane: usize, start: u64, dx: f32, dy: f32, cx: &mut Context<Self>) -> bool {
+    pub(super) fn move_code(&mut self, pane: usize, start: u64, dx: f32, dy: f32, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.panes.get_mut(pane) else {
             return false;
         };

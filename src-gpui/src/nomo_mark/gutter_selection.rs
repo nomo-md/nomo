@@ -36,7 +36,7 @@ impl GutterDrag {
         self.gesture
     }
 
-    fn lines_to(line: &Range<usize>, target: Range<usize>) -> (usize, usize) {
+    fn lines_to(line: &Range<u64>, target: Range<u64>) -> (u64, u64) {
         if target.start < line.start {
             (line.end, target.start)
         } else {
@@ -54,7 +54,7 @@ impl NomoMark {
     }
 
     // 两端复用正文的视觉行命中，折行边界不必经由有歧义的源码光标反查。
-    fn gutter_line(&self, y: Pixels) -> Option<Range<usize>> {
+    pub(super) fn gutter_line(&self, y: Pixels) -> Option<Range<usize>> {
         let bounds = self.content_bounds()?;
         let start = self.hit(point(bounds.left() - px(1.0), y))?;
         let end = self.hit(point(bounds.right(), y))?;
@@ -77,7 +77,7 @@ impl NomoMark {
         cx.notify();
     }
 
-    pub(super) fn extend_gutter_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn extend_gutter_selection(&mut self, position: Point<Pixels>, hit: &selection_drag::DragHit, cx: &mut Context<Self>) {
         let Some(left) = self.content_bounds().map(|bounds| bounds.left()) else { return; };
         let Some(drag) = self.gutter_drag.as_mut() else { return; };
         if drag.projection_generation != self.host.parsed.identity.projection_generation {
@@ -86,25 +86,18 @@ impl NomoMark {
         }
         let gesture = drag.update(position, left);
         let base = self.host.parsed.identity.from_byte;
-        let (anchor, head) = match gesture {
+        let start = base + drag.line.start as u64;
+        let (anchor_byte, head_byte) = match gesture {
             Gesture::Pending => return,
-            Gesture::Text => {
-                let start = drag.line.start;
-                let Some(at) = self.hit(position) else { return; };
-                (start, at)
-            }
+            Gesture::Text => (start, hit.byte),
             Gesture::Lines => {
-                let line = drag.line.clone();
-                let Some(target) = self.gutter_line(position.y) else { return; };
-                GutterDrag::lines_to(&line, target)
+                let Some(target) = hit.line.clone() else { return; };
+                GutterDrag::lines_to(&(start..base + drag.line.end as u64), target)
             }
         };
-        let selection = DocumentSelection {
-            anchor_byte: base + anchor as u64,
-            head_byte: base + head as u64,
-        };
+        let selection = DocumentSelection { anchor_byte, head_byte };
         if self.host.selection != selection || self.cell_selection.is_some() {
-            self.select(selection, cx);
+            self.select_with_reveal(selection, false, None, cx);
         }
     }
 
@@ -180,6 +173,7 @@ mod tests {
     #[test]
     fn reversing_across_wrapped_start_keeps_the_whole_starting_row() {
         let line = pressed().line;
+        let line = line.start as u64..line.end as u64;
         assert_eq!(GutterDrag::lines_to(&line, 32..48), (16, 48));
         assert_eq!(GutterDrag::lines_to(&line, 16..32), (16, 32));
         assert_eq!(GutterDrag::lines_to(&line, 0..16), (32, 0));

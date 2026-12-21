@@ -1,4 +1,5 @@
 pub(crate) mod caret;
+pub(crate) mod text_drag;
 pub mod chrome;
 pub mod components;
 pub(crate) mod dialogs;
