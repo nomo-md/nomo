@@ -1424,7 +1424,12 @@ impl Workspace {
                         else { workspace.schedule_autosave(document.clone(), window, cx); }
                     }
                     if close_after && workspace.comparison.closing.is_some() {workspace.continue_group_save(&document,window,cx);} else if close_after {if workspace.review_ui.has_draft(&document) || document.read(cx).is_dirty(cx) {workspace.cancel_close(cx);workspace.notice=Some(ToolbarLocale::current(cx).app_text("workspace.saveChanged").into());}else{workspace.remove_tab(&document,false,window,cx);}}
-                }else{workspace.cancel_close(cx);}
+                } else {
+                    workspace.cancel_close(cx);
+                    if document.read(cx).save_conflict() {
+                        workspace.pause_conflicting_save(&document, window, cx);
+                    }
+                }
                 cx.notify();
             });
         }).detach();
@@ -1436,7 +1441,11 @@ impl Workspace {
         let Some(tab)=self.tabs.iter_mut().find(|tab|tab.document==document) else{return;};
         tab.autosave=Some(cx.spawn_in(window,async move |this,cx| {
             cx.background_executor().timer(delay).await;
-            let _=this.update_in(cx,|workspace,window,cx| {if document.read(cx).is_dirty(cx){workspace.save_document(&document,false,false,window,cx);}});
+            let _=this.update_in(cx,|workspace,window,cx| {
+                if document.read(cx).is_dirty(cx) && !workspace.external_save_blocked(&document, cx) {
+                    workspace.save_document(&document,false,false,window,cx);
+                }
+            });
         }));
     }
 

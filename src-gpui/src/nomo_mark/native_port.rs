@@ -158,7 +158,10 @@ impl NativeWindowPort {
                 }
                 self.manager.save(&self.owner, &snapshot.snapshot_id, path, false).map_err(convert_error)
             } else {
-                self.manager.save_current(&self.owner, &snapshot.snapshot_id, snapshot_before_save).map_err(convert_error)
+                self.manager.save_current(&self.owner, &snapshot.snapshot_id, snapshot_before_save).map_err(|cause| {
+                    if cause.code == "external-change" { ControlError::ExternalChange(cause.message) }
+                    else { convert_error(cause) }
+                })
             }
         })();
         let released = self.manager.release(&self.owner, &snapshot.snapshot_id).map_err(convert_error);

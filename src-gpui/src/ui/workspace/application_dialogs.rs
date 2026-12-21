@@ -193,6 +193,15 @@ impl Workspace {
             });
         }).detach();
     }
+    // 保存先于定时轮询发现冲突时，使旧探测失效，暂停此标签的定时写入。
+    pub(super) fn pause_conflicting_save(&mut self, document: &Entity<DocumentHost>, window: &mut Window, cx: &mut Context<Self>) {
+        self.application_dialogs.generation = self.application_dialogs.generation.wrapping_add(1);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.document == *document) { tab.autosave = None; }
+        if self.document().as_ref() == Some(document) && window.is_window_active() {
+            self.check_external_change(window, cx);
+        }
+    }
+
     pub(super) fn check_external_change(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         if self.application_dialogs.checking || window.has_active_prompt() || self.application_dialogs.busy {return;}
         let Some(document)=self.document() else {return;};
@@ -203,7 +212,8 @@ impl Workspace {
         self.application_dialogs.checking=true;
         let generation=self.application_dialogs.generation;
         let previous = self.application_dialogs.ignored.get(&port.document_id).cloned();
-        let task=cx.background_executor().spawn(async move {port.manager.external_change(&port.owner,&port.document_id,previous)});
+        let save_conflict = document.read(cx).save_conflict();
+        let task=cx.background_executor().spawn(async move {port.manager.external_change(&port.owner,&port.document_id,previous,save_conflict)});
         self.application_dialogs.probe=Some(cx.spawn_in(window,async move |this,cx| {
             let result=task.await;
             let _=this.update_in(cx,|workspace,window,cx| {
@@ -213,6 +223,15 @@ impl Workspace {
                 if workspace.review_ui.has_draft(&document) { return; }
                 if result.is_ok() { workspace.application_dialogs.probe_failure = None; }
                 match result {
+                    Ok(None) if workspace.external_save_blocked(&document, cx) => {
+                        // 同步程序已恢复到上次保存的原文，可以继续自动保存。
+                        clear_external_after_save(workspace, &document, cx);
+                        document.update(cx, |host, _| host.clear_save_conflict());
+                        if document.read(cx).is_dirty(cx) {
+                            workspace.schedule_autosave(document, window, cx);
+                        }
+                        cx.notify();
+                    }
                     Ok(Some(change)) if document.read(cx).status().revision==change.revision && document.read(cx).path().as_ref()==Some(&change.path) => {
                         let id=document.read(cx).status().document_id.clone();
                         // 必须先消费延迟标记；磁盘令牌改变时也不能被 || 短路留到下一轮。
@@ -311,7 +330,11 @@ impl Workspace {
         }).detach();
     }
 
-    pub(super) fn external_save_blocked(&self,document:&Entity<DocumentHost>,cx:&App)->bool {let host=document.read(cx);self.application_dialogs.ignored.get(&host.status().document_id).is_some_and(|change|host.path().as_ref()==Some(&change.path))}
+    pub(super) fn external_save_blocked(&self, document: &Entity<DocumentHost>, cx: &App) -> bool {
+        let host = document.read(cx);
+        host.save_conflict() || self.application_dialogs.ignored.get(&host.status().document_id)
+            .is_some_and(|change| host.path().as_ref() == Some(&change.path))
+    }
     pub(super) fn resolve_external_before_save(&mut self,document:&Entity<DocumentHost>,window:&mut Window,cx:&mut Context<Self>)->bool {
         let Some(mut change)=self.application_dialogs.ignored.get(&document.read(cx).status().document_id).cloned() else{return false;};
         if document.read(cx).path().as_ref()!=Some(&change.path){self.application_dialogs.ignored.remove(&document.read(cx).status().document_id);return false;}

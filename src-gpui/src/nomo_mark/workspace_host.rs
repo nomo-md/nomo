@@ -13,12 +13,13 @@ pub(super) struct Metadata {
     pub status: MarkdownStatus,
     pub webdav_save_error: Option<String>,
     webdav_save_queued: bool,
+    save_conflict: bool,
     pub save_dialog: super::save_dialog::SaveDialog,
     pub front_matter_entry: Option<(WindowIdentity, bool)>,
 }
 impl Metadata {
     pub fn new(status: MarkdownStatus) -> Self {
-        Self { status, reviews: Default::default(), active_review: None, review_outline: None, webdav_save_error: None, webdav_save_queued: false, save_dialog: Default::default(), front_matter_entry: None }
+        Self { status, reviews: Default::default(), active_review: None, review_outline: None, webdav_save_error: None, webdav_save_queued: false, save_conflict: false, save_dialog: Default::default(), front_matter_entry: None }
     }
 }
 
@@ -352,6 +353,10 @@ impl DocumentHost {
         self.refresh_edit_queries(cx);
         Ok(())
     }
+    pub(crate) fn save_conflict(&self) -> bool { self.metadata.save_conflict }
+
+    pub(crate) fn clear_save_conflict(&mut self) { self.metadata.save_conflict = false; }
+
     pub(crate) fn queue_webdav_save_if_busy(&mut self) -> bool {
         if self.saving { self.metadata.webdav_save_queued = true; }
         self.saving
@@ -375,7 +380,12 @@ impl DocumentHost {
     ) -> bool {
         self.saving = false;
         let success = result.is_ok();
-        if success { self.metadata.webdav_save_error = None; }
+        if success {
+            self.metadata.webdav_save_error = None;
+            self.clear_save_conflict();
+        } else if matches!(result, Err(ControlError::ExternalChange(_))) {
+            self.metadata.save_conflict = true;
+        }
         if let Err(error) = result {
             self.report(error, cx);
         }

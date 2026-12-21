@@ -191,6 +191,7 @@ pub enum ControlError {
     ReadOnly,
     Busy,
     Detached,
+    ExternalChange(String),
     HostFailure(String),
     Unsupported(String),
 }
@@ -204,6 +205,7 @@ impl std::fmt::Display for ControlError {
             Self::ReadOnly => f.write_str("窗口当前不可编辑"),
             Self::Busy => f.write_str("窗口仍有组字、草稿或未确认编辑"),
             Self::Detached => f.write_str("窗口已卸载"),
+            Self::ExternalChange(reason) => f.write_str(reason),
             Self::HostFailure(reason) => write!(f, "宿主提交失败：{reason}"),
             Self::Unsupported(reason) => write!(f, "当前控件尚不支持：{reason}"),
         }

@@ -183,6 +183,8 @@ struct Session {
     manifest: Manifest,
     current: DocumentSnapshot,
     saved: DocumentSnapshot,
+    // 复用保存意图已计算的原始字节摘要。初次打开和旧会话仅在需要复核时读取保存点。
+    saved_digest: Option<[u8; 32]>,
     history: DiskHistory,
     dirty: bool,
     body_dirty: bool,
@@ -421,28 +423,7 @@ impl MarkdownDocumentSessionManager {
         };
         let raw_path = root.join("raw");
         let identity = if let Some(path) = &path {
-            let mut source = (if crate::webdav::is_remote(path) {
-                let mirror = crate::webdav::offline::Offline::for_path(path)?;
-                let _location = crate::webdav::offline::LOCATION.read().unwrap();
-                mirror.read_file(path)
-            } else { File::open(path) })
-                .map_err(|cause| error("open-source", format!("打开源文件失败：{cause}")))?;
-            let before = BaselineIdentity::read_file(path, &source)
-                .map_err(|cause| error("file-identity-failed", format!("读取源文件状态失败：{cause}")))?;
-            let mut output = File::create(&raw_path)?;
-            let length = std::io::copy(&mut source, &mut output)
-                .map_err(|cause| error("open-source", format!("读取正文到会话副本失败：{cause}")))?;
-            output.sync_all()?;
-            if length != before.physical_len || before != BaselineIdentity::read_file(path, &source)?
-                || before != BaselineIdentity::read(path)?
-                || (before.needs_content_check() && digest_file(&raw_path)? != digest_file(path)?)
-            {
-                return Err(error(
-                    "source-changed",
-                    "文件在读取期间发生变化，请重新打开",
-                ));
-            }
-            Some(before)
+            Some(external::read_stable_source(path, &raw_path)?)
         } else {
             let mut output = File::create(&raw_path)?;
             output.write_all(text.unwrap_or_default().as_bytes())?;
@@ -496,6 +477,7 @@ impl MarkdownDocumentSessionManager {
             manifest,
             current: content.clone(),
             saved: content,
+            saved_digest: None,
             dirty: false,
             body_dirty: false,
             editing_locked: false,
@@ -645,6 +627,7 @@ impl MarkdownDocumentSessionManager {
             manifest,
             current,
             saved,
+            saved_digest: None,
             history,
             dirty,
             body_dirty,
@@ -1189,7 +1172,7 @@ impl MarkdownDocumentSessionManager {
         }
         let gate = lock(&handle)?.save_gate.clone();
         let _saving = lock(&gate)?;
-        let (expected, saved_content) = {
+        let mut expected = {
             let session = lock(&handle)?;
             session.owner(owner)?;
             rename::settle_pending_rename(&session)?;
@@ -1202,11 +1185,9 @@ impl MarkdownDocumentSessionManager {
                     // 同一文件在大小写不敏感卷上的规范化拼写可能与重命名后的路径不同。
                     if let Some(identity) = &mut identity { identity.path = target.to_string_lossy().into_owned(); }
                 }
-                let saved = (!overwrite_external && identity.as_ref().is_some_and(BaselineIdentity::needs_content_check))
-                    .then(|| (session.saved.clone(), session.saved_reviews.clone(), session.manifest.saved_tree.is_none()));
-                (identity, saved)
+                identity
             } else {
-                (None, None)
+                None
             }
         };
         // 另存为的目标也可能在写临时文件期间被其他程序创建或替换。
@@ -1214,21 +1195,16 @@ impl MarkdownDocumentSessionManager {
             Some(ExternalChange::capture(&target, snapshot.content.revision, &external::identity(&target)?)?)
         } else { None };
         let observed_target = external.or(save_as_target.as_ref());
-        let verify = || -> TextDocumentResult<()> {
+        let mut verify = |before_replace: bool| -> TextDocumentResult<()> {
             if let Some(change) = observed_target { change.verify(&target)?; }
-            if let Some(expected) = expected.as_ref().filter(|_| !overwrite_external) {
-                if external::identity(&target)?.as_ref() != Some(expected) {
-                    return Err(error(
-                        "external-change",
-                        "文件已被外部修改，当前编辑仍然保留",
-                    ));
-                }
+            if let Some(expected) = expected.as_mut().filter(|_| !overwrite_external) {
+                external::verify_save(self, &handle, &target, expected, before_replace)?;
             }
             Ok(())
         };
         let create=remote && !follow_current && lock(&handle)?.manifest.path.as_ref()!=Some(&target);
         if create {mirror.as_ref().unwrap().require_new_name(&target)?;}
-        verify()?;
+        verify(false)?;
         if snapshot_before_save && disk_path.exists() {
             crate::snapshots::write_snapshot(&disk_path).map_err(|cause| error("snapshot-failed", format!("创建保存前快照失败：{cause}")))?;
         }
@@ -1249,23 +1225,11 @@ impl MarkdownDocumentSessionManager {
         crate::file_system::write_file_atomically(&snapshot.root.join("pending-save.json"), &pending_bytes)
             .map_err(|e| error("save-intent", e))?;
         let write = |output: &mut File| write_snapshot(&snapshot, output).map_err(|e| e.to_string());
-        let before_replace = || {
-            verify().map_err(|e| e.to_string())?;
-            if let Some((content, reviews, original)) = saved_content {
-                let expected: [u8; 32] = if original {
-                    digest_file(&snapshot.root.join("raw")).map_err(|e| e.to_string())?
-                } else {
-                    let saved = CapturedSnapshot { content, reviews, ..snapshot.clone() };
-                    let mut hash = DigestWriter(Sha256::new());
-                    write_snapshot(&saved, &mut hash).map_err(|e| e.to_string())?;
-                    hash.0.finalize().into()
-                };
-                if digest_file(&target).map_err(|e| e.to_string())? != expected {
-                    return Err("文件内容已被外部修改，当前编辑仍然保留；请重新加载或另存为。".into());
-                }
-            }
-            Ok(())
-        };
+        let mut failure_code = "save-failed";
+        let mut before_replace = || verify(true).map_err(|cause| {
+            failure_code = cause.code;
+            cause.message
+        });
         if remote {
             crate::webdav::offline::publish(&disk_path, create, |file| {
                 write(file).map_err(std::io::Error::other)?;
@@ -1275,7 +1239,7 @@ impl MarkdownDocumentSessionManager {
             write_new_file_atomically_with(&disk_path, write)
         } else {
             write_file_atomically_checked(&disk_path, write, before_replace)
-        }.map_err(|e| error("save-failed", e))?;
+        }.map_err(|e| error(failure_code, e))?;
         let sync_warning = mirror.as_ref().and_then(|mirror| crate::webdav::offline::changed(&mirror.root, &target));
         let identity = Some(BaselineIdentity::read(&target)?);
         let mut session = lock(&handle)?;
@@ -1289,6 +1253,7 @@ impl MarkdownDocumentSessionManager {
         let persisted = session.persist(&manifest);
         session.manifest = manifest;
         session.saved = snapshot.content;
+        session.saved_digest = Some(pending.digest);
         session.saved_reviews = snapshot.reviews;
         session.body_dirty = !snapshots_equal(&session.current, &session.saved)?;
         session.dirty = session.body_dirty || session.reviews.items != session.saved_reviews.items;
@@ -2278,6 +2243,75 @@ mod tests {
         drop(manager);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn identical_disk_bytes_allow_save_across_metadata_changes_and_recovery() {
+        let (root, manager) = fixture();
+        let path = root.join("same.md");
+        fs::write(&path, b"\xef\xbb\xbfabc\r\n").unwrap();
+        let opened = manager.open("main", Some(path.clone()), None).unwrap();
+        let doc = &opened.document_id;
+        let mut status = opened.clone();
+        for (n, letter) in ["X", "Y", "Z"].into_iter().enumerate() {
+            if n == 2 {
+                manager.detach("main", doc).unwrap();
+                status = manager.recover("main", doc).unwrap();
+            }
+            let changed = edit(&manager, &status, &format!("edit-{n}"), "edit", 0, 1, letter);
+            let original = fs::read(&path).unwrap();
+            let old = BaselineIdentity::read(&path).unwrap();
+            crate::file_system::write_file_atomically(&path, &original).unwrap();
+            assert_ne!(old, BaselineIdentity::read(&path).unwrap());
+            if n == 0 {
+                assert!(manager.external_change("main", doc, None, false).unwrap().is_none());
+                let session = manager.session(doc).unwrap();
+                let stored = lock(&session).unwrap().manifest.identity.clone().unwrap();
+                assert_eq!(stored, BaselineIdentity::read(&path.canonicalize().unwrap()).unwrap());
+            }
+            let snapshot = manager.capture_for_save("main", doc).unwrap();
+            status = manager.save_current("main", &snapshot.snapshot_id, false).unwrap();
+            manager.release("main", &snapshot.snapshot_id).unwrap();
+            assert!(!status.dirty);
+            assert_eq!(status.revision, changed.revision);
+            assert_eq!(fs::read(&path).unwrap(), format!("\u{feff}{letter}bc\r\n").as_bytes());
+        }
+        manager.close("main", doc, false).unwrap();
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_size_rewrite_between_save_checks_is_not_accepted() {
+        let (root, manager) = fixture();
+        let path = root.join("late-change.md");
+        fs::write(&path, "100").unwrap();
+        let path = path.canonicalize().unwrap();
+        let opened = manager.open("main", Some(path.clone()), None).unwrap();
+        let doc = &opened.document_id;
+        let local = edit(&manager, &opened, "local", "local", 0, 1, "3");
+        let handle = manager.session(doc).unwrap();
+        let mut expected = BaselineIdentity::read(&path).unwrap();
+        crate::file_system::write_file_atomically(&path, b"100").unwrap();
+        external::verify_save(&manager, &handle, &path, &mut expected, false).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        crate::file_system::write_file_atomically(&path, b"900").unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        let failure = external::verify_save(&manager, &handle, &path, &mut expected, true).unwrap_err();
+        assert_eq!(failure.code, "external-change");
+        let change = manager.external_change("main", doc, None, true).unwrap().unwrap();
+        assert_eq!(content(&manager, &local), "300");
+        let snapshot = manager.capture_for_save("main", doc).unwrap();
+        crate::file_system::write_file_atomically(&path, b"800").unwrap();
+        let failure = manager.save_after_external("main", &snapshot.snapshot_id, &change, false).unwrap_err();
+        assert_eq!(failure.code, "external-change");
+        assert_eq!(fs::read(&path).unwrap(), b"800");
+        assert!(manager.status("main", doc).unwrap().dirty);
+        manager.release("main", &snapshot.snapshot_id).unwrap();
+        drop(handle);
+        manager.close("main", doc, true).unwrap();
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rejects_external_overwrite_and_does_not_treat_noop_as_an_edit() {
         let (root, manager) = fixture();
