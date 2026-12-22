@@ -54,10 +54,42 @@ impl SidebarFrame {
         self.full_width * self.progress.clamp(0.0, 1.0)
     }
 
+    /// 收放时按终态宽度排一次正文。补偿居中布局的留白差，让首字沿原来的轨迹移动。
+    /// 停稳后交还弹性布局，拖动分隔线时仍然随鼠标调整宽度。
+    pub fn transition_paper(self, viewport: f32, column_fraction: f32) -> Option<(gpui::Pixels, gpui::Pixels)> {
+        let target = if self.target_visible { self.full_width } else { 0.0 };
+        let delta = self.occupied_width() - target;
+        (delta != 0.0).then(|| (px((viewport - target).max(0.0)), px(delta * column_fraction * 0.5)))
+    }
+
     pub fn clip(self, panel: Div) -> Div {
         div().relative().w(px(self.occupied_width())).h_full().flex_none().overflow_hidden()
             .child(panel.absolute().top_0().left(px(self.full_width * (self.progress - 1.0)))
                 .w(px(self.full_width)).h_full())
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_tween_keeps_one_paper_width_and_releases_it_at_rest() {
+        for (visible, stable_width) in [(true, 1030.), (false, 1280.)] {
+            let mut frame = SidebarFrame { full_width: 250., target_visible: visible, ..Default::default() };
+            for progress in [0.08, 0.32, 0.77, 0.93] {
+                frame.progress = progress;
+                let (width, offset) = frame.transition_paper(1280., 0.6).unwrap();
+                assert_eq!(width, px(stable_width));
+                let current = 1280. - frame.occupied_width();
+                let first_char = (current - stable_width) / 2. + f32::from(offset) + stable_width * 0.2;
+                assert!((first_char - current * 0.2).abs() < 0.001);
+            }
+            frame.progress = if visible { 1. } else { 0. };
+            assert_eq!(frame.transition_paper(1280., 0.6), None);
+            frame.full_width = 312.;
+            assert_eq!(frame.transition_paper(1280., 0.6), None);
+        }
     }
 }
 

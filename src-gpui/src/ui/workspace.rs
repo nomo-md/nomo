@@ -2031,7 +2031,8 @@ impl Workspace {
         } else if !reduced && spring.running() {
             spring.step(elapsed.as_secs_f32());
         }
-        if reduced || (!visible && spring.p[0] <= 0.0) {
+        // 编辑区一旦占满目标宽度就停止，不再为裁剪区外的回弹重画正文。
+        if reduced || (!visible && spring.p[0] <= 0.0) || (!self.home_visible && visible && spring.p[0] >= 1.0) {
             spring.snap();
         }
         if spring.running() {
@@ -2212,6 +2213,10 @@ impl Render for Workspace {
         } else {
             self.sidebar_frame(sidebar_visible, sidebar_width, window)
         };
+        let column_fraction = if self.active_pair().is_none() && mode != Some(EditorMode::Split) {
+            settings.content_width_percent
+        } else { 0.0 };
+        let sidebar_paper = sidebar_frame.transition_paper(viewport_width, column_fraction);
         let compact_title = (compact_doc && !show_tabs).then(|| self.active_document_title(cx)).flatten();
         let compact_sidebar_width = if compact_doc && !zen_hide_chrome { sidebar_frame.occupied_width() } else { 0.0 };
         let update_state = crate::ui::updates::chrome_state(cx);
@@ -2325,7 +2330,7 @@ impl Render for Workspace {
                     .children(toolbar)
                     .child(div().relative().flex_1().min_h_0()
                         .children((shell_visible || self.search.is_some()).then_some(outline_measure))
-                        .child(self.mini.render_paper(editors, &theme)).children(outline)
+                        .child(self.mini.render_paper(editors, sidebar_paper, &theme)).children(outline)
                         .children(reviews).children(search).children(reveal_toolbar))
                     .into_any_element()
             }

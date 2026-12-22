@@ -138,9 +138,10 @@ impl MiniState {
         })
     }
 
-    pub(super) fn render_paper(&self, main: AnyElement, theme: &Theme) -> AnyElement {
+    pub(super) fn render_paper(&self, main: AnyElement, sidebar_paper: Option<(gpui::Pixels, gpui::Pixels)>, theme: &Theme) -> AnyElement {
         let frame = self.session.as_ref().and_then(MiniSession::paper_frame);
         let paper = div().flex_none().size_full()
+            .when_some(sidebar_paper, |paper, (width, offset)| paper.w(width).relative().left(offset))
             .when_some(frame.as_ref().and_then(|f| f.source_size), |paper, size| paper.w(size.width).h(size.height))
             .child(main);
         let bounds = div().absolute().inset_0().flex().items_center().justify_center().overflow_hidden()
