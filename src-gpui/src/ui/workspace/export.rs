@@ -85,8 +85,11 @@ impl Drop for ExportJob {
 }
 
 impl Workspace {
+    pub(super) fn exporting_document(&self, document: &Entity<DocumentHost>) -> bool {
+        self.export_job.as_ref().is_some_and(|job| job.document.upgrade().as_ref() == Some(document))
+    }
     pub(super) fn cancel_export_for(&mut self, document: &Entity<DocumentHost>) {
-        if self.export_job.as_ref().is_some_and(|job| job.document.upgrade().as_ref() == Some(document)) { self.export_job = None; }
+        if self.exporting_document(document) { self.export_job = None; }
     }
     pub(super) fn export_document(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(document) = self.document() { self.start_output(document, OutputCommand::Export(format), window, cx); }

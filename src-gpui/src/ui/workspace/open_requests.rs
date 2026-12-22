@@ -130,6 +130,14 @@ impl Workspace {
             return;
         }
         if self.waiting_library_close { self.waiting_library_close = false; self.cancel_close(cx); }
+        if request.preview && !cx.global::<Settings>().bool("filePreviewEnabled") {
+            request.preview = false;
+        }
+        // 第二击可能晚于单击计时器。队列要等加载结束才会继续，先将同一路径的请求升级为固定打开。
+        if !request.preview && let Some(path) = &request.path
+            && let Some(opening) = self.opening.iter_mut().find(|open| open.path.as_ref() == Some(path)) {
+            opening.preview = false;
+        }
         self.cancel_preview_opens(request.path.as_deref());
         // 连续单击预览可合并；显式多选、新建和固定打开都必须保留。
         self.open_requests.pending.retain(|request| !request.preview);

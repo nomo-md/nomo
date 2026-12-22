@@ -348,6 +348,7 @@ impl Settings {
         if key == "shortcutPreferences" { crate::ui::reload_key_bindings(cx); crate::set_menus(cx); }
         if key == "interfaceLanguage" { crate::set_menus(cx); cx.defer(crate::ui::workspace::refresh_interface_locales); }
         if key == "reviewsEnabled" { crate::set_menus(cx); }
+        if key == "filePreviewEnabled" && value.as_bool() == Some(false) { cx.defer(crate::ui::workspace::Workspace::pin_preview_tabs); }
         if key == "respectGitIgnore" { cx.defer(crate::ui::workspace::Workspace::refresh_gitignore_preference); }
         // 影响排版结果的设置需要让文本与块布局缓存失效。
         if matches!(key, "documentFontFamily" | "monoFontFamily" | "codeBlockLineNumbersVisible" | "codeBlockPreviewLines" | "inlineCodeRenderingEnabled") {

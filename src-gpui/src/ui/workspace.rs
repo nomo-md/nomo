@@ -53,6 +53,7 @@ pub(crate) use application_dialogs::refresh_interface_locales;
 mod mini;
 mod document_transition;
 mod open_requests;
+mod preview_tab;
 mod startup;
 pub(crate) use startup::WindowStart;
 use startup::{Startup, WorkspacePage};
@@ -889,6 +890,8 @@ impl Workspace {
                 let preview=opening.preview && cx.global::<Settings>().bool("filePreviewEnabled");
                 let anchor=opening.anchor.clone();
                 let generation=opening.generation;
+                // 过期的预览不能替换用户刚刚切回的文档。固定打开仍按队列完成。
+                if preview && generation != workspace.open_requests.generation { return false; }
                 match result {
                     Ok((port,(loaded, file_start)))=> {
                         let mode=match &source {application_dialogs::OpenSource::Layout(_,_)=>layout_doc.as_ref().map(|doc|doc.mode).unwrap_or(EditorMode::Semantic),application_dialogs::OpenSource::Reload(previous,_)|application_dialogs::OpenSource::DiskRecovery(_,Some(previous),_)|application_dialogs::OpenSource::Recovery(_,false,Some(previous),_)=>workspace.tabs.iter().find(|tab|tab.document==*previous).map(|tab|tab.mode).unwrap_or(cx.global::<Settings>().default_mode),_=>cx.global::<Settings>().default_mode};
@@ -963,17 +966,20 @@ impl Workspace {
                             workspace.replace_tree(parent.to_path_buf(), cx);
                             if let Some(tree) = &mut workspace.tree { tree.inferred_from_file = true; }
                         }
-                        if preview {for tab in &mut workspace.tabs {tab.preview=false;}}
                         let dirty=document.read(cx).is_dirty(cx);
-                        if !workspace.comparison.items.iter().any(|item|item.contains(tab_key)) {workspace.comparison.items.push(TabItem::Single(tab_key));}
-                        workspace.tabs.push(Tab {key:tab_key,document,mode,preview,opened_at:Instant::now(),dirty,dirty_animation_started:dirty.then(Instant::now),hover:ScalarMotion::default(),close_hover:ScalarMotion::default(),active_color:ScalarMotion::default(),hidden_hover:ScalarMotion::default(),autosave:None,outline_scroll:UniformListScrollHandle::new(),_subscriptions:subscriptions});
+                        let index=workspace.mount_opened_tab(Tab {
+                            key:tab_key,document,mode,preview:preview && !dirty,opened_at:Instant::now(),dirty,
+                            dirty_animation_started:dirty.then(Instant::now),hover:ScalarMotion::default(),close_hover:ScalarMotion::default(),
+                            active_color:ScalarMotion::default(),hidden_hover:ScalarMotion::default(),autosave:None,
+                            outline_scroll:UniformListScrollHandle::new(),_subscriptions:subscriptions,
+                        },window,cx);
                         if let Some(index)=focus_before_open.and_then(|key|workspace.tab_index(key)) {workspace.active=index;}
                         if generation!=workspace.open_requests.generation && tab_key!=id && !workspace.home_visible {
                             if let Some(item)=workspace.tab().and_then(|tab|workspace.comparison.item(tab.key)) {workspace.show_members(&item.keys(),cx);}
                         }
                         let save_as=matches!(&source, application_dialogs::OpenSource::Recovery(_,true,_,_));
                         if let Some(saved)=&layout_doc {
-                            let document=workspace.tabs.last().unwrap().document.clone();
+                            let document=workspace.tabs[index].document.clone();
                             document.update(cx, |host,cx|{
                                 let selection=if matches!(&source,application_dialogs::OpenSource::Layout(_,Some(_))) && host.status().revision!=saved.revision {
                                     host.status().selection.as_ref().map(|s|crate::nomo_mark::protocol::DocumentSelection{anchor_byte:s.anchor_byte,head_byte:s.head_byte}).unwrap_or(saved.selection)
@@ -981,7 +987,7 @@ impl Workspace {
                                 host.restore_workspace_position(saved.byte,saved.fraction,selection,cx);
                             });
                         } else {
-                            workspace.activate_after_open(workspace.tabs.len()-1,generation,AfterOpen {anchor,selection:reload_selection,save_as,..Default::default()},window,cx);
+                            workspace.activate_after_open(index,generation,AfterOpen {anchor,selection:reload_selection,save_as,..Default::default()},window,cx);
                             workspace.record_layout(cx);
                         }
                         true
@@ -1050,10 +1056,9 @@ impl Workspace {
             cx.subscribe_in(document,window,|workspace,document,event,window,cx| {
                 match event {
                     DocumentEvent::Changed=>{
-                        if document.read(cx).is_dirty(cx) {
-                            if let Some(tab)=workspace.tabs.iter_mut().find(|tab|tab.document==*document) {
-                                tab.preview=false;
-                            }
+                        // 修订已提交。即使随后保存或撤销回原文，也保留此标签及其历史。
+                        if let Some(tab)=workspace.tabs.iter_mut().find(|tab|tab.document==*document) {
+                            tab.preview=false;
                         }
                         workspace.schedule_autosave(document.clone(),window,cx);
                     }
