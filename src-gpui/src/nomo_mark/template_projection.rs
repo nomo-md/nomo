@@ -491,6 +491,48 @@ mod tests {
         assert_eq!(&*h.parsed.source, "\\*x\\*");
         assert!(h.parsed.inline.is_empty());
     }
+    #[test]
+    fn smart_tab_removing_an_empty_template_is_one_undoable_edit() {
+        use crate::nomo_mark::{native_port::NativeWindowPort, smart_tab};
+
+        let root = tempfile::tempdir().unwrap();
+        let original = "前\r\n\n后";
+        let port = NativeWindowPort::open(root.path().into(), "smart-tab".into(), None, Some(original.into())).unwrap();
+        let at = "前\r\n".len() as u64;
+        let mut h = WindowHostAdapter::new(
+            port.read_window(0, at..at).unwrap(), "w", 0, WindowContext::Complete,
+        ).unwrap();
+        edit(&mut h, EditIntent::ToggleInline(InlineFormat::Strong), "bold");
+        let templates = h.parsed.context.inline_templates.clone();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(h.selection, DocumentSelection::caret(at + 2));
+
+        let Some(smart_tab::Action::Remove(result)) = smart_tab::action(&h.parsed, h.selection, false) else {
+            panic!("Tab should remove the empty bold template");
+        };
+        ready(&mut h);
+        h.queue_template_edit(result.edits, result.selection, "tab", result.template_update).unwrap();
+        assert_eq!(h.selection, DocumentSelection::caret(at));
+        while let Some(ControlEvent::Submit(tx)) = h.next_submission() {
+            let revision = port.submit(tx.clone()).unwrap();
+            h.acknowledge(&tx.operation_id, revision).unwrap();
+        }
+        let check = |revision, expected: &str, templates: &[InlineTemplate]| {
+            let window = port.read_window(revision, 0..port.status().unwrap().byte_length).unwrap();
+            assert_eq!(window.text, expected);
+            assert_eq!(window.inline_templates, templates);
+        };
+        let revision = h.parsed.identity.revision;
+        check(revision, original, &[]);
+        let (undo, selection) = port.history(revision, false).unwrap();
+        assert_eq!(selection, Some(DocumentSelection::caret(at + 2)));
+        check(undo, "前\r\n****\n后", &templates);
+        let (redo, selection) = port.history(undo, true).unwrap();
+        assert_eq!(selection, Some(DocumentSelection::caret(at)));
+        check(redo, original, &[]);
+        port.close(true).unwrap();
+    }
+
     #[cfg(feature = "nomo-mark-demo")]
     #[test]
     fn template_ack_retry_undo_redo_hide_and_full_snapshot_use_original_session() {

@@ -1,0 +1,151 @@
+//! 使用 GPUI 测试平台派发真实键位，不启动系统窗口。
+use super::*;
+use gpui::{TestAppContext, VisualTestContext};
+
+fn editor<'a>(
+    app: &'a mut TestAppContext, mode: ViewMode, source: &str, at: usize,
+) -> (Entity<NomoMark>, &'a mut VisualTestContext) {
+    app.update(|cx| {
+        cx.set_global(Settings::default());
+        cx.set_global(Theme::light());
+        cx.set_global(ImageStore::default());
+        cx.set_global(EmbedStore::default());
+        bind_keys(cx);
+    });
+    let host = WindowHostAdapter::new(DocumentWindow {
+        document_id: "smart-tab".into(), revision: 0, from_byte: 100,
+        to_byte: 100 + source.len() as u64, text: source.into(), inline_templates: vec![],
+    }, "test", 0, WindowContext::Complete).unwrap();
+    app.add_window_view(|window, cx| {
+        let mut view = NomoMark::new(host, cx);
+        view.mode = mode;
+        view.host.selection = DocumentSelection::caret(100 + at as u64);
+        window.focus(&view.focus, cx);
+        view
+    })
+}
+
+fn assert_position(view: &Entity<NomoMark>, cx: &mut VisualTestContext, at: usize) {
+    view.update(cx, |v, _| {
+        assert_eq!(v.host.selection, DocumentSelection::caret(100 + at as u64));
+        assert_eq!(v.host.pending_count(), 0);
+        assert_eq!(v.host.parsed.identity.projection_generation, 0);
+    });
+}
+
+#[test]
+fn nested_tab_and_shift_tab_only_move_the_caret_in_both_modes() {
+    let source = "**前 *重点* 后**";
+    for mode in [ViewMode::Semantic, ViewMode::Source] {
+        let mut app = TestAppContext::single();
+        let at = source.find('点').unwrap();
+        let (view, cx) = editor(&mut app, mode, source, at);
+        view.update(cx, |v, _| v.host.interaction.begin_composition(at));
+        cx.simulate_keystrokes("tab shift-tab");
+        assert_position(&view, cx, at);
+        view.update(cx, |v, _| v.host.interaction.end_composition());
+        cx.simulate_keystrokes("tab");
+        assert_position(&view, cx, source.find(" 后").unwrap());
+        cx.simulate_keystrokes("tab");
+        assert_position(&view, cx, source.len());
+        view.update(cx, |v, cx| v.move_to(at, false, cx));
+        cx.simulate_keystrokes("shift-tab");
+        assert_position(&view, cx, source.find("*重").unwrap());
+        cx.simulate_keystrokes("shift-tab");
+        assert_position(&view, cx, 0);
+        view.update(cx, |v, _| assert_eq!(v.host.parsed.source.as_ref(), source));
+    }
+}
+
+#[test]
+fn leaves_the_format_before_advancing_a_cell_or_indenting_a_list() {
+    for (source, marker) in [
+        ("| A | B |\n|---|---|\n| **重点** | next |\n", "重点**"),
+        ("<table><tr><td><b>重点</b></td><td>next</td></tr></table>", "重点</b>"),
+        ("- first\n- **重点**\n", "重点**"),
+    ] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, source, source.find('点').unwrap());
+        cx.simulate_keystrokes("tab");
+        assert_position(&view, cx, source.find(marker).unwrap() + marker.len());
+        cx.simulate_keystrokes("tab");
+        if let Some(at) = source.find("next") {
+            assert_position(&view, cx, at);
+        } else {
+            view.update(cx, |v, _| {
+                assert_eq!(&*v.host.parsed.source, "- first\n  - **重点**\n");
+                assert_eq!(v.host.pending_count(), 1);
+            });
+        }
+    }
+}
+
+#[test]
+fn tab_clears_only_the_innermost_empty_template_even_before_acknowledgement() {
+    for mode in [ViewMode::Semantic, ViewMode::Source] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, mode, "", 0);
+        cx.dispatch_action(crate::ui::workspace::Bold);
+        cx.dispatch_action(crate::ui::workspace::Italic);
+        view.update(cx, |v, _| {
+            assert_eq!(&*v.host.parsed.source, "******");
+            assert_eq!(v.local_cursor(), 3);
+        });
+        cx.simulate_keystrokes("tab");
+        view.update(cx, |v, _| {
+            assert_eq!(&*v.host.parsed.source, "****");
+            assert_eq!(v.host.parsed.context.inline_templates.len(), 1);
+            assert_eq!(v.local_cursor(), 2);
+        });
+        cx.simulate_keystrokes("tab");
+        view.update(cx, |v, _| {
+            assert!(v.host.parsed.source.is_empty());
+            assert!(v.host.parsed.context.inline_templates.is_empty());
+            assert_eq!(v.local_cursor(), 0);
+            assert_eq!(v.host.pending_count(), 4);
+        });
+    }
+}
+
+#[test]
+fn source_selection_and_blocks_keep_their_normal_indentation() {
+    for (source, expected, select) in [
+        ("**ab**", "  **ab**", true),
+        ("plain)", "  plain)", true),
+        ("$$\nf(x)\n$$", "$$\n  f(x)\n$$", false),
+        ("    f(x)", "      f(x)", false),
+    ] {
+        let mut app = TestAppContext::single();
+        let at = source.find(')').unwrap_or(4);
+        let (view, cx) = editor(&mut app, ViewMode::Source, source, at);
+        if select {
+            view.update(cx, |v, cx| v.select(DocumentSelection {
+                anchor_byte: 100 + at as u64 - 1,
+                head_byte: 100 + at as u64,
+            }, cx));
+        }
+        cx.simulate_keystrokes("tab");
+        view.update(cx, |v, _| assert_eq!(&*v.host.parsed.source, expected));
+    }
+}
+
+#[test]
+fn tab_exits_the_inline_math_editor_and_returns_focus_to_the_parent() {
+    let source = "前 $x+y$ 后";
+    let range = source.find('$').unwrap()..source.rfind('$').unwrap() + 1;
+    let mut app = TestAppContext::single();
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, source, range.start);
+    for (key, at) in [("tab", range.end), ("shift-tab", range.start)] {
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.begin_object(range.clone(), crate::nomo_mark::widgets::ObjectKind::InlineMath, window, cx);
+            assert!(v.inline_editing());
+        }));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(key);
+        cx.update(|window, cx| {
+            assert!(!view.read(cx).inline_editing());
+            assert!(view.read(cx).focus.is_focused(window));
+        });
+        assert_position(&view, cx, at);
+    }
+}

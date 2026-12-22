@@ -145,8 +145,10 @@ impl NomoMark {
         let child = object.child.read(cx);
         if child.has_composition(cx) { cx.stop_propagation(); return true; }
         let selection = child.host.selection.range();
-        let plain = !keys.modifiers.control && !keys.modifiers.platform && !keys.modifiers.alt && !keys.modifiers.shift;
+        let unmodified = !keys.modifiers.control && !keys.modifiers.platform && !keys.modifiers.alt;
+        let plain = unmodified && !keys.modifiers.shift;
         let exit = match keys.key.as_str() {
+            "tab" if unmodified && selection.is_empty() => Some((true, !keys.modifiers.shift)),
             "enter" if !keys.modifiers.shift => Some((true, true)),
             "escape" => Some((false, true)),
             "left" if plain && selection.is_empty() && selection.start == 0 => Some((true, false)),

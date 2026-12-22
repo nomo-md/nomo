@@ -10,6 +10,7 @@ pub mod commands;
 pub(crate) mod code_blocks;
 pub(crate) mod comments;
 mod editing_rules;
+mod smart_tab;
 mod style_boundaries;
 pub(crate) mod footnote_preview;
 pub(crate) mod front_matter;

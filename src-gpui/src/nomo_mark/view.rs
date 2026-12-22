@@ -41,6 +41,9 @@ mod composition;
 pub(super) mod search_highlights;
 #[path = "keyboard.rs"]
 mod keyboard;
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[path = "smart_tab_tests.rs"]
+mod smart_tab_tests;
 #[path = "quick_insert_view.rs"]
 mod quick_insert_view;
 #[path = "table_controls.rs"]
@@ -863,6 +866,20 @@ impl NomoMark {
     }
     fn tab(&mut self, backwards: bool, cx: &mut Context<Self>) {
         if self.keyboard_protected() { return; }
+        if !self.auxiliary_input && self.cell_selection.is_none() && self.active_implicit_cell().is_none()
+            && let Some(action) = super::smart_tab::action(&self.host.parsed, self.host.selection, backwards)
+        {
+            self.preferred_x = None;
+            match action {
+                super::smart_tab::Action::Move(at) => self.move_to(at, false, cx),
+                super::smart_tab::Action::Remove(result) => {
+                    self.history_serial += 1;
+                    let group = format!("{}:tab:{}", self.host.parsed.identity.window_id, self.history_serial);
+                    if let Err(error) = self.queue_result(result, &group, cx) { self.error(error, cx); }
+                }
+            }
+            return;
+        }
         if self.effective_mode() == ViewMode::Semantic
             && local_range(&self.host.parsed.source, self.host.parsed.identity.from_byte, self.host.selection.range()).is_err()
         {
