@@ -14,6 +14,18 @@ use windows_sys::Win32::{
 
 const NO_MAXIMIZE_SUBCLASS: usize = 0x4e4f4d58;
 
+/// Windows 在标题栏拖动区和按钮之间切换时也会发出离开事件。
+/// 仅在 GPUI 报告移出时复核指针下的窗口，避免把顶栏内的移动误判为离开。
+pub(crate) fn cursor_over_window(window: &Window) -> bool {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint}};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return false };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return false };
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: 使用栈上可写的坐标，仅比较窗口句柄，不保存或解引用系统返回的句柄。
+    unsafe { GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == handle.hwnd.get() as HWND }
+}
+
 pub(crate) fn disable_maximize(window: &Window) -> Result<(), String> {
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
         .map_err(|error| error.to_string())?.as_raw()

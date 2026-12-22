@@ -12,8 +12,6 @@ pub(crate) struct ViewMenuState {
     toolbar_visible: bool,
     pub compact_mode: bool,
     pub focus_mode: bool,
-    pub typewriter_mode: bool,
-    pub zen_mode: bool,
     pub(super) reviews_enabled: bool,
     document_line_numbers: bool,
     code_line_numbers: bool,
@@ -52,11 +50,9 @@ impl ViewMenuState {
     pub(crate) fn from_settings(settings: &Settings) -> Self {
         Self {
             sidebar_visible: settings.show_sidebar,
-            toolbar_visible: settings.show_toolbar,
+            toolbar_visible: settings.show_toolbar && !settings.focus_mode,
             compact_mode: settings.compact_mode,
             focus_mode: settings.focus_mode,
-            typewriter_mode: settings.typewriter_mode,
-            zen_mode: false,
             reviews_enabled: settings.reviews_enabled,
             document_line_numbers: settings.document_line_numbers,
             code_line_numbers: settings.code_line_numbers,
@@ -91,19 +87,13 @@ impl ViewMenuState {
                 action("outline.resetPosition", "", || Box::new(action::ResetOutlinePosition), true),
                 separator(),
                 action("menu.compactMode", "", || Box::new(action::ToggleCompactMode), true).checked(self.compact_mode),
-                MenuItem::submenu(Menu::ViewWriting, locale),
+                action("menu.focusMode", "", || Box::new(action::ToggleFocusMode), true).checked(self.focus_mode),
             ].into_iter().chain(self.reviews_enabled.then(|| MenuItem::submenu(Menu::ViewReviews, locale))).chain([
                 MenuItem::submenu(Menu::ViewText, locale),
                 MenuItem::submenu(Menu::ViewCorner, locale),
                 separator(),
                 MenuItem::submenu(Menu::ViewAppearance, locale),
             ]).collect(),
-            Menu::ViewWriting => vec![
-                action("menu.focusMode", "", || Box::new(action::ToggleFocusMode), true).checked(self.focus_mode),
-                action("menu.typewriterMode", "", || Box::new(action::ToggleTypewriterMode), true).checked(self.typewriter_mode),
-                separator(),
-                action("menu.zenMode", "", || Box::new(action::ToggleZenMode), true).checked(self.zen_mode),
-            ],
             Menu::ViewReviews if !self.reviews_enabled => Vec::new(),
             Menu::ViewReviews => vec![
                 action("review.open", "", || Box::new(action::BrowseOpenReviews), document),
@@ -184,6 +174,26 @@ pub(crate) fn native_edit_lock_item(cx: &App) -> gpui::MenuItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_and_focus_are_independent_actions_in_the_view_menu() {
+        let locale = ToolbarLocale::fallback();
+        for (compact_mode, focus_mode) in [(true, false), (false, true)] {
+            let mut settings = Settings::default();
+            settings.compact_mode = compact_mode;
+            settings.focus_mode = focus_mode;
+            let items = ViewMenuState::from_settings(&settings).items(Menu::View, locale);
+            for (key, action, checked) in [
+                ("menu.compactMode", action::ToggleCompactMode.name(), compact_mode),
+                ("menu.focusMode", action::ToggleFocusMode.name(), focus_mode),
+            ] {
+                let item = items.iter().find(|item| item.label.as_ref() == locale.app_text(key)).unwrap();
+                assert!(item.enabled);
+                assert_eq!(item.checked, Some(checked));
+                assert!(matches!(item.action, MenuAction::Dispatch(dispatch) if dispatch().name() == action));
+            }
+        }
+    }
 
     #[test]
     fn review_menu_requires_a_document_but_allows_read_only_browsing() {

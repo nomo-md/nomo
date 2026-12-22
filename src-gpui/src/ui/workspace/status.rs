@@ -66,8 +66,14 @@ impl StatusUi {
         }
     }
 
+    pub(super) fn suspend_for_focus(&mut self, window: &Window, cx: &App) -> bool {
+        self.cloud_open = false;
+        self.focus.contains_focused(window, cx) || self.cloud_focus.contains_focused(window, cx)
+            || self.edit_lock_focus.is_focused(window) || self.triggers.iter().any(|trigger| trigger.is_focused(window))
+    }
+
     pub(super) fn controls_bounds(&self, settings: &Settings) -> Option<Bounds<Pixels>> {
-        if settings.compact_mode {
+        if settings.compact_mode || settings.focus_mode {
             return None;
         }
         if settings.zoom_control_visible || settings.stats_visible || settings.lint_indicator_visible || settings.edit_lock_button_visible {
@@ -461,7 +467,7 @@ impl Workspace {
         )
     }
 
-    pub(super) fn render_status_controls(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_status_controls(&mut self, opacity: f32, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let doc = self.document();
         if let Some(document) = &doc { document.update(cx, |host, cx| { host.sync_stats_visibility(cx); host.sync_lint(cx); }); }
         let document = doc.as_ref().map(|doc| doc.entity_id());
@@ -494,12 +500,16 @@ impl Workspace {
             if let Some(document) = &doc { window.focus(&document.focus_handle(cx), cx); }
             else { window.focus(&self.focus, cx); }
         }
+        // 浮标延迟到独立绘制层，透明度和退场期间的点击遮挡都要在这一层内生效。
+        let hiding = cx.global::<Settings>().focus_mode;
+        let draw = |controls: Div| gpui::deferred(controls.opacity(opacity)
+            .when(hiding, |row| row.child(div().absolute().inset_0().occlude())))
+            .with_priority(3).into_any_element();
         let cloud = self.sync_control(theme, cx);
         let has_cloud = cloud.is_some();
         let Some(doc) = doc else {
             self.status_ui.controls_bounds.set(None);
-            return cloud.map(|cloud| gpui::deferred(div().absolute().right(px(16.)).bottom(px(14.)).child(cloud))
-                .with_priority(3).into_any_element());
+            return cloud.map(|cloud| draw(div().absolute().right(px(16.)).bottom(px(14.)).child(cloud)));
         };
         let reduced = self.explorer.reduce_motion;
         for (index, visible) in panels.into_iter().enumerate() {
@@ -542,7 +552,7 @@ impl Workspace {
             self.status_ui.controls_bounds.set(None);
         }
         if !zoom_visible && !stats_visible && !lint_visible {
-            return (has_cloud || edit_lock.is_some()).then(||gpui::deferred(controls.children(edit_lock)).with_priority(3).into_any_element());
+            return (has_cloud || edit_lock.is_some()).then(|| draw(controls.children(edit_lock)));
         }
         let settings = cx.global::<Settings>();
         let percent = (settings.zoom * 100.0).round() as i64;
@@ -590,7 +600,7 @@ impl Workspace {
             .children(stats_label.map(|label| self.status_trigger(Panel::Stats, label, 1.0, theme, cx)))
             .when(lint_visible, |controls| controls.child(self.status_trigger(Panel::Lint, self.lint_label(cx), 1.0, theme, cx)))
             .children(edit_lock);
-        Some(gpui::deferred(controls).with_priority(3).into_any_element())
+        Some(draw(controls))
     }
 
     fn edit_lock_button(&self, locked: bool, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {

@@ -177,6 +177,7 @@ impl Workspace {
         } else {
             self.show_folder_workspace(window, cx);
         }
+        Self::leave_focus_mode(cx);
         self.explorer.sidebar_temporarily_visible = !cx.global::<Settings>().show_sidebar;
         if let Some(path) = pending.reveal { self.reveal_tree_folder(path, cx); }
         self.resume_folder_requests(pending.file_after_switch, window, cx);
@@ -194,6 +195,7 @@ impl Workspace {
 
     fn show_folder_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tree) = &mut self.tree { tree.inferred_from_file = false; }
+        Self::leave_focus_mode(cx);
         self.explorer.sidebar_temporarily_visible = !cx.global::<Settings>().show_sidebar;
         if !self.tabs.is_empty() {
             self.activate(self.active, window, cx);

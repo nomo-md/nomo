@@ -81,7 +81,7 @@ impl ExplorerState {
     }
 
     pub(super) fn sidebar_visible(&self, settings: &Settings) -> bool {
-        self.sidebar_temporarily_visible || settings.show_sidebar
+        !settings.focus_mode && (self.sidebar_temporarily_visible || settings.show_sidebar)
     }
 }
 
@@ -179,6 +179,7 @@ impl Workspace {
     pub(super) fn reveal_tree_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.explorer.clear_folder_reveal();
         self.clear_tree_search(cx);
+        Self::leave_focus_mode(cx);
         self.explorer.sidebar_temporarily_visible = !cx.global::<Settings>().show_sidebar;
         let settings = cx.global::<Settings>();
         if settings.document_navigation_layout == DocumentNavigationLayout::LeftTabs

@@ -37,7 +37,7 @@ pub(crate) fn toggle_maximize(window: &Window) {
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{disable_maximize, drag_surface, top_resize_guard};
+pub(crate) use windows::{cursor_over_window, disable_maximize, drag_surface, top_resize_guard};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -121,12 +121,24 @@ mod caption {
         button_width: f32,
         on_action: impl Fn(CaptionAction, &mut Window, &mut App) + 'static,
     ) -> Div {
+        caption_controls_with_inset(theme, window, focus, button_width, 0.0, on_action)
+    }
+
+    pub(crate) fn caption_controls_with_inset(
+        theme: &Theme,
+        window: &Window,
+        focus: &CaptionFocus,
+        button_width: f32,
+        close_inset: f32,
+        on_action: impl Fn(CaptionAction, &mut Window, &mut App) + 'static,
+    ) -> Div {
         let on_action = Rc::new(on_action);
         let button = |id: &'static str, action, glyph, area, label, focus: &FocusHandle| {
             let on_action = on_action.clone();
-            div().id(id).group(id).relative().w(px(button_width)).h_full().flex_none()
-                .flex().items_center().justify_center().text_color(theme.fg).occlude().track_focus(focus).tab_index(0)
-                .child(div().id("caption-button-surface").w_full().h(px(TITLEBAR_BUTTON_HEIGHT))
+            let inset = if action == CaptionAction::Close { close_inset } else { 0.0 };
+            div().id(id).group(id).relative().w(px(button_width + inset)).h_full().flex_none()
+                .flex().items_center().text_color(theme.fg).occlude().track_focus(focus).tab_index(0)
+                .child(div().id("caption-button-surface").w(px(button_width)).h(px(TITLEBAR_BUTTON_HEIGHT)).flex_none()
                     .flex().items_center().justify_center().rounded(px(TITLEBAR_BUTTON_RADIUS))
                     .when(focus.is_focused(window), |el| el.border_2().border_color(theme.accent))
                     .group_hover(id, |style| style.bg(rgba(TITLEBAR_HOVER)))
@@ -158,4 +170,4 @@ mod caption {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub(crate) use caption::{CaptionAction, CaptionFocus, caption_controls};
+pub(crate) use caption::{CaptionAction, CaptionFocus, caption_controls, caption_controls_with_inset};

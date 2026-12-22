@@ -10,10 +10,14 @@ use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
 mod shadow;
 
 pub const TAB_RAIL_HEIGHT: f32 = 30.0;
-const TAB_HEIGHT: f32 = 30.0;
 const OUTER_RADIUS: f32 = 12.0;
 const RETURN_RADIUS: f32 = 8.0;
 const SWITCH_DURATION: Duration = Duration::from_millis(180);
+
+/// 30px 的内容在整行中居中。上方留白，等高的下方空间由标签背景延伸到正文。
+pub(super) fn tab_inset(rail_height: f32) -> f32 {
+    (rail_height - TAB_RAIL_HEIGHT).max(0.0) / 2.0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TabRect {
@@ -48,7 +52,7 @@ impl TabMotion {
 struct Geometry {
     bounds: Bounds<Pixels>,
     tab: Option<TabRect>,
-    /// 面板顶边距 bounds 顶部的高度：普通模式为 `TAB_RAIL_HEIGHT`，精简合行模式为 `COMPACT_TITLEBAR_HEIGHT`，隐藏标签栏时为 0。
+    /// 面板顶边距 bounds 顶部的高度：普通模式为 `TAB_RAIL_HEIGHT`，精简合行模式为 `TITLEBAR_HEIGHT`，隐藏标签栏时为 0。
     rail: f32,
 }
 
@@ -279,15 +283,17 @@ fn surface_contour(geometry: Geometry) -> Vec<Segment> {
     arc(&mut path, body_radius, true, left + body_radius, top);
     if let Some(tab) = tab {
         let tab_right = tab.left + tab.width;
-        let return_left = RETURN_RADIUS.min(tab.left - left - body_radius).min(TAB_HEIGHT / 2.0).max(0.0);
-        let return_right = RETURN_RADIUS.min(right - tab_right).min(TAB_HEIGHT / 2.0).max(0.0);
-        let radius = OUTER_RADIUS.min(TAB_HEIGHT / 2.0).min(tab.width / 2.0);
+        let tab_top = f32::from(bounds.top()) + tab_inset(geometry.rail);
+        let half_height = (top - tab_top) / 2.0;
+        let return_left = RETURN_RADIUS.min(tab.left - left - body_radius).min(half_height).max(0.0);
+        let return_right = RETURN_RADIUS.min(right - tab_right).min(half_height).max(0.0);
+        let radius = OUTER_RADIUS.min(half_height).min(tab.width / 2.0);
         path.push(Segment::Line(tab.left - return_left, top));
         arc(&mut path, return_left, false, tab.left, top - return_left);
-        path.push(Segment::Line(tab.left, top - TAB_HEIGHT + radius));
-        arc(&mut path, radius, true, tab.left + radius, top - TAB_HEIGHT);
-        path.push(Segment::Line(tab_right - radius, top - TAB_HEIGHT));
-        arc(&mut path, radius, true, tab_right, top - TAB_HEIGHT + radius);
+        path.push(Segment::Line(tab.left, tab_top + radius));
+        arc(&mut path, radius, true, tab.left + radius, tab_top);
+        path.push(Segment::Line(tab_right - radius, tab_top));
+        arc(&mut path, radius, true, tab_right, tab_top + radius);
         path.push(Segment::Line(tab_right, top - return_right));
         arc(&mut path, return_right, false, tab_right + return_right, top);
     }

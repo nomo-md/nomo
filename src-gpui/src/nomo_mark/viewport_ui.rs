@@ -6,7 +6,6 @@ use crate::nomo_mark::{session_window::WindowRequest, viewport_model::{Group, He
 use std::{collections::BTreeMap, time::{Duration, Instant}};
 use crate::nomo_mark::resident_budget::{Cost, ResidentLease};
 use crate::nomo_mark::line_numbers::PageCount;
-use crate::settings::Settings;
 
 struct LineLookup {
     request: WindowRequest,
@@ -55,11 +54,7 @@ impl Viewport {
 }
 impl Drop for Viewport { fn drop(&mut self) { self.request.cancel(); } }
 
-fn caret_scroll_delta(top: f32, caret_height: f32, viewport_height: f32, margin: f32, typewriter: bool) -> f32 {
-    if typewriter && caret_height <= viewport_height {
-        let delta = (top + caret_height * 0.5) - viewport_height * 0.5;
-        return if delta.abs() < 0.5 { 0.0 } else { delta };
-    }
+fn caret_scroll_delta(top: f32, caret_height: f32, viewport_height: f32, margin: f32) -> f32 {
     let bottom = top + caret_height;
     if caret_height > viewport_height {
         // 图片边缘的光标与图片等高。只要仍有一段可见，就保留当前阅读位置。
@@ -71,6 +66,13 @@ fn caret_scroll_delta(top: f32, caret_height: f32, viewport_height: f32, margin:
     if top < margin { top - margin }
     else if bottom > viewport_height - margin { bottom - (viewport_height - margin) }
     else { 0.0 }
+}
+
+#[test]
+fn visible_caret_only_scrolls_near_viewport_edges() {
+    assert_eq!(caret_scroll_delta(80.0, 24.0, 600.0, 16.0), 0.0);
+    assert_eq!(caret_scroll_delta(8.0, 24.0, 600.0, 16.0), -8.0);
+    assert_eq!(caret_scroll_delta(572.0, 24.0, 600.0, 16.0), 12.0);
 }
 
 fn search_scroll_delta(rects: &[Bounds<Pixels>], viewport: Bounds<Pixels>, panel: Option<Bounds<Pixels>>, center: bool, min_delta: f32, max_delta: f32) -> f32 {
@@ -115,7 +117,7 @@ impl DocumentHost {
             // 外层选区可能仍在图表下方。优先保留顶部的输入区，空间足够时一并显示预览。
             let Some((y, panel_height)) = view.block_editor_vertical_bounds() else { return; };
             let visible = panel_height.min((height - 32.0).max(1.0));
-            (caret_scroll_delta(y - f32::from(bounds.top()), visible, height, 16.0, false), true)
+            (caret_scroll_delta(y - f32::from(bounds.top()), visible, height, 16.0), true)
         } else if search {
             let mut rects = view.search_hit_rects(selection);
             if selection.anchor_byte < view.host.parsed.identity.from_byte {
@@ -144,14 +146,13 @@ impl DocumentHost {
                 let Ok(index) = self.panes[pane].viewport.groups.binary_search_by_key(&identity.from_byte, |group| group.from) else { return; };
                 self.panes[pane].viewport.heights.top(index)
             };
-            let typewriter = cx.global::<Settings>().typewriter_mode;
-            let top_pad = f32::from(self.pane_top_padding(pane, cx));
+            let top_pad = f32::from(self.pane_top_padding(pane));
             let caret_top = actual.as_ref().map_or(
                 group_top + top_pad + caret_y + f32::from(before.y),
                 |(_, caret)| f32::from(caret.origin.y - bounds.origin.y),
             );
             let in_table = view.host.interaction.table_widths.borrow().contains(selection.head_byte);
-            (caret_scroll_delta(caret_top, caret_height, height, if in_table { 0.0 } else { 16.0 }, typewriter), actual.is_some())
+            (caret_scroll_delta(caret_top, caret_height, height, if in_table { 0.0 } else { 16.0 }), actual.is_some())
         };
         if !delta.is_finite() { return; }
         let requested = (before.y - px(delta)).clamp(-max, px(0.0));

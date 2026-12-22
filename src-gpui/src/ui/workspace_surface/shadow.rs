@@ -1,5 +1,5 @@
 //! 完整轮廓的双层高斯投影。只压缩远离圆角的直线中段，再拉伸这些恒定截面。
-//! 单套 2x 图像最多 444×248 像素（约 0.42 MiB，切片护边略增）；不随窗口面积增长。
+//! 单套 2x 图像最多 444×248 像素，精简合行时为 444×272（切片护边略增）；不随窗口面积增长。
 //! 替换时主动移除 GPUI 图集中的旧图片，窗口关闭时其余资源随窗口和 SurfaceState 释放。
 use super::{Geometry, Segment, TabRect, surface_contour, visible_tab};
 use crate::theme::Theme;
@@ -245,12 +245,14 @@ fn rasterize_reference(key: Key) -> Result<RgbaImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::chrome::TITLEBAR_HEIGHT;
+    use crate::ui::workspace_surface::{TAB_RAIL_HEIGHT, tab_inset};
 
     fn geometry(width: f32, height: f32, tab: Option<(f32, f32)>) -> Geometry {
         Geometry {
             bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(height))),
             tab: tab.map(|(left, width)| TabRect { left, width }),
-            rail: super::super::TAB_RAIL_HEIGHT,
+            rail: TAB_RAIL_HEIGHT,
         }
     }
 
@@ -277,6 +279,17 @@ mod tests {
     }
 
     #[test]
+    fn tab_content_is_centered_and_contour_joins_the_body() {
+        for (rail, tab_top, center) in [(TAB_RAIL_HEIGHT, 0.0, 15.0), (TITLEBAR_HEIGHT, 6.0, 21.0)] {
+            let geometry = Geometry { rail, ..geometry(640.0, 300.0, Some((18.0, 180.0))) };
+            assert_eq!(tab_inset(rail) + TAB_RAIL_HEIGHT / 2.0, center);
+            let contour = surface_contour(geometry);
+            assert!(contour.iter().any(|s| matches!(s, Segment::Line(_, y) if *y == tab_top)));
+            assert!(contour.iter().any(|s| matches!(s, Segment::Line(x, y) if *x == 640.0 && *y == rail)));
+        }
+    }
+
+    #[test]
     fn compressed_shadow_matches_full_contour_gaussian() {
         // 首标签、中间标签、左右滚动裁切、空工作区、极窄工作区。
         for (index, geometry) in [
@@ -286,6 +299,7 @@ mod tests {
             geometry(640.0, 300.0, Some((580.0, 180.0))),
             geometry(640.0, 300.0, None),
             geometry(19.0, 40.0, Some((0.0, 19.0))),
+            Geometry { rail: TITLEBAR_HEIGHT, ..geometry(640.0, 300.0, Some((18.0, 180.0))) },
         ].into_iter().enumerate() {
             for theme in [Theme::light(), Theme::dark()] {
                 let layout = Layout::new(geometry);
@@ -308,13 +322,15 @@ mod tests {
     #[test]
     fn shadow_cache_is_bounded_independent_of_window_size() {
         let geometry = geometry(16_384.0, 8_192.0, Some((8_000.0, 180.0)));
-        let layout = Layout::new(geometry);
-        let raster = rasterize(key(layout.geometry, &Theme::light())).unwrap();
-        assert!(raster.width() <= 444 && raster.height() <= 248);
-        let tiles = tiles(&raster, &layout);
-        let bytes: usize = tiles.iter().map(|tile| tile.image.as_bytes(0).unwrap().len()).sum();
-        assert!(bytes <= 512 * 1024, "shadow retained {bytes} bytes");
-        assert!(tiles.len() <= 21);
+        for (rail, max_height) in [(TAB_RAIL_HEIGHT, 248), (TITLEBAR_HEIGHT, 272)] {
+            let layout = Layout::new(Geometry { rail, ..geometry });
+            let raster = rasterize(key(layout.geometry, &Theme::light())).unwrap();
+            assert!(raster.width() <= 444 && raster.height() <= max_height);
+            let tiles = tiles(&raster, &layout);
+            let bytes: usize = tiles.iter().map(|tile| tile.image.as_bytes(0).unwrap().len()).sum();
+            assert!(bytes <= 512 * 1024, "shadow retained {bytes} bytes");
+            assert!(tiles.len() <= 21);
+        }
     }
 
     #[test]

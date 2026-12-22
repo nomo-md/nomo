@@ -79,7 +79,7 @@ impl Workspace {
     }
 
     pub(super) fn tree_panel_visible(&self, settings: &Settings) -> bool {
-        self.tree.is_some() && !self.home_visible && !self.mini.active() && !self.zen.active() && self.explorer.sidebar_visible(settings)
+        self.tree.is_some() && !self.home_visible && !self.mini.active() && self.explorer.sidebar_visible(settings)
             && match settings.document_navigation_layout {
                 DocumentNavigationLayout::RightOutline => true,
                 DocumentNavigationLayout::LeftTabs => settings.string("documentNavigationTab") != "outline",

@@ -450,7 +450,7 @@ fn fading_outline_row(row: &OutlineVisualRow, style: OutlineRowStyle, theme: &Th
 impl Workspace {
     pub(super) fn outline_visible(&self, cx: &App) -> bool {
         let settings = cx.global::<Settings>();
-        if self.home_visible || (self.mini.active() && self.mini.shell_frame().is_none()) || self.document().is_none() { return false; }
+        if settings.focus_mode || self.home_visible || (self.mini.active() && self.mini.shell_frame().is_none()) || self.document().is_none() { return false; }
         match settings.document_navigation_layout {
             DocumentNavigationLayout::RightOutline => settings.right_outline_open,
             _ if self.standalone_sidebar(settings) => self.explorer.sidebar_visible(settings) && self.navigation.standalone_outline,
@@ -465,6 +465,7 @@ impl Workspace {
 
     fn set_outline_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.mini.active() || self.document().is_none() { return; }
+        if open { Self::leave_focus_mode(cx); }
         let settings = cx.global::<Settings>();
         match settings.document_navigation_layout {
             // 无目录时只在本窗口临时切换，打开目录后沿用用户原来的左栏配置。
