@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nomo selection comparison</title>
+<style>
+  :root { color-scheme: light dark }
+  body { margin: 0; font: 16px/1.75 "Microsoft YaHei", "Segoe UI", sans-serif;
+         display: grid; height: 100dvh; grid-template-rows: auto minmax(0, 1fr) auto }
+  .viewport { overflow: auto }
+  header, footer { background: Canvas; padding: 8px 16px; font-size: 14px }
+  header { border-bottom: 1px solid GrayText; display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+  select, button { font: inherit }
+  main { outline: none; max-width: 618px; margin: 30px auto; padding: 0 12px;
+         white-space: pre-wrap; overflow-wrap: anywhere; min-height: 50vh }
+  footer { border-top: 1px solid GrayText; max-height: 22vh; overflow: auto }
+  output { display: block; font: 14px/1.5 monospace; overflow-wrap: anywhere }
+</style>
+<header>
+  <strong>Nomo 选区对照</strong>
+  <label>样本
+    <select id="sample">
+      <option value="keys">中英文、折行与双向文字</option>
+      <option value="groups">70 个短段落</option>
+      <option value="sections">80 个章节</option>
+    </select>
+  </label>
+  <button type="button">重置正文</button>
+  <a id="download">保存原始 Markdown</a>
+</header>
+<div class="viewport">
+  <main contenteditable="true" spellcheck="false" aria-label="可编辑的测试正文"></main>
+</div>
+<footer>
+  在上方文字中选取、复制或替换。切换样本会丢弃试写内容。
+  <output>尚未选择</output>
+</footer>
+<script>
+const numbers = n => Array.from({length: n}, (_, i) => String(i + 1).padStart(2, '0'))
+const samples = {
+  keys: [
+    'First alpha beta omega.',
+    '今天我们一起研究人工智能的发展。Nomo 3.14 foo-bar foo_bar hello@example.org',
+    'e\u0301 😀 👨‍👩‍👧‍👦 👍🏽 🇨🇳 abc אבג 123 عربي',
+    'A very long line containing a repeated sequence ABCD 1234 so it wraps in the middle between the first few words, the next line of details, and the trailing final word.',
+    'Q',
+    'Second alpha beta omega.',
+    'Third alpha beta omega.',
+    'Move this over here.'
+  ],
+  groups: numbers(70).map(n => 'Row ' + n + ' alpha beta gamma'),
+  sections: ['Introduction before the first heading.', ...numbers(80).flatMap(n => [
+    '# Section ' + n, 'Body of Section ' + n + '. Scroll through this section to check its outline highlight.'
+  ])]
+}
+const body = document.querySelector('main')
+const sample = document.querySelector('select')
+const download = document.querySelector('a')
+const log = document.querySelector('output')
+function reset() {
+  const rows = samples[sample.value]
+  body.replaceChildren(...rows.map(row => {
+    const heading = row.startsWith('# ')
+    const block = document.createElement(heading ? 'h1' : 'p')
+    block.textContent = heading ? row.slice(2) : row
+    return block
+  }))
+  if (download.hasAttribute('href')) URL.revokeObjectURL(download.href)
+  const file = new Blob([rows.join('\n\n') + '\n'], {type: 'text/markdown;charset=utf-8'})
+  download.href = URL.createObjectURL(file)
+  download.download = 'nomo-' + sample.value + '.md'
+  log.textContent = '尚未选择'
+}
+function endpoint(node, offset) {
+  if (node === body) return '正文边界 ' + offset
+  let block = node
+  while (block.parentNode !== body) block = block.parentNode
+  const prefix = document.createRange()
+  prefix.setStart(block, 0)
+  prefix.setEnd(node, offset)
+  const row = Array.prototype.indexOf.call(body.children, block) + 1
+  return '第 ' + row + ' 段 +' + prefix.toString().length
+}
+document.addEventListener('selectionchange', () => {
+  const s = getSelection()
+  if (!s.rangeCount || !body.contains(s.anchorNode) || !body.contains(s.focusNode)) return
+  const text = s.toString()
+  log.textContent = endpoint(s.anchorNode, s.anchorOffset) + ' → ' + endpoint(s.focusNode, s.focusOffset)
+    + '  ·  ' + text.length + ' 个 UTF-16 单元  ' + JSON.stringify(text.slice(0, 120))
+})
+sample.addEventListener('change', reset)
+document.querySelector('button').addEventListener('click', reset)
+reset()
+</script>
+</html>

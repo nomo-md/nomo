@@ -9,6 +9,15 @@ fn parse(text: &str) -> ParsedWindow {
 }
 
 #[test]
+fn clipboard_preflight_uses_source_size_only_when_the_range_cannot_shrink() {
+    let limit = super::super::clipboard_fragment::MAX_BYTES as u64;
+    assert!(!exceeds_budget_before_read(0..limit, true, limit));
+    assert!(exceeds_budget_before_read(0..limit + 1, true, limit + 1));
+    assert!(exceeds_budget_before_read(7..limit + 8, false, limit + 9));
+    assert!(!exceeds_budget_before_read(7..limit + 8, true, limit + 9));
+}
+
+#[test]
 fn clipboard_partial_nested_code_separates_text_and_formatting() {
     let parsed = parse("before **`hello`** after");
     let start = parsed.source.find("ell").unwrap();

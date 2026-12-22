@@ -13,6 +13,19 @@ pub struct SlugScan {
     pub outline: Option<OutlineComparison>,
 }
 impl SlugScan {
+    /// 没有沿用前缀或后缀时，publish 已按全文顺序分配了标题名。
+    /// 此时走普通分页校准，避免整篇替换或撤销时把已删除的标题全部写入 slug_dirty。
+    pub fn for_rescan(
+        previous: &Identity,
+        start: u64,
+        old_end: u64,
+        new_end: u64,
+        old_total: u64,
+    ) -> Option<Self> {
+        (start > 0 || old_end < old_total)
+            .then(|| Self::new(previous.clone(), start, old_end, new_end))
+    }
+
     pub fn new(previous: Identity, start: u64, old_end: u64, new_end: u64) -> Self {
         Self { previous, start, old_end, new_end, cursor:start, phase:0, recalculated:0, outline:None }
     }

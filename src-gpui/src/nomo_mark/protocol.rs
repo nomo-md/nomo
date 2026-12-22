@@ -40,6 +40,13 @@ impl DocumentSelection {
     pub fn range(self) -> Range<u64> {
         self.anchor_byte.min(self.head_byte)..self.anchor_byte.max(self.head_byte)
     }
+    /// 仅裁切绘制范围，保留全文锚点和反向选择的方向。
+    pub(crate) fn highlight_in(self, window: &WindowIdentity) -> Option<Range<usize>> {
+        let range = self.range();
+        let start = range.start.max(window.from_byte);
+        let end = range.end.min(window.to_byte);
+        (start < end).then(|| (start - window.from_byte) as usize..(end - window.from_byte) as usize)
+    }
     pub fn caret(at: u64) -> Self {
         Self {
             anchor_byte: at,
@@ -71,6 +78,22 @@ pub struct WindowIdentity {
     pub from_byte: u64,
     pub to_byte: u64,
 }
+#[test]
+fn selection_projection_clips_both_ends_and_excludes_touching_ranges() {
+    let window = WindowIdentity {
+        document_id: String::new(), window_id: String::new(), revision: 1,
+        view_generation: 0, projection_generation: 0, from_byte: 10, to_byte: 20,
+    };
+    for (a, b, expected) in [
+        (0, 10, None), (20, 25, None), (12, 12, None), (15, 18, Some(5..8)),
+        (5, 12, Some(0..2)), (14, 22, Some(4..10)), (0, u64::MAX, Some(0..10)),
+    ] {
+        for (anchor_byte, head_byte) in [(a, b), (b, a)] {
+            assert_eq!(DocumentSelection { anchor_byte, head_byte }.highlight_in(&window), expected);
+        }
+    }
+}
+
 impl WindowIdentity {
     pub fn from_window(
         window: &DocumentWindow,
@@ -191,6 +214,7 @@ pub enum ControlError {
     ReadOnly,
     Busy,
     Detached,
+    ExternalChange(String),
     HostFailure(String),
     Unsupported(String),
 }
@@ -204,6 +228,7 @@ impl std::fmt::Display for ControlError {
             Self::ReadOnly => f.write_str("窗口当前不可编辑"),
             Self::Busy => f.write_str("窗口仍有组字、草稿或未确认编辑"),
             Self::Detached => f.write_str("窗口已卸载"),
+            Self::ExternalChange(reason) => f.write_str(reason),
             Self::HostFailure(reason) => write!(f, "宿主提交失败：{reason}"),
             Self::Unsupported(reason) => write!(f, "当前控件尚不支持：{reason}"),
         }

@@ -8,6 +8,13 @@ use gpui::{
     AppContext, Context, Entity, Focusable, IntoElement, Render, Subscription, Window,
     div, prelude::*, px,
 };
+#[cfg(all(test, windows))]
+#[path = "selection_tests.rs"]
+mod selection_tests;
+#[path = "drag_host.rs"]
+mod drag_host;
+#[path = "text_transfer.rs"]
+mod text_transfer;
 #[path = "session_actions.rs"]
 mod session_actions;
 #[path = "keyboard_session.rs"]
@@ -84,6 +91,7 @@ pub struct DocumentHost {
     split_ratio: f32,
     split_dragging: bool,
     split_focus: gpui::FocusHandle,
+    selection_motion: Option<drag_host::Motion>,
     focus_pending: bool,
     accepts_workspace_focus: bool,
     toolbar_marks: u8,
@@ -160,6 +168,7 @@ impl DocumentHost {
             panes: vec![window_panes::Pane::new(control.clone(), subscription, ViewMode::Semantic)],
             active_pane: 0, split_ratio: 0.5, split_dragging: false, split_focus: cx.focus_handle(),
             focus_pending: false, accepts_workspace_focus:true, toolbar_marks: 0,
+            selection_motion: None,
             quick: Default::default(),
 
         }
@@ -254,6 +263,7 @@ impl DocumentHost {
                                     host.message = error.to_string();
                                 }
                                 if source.read(cx).host.pending_count() == 0 {
+                                    host.sync_selection_projections(cx);
                                     if host.rewindow_if_needed(cx) { cx.notify(); return; }
                                     let identity = &source.read(cx).host.parsed.identity;
                                     match host

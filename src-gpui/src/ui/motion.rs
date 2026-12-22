@@ -195,6 +195,7 @@ pub fn macos_reduce_motion() -> bool {
 pub async fn linux_reduce_motion() -> Result<bool, String> {
     let settings = ashpd::desktop::settings::Settings::new().await
         .map_err(|error| format!("无法读取系统动态效果偏好：{error}"))?;
+    super::caret::refresh_linux(&settings).await;
     match settings.read::<u32>("org.freedesktop.appearance", "reduced-motion").await {
         Ok(value) => Ok(value == 1),
         Err(portal_error) => settings.read::<bool>("org.gnome.desktop.interface", "enable-animations").await

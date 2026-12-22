@@ -56,6 +56,10 @@ pub(crate) use application_dialogs::refresh_interface_locales;
 mod mini;
 mod document_transition;
 mod open_requests;
+mod preview_tab;
+mod startup;
+pub(crate) use startup::WindowStart;
+use startup::{Startup, WorkspacePage};
 mod recovery_ui;
 mod export;
 mod print;
@@ -254,6 +258,7 @@ pub struct Workspace {
     rendered_home_visible: bool,
     sidebar_motion: Option<(motion::Spring<1>, Instant)>,
     focus_mode: focus_mode::FocusMode,
+    home_slide: Option<home::SidebarSlide>,
     page_title_started: Option<Instant>,
     link_modifier: bool,
     home: Entity<Home>,
@@ -331,7 +336,7 @@ pub struct Workspace {
     toast: Option<Entity<Toast>>,
     /// 工具栏内容宽度滑杆是否正在拖动。
     width_dragging: bool,
-    restore_layout_on_start: bool,
+    startup: Startup,
     application_dialogs: application_dialogs::ApplicationDialogs,
 }
 
@@ -343,15 +348,16 @@ impl Focusable for Workspace {
 
 impl Workspace {
     pub fn new(
-        paths: Vec<PathBuf>,
+        start: WindowStart,
         normal_window_bounds: gpui::Bounds<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let start_blank = paths.is_empty() && cx.global::<Settings>().compact_mode;
-        let home_visible = paths.is_empty() && !start_blank;
-        // 只有进程首窗续接上次会话。显式打开目录由目录自己的布局接管。
-        let first_window = cx.try_global::<DocumentServices>().is_none();
+        // 只有进程首窗查询上次会话。一起恢复的其他窗口由首窗直接交付布局。
+        let startup = start.initial(cx.try_global::<DocumentServices>().is_none()
+            && cx.global::<Settings>().bool("restoreSessionOnStartup"));
+        let start_blank = startup.page(true, None).needs_blank(cx.global::<Settings>().compact_mode);
+        let home_visible = startup == Startup::Ready && !start_blank;
         let library = home::library::shared(cx);
         // 编辑页独占连体标签轮廓；主页使用平面左右分栏。
         let surface = WorkspaceSurface::default();
@@ -442,6 +448,7 @@ impl Workspace {
                 }
                 if let Some(document)=workspace.document(){let _=document.update(cx,|host,cx|host.set_active(true,cx));}
                 if workspace.home_visible { workspace.home.update(cx, |home, cx| home.refresh(cx)); }
+                workspace.resume_application_dialogs(window, cx);
             } else {
                 workspace.explorer.preview.clear();
                 workspace.finish_navigation_resize(cx);
@@ -460,6 +467,7 @@ impl Workspace {
             rendered_home_visible: home_visible,
             sidebar_motion: None,
             focus_mode: Default::default(),
+            home_slide: None,
             page_title_started: None,
             _home_subscription: home_subscription,
             _library_subscription: library_subscription,
@@ -518,7 +526,7 @@ impl Workspace {
             last_notice: None,
             toast: None,
             width_dragging: false,
-            restore_layout_on_start: false,
+            startup,
             application_dialogs: Default::default(),
             mini: Default::default(),
         };
@@ -526,15 +534,17 @@ impl Workspace {
         workspace.init_layout_store(cx);
         workspace.init_tree_search(window, cx);
         workspace.observe_tree_visibility(window, cx);
-        let restore = first_window && workspace.services.is_some()
-            && cx.global::<Settings>().bool("restoreSessionOnStartup");
-        for path in paths {
-            workspace.enqueue_open(Some(path), false, None, false, cx);
-        }
-        workspace.restore_layout_on_start = restore && workspace.has_startup_layout(cx);
         window.focus(&workspace.focus, cx);
         workspace.start_application_dialogs(window, cx);
-        workspace.drain_open_requests(window, cx);
+        if let WindowStart::Open(paths) = start {
+            for path in paths {
+                workspace.enqueue_open(Some(path), false, None, false, cx);
+            }
+            if startup == Startup::WaitingForLayout && (workspace.services.is_none() || !workspace.has_startup_layout(cx)) {
+                workspace.startup = Startup::Opening;
+            }
+            workspace.drain_open_requests(window, cx);
+        }
         #[cfg(feature = "automation")]
         workspace.start_automation(window, cx);
         workspace
@@ -597,6 +607,8 @@ impl Workspace {
         }
         if self.closing_window || window.has_active_prompt() { return; }
         if self.folder_open_pending() { self.cancel_close(cx); }
+        self.startup = Startup::Ready;
+        self.open_requests.fallback_tab = None;
         self.next_open_intent();
         self.open_requests.pending.clear();
         self.open_requests.checking_record.take();
@@ -908,6 +920,8 @@ impl Workspace {
                 let preview=opening.preview && cx.global::<Settings>().bool("filePreviewEnabled");
                 let anchor=opening.anchor.clone();
                 let generation=opening.generation;
+                // 过期的预览不能替换用户刚刚切回的文档。固定打开仍按队列完成。
+                if preview && generation != workspace.open_requests.generation { return false; }
                 match result {
                     Ok((port,(loaded, file_start)))=> {
                         let mode=match &source {application_dialogs::OpenSource::Layout(_,_)=>layout_doc.as_ref().map(|doc|doc.mode).unwrap_or(EditorMode::Semantic),application_dialogs::OpenSource::Reload(previous,_)|application_dialogs::OpenSource::DiskRecovery(_,Some(previous),_)|application_dialogs::OpenSource::Recovery(_,false,Some(previous),_)=>workspace.tabs.iter().find(|tab|tab.document==*previous).map(|tab|tab.mode).unwrap_or(cx.global::<Settings>().default_mode),_=>cx.global::<Settings>().default_mode};
@@ -983,23 +997,22 @@ impl Workspace {
                             workspace.replace_tree(parent.to_path_buf(), cx);
                             if let Some(tree) = &mut workspace.tree { tree.inferred_from_file = true; }
                         }
-                        if preview {for tab in &mut workspace.tabs {tab.preview=false;}}
                         let dirty=document.read(cx).is_dirty(cx);
-                        if !workspace.comparison.items.iter().any(|item|item.contains(tab_key)) {workspace.comparison.items.push(TabItem::Single(tab_key));}
-                        workspace.tabs.push(Tab {
-                            key: tab_key, document, mode, preview, enter_started: (!blank_after_close).then(Instant::now),
+                        let (index, replace_blank) = workspace.mount_opened_tab(Tab {
+                            key: tab_key, document, mode, preview: preview && !dirty,
+                            enter_started: (!blank_after_close).then(Instant::now),
                             dirty, dirty_animation_started: dirty.then(Instant::now), hover: ScalarMotion::default(),
                             close_hover: ScalarMotion::default(), active_color: ScalarMotion::settled(blank_after_close),
                             hidden_hover: ScalarMotion::default(), autosave: None, outline_scroll: UniformListScrollHandle::new(),
                             _subscriptions: subscriptions,
-                        });
+                        }, replace_blank, window, cx);
                         if let Some(index)=focus_before_open.and_then(|key|workspace.tab_index(key)) {workspace.active=index;}
                         if generation!=workspace.open_requests.generation && tab_key!=id && !workspace.home_visible {
                             if let Some(item)=workspace.tab().and_then(|tab|workspace.comparison.item(tab.key)) {workspace.show_members(&item.keys(),cx);}
                         }
                         let save_as=matches!(&source, application_dialogs::OpenSource::Recovery(_,true,_,_));
                         if let Some(saved)=&layout_doc {
-                            let document=workspace.tabs.last().unwrap().document.clone();
+                            let document=workspace.tabs[index].document.clone();
                             document.update(cx, |host,cx|{
                                 let selection=if matches!(&source,application_dialogs::OpenSource::Layout(_,Some(_))) && host.status().revision!=saved.revision {
                                     host.status().selection.as_ref().map(|s|crate::nomo_mark::protocol::DocumentSelection{anchor_byte:s.anchor_byte,head_byte:s.head_byte}).unwrap_or(saved.selection)
@@ -1009,7 +1022,7 @@ impl Workspace {
                         } else {
                             // 期间排队的文件随后接管这个空白页，先确保它有可用的编辑器和焦点。
                             let generation = if blank_after_close { workspace.open_requests.generation } else { generation };
-                            workspace.activate_after_open(workspace.tabs.len()-1,generation,AfterOpen {anchor,selection:reload_selection,save_as,replace_blank,..Default::default()},window,cx);
+                            workspace.activate_after_open(index,generation,AfterOpen {anchor,selection:reload_selection,save_as,replace_blank,..Default::default()},window,cx);
                             workspace.record_layout(cx);
                         }
                         true
@@ -1082,10 +1095,9 @@ impl Workspace {
             cx.subscribe_in(document,window,|workspace,document,event,window,cx| {
                 match event {
                     DocumentEvent::Changed=>{
-                        if document.read(cx).is_dirty(cx) {
-                            if let Some(tab)=workspace.tabs.iter_mut().find(|tab|tab.document==*document) {
-                                tab.preview=false;
-                            }
+                        // 修订已提交。即使随后保存或撤销回原文，也保留此标签及其历史。
+                        if let Some(tab)=workspace.tabs.iter_mut().find(|tab|tab.document==*document) {
+                            tab.preview=false;
                         }
                         workspace.schedule_autosave(document.clone(),window,cx);
                     }
@@ -1490,7 +1502,12 @@ impl Workspace {
                         else { workspace.schedule_autosave(document.clone(), window, cx); }
                     }
                     if close_after && workspace.comparison.closing.is_some() {workspace.continue_group_save(&document,window,cx);} else if close_after {if workspace.review_ui.has_draft(&document) || document.read(cx).is_dirty(cx) {workspace.cancel_close(cx);workspace.notice=Some(ToolbarLocale::current(cx).app_text("workspace.saveChanged").into());}else{workspace.remove_tab(&document,false,window,cx);}}
-                }else{workspace.cancel_close(cx);}
+                } else {
+                    workspace.cancel_close(cx);
+                    if document.read(cx).save_conflict() {
+                        workspace.pause_conflicting_save(&document, window, cx);
+                    }
+                }
                 cx.notify();
             });
         }).detach();
@@ -1502,7 +1519,11 @@ impl Workspace {
         let Some(tab)=self.tabs.iter_mut().find(|tab|tab.document==document) else{return;};
         tab.autosave=Some(cx.spawn_in(window,async move |this,cx| {
             cx.background_executor().timer(delay).await;
-            let _=this.update_in(cx,|workspace,window,cx| {if document.read(cx).is_dirty(cx){workspace.save_document(&document,false,false,window,cx);}});
+            let _=this.update_in(cx,|workspace,window,cx| {
+                if document.read(cx).is_dirty(cx) && !workspace.external_save_blocked(&document, cx) {
+                    workspace.save_document(&document,false,false,window,cx);
+                }
+            });
         }));
     }
 
@@ -2039,6 +2060,12 @@ impl Workspace {
 
     fn sidebar_frame(&mut self, visible: bool, full_width: f32, window: &Window) -> motion::SidebarFrame {
         let now = Instant::now();
+        if self.home_visible {
+            let slide = self.home_slide.get_or_insert_with(|| home::SidebarSlide::new(visible, now));
+            let frame = slide.advance(visible, full_width, self.explorer.reduce_motion, now);
+            if frame.progress != f32::from(visible) { window.request_animation_frame(); }
+            return frame;
+        }
         let target = if visible { 1.0 } else { 0.0 };
         let (spring, last) = self.sidebar_motion.get_or_insert_with(|| {
             (motion::Spring::new([target], 420.0, 31.0), now)
@@ -2150,6 +2177,7 @@ impl Render for Workspace {
             self.page_title_started = (!reduced).then(Instant::now);
             // 切页按当前显隐和完整宽度绘制，不续播上一页的侧栏收放。
             self.sidebar_motion = None;
+            self.home_slide = None;
         }
         let mut page_title_opacity = 1.0;
         if let Some(started) = self.page_title_started {
@@ -2173,7 +2201,9 @@ impl Render for Workspace {
         let settings = cx.global::<Settings>().clone();
         let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let ui_font = Some(settings.string("uiFontFamily")).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| crate::theme::ui_font_family().into());
-        let mode = self.tab().map(|tab| tab.mode);
+        let page = self.startup.page(self.home_visible, self.tab().map(|tab| tab.mode));
+        let mode = if let WorkspacePage::Document(mode) = page { Some(mode) } else { None };
+        let waiting = page == WorkspacePage::Waiting;
         let focus = self.focus_frame(&settings, window, cx);
         if self.active_pair().is_none() {
             self.comparison.pane_focus=None;
@@ -2216,14 +2246,14 @@ impl Render for Workspace {
             view_menu.sync_native(cx);
         }
         // 精简模式将文档标签和顶栏按钮排在同一行，保留连体圆角卡片。
-        let show_tabs = !self.home_visible && shell_visible;
+        let show_tabs = page.has_workspace() && shell_visible;
         let tab_rail_height = if compact_doc { TITLEBAR_HEIGHT } else { TAB_RAIL_HEIGHT };
         self.surface.set_rail_height(if show_tabs { tab_rail_height } else { 0.0 });
         let viewport_width = f32::from(window.viewport_size().width);
         let default_sidebar_width = if viewport_width < home::COMPACT_WINDOW_WIDTH { 208.0 } else { 250.0 };
         let saved_sidebar_width = settings.value("documentSidebarWidth").as_f64().filter(|width| width.is_finite()).map(|width| (width as f32).clamp(180.0, 500.0));
         let sidebar_width = self.explorer.sidebar_width.or(saved_sidebar_width).unwrap_or(default_sidebar_width).min((viewport_width - 420.0).max(180.0));
-        let sidebar_frame = if mini {
+        let sidebar_frame = if mini || waiting {
             motion::SidebarFrame::default()
         } else {
             self.sidebar_frame(sidebar_visible, sidebar_width, window)
@@ -2262,7 +2292,7 @@ impl Render for Workspace {
                 .children((focus.header > 0.0).then(|| self.chrome.clone()));
             mini::shell_row(row.into_any_element(), px(TITLEBAR_HEIGHT), shell_visibility)
         });
-        let chrome_overlay = (compact_doc && focus.header > 0.0).then(|| {
+        let chrome_overlay = (compact_doc && !waiting && focus.header > 0.0).then(|| {
             div().absolute().top(header_offset).left_0().right_0().h(px(TITLEBAR_HEIGHT))
                 .opacity(focus.header).child(self.chrome.clone())
         });
@@ -2296,7 +2326,7 @@ impl Render for Workspace {
             overlay
         } else { None };
         let frame_visible = shell_visible && !focus.overlay();
-        let sidebar = if self.home_visible || !shell_visible {
+        let sidebar = if !show_tabs {
             None
         } else {
             self.render_workspace_sidebar(sidebar_frame, &theme, window, cx).map(|sidebar| {
@@ -2311,16 +2341,20 @@ impl Render for Workspace {
             })
         };
         let mut floating_outline = None;
-        let main: AnyElement = if self.home_visible {
-            self.home.update(cx, |home, _| {
-                home.sidebar_frame = sidebar_frame;
-                home.title_opacity = page_title_opacity;
-            });
-            self.home.clone().into_any_element()
-        } else { match mode {
-            None if self.quick_open.is_some() || self.start_blank || !self.opening.is_empty() => div().size_full().into_any_element(),
-            None => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),
-            Some(mode) => {
+        let main: AnyElement = match page {
+            WorkspacePage::Waiting => div().flex_1().bg(theme.surface).into_any_element(),
+            WorkspacePage::Home => {
+                self.home.update(cx, |home, _| {
+                    home.sidebar_frame = sidebar_frame;
+                    home.title_opacity = page_title_opacity;
+                });
+                self.home.clone().into_any_element()
+            }
+            WorkspacePage::Empty if self.quick_open.is_some() || self.start_blank || !self.opening.is_empty() => {
+                div().size_full().into_any_element()
+            }
+            WorkspacePage::Empty => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),
+            WorkspacePage::Document(mode) => {
                 let toolbar = if !shell_visible || compact_doc { None } else { self.render_toolbar_animated(settings.show_toolbar && !focus.active, &theme, mode, window, cx) };
                 let tab = self.tab().expect("active tab");
                 tab.document.update(cx, |host, _| host.set_save_directory(self.tree.as_ref().map(|tree|tree.root.as_path())));
@@ -2364,7 +2398,7 @@ impl Render for Workspace {
                         .children(reviews).children(search).children(reveal_toolbar))
                     .into_any_element()
             }
-        }};
+        };
         let popover=self.popover.as_ref().map(|pending|gpui::deferred(pending.view.clone()).with_priority(4));
         let review_popup = if settings.reviews_enabled { self.render_review_popup(floating_outline, &theme, window, cx) } else { None };
         let toolbar_popup = self.render_toolbar_popup(&theme, cx);
@@ -2374,11 +2408,11 @@ impl Render for Workspace {
         let outline_drag_preview = self.render_outline_drag_preview(&theme);
         let toast = self.toast.clone().filter(|_|!window.has_active_prompt()).map(|toast| gpui::deferred(toast).with_priority(9));
         let update_notice=if window.has_active_prompt(){None}else{crate::ui::updates::render_notice(window,cx).map(|notice|gpui::deferred(notice).with_priority(10))};
-        let status = if !shell_visible || compact_doc || focus.progress >= 1.0 { None } else {
+        let status = if waiting || !shell_visible || compact_doc || focus.progress >= 1.0 { None } else {
             self.render_status_controls(shell_visibility * (1.0 - focus.progress), &theme, window, cx)
                 .map(|status| div().absolute().inset_0().child(status).into_any_element())
         };
-        let status_popup = if compact_doc || focus.active { None } else { self.render_status_popup(&theme, cx) };
+        let status_popup = if waiting || compact_doc || focus.active { None } else { self.render_status_popup(&theme, cx) };
         let mini_bar = self.render_mini_bar(cx);
         let root = div().id("workspace");
         #[cfg(windows)]
@@ -2547,7 +2581,7 @@ impl Render for Workspace {
             .children(update_notice)
             .children(status_popup)
             .child(
-                if self.home_visible { main } else {
+                if !page.has_workspace() { main } else {
                 div()
                     .flex_1()
                     .min_h(px(0.0))

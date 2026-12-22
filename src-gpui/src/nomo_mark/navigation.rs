@@ -1,16 +1,15 @@
 //! 键盘边界查询只使用当前片段，跨窗口时由宿主读取有界上下文。
 use super::{native_port::NativeWindowPort, protocol::{ControlError, DocumentSelection}, session_window::WindowRequest};
-use unicode_segmentation::UnicodeSegmentation;
+use crate::text_boundary;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorUnit { Grapheme, Word, Line }
 
 pub fn boundary(text: &str, at: usize, unit: CursorUnit, forward: bool) -> usize {
     match (unit, forward) {
-        (CursorUnit::Grapheme, true) => text.grapheme_indices(true).map(|(at, _)| at).find(|next| *next > at).unwrap_or(text.len()),
-        (CursorUnit::Grapheme, false) => text[..at].grapheme_indices(true).next_back().map_or(0, |(at, _)| at),
-        (CursorUnit::Word, true) => text[at..].split_word_bound_indices().find(|(_, word)| !word.trim().is_empty()).map_or(text.len(), |(offset, word)| at + offset + word.len()),
-        (CursorUnit::Word, false) => text[..at].split_word_bound_indices().rev().find(|(_, word)| !word.trim().is_empty()).map_or(0, |(at, _)| at),
+        (CursorUnit::Grapheme, true) => text_boundary::next(text, at),
+        (CursorUnit::Grapheme, false) => text_boundary::previous(text, at),
+        (CursorUnit::Word, _) => text_boundary::word_edge(text, at, forward),
         (CursorUnit::Line, true) => text[at..].find(['\r', '\n']).map_or(text.len(), |offset| at + offset),
         (CursorUnit::Line, false) => text[..at].rfind('\n').map_or(0, |at| at + 1),
     }
@@ -24,7 +23,9 @@ impl NativeWindowPort {
         let status = self.status()?;
         if status.revision != revision { return Err(ControlError::Stale); }
         let total = status.byte_length;
-        if selection.anchor_byte > selection.head_byte || selection.head_byte > total { return Err(ControlError::InvalidRange); }
+        let reverse = selection.anchor_byte > selection.head_byte;
+        if reverse { std::mem::swap(&mut selection.anchor_byte, &mut selection.head_byte); }
+        if selection.head_byte > total { return Err(ControlError::InvalidRange); }
         let limit = 64 * 1024;
         while before && selection.anchor_byte > 0 {
             request.check()?;
@@ -50,6 +51,7 @@ impl NativeWindowPort {
             selection.head_byte = window.to_byte;
         }
         request.check()?;
+        if reverse { std::mem::swap(&mut selection.anchor_byte, &mut selection.head_byte); }
         Ok(selection)
     }
 
@@ -60,7 +62,8 @@ impl NativeWindowPort {
         let total = status.byte_length;
         if at > total { return Err(ControlError::InvalidRange); }
         let limit = 64 * 1024;
-        let range = if forward { at.saturating_sub(16)..at.saturating_add(limit).min(total) } else { at.saturating_sub(limit)..at.saturating_add(16).min(total) };
+        let context = if unit == CursorUnit::Word { 1024 } else { 64 };
+        let range = if forward { at.saturating_sub(context)..at.saturating_add(limit).min(total) } else { at.saturating_sub(limit)..at.saturating_add(context).min(total) };
         let window = self.read_window(revision, range)?;
         let local = (at - window.from_byte) as usize;
         if !window.text.is_char_boundary(local) { return Err(ControlError::InvalidUtf8Boundary); }
@@ -78,6 +81,29 @@ mod multi_click_tests {
     use super::*;
 
     #[test]
+    fn selection_keyboard_unicode_edges_are_bidirectional_across_a_session_window() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = "abc ".repeat(20_000);
+        let text = format!("{prefix}👩‍👧e\u{301}\r\n研究人工智能的发展。");
+        let port = NativeWindowPort::open(root.path().into(), "word-test".into(), None, Some(text.clone())).unwrap();
+        let request = WindowRequest::default();
+        let mut at = prefix.len() as u64;
+        for cluster in ["👩‍👧", "e\u{301}", "\r\n"] {
+            let next = port.cursor_boundary(0, at, CursorUnit::Grapheme, true, &request).unwrap();
+            assert_eq!(next-at, cluster.len() as u64);
+            assert_eq!(port.cursor_boundary(0, next, CursorUnit::Grapheme, false, &request).unwrap(), at);
+            at = next;
+        }
+        for term in ["研究","人工","智能"] {
+            let next = port.cursor_boundary(0, at, CursorUnit::Word, true, &request).unwrap();
+            assert_eq!(&text[at as usize..next as usize], term);
+            assert_eq!(port.cursor_boundary(0, next, CursorUnit::Word, false, &request).unwrap(), at);
+            at = next;
+        }
+        port.close(true).unwrap();
+    }
+
+    #[test]
     fn complete_logical_line_crosses_bounded_windows_and_preserves_crlf() {
         let root = tempfile::tempdir().unwrap();
         let text = format!("before\r\n{}\r\nafter", "中".repeat(60_000));
@@ -90,6 +116,9 @@ mod multi_click_tests {
         for (include_ending, expected_end) in [(true, end + 2), (false, end)] {
             assert_eq!(port.complete_logical_line(revision, selection, true, true, include_ending, &request).unwrap(),
                 DocumentSelection { anchor_byte: start, head_byte: expected_end });
+            let reversed = DocumentSelection { anchor_byte: selection.head_byte, head_byte: selection.anchor_byte };
+            assert_eq!(port.complete_logical_line(revision, reversed, true, true, include_ending, &request).unwrap(),
+                DocumentSelection { anchor_byte: expected_end, head_byte: start });
         }
         request.cancel();
         assert!(port.complete_logical_line(revision, selection, true, true, true, &request).is_err());

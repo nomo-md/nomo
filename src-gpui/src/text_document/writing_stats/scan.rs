@@ -45,50 +45,67 @@ impl Block {
     pub(super) fn task_list(self) -> bool {
         self.kind != TABLE && self.flags & LIST != 0
     }
-    pub const SIZE: u64 = 120;
-    pub(super) fn write(self, out: &mut impl Write) -> std::io::Result<()> {
+    pub const CHECKPOINT_SIZE: u64 = 9 * 8;
+    pub const SIZE: u64 = Self::CHECKPOINT_SIZE + 2 * 8 + 32;
+
+    fn write_checkpoint(self, out: &mut impl Write) -> std::io::Result<()> {
         for n in [
-            self.from,
-            self.to,
-            self.content,
-            self.end,
-            self.kind,
-            self.flags,
-            self.body,
-            self.body_end,
-            self.words,
-            self.visible,
-            self.reused,
+            self.from, self.to, self.content, self.end, self.kind,
+            self.flags, self.words, self.visible, self.reused,
         ] {
             out.write_all(&n.to_le_bytes())?;
         }
-        out.write_all(&self.digest)?;
         Ok(())
     }
-    pub fn read(input: &mut impl Read) -> std::io::Result<Self> {
-        let mut n = [0; 11];
-        for value in &mut n {
-            let mut b = [0; 8];
-            input.read_exact(&mut b)?;
-            *value = u64::from_le_bytes(b);
-        }
-        let mut digest = [0; 32];
-        input.read_exact(&mut digest)?;
+
+    pub(super) fn write(self, out: &mut impl Write) -> std::io::Result<()> {
+        self.write_checkpoint(out)?;
+        out.write_all(&self.body.to_le_bytes())?;
+        out.write_all(&self.body_end.to_le_bytes())?;
+        out.write_all(&self.digest)
+    }
+
+    fn number(input: &mut impl Read) -> std::io::Result<u64> {
+        let mut bytes = [0; 8];
+        input.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    pub fn read_checkpoint(input: &mut impl Read) -> std::io::Result<Self> {
         Ok(Self {
-            from: n[0],
-            to: n[1],
-            content: n[2],
-            end: n[3],
-            kind: n[4],
-            flags: n[5],
-            body: n[6],
-            body_end: n[7],
-            words: n[8],
-            visible: n[9],
-            reused: n[10],
-            digest,
+            from: Self::number(input)?,
+            to: Self::number(input)?,
+            content: Self::number(input)?,
+            end: Self::number(input)?,
+            kind: Self::number(input)?,
+            flags: Self::number(input)?,
+            words: Self::number(input)?,
+            visible: Self::number(input)?,
+            reused: Self::number(input)?,
+            ..Self::default()
         })
     }
+
+    pub fn read(input: &mut impl Read) -> std::io::Result<Self> {
+        let mut block = Self::read_checkpoint(input)?;
+        block.body = Self::number(input)?;
+        block.body_end = Self::number(input)?;
+        input.read_exact(&mut block.digest)?;
+        Ok(block)
+    }
+}
+
+/// 只在超出缓存预算时保留每段 72 字节。可见正文偏移和摘要无需落到精简索引中。
+pub(super) fn save_checkpoints(root: &Path, cancel: &std::sync::atomic::AtomicBool) -> TextDocumentResult<()> {
+    let mut input = BufReader::with_capacity(CHUNK, File::open(root.join("blocks"))?);
+    let count = input.get_ref().metadata()?.len() / Block::SIZE;
+    let mut output = BufWriter::with_capacity(CHUNK, File::create(root.join("checkpoints"))?);
+    for _ in 0..count {
+        check(cancel)?;
+        Block::read(&mut input)?.write_checkpoint(&mut output)?;
+    }
+    output.flush()?;
+    Ok(())
 }
 
 /// Disk hash buckets keep reference definitions out of the process heap. Labels
@@ -694,6 +711,7 @@ fn local_structure(
     root: &Path,
     path: &Path,
     snapshot: &super::super::chunk_reader::DocumentSnapshot,
+    checkpoints_only: bool,
 ) -> TextDocumentResult<Option<(u64, u64)>> {
     if !path.join("references").exists() {
         return Ok(None);
@@ -716,12 +734,20 @@ fn local_structure(
             p = next;
         }
     }
-    let mut input = BufReader::with_capacity(CHUNK, File::open(path.join("blocks"))?);
-    let count = input.get_ref().metadata()?.len() / Block::SIZE;
+    let (name, width) = if checkpoints_only {
+        ("checkpoints", Block::CHECKPOINT_SIZE)
+    } else {
+        ("blocks", Block::SIZE)
+    };
+    let mut input = BufReader::with_capacity(CHUNK, File::open(path.join(name))?);
+    let count = input.get_ref().metadata()?.len() / width;
+    let read = |input: &mut BufReader<File>| {
+        if checkpoints_only { Block::read_checkpoint(input) } else { Block::read(input) }
+    };
     let mut target = None;
     for i in 0..count {
         check(&src.cancel)?;
-        let block = Block::read(&mut input)?;
+        let block = read(&mut input)?;
         if block.from <= from && from < block.to {
             if !matches!(block.kind, PARAGRAPH | HEADING)
                 || block.flags != 0
@@ -743,11 +769,11 @@ fn local_structure(
     let mut headings = 0;
     for i in 0..count {
         check(&src.cancel)?;
-        let mut block = Block::read(&mut input)?;
+        let mut block = read(&mut input)?;
         if block.kind == HEADING {
             headings += 1;
         }
-        block.reused = (block.reused & NEUTRAL_HTML) | REUSED;
+        block.reused = (block.reused & (NEUTRAL_HTML | HAS_IMAGES)) | REUSED;
         if i == target {
             block.to = (block.to as i128 + delta) as u64;
             block.end = (block.end as i128 + delta) as u64;
@@ -765,16 +791,135 @@ fn local_structure(
     Ok(Some((count, headings)))
 }
 
+fn emit_block(
+    src: &mut Source,
+    root: &Path,
+    refs: &mut References,
+    tape: &mut Tape,
+    mut block: Block,
+) -> TextDocumentResult<Block> {
+    block.body = tape.len;
+    block.reused = 0;
+    let neutral_before = tape.marks_empty();
+    let image_bytes = tape.images.bytes;
+    match block.kind {
+        SKIP => {}
+        IMAGE_DEFINITION => {
+            if let Some(body) = images::body(src, block.content, block.end)? {
+                tape.images.add(root, body)?;
+            }
+        }
+        HTML => html(src, tape, block)?,
+        TABLE => {
+            let (mut start, mut end) = src.trim(block.content, block.end)?;
+            if src.byte(start)? == b'|' {
+                start += 1;
+            }
+            if end > start && src.byte(end - 1)? == b'|' && src.byte(end - 2)? != b'\\' {
+                end -= 1;
+            }
+            let mut p = start;
+            let mut column = 0;
+            while p <= end && column < block.flags {
+                if p == end
+                    || (src.byte(p)? == b'|' && (p == start || src.byte(p - 1)? != b'\\'))
+                {
+                    let (a, b) = src.trim(start, p)?;
+                    inline(src, tape, refs, a, b, TABLE_CELL, 0)?;
+                    tape.boundary(p)?;
+                    column += 1;
+                    start = p + 1;
+                }
+                p += 1;
+            }
+        }
+        _ => inline(
+            src,
+            tape,
+            refs,
+            block.content,
+            block.end,
+            block.flags,
+            0,
+        )?,
+    }
+    tape.boundary(block.to)?;
+    block.body_end = tape.len;
+    if neutral_before && tape.marks_empty() {
+        block.reused |= NEUTRAL_HTML;
+    }
+    if image_bytes != tape.images.bytes {
+        block.reused |= HAS_IMAGES;
+    }
+    Ok(block)
+}
+
+/// 只重建选区端部涉及的段。HTML 行内标记可能跨段，要从上一个空栈处恢复。
+pub(super) fn count_partial(
+    src: &mut Source,
+    root: &Path,
+    work: &Path,
+    ordinal: u64,
+    range: ByteRange,
+) -> TextDocumentResult<(u64, u64)> {
+    let mut file = BufReader::with_capacity(CHUNK, File::open(root.join("checkpoints"))?);
+    let mut first = ordinal;
+    loop {
+        check(&src.cancel)?;
+        file.seek(SeekFrom::Start(first * Block::CHECKPOINT_SIZE))?;
+        if Block::read_checkpoint(&mut file)?.reused & NEUTRAL_HTML != 0 {
+            if first != ordinal {
+                first += 1;
+            }
+            break;
+        }
+        if first == 0 {
+            break;
+        }
+        first -= 1;
+    }
+    file.seek(SeekFrom::Start(first * Block::CHECKPOINT_SIZE))?;
+    let mut refs = References::open(&root.join("references"))?;
+    let mut tape = Tape::new(work)?;
+    let mut blocks = BufWriter::with_capacity(CHUNK, File::create(work.join("blocks"))?);
+    for _ in first..=ordinal {
+        check(&src.cancel)?;
+        let block = emit_block(src, work, &mut refs, &mut tape, Block::read_checkpoint(&mut file)?)?;
+        block.write(&mut blocks)?;
+    }
+    blocks.flush()?;
+    drop((blocks, refs, file));
+    tape.finish()?;
+    let length = super::tape::compact(work, src.cancel.clone())?;
+    let (_, _, words, visible) = super::count::count(work, 0, length, Some(range), src.cancel.clone())?;
+    Ok((words, visible))
+}
+
+pub(super) struct Previous<'a> {
+    pub root: &'a Path,
+    pub snapshot: &'a super::super::chunk_reader::DocumentSnapshot,
+    pub checkpoints_only: bool,
+}
+
+pub(super) struct Build {
+    pub length: u64,
+    pub headings: u64,
+    pub reused: u64,
+    pub image_bytes: u64,
+    pub checkpoints_only: bool,
+}
+
 pub(super) fn build(
     src: &mut Source,
     root: &Path,
-    previous: Option<(&Path, &super::super::chunk_reader::DocumentSnapshot)>,
-) -> TextDocumentResult<(u64, u64, u64, u64)> {
-    let local = if let Some((path, snapshot)) = previous {
-        local_structure(src, root, path, snapshot)?
+    previous: Option<Previous<'_>>,
+) -> TextDocumentResult<Build> {
+    let local = if let Some(old) = &previous {
+        local_structure(src, root, old.root, old.snapshot, old.checkpoints_only)?
     } else {
         None
     };
+    let checkpoints_only = local.is_some() && previous.as_ref().is_some_and(|old| old.checkpoints_only);
     let mut refs = if local.is_some() {
         References::open(&root.join("references"))?
     } else {
@@ -785,7 +930,7 @@ pub(super) fn build(
     } else {
         structure(src, root, &mut refs)?
     };
-    let previous = previous.map(|(path, _)| path);
+    let previous = previous.filter(|old| !old.checkpoints_only).map(|old| old.root);
     let mut hash = Sha256::new();
     refs.file.seek(SeekFrom::Start(0))?;
     let mut buffer = vec![0; CHUNK];
@@ -813,7 +958,7 @@ pub(super) fn build(
             ))
         })
         .transpose()?;
-    let mut lookup = References::new(root, "lookup")?;
+    let mut lookup = (!checkpoints_only).then(|| References::new(root, "lookup")).transpose()?;
     let mut input = BufReader::with_capacity(CHUNK, File::open(root.join("structure"))?);
     let mut output = BufWriter::with_capacity(CHUNK, File::create(root.join("blocks"))?);
     let mut tape = Tape::new(root)?;
@@ -824,6 +969,17 @@ pub(super) fn build(
         let mut block = Block::read(&mut input)?;
         block.body = tape.len;
         let known_index = local.is_some() && block.reused & REUSED != 0;
+        // 精简索引不再保存可见正文。普通局部输入可沿用已统计的中间段，
+        // 放一个段界维护磁盘计数顺序。跨段 HTML 和图片仍按原文计算。
+        if checkpoints_only && known_index && tape.marks_empty()
+            && block.reused & (NEUTRAL_HTML | HAS_IMAGES) == NEUTRAL_HTML
+        {
+            tape.boundary(block.to)?;
+            block.body_end = tape.len;
+            block.write(&mut output)?;
+            reused += 1;
+            continue;
+        }
         if block.reused & REUSED == 0 {
             let mut hash = Sha256::new();
             hash.update(block.kind.to_le_bytes());
@@ -836,7 +992,9 @@ pub(super) fn build(
             block.digest = hash.finalize().into();
         }
         block.reused = 0;
-        lookup.insert_value(block.digest, index + 1)?;
+        if let Some(lookup) = &mut lookup {
+            lookup.insert_value(block.digest, index + 1)?;
+        }
         // A checkpoint whose incoming/outgoing HTML state was empty is safe to
         // reuse once the new scan reaches the same empty state, including HTML blocks.
         let reusable = tape.marks_empty();
@@ -885,58 +1043,7 @@ pub(super) fn build(
                 }
             }
         }
-        let neutral_before = tape.marks_empty();
-        let image_bytes = tape.images.bytes;
-        match block.kind {
-            SKIP => {}
-            IMAGE_DEFINITION => {
-                if let Some(body) = images::body(src, block.content, block.end)? {
-                    tape.images.add(root, body)?;
-                }
-            }
-            HTML => html(src, &mut tape, block)?,
-            TABLE => {
-                let (mut start, mut end) = src.trim(block.content, block.end)?;
-                if src.byte(start)? == b'|' {
-                    start += 1;
-                }
-                if end > start && src.byte(end - 1)? == b'|' && src.byte(end - 2)? != b'\\' {
-                    end -= 1;
-                }
-                let mut p = start;
-                let mut column = 0;
-                while p <= end && column < block.flags {
-                    if p == end
-                        || (src.byte(p)? == b'|' && (p == start || src.byte(p - 1)? != b'\\'))
-                    {
-                        let (a, b) = src.trim(start, p)?;
-                        inline(src, &mut tape, &mut refs, a, b, TABLE_CELL, 0)?;
-                        tape.boundary(p)?;
-                        column += 1;
-                        start = p + 1;
-                    }
-                    p += 1;
-                }
-            }
-            _ => inline(
-                src,
-                &mut tape,
-                &mut refs,
-                block.content,
-                block.end,
-                block.flags,
-                0,
-            )?,
-        }
-        tape.boundary(block.to)?;
-        block.body_end = tape.len;
-        if neutral_before && tape.marks_empty() {
-            block.reused |= NEUTRAL_HTML;
-        }
-        if image_bytes != tape.images.bytes {
-            block.reused |= HAS_IMAGES;
-        }
-        block.write(&mut output)?;
+        emit_block(src, root, &mut refs, &mut tape, block)?.write(&mut output)?;
     }
     output.flush()?;
     let image_bytes = tape.images.bytes;
@@ -948,7 +1055,7 @@ pub(super) fn build(
     if stack.exists() {
         std::fs::remove_file(stack)?;
     }
-    Ok((length, headings, reused, image_bytes))
+    Ok(Build { length, headings, reused, image_bytes, checkpoints_only })
 }
 
 /// Initial counts stream once over the complete tape. Incremental scans reuse

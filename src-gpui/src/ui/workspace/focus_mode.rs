@@ -125,7 +125,7 @@ impl Workspace {
     }
 
     pub(super) fn focus_frame(&mut self, settings: &Settings, window: &mut Window, cx: &mut Context<Self>) -> Frame {
-        let editing = !self.home_visible && !self.mini.active();
+        let editing = self.startup == Startup::Ready && !self.home_visible && !self.mini.active();
         let active = editing && settings.focus_mode;
         // 从主页或 Mini 回来直接使用当前设置，保留新文档正在恢复的阅读位置。
         let previous = if editing { self.focus_mode.active.replace(active) } else { self.focus_mode.active.take() };

@@ -121,6 +121,8 @@ impl Scanner {
         block.to_byte = self.from + consumed as u64;
         block.from_line = self.line;
         block.to_line = self.line + lines;
+        // 续页合成的表头和跨页单元格的续行都已经在前面的页计过。
+        block.body_rows.fixed = block.body_rows.fixed.saturating_sub(u32::from(!first) + u32::from(table.column_offset.is_some()));
         block.kind = "table_slice".into();
         block.source_hash = Some(parser::source_hash(source));
         block.footnotes.retain(|note| note.from_byte >= leading.len() as u64);
@@ -201,6 +203,7 @@ impl Scanner {
         let lines = parser::line_count(real);
         blocks.push(Block { id: parser::new_block_id(), version: self.revision, content_version: self.revision,
             from_byte: self.from, to_byte: self.from + end as u64, from_line: self.line, to_line: self.line + lines,
+            body_rows: parser::BodyRows { fixed: committed_rows as u32, soft: 0 },
             kind: "table_slice".into(), mode: "semantic".into(), layout_units: committed_rows.max(1) as usize,
             metrics_complete: false, semantic_complete: true, has_toc: false, enhancements: Default::default(), enhancement_objects: 0,
             definitions: Default::default(), references: Vec::new(), headings: Vec::new(), footnotes: Vec::new(),

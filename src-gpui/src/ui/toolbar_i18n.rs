@@ -97,6 +97,7 @@ impl ToolbarLocale {
             ControlError::Busy => self.text("error_busy").into(),
             ControlError::Detached => self.text("error_detached").into(),
             ControlError::NeedsContext(reason) => format!("{}: {reason}", self.text("error_context")),
+            ControlError::ExternalChange(reason) => reason.clone(),
             ControlError::HostFailure(reason) => format!("{}: {reason}", self.text("error_host")),
             ControlError::Unsupported(reason) => format!("{}: {reason}", self.text("error_unsupported")),
         }

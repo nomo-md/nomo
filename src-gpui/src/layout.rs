@@ -3,6 +3,8 @@
 //! 段落内的颜色、背景和删除线等装饰由本模块按字节区间自行绘制，GPUI 只负责塑形与字形光栅化，
 //! 因而断行、两端对齐和光标几何都完全可控。布局结果不持有窗口或回调，可安全缓存。
 
+mod bidi;
+
 use crate::kp::{self, Item, ItemKind};
 use crate::theme::{Family, Theme, font_for};
 use gpui::{
@@ -18,7 +20,55 @@ use std::{collections::HashMap, rc::{Rc, Weak}};
 /// 布局代数：字体、代码行号等影响排版但不在段落规格内的设置变化时递增，使所有布局缓存键失效。
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// 排版、命中和 IME 保留的宽度。插入线在绘制时单独对齐物理像素。
 pub(crate) const CARET_WIDTH: f32 = 1.5;
+
+/// 行矩形供定位和滚动使用。只在绘制时按所在文字的字体和基线收紧插入线。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Caret {
+    pub line: Bounds<Pixels>,
+    font: Option<CaretFont>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CaretFont {
+    id: FontId,
+    size: f32,
+    baseline: Option<f32>,
+}
+
+impl Caret {
+    pub fn new(x: f32, y: f32, height: f32) -> Self {
+        Self { line: Bounds::new(point(px(x), px(y)), size(px(CARET_WIDTH), px(height))), font: None }
+    }
+
+    pub fn translated(mut self, x: f32, y: f32) -> Self {
+        self.line.origin += point(px(x), px(y));
+        self
+    }
+
+    pub fn geometry(self) -> (f32, f32, f32) {
+        (self.line.left().into(), self.line.top().into(), self.line.size.height.into())
+    }
+
+    pub fn text_bounds(self, window: &Window) -> Bounds<Pixels> {
+        let Some(font) = self.font else { return self.line; };
+        let system = window.text_system();
+        let ascent = f32::from(system.ascent(font.id, px(font.size)));
+        let descent = f32::from(system.descent(font.id, px(font.size))).abs();
+        self.fit_to_font(font.baseline, ascent, descent)
+    }
+
+    fn fit_to_font(self, baseline: Option<f32>, ascent: f32, descent: f32) -> Bounds<Pixels> {
+        let mut rect = self.line;
+        let spare = f32::from(rect.size.height) - (ascent + descent);
+        if spare > 0. && ascent + descent > 0. {
+            rect.origin.y += px(baseline.map_or(spare * 0.5, |y| (y - ascent).clamp(0., spare)));
+            rect.size.height = px(ascent + descent);
+        }
+        rect
+    }
+}
 
 pub fn bump_generation() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -132,6 +182,14 @@ pub struct InlineStyle {
 
 impl InlineStyle {
     fn scale(&self) -> f32 { if self.font_scale == 0 { 1.0 } else { f32::from(self.font_scale) / 1000.0 } }
+
+    fn lift(&self, size: f32) -> f32 {
+        match self.shift {
+            1 => -size * self.scale() * 0.35,
+            -1 => size * self.scale() * 0.22,
+            _ => 0.0,
+        }
+    }
 
     fn font(&self, family: Family) -> gpui::Font {
         let mut font = font_for(family, self.bold, self.italic);
@@ -257,6 +315,7 @@ struct Glyph {
     index: usize,
     x: f32,
     ink_offset: f32,
+    ink_y: f32,
     font_size: f32,
     font_id: FontId,
     id: GlyphId,
@@ -274,6 +333,7 @@ pub struct VisualLine {
     trim_end: f32,
     hang: f32,
     hyphen: Option<HyphenGlyph>,
+    bidi: Option<Box<bidi::Line>>,
 }
 
 /// 连字符没有源码字节，只属于选定视觉行；不可加入 text 或源字形数组。
@@ -304,6 +364,7 @@ pub struct TextLayout {
     pub line_height: f32,
     font_size: f32,
     baseline: f32,
+    empty_font: Option<FontId>,
     styles: Vec<(Range<usize>, InlineStyle)>,
     objects: Vec<InlineObject>,
 }
@@ -314,7 +375,7 @@ impl TextLayout {
         assert_eq!(object.at, 0);
         let text = OBJECT_CHAR.to_string();
         Self {
-            lines: vec![VisualLine { start: 0, end: text.len(), origin_x: 0.0, glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None }],
+            lines: vec![VisualLine { start: 0, end: text.len(), origin_x: 0.0, glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None }],
             line_height: object.ascent + object.descent,
             baseline: object.ascent,
             text,
@@ -330,7 +391,7 @@ impl TextLayout {
             let row = self.lines.partition_point(|line| line.end <= object.at);
             let line = self.lines.get(row)?;
             if object.at < line.start { return None; }
-            let left = self.x_in_line(line, object.at);
+            let left = self.object_left(line, object.at);
             let baseline = row as f32 * self.line_height + self.baseline;
             (x >= left && x <= left + object.width && y >= baseline - object.ascent && y <= baseline + object.descent)
                 .then_some(object.at)
@@ -348,7 +409,7 @@ impl TextLayout {
                 let line_index = self.lines.partition_point(|line| line.end <= object.at);
                 let line = self.lines.get(line_index)?;
                 if object.at < line.start { return None; }
-                let x = self.x_in_line(line, object.at);
+                let x = self.object_left(line, object.at);
                 let baseline = line_index as f32 * self.line_height + self.baseline;
                 if baseline - object.ascent > clip.end || baseline + object.descent < clip.start { return None; }
                 Some((object.at, &object.key, x, baseline - object.ascent, object.width, object.ascent + object.descent))
@@ -363,7 +424,7 @@ impl TextLayout {
         self.text.len()
             + self.glyphs.len() * std::mem::size_of::<Glyph>()
             + self.lines.capacity() * std::mem::size_of::<VisualLine>()
-            + self.lines.iter().map(|line| line.glues.capacity() * std::mem::size_of::<(usize, f32)>()).sum::<usize>()
+            + self.lines.iter().map(|line| line.glues.capacity() * std::mem::size_of::<(usize, f32)>() + line.bidi.as_ref().map_or(0, |b| b.bytes())).sum::<usize>()
             + self.styles.capacity() * std::mem::size_of::<(Range<usize>, InlineStyle)>()
             + self.styles.iter().map(|(_, style)| style.font_family.as_ref().map_or(0, |name| name.len())).sum::<usize>()
             + self.objects.capacity() * std::mem::size_of::<InlineObject>()
@@ -384,14 +445,40 @@ impl TextLayout {
         self.glyphs.get(at).map_or(self.natural_width, |glyph| glyph.x)
     }
 
+    fn object_left(&self, line: &VisualLine, offset: usize) -> f32 {
+        line.bidi.as_ref().map_or_else(|| self.logical_x(line, offset), |b| b.left(offset))
+    }
+
+    fn visual_spans(&self, line: &VisualLine, range: Range<usize>, mut emit: impl FnMut(f32,f32)) {
+        if let Some(bidi) = &line.bidi { bidi.spans(range, emit); }
+        else { emit(self.logical_x(line, range.start), self.logical_x(line, range.end)); }
+    }
+
+    pub(crate) fn line_width(&self, line: &VisualLine) -> f32 {
+        self.logical_x(line, line.end).max(0.0)
+    }
+
+    /// 仅在同一普通视觉行内平移组字后的文字。双向行、虚拟连字符和行内对象保留原排版。
+    pub(crate) fn inline_replacement(&self, range: Range<usize>) -> Option<(usize, f32, f32, f32)> {
+        let row = self.line_for_offset(range.start);
+        let line = self.lines.get(row)?;
+        if range.is_empty() || range.end > line.end || line.bidi.is_some() || line.hyphen.is_some()
+            || self.objects.iter().any(|object| (line.start..line.end).contains(&object.at)) {
+            return None;
+        }
+        let left = self.x_in_line(line, range.start);
+        let right = self.x_in_line(line, range.end);
+        (right > left).then(|| (row, left, right, self.line_width(line)))
+    }
+
     pub fn x_in_line(&self, line: &VisualLine, offset: usize) -> f32 {
+        line.bidi.as_ref().map_or_else(|| self.logical_x(line, offset), |b| b.caret(offset))
+    }
+
+    fn logical_x(&self, line: &VisualLine, offset: usize) -> f32 {
         let offset = offset.clamp(line.start, line.end);
-        let extra = line
-            .glues
-            .iter()
-            .take_while(|(at, _)| *at <= offset)
-            .last()
-            .map_or(0.0, |(_, shift)| *shift);
+        let cut = line.glues.partition_point(|(at, _)| *at <= offset);
+        let extra = line.glues[..cut].last().map_or(0.0, |(_, shift)| *shift);
         let edge = if offset == line.end {
             line.hyphen.map_or(0.0, |hyphen| hyphen.width) - line.trim_end
         } else { 0.0 };
@@ -417,6 +504,26 @@ impl TextLayout {
         (line, self.x_in_line(&self.lines[line], offset))
     }
 
+    /// 复用当前视觉行的字形。行尾取前一个字，折行处不借用相邻行的字号。
+    pub(crate) fn caret_box(&self, x: f32, y: f32, row: usize, offset: usize) -> Caret {
+        let line = &self.lines[row];
+        let at = self.glyphs.partition_point(|g| g.index < offset);
+        let glyph = self.glyphs.get(at).filter(|g| g.index == offset && g.index < line.end && !g.object)
+            .or_else(|| self.glyphs.get(at.checked_sub(1)?).filter(|g| g.index >= line.start && !g.object));
+        let mut caret = Caret::new(x, y, self.line_height);
+        if let Some(glyph) = glyph {
+            let style = self.styles.partition_point(|(range, _)| range.end <= glyph.index);
+            let lift = self.styles.get(style).map_or(0., |(_, style)| style.lift(self.font_size));
+            caret.font = Some(CaretFont {
+                id: glyph.font_id, size: glyph.font_size, baseline: Some(self.baseline + lift),
+            });
+        } else if line.start == line.end {
+            // 空段没有字形和可靠基线，用段落字体在行内居中。
+            caret.font = self.empty_font.map(|id| CaretFont { id, size: self.font_size, baseline: None });
+        }
+        caret
+    }
+
     /// 段内坐标命中到最近的字形边界。
     pub fn offset_at(&self, x: f32, y: f32) -> usize {
         self.offset_in_line(x, self.line_at_y(y))
@@ -429,19 +536,16 @@ impl TextLayout {
 
     pub(crate) fn word_at(&self, x: f32, y: f32) -> Range<usize> {
         let line = self.line_at_y(y);
+        if let Some(bidi) = &line.bidi { return crate::text_boundary::word_at(&self.text, bidi.hit(x, true)); }
         let offset = self.offset_in_line(x, line);
         // 点击字符右半边时，最近的插入点可能在下一个词或行首。
         let at = if offset == line.end || x < self.x_in_line(line, offset) {
-            self.text[line.start..offset].char_indices().next_back()
-                .map_or(offset, |(previous, _)| line.start + previous)
+            crate::text_boundary::previous(&self.text, offset).max(line.start)
         } else {
             offset
         };
         if at == line.end { return at..at; }
-        self.text.split_word_bound_indices()
-            .map(|(start, word)| start..start + word.len())
-            .find(|word| word.contains(&at))
-            .unwrap_or(at..at)
+        crate::text_boundary::word_at(&self.text, at)
     }
 
     fn offset_in_line(&self, x: f32, line: &VisualLine) -> usize {
@@ -450,20 +554,18 @@ impl TextLayout {
             let right = self.x_in_line(line, line.end);
             if x >= right - hyphen.width { return line.end; }
         }
-        let from = self.glyphs.partition_point(|glyph| glyph.index < line.start);
-        let mut best = (line.start, f32::INFINITY);
-        let candidates = self.glyphs[from..]
-            .iter()
-            .take_while(|glyph| glyph.index < line.end)
-            .map(|glyph| glyph.index)
-            .chain(std::iter::once(line.end));
-        for offset in candidates {
-            let distance = (self.x_in_line(line, offset) - x).abs();
-            if distance < best.1 {
-                best = (offset, distance);
-            }
-        }
-        best.0
+        if let Some(bidi) = &line.bidi { return bidi.hit(x, false); }
+        if x <= 0.0 { return line.start; }
+        if x >= self.x_in_line(line, line.end) { return line.end; }
+        let from = self.glyphs.partition_point(|g| g.index < line.start);
+        let to = self.glyphs.partition_point(|g| g.index < line.end);
+        let glyphs = &self.glyphs[from..to];
+        // 平台可能为同一个字素返回多个字形。先找左右相邻的字形，再按完整字素的中点落位。
+        let cut = glyphs.partition_point(|g| self.x_in_line(line, g.index) <= x);
+        let left = cut.checked_sub(1).map_or(line.start, |n| crate::text_boundary::floor(&self.text, glyphs[n].index)).max(line.start);
+        let right = glyphs.get(cut).map_or(line.end, |g| crate::text_boundary::ceil(&self.text, g.index)).min(line.end);
+        let midway = (self.x_in_line(line, left) + self.x_in_line(line, right)) * 0.5;
+        if x < midway { left } else { right }
     }
 
     /// 区间在各视觉行上的覆盖：(行号, x0, x1)。
@@ -477,11 +579,13 @@ impl TextLayout {
             let start = range.start.max(line.start);
             let end = range.end.min(line.end);
             if start < end {
-                rects.push((index, self.x_in_line(line, start), self.x_in_line(line, end)));
-            } else if start == end && range.end > line.end && range.start <= line.end
-                && self.lines.get(index + 1).is_some_and(|next| next.start > line.end) {
+                self.visual_spans(line, start..end, |x0, x1| rects.push((index, x0, x1)));
+            }
+            if range.end > line.end && range.start <= line.end
+                && self.lines.get(index + 1).is_some_and(|next| next.start > line.end
+                    && (start == end || self.text[line.end..next.start].contains('\n'))) {
                 // 只有实际换行／被折掉的空白才占源码。共享断词边界不能凭空多选一个字符。
-                let x = self.x_in_line(line, line.end);
+                let x = self.line_width(line);
                 rects.push((index, x, x + self.font_size * 0.3));
             }
         }
@@ -508,35 +612,37 @@ impl TextLayout {
                 if !(style.code_bg || style.footnote || style.bg > 0 || style.bg_color.is_some()) || range.end <= line.start || range.start >= line.end {
                     continue;
                 }
-                let inset = if style.code_bg || style.footnote { 0.0 } else { 1.0 };
-                let x0 = self.x_in_line(line, range.start.max(line.start)) - inset;
-                let x1 = self.x_in_line(line, range.end.min(line.end)) + inset;
-                let pad = (self.line_height - self.font_size * style.scale() * 1.35).max(0.0) / 2.0;
-                if style.footnote {
-                    let h = self.font_size * 0.95;
-                    let y = top + self.baseline - self.font_size * 1.1;
-                    paint_box(Bounds::new(point(origin.x + px(x0), origin.y + px(y)), size(px((x1 - x0).max(0.0)), px(h))),
-                        theme.surface, 3.0, Some((theme.border, 1.0)), window);
-                    continue;
-                }
-                if style.code_bg {
-                    paint_box(Bounds::new(point(origin.x + px(x0), origin.y + px(top + pad)), size(px((x1 - x0).max(0.0)), px(self.line_height - pad * 2.0))),
-                        theme.inline_code_bg, 4.0, Some((theme.border, 1.0)), window);
-                    continue;
-                }
-                window.paint_quad(
-                    fill(
-                        Bounds::new(
-                            point(origin.x + px(x0), origin.y + px(top + pad)),
-                            size(px(x1 - x0), px(self.line_height - pad * 2.0)),
-                        ),
-                        style.bg_color.map_or_else(|| match style.bg {
-                            1 => theme.mark_bg,
-                            index => theme.palette_bg[(index.saturating_sub(2) as usize).min(6)],
-                        }, |value| gpui::rgba(value).into()),
-                    )
-                    .corner_radii(px(if style.code_bg { 4.0 } else { 2.0 })),
-                );
+                self.visual_spans(line, range.clone(), |left, right| {
+                    let inset = if style.code_bg || style.footnote { 0.0 } else { 1.0 };
+                    let x0 = left - inset;
+                    let x1 = right + inset;
+                    let pad = (self.line_height - self.font_size * style.scale() * 1.35).max(0.0) / 2.0;
+                    if style.footnote {
+                        let h = self.font_size * 0.95;
+                        let y = top + self.baseline - self.font_size * 1.1;
+                        paint_box(Bounds::new(point(origin.x + px(x0), origin.y + px(y)), size(px((x1 - x0).max(0.0)), px(h))),
+                            theme.surface, 3.0, Some((theme.border, 1.0)), window);
+                        return;
+                    }
+                    if style.code_bg {
+                        paint_box(Bounds::new(point(origin.x + px(x0), origin.y + px(top + pad)), size(px((x1 - x0).max(0.0)), px(self.line_height - pad * 2.0))),
+                            theme.inline_code_bg, 4.0, Some((theme.border, 1.0)), window);
+                        return;
+                    }
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(origin.x + px(x0), origin.y + px(top + pad)),
+                                size(px(x1 - x0), px(self.line_height - pad * 2.0)),
+                            ),
+                            style.bg_color.map_or_else(|| match style.bg {
+                                1 => theme.mark_bg,
+                                index => theme.palette_bg[(index.saturating_sub(2) as usize).min(6)],
+                            }, |value| gpui::rgba(value).into()),
+                        )
+                        .corner_radii(px(if style.code_bg { 4.0 } else { 2.0 })),
+                    );
+                });
             }
         }
     }
@@ -562,13 +668,9 @@ impl TextLayout {
                 }
                 let style = self.styles.get(style_at).map(|(_, style)| style).unwrap_or(&default_style);
                 let color = style.color.resolve(theme);
-                let lift = match style.shift {
-                    1 => -self.font_size * style.scale() * 0.35,
-                    -1 => self.font_size * style.scale() * 0.22,
-                    _ => 0.0,
-                };
+                let lift = style.lift(self.font_size);
                 let font_size = px(glyph.font_size);
-                let at = point(origin.x + px(glyph.x + glyph.ink_offset - line.origin_x + shift), origin.y + px(baseline + lift));
+                let at = point(origin.x + px(glyph.x + glyph.ink_offset - line.origin_x + shift), origin.y + px(baseline + lift + glyph.ink_y));
                 let _ = if glyph.emoji {
                     window.paint_emoji(at, glyph.font_id, glyph.id, font_size)
                 } else {
@@ -585,17 +687,19 @@ impl TextLayout {
                 if !(style.strike || style.underline) || range.end <= line.start || range.start >= line.end {
                     continue;
                 }
-                let x0 = self.x_in_line(line, range.start.max(line.start));
-                let x1 = self.x_in_line(line, range.end.min(line.end));
-                let color = style.color.resolve(theme);
-                if style.strike {
-                    let y = baseline - self.font_size * style.scale() * 0.3;
-                    window.paint_quad(fill(Bounds::new(point(origin.x + px(x0), origin.y + px(y)), size(px(x1 - x0), px(1.2))), color));
-                }
-                if style.underline {
-                    let y = baseline + self.font_size * style.scale() * 0.15;
-                    window.paint_quad(fill(Bounds::new(point(origin.x + px(x0), origin.y + px(y)), size(px(x1 - x0), px(1.0))), color.opacity(0.55)));
-                }
+                self.visual_spans(line, range.clone(), |left, right| {
+                    let x0 = left;
+                    let x1 = right;
+                    let color = style.color.resolve(theme);
+                    if style.strike {
+                        let y = baseline - self.font_size * style.scale() * 0.3;
+                        window.paint_quad(fill(Bounds::new(point(origin.x + px(x0), origin.y + px(y)), size(px(x1 - x0), px(1.2))), color));
+                    }
+                    if style.underline {
+                        let y = baseline + self.font_size * style.scale() * 0.15;
+                        window.paint_quad(fill(Bounds::new(point(origin.x + px(x0), origin.y + px(y)), size(px(x1 - x0), px(1.0))), color.opacity(0.55)));
+                    }
+                });
             }
         }
     }
@@ -706,23 +810,31 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
     let mut natural_width = 0.0;
     let mut font_ascent = 0.0f32;
     let mut font_descent = 0.0f32;
+    let directions = bidi::resolve(&spec.text);
     for_each_shaping_line(&spec.text, &runs, |start, text, runs| {
-        let shaped = window.text_system().layout_line(text, px(spec.font_size), runs, None);
-        for run in &shaped.runs {
-            glyphs.extend(run.glyphs.iter().map(|glyph| Glyph {
-                index: start + glyph.index,
-                x: natural_width + f32::from(glyph.position.x),
-                ink_offset: 0.0,
-                font_size: spec.font_size,
-                font_id: run.font_id,
-                id: glyph.id,
-                emoji: glyph.is_emoji,
-                object: false,
-            }));
-        }
-        natural_width += f32::from(shaped.width);
-        font_ascent = font_ascent.max(f32::from(shaped.ascent));
-        font_descent = font_descent.max(f32::from(shaped.descent));
+        bidi::shaping_runs(start,text,runs,directions.as_ref(), |start,text,runs| {
+            let first = glyphs.len();
+            let shaped = window.text_system().layout_line(text, px(spec.font_size), runs, None);
+            for run in &shaped.runs {
+                glyphs.extend(run.glyphs.iter().map(|glyph| Glyph {
+                    index: start + glyph.index,
+                    x: natural_width + f32::from(glyph.position.x),
+                    ink_offset: 0.0,
+                    ink_y: f32::from(glyph.position.y),
+                    font_size: spec.font_size,
+                    font_id: run.font_id,
+                    id: glyph.id,
+                    emoji: glyph.is_emoji,
+                    object: false,
+                }));
+            }
+            if directions.is_some() {
+                bidi::normalize(&mut glyphs[first..], natural_width, natural_width + f32::from(shaped.width));
+            }
+            natural_width += f32::from(shaped.width);
+            font_ascent = font_ascent.max(f32::from(shaped.ascent));
+            font_descent = font_descent.max(f32::from(shaped.descent));
+        });
     });
     // CJK 回退字面通常不是两个拉丁单元宽。等宽区按 Unicode 列宽留位，
     // 只移动字形，不拉伸笔画；位置修正同时供绘制、命中与选区使用。
@@ -771,6 +883,7 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
         for glyph in &mut glyphs[first..last] {
             glyph.x = left + advance + (glyph.x - left) * scale;
             glyph.ink_offset *= scale;
+            glyph.ink_y *= scale;
             if glyph.index == start { glyph.ink_offset += before; } else { glyph.x += before; }
             glyph.font_size = spec.font_size * scale;
         }
@@ -802,6 +915,7 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
     let mut layout = TextLayout {
         cache_key: spec.cache_key(width),
         text: spec.text.clone(),
+        empty_font: None,
         glyphs,
         natural_width,
         max_width: 0.0,
@@ -819,8 +933,12 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
     let mut start = 0;
     for logical in layout.text.split('\n') {
         let text = logical.strip_suffix('\r').unwrap_or(logical);
+        if text.is_empty() && layout.empty_font.is_none() {
+            let family = if spec.base.mono { Family::Mono } else { spec.family };
+            layout.empty_font = Some(window.text_system().resolve_font(&spec.base.font(family)));
+        }
         if spec.wrap == Wrap::None {
-            layout.lines.push(VisualLine { start, end: start + text.len(), origin_x: layout.shaped_x(start), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None });
+            layout.lines.push(VisualLine { start, end: start + text.len(), origin_x: layout.shaped_x(start), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None });
             start += logical.len() + 1;
             continue;
         }
@@ -833,12 +951,12 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
                 if at < start + text.len() && layout.glyphs.get(layout.glyphs.partition_point(|glyph| glyph.index < at))
                     .is_none_or(|glyph| glyph.index != at) { continue; }
                 if previous > from && layout.shaped_x(at) - layout.shaped_x(from) > width.max(1.0) {
-                    layout.lines.push(VisualLine { start: from, end: previous, origin_x: layout.shaped_x(from), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None });
+                    layout.lines.push(VisualLine { start: from, end: previous, origin_x: layout.shaped_x(from), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None });
                     from = previous;
                 }
                 previous = at;
             }
-            layout.lines.push(VisualLine { start: from, end: start + text.len(), origin_x: layout.shaped_x(from), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None });
+            layout.lines.push(VisualLine { start: from, end: start + text.len(), origin_x: layout.shaped_x(from), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None });
             start += logical.len() + 1;
             continue;
         }
@@ -890,7 +1008,7 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
                 .map(|hyphen| kp::Hyphen { at: index + 1, width: hyphen.glyph.width })
         }).collect();
         if items.is_empty() {
-            layout.lines.push(VisualLine { start, end: start, origin_x: layout.shaped_x(start), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None });
+            layout.lines.push(VisualLine { start, end: start, origin_x: layout.shaped_x(start), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None });
         } else {
             let lines = match spec.wrap {
                 Wrap::None | Wrap::Code => unreachable!("literal lines are handled before paragraph line breaking"),
@@ -907,7 +1025,8 @@ pub fn layout_text(spec: &ParaSpec, width: f32, window: &Window) -> TextLayout {
         start += logical.len() + 1;
     }
     layout.max_width = layout.lines.iter().map(|line| (layout.x_in_line(line, line.end) - line.hang).max(0.0)).fold(0.0, f32::max);
-    layout.max_hit_width = layout.lines.iter().map(|line| layout.x_in_line(line, line.end).max(0.0)).fold(0.0, f32::max);
+    layout.max_hit_width = layout.lines.iter().map(|line| layout.line_width(line)).fold(0.0, f32::max);
+    if let Some(info) = directions { bidi::install(&mut layout, &info); }
     layout
 }
 
@@ -950,7 +1069,7 @@ fn english_breaks(layout: &TextLayout, range: Range<usize>, spec: &ParaSpec, win
             }
             if let Some(mut glyph) = glyph_cache.get(&key).copied().flatten() {
                 glyph.color = style.color;
-                glyph.lift = match style.shift { 1 => -layout.font_size * style.scale() * 0.35, -1 => layout.font_size * style.scale() * 0.22, _ => 0.0 };
+                glyph.lift = style.lift(layout.font_size);
                 output.push(DiscretionaryHyphen { at, glyph });
             }
         }
@@ -1081,7 +1200,7 @@ fn punctuation_edges(items: &[Item], layout: &TextLayout, window: &Window) -> Ve
 fn visual_line(layout: &TextLayout, items: &[Item], line: &kp::Line, edges: &[kp::Edges], hyphens: &[DiscretionaryHyphen]) -> VisualLine {
     if line.items.is_empty() {
         let at = items.get(line.items.start).map_or(layout.text.len(), |item| item.from);
-        return VisualLine { start: at, end: at, origin_x: layout.shaped_x(at), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None };
+        return VisualLine { start: at, end: at, origin_x: layout.shaped_x(at), glues: Vec::new(), trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None };
     }
     let start = items[line.items.start].from;
     let end = items[line.items.end - 1].to;
@@ -1098,7 +1217,7 @@ fn visual_line(layout: &TextLayout, items: &[Item], line: &kp::Line, edges: &[kp
     let hyphen = (line.items.end < items.len())
         .then(|| hyphens.binary_search_by_key(&end, |hyphen| hyphen.at).ok().map(|index| hyphens[index].glyph)).flatten();
     VisualLine { start, end, origin_x: layout.shaped_x(start) + first.trim_start, glues,
-        trim_end: last.trim_end, hang: last.hang, hyphen }
+        trim_end: last.trim_end, hang: last.hang, hyphen, bidi: None }
 }
 
 /// 绘制一个圆角矩形（可带描边），坐标为窗口坐标。
@@ -1115,23 +1234,108 @@ mod pointer_hit_tests {
     use super::*;
     use crate::markdown::render::{BlockLayout, DisplayItem, MapSeg};
 
-    fn text_fixture(text: &str, rows: &[Range<usize>], map: Vec<MapSeg>) -> BlockLayout {
+    pub(super) fn text_fixture(text: &str, rows: &[Range<usize>], map: Vec<MapSeg>) -> BlockLayout {
         // 让每个字符占 10 px，测试指针几何而不依赖平台字体。
         let glyphs: Vec<_> = text.char_indices().enumerate().map(|(column, (index, _))| Glyph {
-            index, x: column as f32 * 10.0, ink_offset: 0.0, font_size: 14.0,
+            index, x: column as f32 * 10.0, ink_offset: 0.0, ink_y: 0.0, font_size: 14.0,
             font_id: FontId(0), id: GlyphId(0), emoji: false, object: false,
         }).collect();
         let lines = rows.iter().map(|row| VisualLine {
             start: row.start, end: row.end,
             origin_x: text[..row.start].chars().count() as f32 * 10.0,
-            glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None,
+            glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None,
         }).collect();
-        let layout = Rc::new(TextLayout {
+        let mut layout = TextLayout {
             text: text.into(), natural_width: glyphs.len() as f32 * 10.0, glyphs, lines,
             max_hit_width: rows.iter().map(|row| text[row.clone()].chars().count()).max().unwrap() as f32 * 10.0,
-            line_height: 20.0, ..TextLayout::default()
-        });
+            line_height: 20.0, font_size: 14., ..TextLayout::default()
+        };
+        if let Some(info) = bidi::resolve(text) { bidi::install(&mut layout, &info); }
+        let layout = Rc::new(layout);
         BlockLayout { height: layout.height(), items: vec![DisplayItem::Text { x: 0.0, y: 0.0, layout, map }] }
+    }
+
+    #[test]
+    fn caret_paint_follows_font_without_changing_the_line() {
+        let caret = Caret::new(12., 8., 28.);
+        let bar = caret.fit_to_font(Some(20.), 17., 4.);
+        assert_eq!((bar.left(), bar.top(), bar.size.height), (px(12.), px(11.), px(21.)));
+        assert_eq!(caret.geometry(), (12., 8., 28.));
+        let tall = Caret::new(12., 8., 80.);
+        assert_eq!(tall.fit_to_font(Some(70.), 17., 4.).top(), px(61.));
+        assert_eq!(tall.fit_to_font(None, 17., 4.).top(), px(37.5));
+        assert_eq!(caret.fit_to_font(Some(20.), 24., 8.), caret.line);
+    }
+
+    #[test]
+    fn caret_font_stays_on_the_chosen_side_of_a_wrap_and_on_empty_rows() {
+        let mut block = text_fixture("ab\n\nc", &[0..1, 1..2, 3..3, 4..5], vec![
+            MapSeg { text: 0..5, source: 0, source_end: 5, exact: true },
+        ]);
+        let DisplayItem::Text { layout, .. } = &mut block.items[0] else { unreachable!() };
+        let layout = Rc::get_mut(layout).unwrap();
+        layout.glyphs[1].font_size = 18.;
+        layout.glyphs.retain(|g| !matches!(g.index, 2 | 3));
+        layout.empty_font = Some(FontId(7));
+        let previous = block.locate_caret(1, true).unwrap();
+        let next = block.locate_caret(1, false).unwrap();
+        assert_eq!(previous.geometry(), (10., 0., 20.));
+        assert_eq!(next.geometry(), (0., 20., 20.));
+        assert_eq!(previous.font.unwrap().size, 14.);
+        assert_eq!(next.font.unwrap().size, 18.);
+        let empty = block.locate_caret(3, false).unwrap();
+        assert_eq!(empty.font.unwrap().id, FontId(7));
+        assert_eq!(empty.font.unwrap().baseline, None);
+    }
+
+    #[test]
+    fn selection_rects_merge_adjacent_styles_and_expose_empty_lines_once() {
+        let segment = |text, source, source_end| MapSeg { text,source,source_end,exact:true };
+        let layout = text_fixture("ABC",&[0..3],vec![segment(0..1,0,1),segment(1..2,3,4),segment(2..3,6,7)]);
+        let raw = "A**B**C\r\n";
+        assert_eq!(layout.selection_rects(0..7,0.0..20.0,raw),vec![(0.,0.,30.,20.)]);
+        let selected = layout.selection_rects(0..9,0.0..20.0,raw);
+        assert_eq!(selected.len(),1);
+        assert!(selected[0].2>30.);
+        let empty = text_fixture("", &[0..0], vec![segment(0..0,7,7)]);
+        assert_eq!(empty.selection_rects(7..9,0.0..20.0,raw),vec![(0.,0.,4.4,20.)]);
+        assert!(empty.selection_rects(0..7,0.0..20.0,raw).is_empty());
+        assert!(empty.selection_rects(7..9,0.0..20.0,"A**B**C |").is_empty());
+        let wrapped = text_fixture("abcd", &[0..2,2..4], vec![segment(0..4,0,4)]);
+        assert_eq!(wrapped.selection_rects(0..4,0.0..40.0,"abcd"),vec![(0.,0.,20.,20.),(0.,20.,20.,20.)]);
+    }
+
+    #[test]
+    fn keyboard_paragraph_skips_wrapping_and_retains_the_preferred_column() {
+        let mut blocks = BlockLayout { height: 0., items: vec![] };
+        for (start, text, rows) in [(0, "abcdefghij", vec![0..5, 5..10]), (12, "a", vec![0..1]), (15, "12345", vec![0..5])] {
+            let mut part = text_fixture(text, &rows, vec![
+                MapSeg { text: 0..text.len(), source: start, source_end: start+text.len(), exact: true }
+            ]);
+            if let DisplayItem::Text { y, .. } = &mut part.items[0] { *y = blocks.height; }
+            blocks.items.extend(part.items);
+            blocks.height += part.height + 12.;
+        }
+        assert_eq!(blocks.adjacent_row(30.,20.,true), Some((8,30.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,0.,20.,10,true), Some((13,62.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,52.,20.,13,true), Some((18,94.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,52.,20.,12,false), Some((8,30.)));
+        assert_eq!(blocks.adjacent_paragraph(30.,20.,20.,0,false), None);
+    }
+
+    #[test]
+    fn pointer_uses_cluster_midpoints_and_clamps_to_visual_line() {
+        for cluster in ["a", "中", "e\u{301}", "👨‍👩‍👧‍👦", "🇨🇳"] {
+            let text = format!("X{cluster}Z");
+            let layout = text_fixture(&text, &[0..text.len()], vec![
+                MapSeg { text: 0..text.len(), source: 0, source_end: text.len(), exact: true },
+            ]);
+            let middle = 10. + cluster.chars().count() as f32 * 5.;
+            assert_eq!(layout.pointer_source_at(middle-0.1, 10.), Some(1), "{text}");
+            assert_eq!(layout.pointer_source_at(middle+0.1, 10.), Some(1 + cluster.len()), "{text}");
+            assert_eq!(layout.pointer_source_at(-200., 10.), Some(0));
+            assert_eq!(layout.pointer_source_at(400., 10.), Some(text.len()));
+        }
     }
 
     #[test]
@@ -1253,8 +1457,8 @@ mod pointer_hit_tests {
         let empty = Rc::new(TextLayout {
             cache_key: 0, text: String::new(), glyphs: vec![], natural_width: 0.0, max_width: 0.0,
             max_hit_width: 0.0, lines: vec![VisualLine { start: 0, end: 0, origin_x: 0.0,
-                glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None }], line_height: 20.0,
-            font_size: 14.0, baseline: 14.0, styles: vec![], objects: vec![],
+                glues: vec![], trim_end: 0.0, hang: 0.0, hyphen: None, bidi: None }], line_height: 20.0,
+            font_size: 14.0, baseline: 14.0, empty_font: None, styles: vec![], objects: vec![],
         });
         let text = |x, y, at| DisplayItem::Text { x, y, layout: empty.clone(), map: vec![
             MapSeg { text: 0..0, source: at, source_end: at, exact: true }] };

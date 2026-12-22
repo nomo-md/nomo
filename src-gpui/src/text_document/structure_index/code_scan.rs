@@ -74,6 +74,7 @@ impl Scanner {
             starts_mid_line: state.partial_line, continues };
         blocks.push(Block { id: parser::new_block_id(), version: self.revision, content_version: self.revision,
             from_byte: self.from, to_byte: self.from + end as u64, from_line: self.line, to_line: self.line + newlines,
+            body_rows: parser::BodyRows { fixed: u32::from(first), soft: 0 },
             kind: "code_slice".into(), mode: "semantic".into(), layout_units: rows.max(1) as usize,
             enhancement_objects: usize::from(first), enhancements: Enhancements { code_blocks: usize::from(first), ..Default::default() },
             metrics_complete: true, semantic_complete: true, has_toc: false, headings: vec![], references: vec![], definitions: Default::default(),

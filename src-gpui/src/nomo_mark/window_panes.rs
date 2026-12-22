@@ -103,6 +103,10 @@ const WHEEL_EASE_DURATION: Duration = Duration::from_millis(80);
 pub(super) struct ReadingAnchor { byte: u64, fraction: f32, revision: Option<u64>, view_only: bool, edge: Option<ReadingEdge>, motion: Option<OutlineScrollMotion> }
 
 impl ReadingAnchor {
+    pub(super) fn at_drop(byte: u64, fraction: f32, revision: u64) -> Self {
+        Self { byte, fraction, revision: Some(revision), view_only: false, edge: None, motion: None }
+    }
+
     fn belongs_to(self, id: &WindowIdentity, total: u64) -> bool {
         // 连续撤销时旧修订可能仍在显示。交界处的光标归后一片段，文末除外。
         self.revision.is_none_or(|rev| rev == id.revision) && id.from_byte <= self.byte
@@ -363,12 +367,30 @@ impl DocumentHost {
     pub(super) fn sync_selection(&mut self, cx:&mut Context<Self>) {
         // 用户选择比尚未完成的滚动跟随更新；同修订号不能说明旧选择仍有效。
         self.cancel_pane_follow(self.active_pane,cx);
-        let selection=self.control.read(cx).host.selection;
         self.request_pane_sync(self.active_pane);
         self.panes[self.active_pane].reading_restore=None;
-        for (index,pane) in self.panes.iter().enumerate() {
-            if index==self.active_pane || pane.stale {continue;}
-            for mount in &pane.viewport.mounts {mount.view.update(cx,|view,cx| {view.restore_selection(selection,cx);});}
+        self.sync_selection_projections(cx);
+    }
+    pub(super) fn sync_selection_projections(&self, cx: &mut Context<Self>) {
+        // 活动控件持有唯一可编辑的全文选区。只处理已挂载片段，不能跳过一整栏。
+        let selection = self.selection(cx);
+        for pane in &self.panes {
+            if pane.stale { continue; }
+            for mount in &pane.viewport.mounts {
+                if mount.view == self.control { continue; }
+                let local = &mount.view.read(cx).host;
+                if local.selection == selection { continue; }
+                if mount.view != pane.control
+                    && local.selection.highlight_in(&local.parsed.identity) == selection.highlight_in(&local.parsed.identity)
+                { continue; }
+                mount.view.update(cx, |view, cx| {
+                    if mount.view == pane.control {
+                        view.restore_selection(selection, cx);
+                    } else {
+                        view.mirror_selection(selection, cx);
+                    }
+                });
+            }
         }
     }
     pub(super) fn cancel_pane_follow(&mut self,pane:usize,cx:&mut Context<Self>) {
@@ -395,7 +417,7 @@ impl DocumentHost {
             }
         }
     }
-    fn request_pane_sync(&mut self, source:usize) {
+    pub(super) fn request_pane_sync(&mut self, source:usize) {
         // 同一帧内两栏都收到用户输入时，以最后的真实意图为准，防止互相回送旧锚点。
         for (index,pane) in self.panes.iter_mut().enumerate() {
             pane.sync_requested = index == source;
@@ -444,6 +466,7 @@ impl DocumentHost {
         selection.anchor_byte=selection.anchor_byte.min(self.total_bytes);
         selection.head_byte=selection.head_byte.min(self.total_bytes);
         self.control.update(cx,|view,cx|view.restore_session_selection(selection,cx));
+        self.sync_selection_projections(cx);
         self.restore_file_viewport(byte.min(self.total_bytes), fraction.clamp(0.0, 1.0), cx);
     }
     /// 普通打开时光标已随首个窗口装载；双栏从同一行开始显示。
@@ -522,7 +545,7 @@ impl DocumentHost {
             |fraction| before.source_at_screen_y(f32::from(viewport.top()) + height * fraction).map(|(byte, _)| byte),
         )
     }
-    pub(super) fn restore_history_reading(&mut self, anchor:ReadingAnchor) {
+    pub(super) fn restore_edit_reading(&mut self, anchor:ReadingAnchor) {
         self.panes[self.active_pane].reading_restore=Some(anchor);
         self.panes[self.active_pane].reveal_selection=false;
     }
@@ -636,6 +659,7 @@ impl DocumentHost {
     fn sync_line_numbers(&mut self, cx: &mut Context<Self>) {
         let settings = cx.global::<Settings>();
         if !settings.document_line_numbers && self.number_gutter == 0.0 { return; }
+        let typography = settings.typography;
         let gutter = if settings.document_line_numbers {
             let last = self.panes.iter().filter_map(|pane| pane.viewport.groups.iter().rev()
                 .find(|g| !g.is_pending()).map(|g| g.lines.end)).max().unwrap_or(1);
@@ -647,13 +671,33 @@ impl DocumentHost {
             }
             self.number_gutter = gutter;
         }
+        let revision = self.status().revision;
         for index in 0..self.panes.len() {
-            let pane = &self.panes[index];
+            let single = self.panes.len() == 1;
+            let pane = &mut self.panes[index];
             let groups = &pane.viewport.groups;
+            let continuous = gutter > 0.0 && single && pane.mode == ViewMode::Semantic;
+            if continuous {
+                let body = pane.viewport.body_index.get_or_insert_default();
+                body.sync(groups, typography);
+                // 挂载次序与文档次序无关。先按当前布局校准，再分配所有窗口的首号。
+                for mount in &pane.viewport.mounts {
+                    let view = mount.view.read(cx);
+                    let id = &view.host.parsed.identity;
+                    if id.revision != revision { continue; }
+                    let Ok(i) = groups.binary_search_by_key(&id.from_byte, |g| g.from) else { continue; };
+                    let group = &groups[i];
+                    if group.is_pending() || group.code_part.is_some()
+                        || !group.matches_mount(id, mount.view == pane.control) { continue; }
+                    if let Some(rows) = view.measured_body_rows() { body.measure(i, rows); }
+                }
+            } else {
+                pane.viewport.body_index = None;
+            }
             let mut missing = None::<usize>;
             let active = pane.control.read(cx);
             let start = active.host.parsed.identity.from_byte;
-            let shift = if gutter > 0.0 && (pane.viewport.dirty || active.host.pending_count() != 0) {
+            let shift = if !continuous && gutter > 0.0 && (pane.viewport.dirty || active.host.pending_count() != 0) {
                 groups.binary_search_by_key(&start, |g| g.from).ok().and_then(|i| {
                     let lines = &groups[i].lines;
                     if i + 1 == groups.len() || lines.start == 0 || lines.end == 0 { return None; }
@@ -668,14 +712,19 @@ impl DocumentHost {
                 let mut origin = line_numbers::Origin::default();
                 if gutter > 0.0 {
                     origin.gutter = gutter;
+                    origin.continuous = continuous;
                     origin.continuation = parsed.context.starts_mid_line;
                     origin.last_window = !parsed.context.has_following_block;
                     origin.first = u64::from(from == 0);
-                    if let Ok(i) = groups.binary_search_by_key(&from, |g| g.from) {
-                        if groups[i].lines.start == 0 || groups[i].lines.end == 0 {
-                            missing = Some(missing.map_or(i, |previous| previous.max(i)));
-                        }
-                        origin.first = groups[i].lines.start;
+                    if let Ok(i) = groups.binary_search_by_key(&from, |g| g.from) && !groups[i].is_pending() {
+                        origin.first = if let Some(body) = &pane.viewport.body_index {
+                            body.first(i)
+                        } else {
+                            if groups[i].lines.start == 0 || groups[i].lines.end == 0 {
+                                missing = Some(missing.map_or(i, |previous| previous.max(i)));
+                            }
+                            groups[i].lines.start
+                        };
                         origin.last_window = i + 1 == groups.len() && groups[i].to == self.total_bytes;
                         if let Some((index, old, new, continued)) = shift && i > index {
                             origin.first = line_numbers::shifted(origin.first, old, new);
@@ -814,6 +863,8 @@ impl DocumentHost {
                 }
                 if host.status().revision!=revision {host.panes[pane].stale=true;host.schedule_pane(pane,150,cx);return;}
                 let result=result.and_then(|(loaded,groups)| {
+                    // 后台刷新另一栏时可能已在原栏重新选择，不能恢复请求发起时的旧范围。
+                    let selected = if pane == host.active_pane { selected } else { host.selection(cx) };
                     target.update(cx,|view,cx| {
                         let generation=view.host.parsed.identity.view_generation+1;
                         view.update_window(loaded.input,generation,loaded.context,cx)?;
@@ -1009,9 +1060,34 @@ impl DocumentHost {
             }
         }
     }
-    fn pane_prepainted(&mut self, pane:usize, cx:&mut Context<Self>) {
+    /// 输入法在第一次预编辑回调前也会查询位置，故在纸面排好后就记录可见的跨片段起点。
+    fn sync_replacement_start(&self, pane: usize, cx: &mut Context<Self>) {
+        if pane != self.active_pane { return; }
+        let view = self.control.read(cx);
+        let range = view.host.selection.range();
+        let origin = if !range.is_empty() && range.start < view.host.parsed.identity.from_byte {
+            let clip = self.panes[pane].scroll.bounds();
+            self.panes[pane].viewport.mounts.iter().find_map(|mount| {
+                if mount.view == self.control { return None; }
+                let other = mount.view.read(cx);
+                let id = &other.host.parsed.identity;
+                if id.revision != self.status().revision || !(id.from_byte..id.to_byte).contains(&range.start) { return None; }
+                let (_, caret) = other.caret_bounds(range.start)?;
+                (!clip.intersect(&caret).is_empty()).then_some((range.start, caret))
+            })
+        } else { None };
+        if origin != view.foreign_caret {
+            self.control.update(cx, |view, _| view.foreign_caret = origin);
+        }
+    }
+
+    fn pane_prepainted(&mut self, pane:usize, window:&Window, cx:&mut Context<Self>) {
         if self.hidden || self.closed || pane>=self.panes.len() {return;}
         self.panes[pane].layout_width=None;
+        self.sync_replacement_start(pane, cx);
+        // 一个选区可以横跨多个控件，按整栏的输入焦点决定强度，不能只突出末段。
+        let focused = self.active_pane == pane && self.control.focus_handle(cx).is_focused(window);
+        for mount in &self.panes[pane].viewport.mounts { mount.view.read(cx).pane_focused.set(focused); }
         // 滚轮和滚动条以当前帧的正文阅读位置为准，编辑动作恢复光标跟随。
         if self.outline_follows_reading(self.panes[pane].id) { self.follow_outline(cx); }
         // 输入法与拖选只暂停跨栏跟随；活动输入区仍须保持候选位置/光标可见。
@@ -1083,7 +1159,7 @@ impl DocumentHost {
     }
 
     fn paper_mouse_down(&mut self, pane: usize, event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.modifiers.shift || event.modifiers.control || event.modifiers.platform || event.modifiers.alt
+        if event.modifiers.control || event.modifiers.platform || event.modifiers.alt
             || !self.paper_input_ready(pane, cx)
         { return; }
         let active = &self.control.read(cx).host;
@@ -1121,7 +1197,7 @@ impl DocumentHost {
             if self.promote(&view, cx) {
                 view.update(cx, |view, cx| {
                     if event.button == gpui::MouseButton::Right { view.open_context_menu(event.position, window, cx); }
-                    else { view.start_paper_selection(event.position, window, cx); }
+                    else { view.start_paper_selection(event.position, event.modifiers.shift, window, cx); }
                 });
             }
         }
@@ -1341,6 +1417,7 @@ impl DocumentHost {
         let scroll_input = gpui::canvas(
             move |_, window, _| window.insert_hitbox(scroll.bounds(), gpui::HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
+                Self::install_selection_listeners(&scroll_host, pane, id, window);
                 let host = scroll_host.clone();
                 let line_height = window.line_height();
                 window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
@@ -1377,7 +1454,22 @@ impl DocumentHost {
                 });
             },
         ).absolute().size_0();
-        let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx))
+        let overlay = host.clone();
+        // 跨片段预编辑要在同一栏的正文上方绘制，不能被活动片段自己的边界裁掉。
+        let preedit = gpui::canvas(|_,_,_| (), move |_, _, window, cx| {
+            let Some(host) = overlay.upgrade() else { return; };
+            let host = host.read(cx);
+            let Some(state) = host.panes.get(pane).filter(|state| state.id == id) else { return; };
+            let view = state.control.read(cx);
+            if view.host.interaction.composing && view.windowed_navigation {
+                let others = state.viewport.mounts.iter().filter(|mount| mount.view != state.control)
+                    .map(|mount| mount.view.read(cx));
+                view.paint_pane_composition(host.total_bytes, state.scroll.bounds(), others, &Theme::ui(cx), window);
+            } else if let Some(caret) = view.transfer_caret() {
+                crate::layout::paint_box(crate::ui::caret::snapped(caret, window), Theme::ui(cx).caret, 0., None, window);
+            }
+        }).absolute().size_0();
+        let mut document_body = div().child(scroll_input).children(self.pane_children(pane,cx)).child(preedit)
             .w(gpui::relative(if single_column { settings.content_width_percent } else { 1.0 })).mx_auto();
         if inset > 0.0 { document_body = document_body.pl(px(inset)); }
         let shift = self.outline_column_shift(settings);
@@ -1399,7 +1491,8 @@ impl DocumentHost {
                     cx.notify();
                     return;
                 }
-                host.pane_prepainted(pane,cx);
+                host.pane_prepainted(pane,window,cx);
+                host.advance_selection_drag(pane, window, cx);
                 if !host.hidden && !host.closed && host.animated_outline_byte(pane).is_some() { window.request_animation_frame(); }
             }
         });})

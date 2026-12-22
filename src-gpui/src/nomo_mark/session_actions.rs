@@ -4,7 +4,23 @@ use super::*;
 use crate::nomo_mark::commands;
 use crate::nomo_mark::parse::{ParsedWindow, PreparedWindow};
 use crate::nomo_mark::session_window::{LoadedWindow, WindowRequest};
+use crate::nomo_mark::viewport_model::Group;
 use std::path::PathBuf;
+
+impl NativeWindowPort {
+    /// 拖放和撤销都优先保留原窗口起点。内容变长把活动端挤出窗口时，才从活动端重取。
+    pub(super) fn load_edit_group(
+        &self, revision: u64, start: u64, head: u64, request: &WindowRequest,
+    ) -> Result<(LoadedWindow, Vec<Group>), ControlError> {
+        let mut loaded = self.load_group(revision, start, None, request)?;
+        if !(loaded.input.from_byte..=loaded.input.to_byte).contains(&head) {
+            loaded = self.load_group(revision, head, None, request)?;
+        }
+        // 先准备分组几何，避免视口按单个片段的高度夹回顶部。
+        let groups = self.window_groups(revision, &[(loaded.input.from_byte, loaded.input.to_byte)], request)?;
+        Ok((loaded, groups))
+    }
+}
 
 pub(super) fn outline_heading_caret(mode: ViewMode, parsed: &ParsedWindow, byte: u64, total: u64) -> Option<DocumentSelection> {
     use pulldown_cmark::{Event, Tag, TagEnd};
@@ -73,20 +89,13 @@ impl DocumentHost {
         let generation = self.control.read(cx).host.parsed.identity.view_generation + 1;
         let at = loaded.input.from_byte;
         let selection = selection.map(|mut selection| {
-            // 全局锚点可留在屏外；活动端必须在新窗口的真实 UTF-8 / CRLF 边界。
-            let mut head = selection
-                .head_byte
-                .clamp(at, loaded.input.to_byte)
-                .saturating_sub(at) as usize;
-            while head > 0 && !loaded.input.text.is_char_boundary(head) {
-                head -= 1;
+            // 全选的两个端点已知，撤销整篇替换时允许文末仍在尚未装载的片段。
+            if loaded.total_bytes > 0 && selection.range() == (0..loaded.total_bytes) {
+                return selection;
             }
-            if head > 0
-                && loaded.input.text.as_bytes().get(head - 1) == Some(&b'\r')
-                && loaded.input.text.as_bytes().get(head) == Some(&b'\n')
-            {
-                head -= 1;
-            }
+            // 其他全局锚点可留在屏外；活动端必须在新窗口的真实 UTF-8 / CRLF 边界。
+            let raw = selection.head_byte.clamp(at, loaded.input.to_byte).saturating_sub(at) as usize;
+            let head = crate::text_boundary::floor(&loaded.input.text, raw);
             if selection.anchor_byte == selection.head_byte {
                 selection.anchor_byte = at + head as u64;
             }
@@ -168,19 +177,29 @@ impl DocumentHost {
         self.production = true;
         let request = self.begin_session_action(cx);
         let operation = transaction.operation_id.clone();
-        let selection = transaction.selection_after;
+        let view = source.read(cx);
+        let id = &view.host.parsed.identity;
+        let range = transaction.selection_before.range();
+        let repair = view.effective_mode() == ViewMode::Semantic && transaction.template_update.is_none()
+            && (range.start < id.from_byte || range.end > id.to_byte);
+        let total = self.total_bytes;
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
-            let revision = port.submit(transaction)?;
+            let mut tx = transaction;
+            if repair && let [edit] = tx.edits.as_mut_slice() && edit.from_byte == range.start && edit.to_byte == range.end {
+                super::super::semantic_selection::balance_session_cut(&port, tx.base_revision, total, &request, edit, &mut tx.selection_after)?;
+            }
+            let selection = tx.selection_after;
+            let revision = port.submit(tx)?;
             let loaded = port.load_group(revision, selection.head_byte, None, &request);
-            Ok::<_, ControlError>((revision, loaded))
+            Ok::<_, ControlError>((revision, selection, loaded))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
                 match result {
-                    Ok((revision, loaded)) => {
+                    Ok((revision, selection, loaded)) => {
                         if let Err(error) = source.update(cx, |view, cx| view.acknowledge(&operation, revision, cx)) {
                             source.update(cx, |view, cx| view.fail(error.to_string(), cx));
                             return;
@@ -246,16 +265,23 @@ impl DocumentHost {
         if !self.ready_for_session_action(cx) {
             return;
         }
+        let origin = super::keyboard_session::NavigationOrigin::capture(self, cx);
         let request = self.begin_session_action(cx);
+        let pending = request.clone();
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let revision = port.status()?.revision;
-            port.load_group(revision, byte, None, &request)
+            // Ctrl+Home 只需要已发布的首屏，无须阻塞输入直至文末的标题校准完成。
+            if byte == 0 {
+                port.load_initial_group(revision, &request)
+            } else {
+                port.load_group(revision, byte, None, &request)
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
-                host.navigating = false;
+                if !origin.accept(host, &pending, cx) { return; }
                 match result.and_then(|loaded| host.install(loaded, selection, cx)) {
                     Ok(()) => {
                         host.focus_pending = focus;
@@ -404,6 +430,50 @@ impl DocumentHost {
         })
         .detach();
     }
+    pub(super) fn install_edit_group(
+        &mut self,
+        loaded: LoadedWindow,
+        selection: Option<DocumentSelection>,
+        groups: Vec<Group>,
+        anchor: Option<window_panes::ReadingAnchor>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ControlError> {
+        let pane = self.active_pane;
+        let scroll = self.panes[pane].scroll.offset();
+        // 移交现有元数据所有权，保留未改动窗口的实测高度，不复制正文或新建缓存。
+        let viewport = &mut self.panes[pane].viewport;
+        let previous_groups = std::mem::take(&mut viewport.groups);
+        let previous_heights = std::mem::take(&mut viewport.heights);
+        let previous_code = std::mem::take(&mut viewport.code);
+        let mut previous_mounts = std::mem::take(&mut viewport.mounts);
+        // 每个范围最多暂留一份已就绪的旧显示，未完成交互仍受原门禁保护。
+        let mut kept = std::collections::BTreeSet::new();
+        previous_mounts.reverse();
+        previous_mounts.retain(|mount| {
+            if mount.view == self.control { return true; }
+            let view = mount.view.read(cx);
+            if view.measured_height().is_some() && kept.insert(view.host.parsed.identity.from_byte) { return true; }
+            mount.view.update(cx, |view, cx| view.detach(false, cx)).is_err()
+        });
+        previous_mounts.reverse();
+        let installed = self.install(loaded, selection, cx);
+        let viewport = &mut self.panes[pane].viewport;
+        viewport.groups = previous_groups;
+        viewport.heights = previous_heights;
+        viewport.code = previous_code;
+        // 邻窗在当前修订排版就绪前继续只读显示，旧修订不能被提升为输入控件。
+        viewport.mounts = previous_mounts;
+        installed?;
+        self.replace_pane_groups(pane, groups, cx);
+        self.sync_selection_projections(cx);
+        self.update_pane_cost(pane, cx);
+        if let Some(anchor) = anchor {
+            self.panes[pane].scroll.set_offset(scroll);
+            self.restore_edit_reading(anchor);
+        }
+        Ok(())
+    }
+
     pub(super) fn session_history(&mut self, redo: bool, cx: &mut Context<Self>) {
         if self.editing_locked() || !self.ready_for_session_action(cx) {
             return;
@@ -416,52 +486,33 @@ impl DocumentHost {
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let (revision, selection) = port.history(port.status()?.revision, redo)?;
+            // 全选替换后仍在首屏时，撤销只等首屏。和 Ctrl+A 一样，后续窗口按需投影全文选区。
+            if retained.start == 0 && let Some(range) = selection.map(DocumentSelection::range)
+                && range.start == 0 && range.end > crate::nomo_mark::session_window::policy().group_bytes
+                && range.end == port.status()?.byte_length
+            {
+                let loaded = port.load_initial_group(revision, &request)?;
+                return Ok((loaded, selection, None));
+            }
             let byte = selection.map_or(fallback, |s| s.head_byte);
             // 撤销仍落在当前窗口时先保留原结构起点；直接从光标加载会裁掉前面的可见内容。
             // 重做文末输入或撤销末尾删除时，恢复的光标可能已经超过旧文末。
             let at = if byte >= retained.start && (byte <= retained.end || includes_end) { retained.start } else { byte };
-            let loaded=port.load_group(revision,at,None,&request)?;
-            let loaded=if loaded.input.from_byte<=byte && byte<=loaded.input.to_byte {loaded}
-                else {port.load_group(revision,byte,None,&request)?};
-            // 在发布历史窗口前准备整份有界分组几何，不能让视口先按局部片段高度夹回顶部。
-            let groups=port.window_groups(revision,&[(loaded.input.from_byte,loaded.input.to_byte)],&request)?;
-            Ok::<_, ControlError>((loaded, selection, groups))
+            let (loaded, groups) = port.load_edit_group(revision, at, byte, &request)?;
+            Ok::<_, ControlError>((loaded, selection, Some(groups)))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
                 let result=result.and_then(|(loaded, selection, groups)| {
+                    let Some(groups) = groups else {
+                        host.install(loaded, selection, cx)?;
+                        host.panes[host.active_pane].reveal_selection = false;
+                        return Ok(());
+                    };
                     let anchor=host.history_reading_anchor(&loaded,selection,cx);
-                    let pane=host.active_pane;
-                    let scroll=host.panes[pane].scroll.offset();
-                    // 移交现有元数据所有权，保留未改动窗口的实测高度，不复制正文或新建缓存。
-                    let previous_groups=std::mem::take(&mut host.panes[pane].viewport.groups);
-                    let previous_heights=std::mem::take(&mut host.panes[pane].viewport.heights);
-                    let previous_code=std::mem::take(&mut host.panes[pane].viewport.code);
-                    let mut previous_mounts=std::mem::take(&mut host.panes[pane].viewport.mounts);
-                    // 连续撤销期间每个范围最多暂留一份已就绪的旧显示，未完成交互仍受原门禁保护。
-                    let mut kept=std::collections::BTreeSet::new();
-                    previous_mounts.reverse();
-                    previous_mounts.retain(|mount| {
-                        if mount.view==host.control {return true;}
-                        let view=mount.view.read(cx);
-                        if view.measured_height().is_some() && kept.insert(view.host.parsed.identity.from_byte) {return true;}
-                        mount.view.update(cx,|view,cx|view.detach(false,cx)).is_err()
-                    });
-                    previous_mounts.reverse();
-                    let installed=host.install(loaded,selection,cx);
-                    host.panes[pane].viewport.groups=previous_groups;
-                    host.panes[pane].viewport.heights=previous_heights;
-                    host.panes[pane].viewport.code=previous_code;
-                    // 邻窗在当前修订排版就绪前继续只读显示；旧修订不能被提升为输入控件。
-                    host.panes[pane].viewport.mounts=previous_mounts;
-                    installed?;
-                    host.replace_pane_groups(pane,groups,cx);
-                    host.update_pane_cost(pane,cx);
-                    if anchor.is_some() {host.panes[pane].scroll.set_offset(scroll);}
-                    if let Some(anchor)=anchor {host.restore_history_reading(anchor);}
-                    Ok(())
+                    host.install_edit_group(loaded, selection, groups, anchor, cx)
                 });
                 if let Err(error)=result {host.action_failed(error,cx);}
                 cx.notify();
@@ -538,11 +589,18 @@ impl DocumentHost {
             self.queries.search.replacing = true;
             cx.emit(DocumentEvent::Status);
         }
+        let repair = search_follow.is_none() && self.control.read(cx).effective_mode() == ViewMode::Semantic;
+        let total = self.total_bytes;
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
+            let mut tx = tx;
+            if repair {
+                super::super::semantic_selection::balance_session_cut(&port, revision, total, &request, &mut tx.edits[0], &mut tx.selection_after)?;
+            }
+            let after = tx.selection_after;
             let revision = port.submit(tx)?;
-            port.load_group(revision, after.head_byte, None, &request)
+            port.load_group(revision, after.head_byte, None, &request).map(|loaded| (loaded, after))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -554,7 +612,7 @@ impl DocumentHost {
                         host.queries.search.after_replace = Some((selection.range().start, after.head_byte, wrap));
                     }
                 }
-                match result.and_then(|loaded| host.install(loaded, Some(after), cx)) {
+                match result.and_then(|(loaded, after)| host.install(loaded, Some(after), cx)) {
                     Ok(()) if search_follow.is_some() => host.focus_pending = false,
                     Ok(()) => {}
                     Err(e) => host.action_failed(e, cx),
@@ -610,6 +668,12 @@ impl DocumentHost {
             });
         }).detach();
     }
+    fn clipboard_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        // 复制被拒绝不影响文档读取，不能把当前片段标成加载失败。
+        self.message = message;
+        cx.emit(DocumentEvent::Failure(self.message.clone()));
+        cx.notify();
+    }
     pub(super) fn clipboard(
         &mut self,
         selection: DocumentSelection,
@@ -620,10 +684,18 @@ impl DocumentHost {
         if (cut && self.editing_locked()) || !self.ready_for_session_action(cx) {
             return;
         }
-        let revision = self.control.read(cx).host.parsed.identity.revision;
+        let view = self.control.read(cx);
+        let revision = view.host.parsed.identity.revision;
+        let semantic = view.mode == ViewMode::Semantic && !view.host.parsed.context.source_only;
+        if super::super::clipboard_content::exceeds_budget_before_read(selection.range(), semantic, self.total_bytes) {
+            let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
+            self.clipboard_failure(locale.app_text("host.clipboardLimit").into(), cx);
+            return;
+        }
         let port = self.port.clone();
-        let semantic = self.control.read(cx).mode == ViewMode::Semantic && !self.control.read(cx).host.parsed.context.source_only;
+        let origin = keyboard_session::NavigationOrigin::capture(self, cx);
         let request = self.begin_session_action(cx);
+        let pending = request.clone();
         let task = cx
             .background_executor()
             .spawn(async move {
@@ -633,8 +705,10 @@ impl DocumentHost {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
-                host.navigating = false;
+                if !origin.accept(host, &pending, cx) { return; }
                 host.control.update(cx, |v, _| v.host.set_readonly(false));
+                // begin_session_action 暂停了两栏的增量加载。复制不换窗，需在此恢复。
+                host.schedule_viewport(0, cx);
                 match result {
                     Ok(payload) => {
                         let written = if semantic { payload.write(format, cx) }
@@ -642,9 +716,10 @@ impl DocumentHost {
                         match written {
                             Ok(()) if cut => host.global_edit(selection, EditIntent::Replace(String::new()), cx),
                             Ok(()) => host.message = "完整选区已复制".into(),
-                            Err(error) => host.action_failed(ControlError::HostFailure(error), cx),
+                            Err(error) => host.clipboard_failure(error, cx),
                         }
                     }
+                    Err(ControlError::Unsupported(message)) => host.clipboard_failure(message, cx),
                     Err(error) => host.action_failed(error, cx),
                 }
                 cx.notify();

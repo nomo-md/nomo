@@ -141,6 +141,7 @@ pub struct Scanner {
     pending: String,
     from: u64,
     line: u64,
+    pub(super) starts_mid_line: bool,
     object: Option<OpenObject>,
     table: Option<LongTable>,
     code: Option<LongCode>,
@@ -195,6 +196,7 @@ impl Scanner {
             image: None,
             from,
             line,
+            starts_mid_line: false,
             object: None,
             table: None,
             code: None,
@@ -213,6 +215,7 @@ impl Scanner {
     }
     fn consume(&mut self, end: usize) {
         self.from += end as u64;
+        self.starts_mid_line = !self.pending[..end].ends_with(['\r', '\n']);
         self.line += parser::line_count(&self.pending[..end]);
         self.pending.drain(..end);
         self.examined = 0;
@@ -253,6 +256,7 @@ impl Scanner {
                 blocks.push(Block {
                     id: parser::new_block_id(), version: self.revision, content_version: self.revision,
                     from_byte: self.from, to_byte: self.from + end as u64, from_line: self.line, to_line: self.line + lines,
+                    body_rows: parser::BodyRows { fixed: 0, soft: 0 },
                     kind: format!("heading_continuation_{level}"), mode: "semantic".into(), layout_units: 1,
                     metrics_complete: false, semantic_complete: true, has_toc: false,
                     enhancements: Enhancements::default(), enhancement_objects: 0,
@@ -392,6 +396,9 @@ impl Scanner {
                 }
                 let mut current_list = self.list_start.take();
                 for mut block in parsed {
+                    if block.from_byte == 0 && self.starts_mid_line {
+                        block.body_rows.fixed = block.body_rows.fixed.saturating_sub(1);
+                    }
                     let inherited = current_list.take();
                     if block.kind == "ordered_list_open" && inherited.is_some() {
                         block.kind = "ordered_list_slice".into();
@@ -536,6 +543,7 @@ impl Scanner {
             to_byte: self.from,
             from_line: self.line,
             to_line: self.line,
+            body_rows: parser::BodyRows::default(),
             kind: raw.kind.clone(),
             mode: "object".into(),
             layout_units: 0,
@@ -672,6 +680,7 @@ mod tests {
                 assert_eq!(image.from_byte, before.len() as u64);
                 assert_eq!(image.to_byte, (before.len() + html.len()) as u64);
                 assert_eq!((image.from_line, image.to_line), (3, 7));
+                assert_eq!(image.body_rows.fixed, 1);
                 assert_eq!(image.source_hash, Some(parser::source_hash(&html)));
                 assert!(serde_json::to_vec(&blocks).unwrap().len() < 10_000);
                 let after = &blocks.last().unwrap().headings[0];
@@ -721,11 +730,21 @@ mod tests {
         }
     }
     #[test]
+    fn body_rows_skip_continuations_of_the_same_source_line() {
+        for prefix in ["", "# "] {
+            let source = format!("{prefix}{}\r\n\r\n后续", "正文".repeat(20_000));
+            let blocks = scan(&source, 4096, MAX_SEMANTIC_BYTES);
+            assert!(blocks.len() > 2);
+            assert_eq!(blocks.iter().map(|b| b.body_rows.fixed).sum::<u32>(), 2);
+        }
+    }
+    #[test]
     fn giant_fence_is_bounded_and_resumes_after_real_closing_fence() {
         let source = format!("```\r\n{}\r\n```\r\n\r\n# 后续🙂\r\n", "a".repeat(200000));
         for page in [4096, 16384] {
             let blocks = scan(&source, page, 32768);
             assert!(blocks[0].code_slice.is_some());
+            assert_eq!(blocks.iter().map(|b| b.body_rows.fixed).sum::<u32>(), 2);
             assert!(blocks.iter().filter(|b| b.code_slice.is_some()).all(|b| b.mode == "semantic" && b.to_byte - b.from_byte <= 32768));
             assert_eq!(blocks.last().unwrap().headings[0].title, "后续🙂");
         }
@@ -744,6 +763,7 @@ mod tests {
             let blocks = scan(&source, page, 32768);
             let pages: Vec<_> = blocks.iter().take_while(|b| b.table_slice.is_some()).collect();
             assert!(pages.len() > 12);
+            assert_eq!(pages.iter().map(|b| b.body_rows.fixed).sum::<u32>(), 953);
             assert_eq!(pages.last().unwrap().to_byte, end);
             assert!(!pages.last().unwrap().table_slice.as_ref().unwrap().continues);
             assert!(pages.iter().all(|b| b.to_byte - b.from_byte <= 32768));

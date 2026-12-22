@@ -66,7 +66,7 @@ impl DocumentHost {
         }
     }
 
-    fn move_code(&mut self, pane: usize, start: u64, dx: f32, dy: f32, cx: &mut Context<Self>) -> bool {
+    pub(super) fn move_code(&mut self, pane: usize, start: u64, dx: f32, dy: f32, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.panes.get_mut(pane) else {
             return false;
         };
@@ -250,7 +250,7 @@ impl DocumentHost {
                 let first_line = vp.mounts.iter().find_map(|m| {
                     let view = m.view.read(cx);
                     (view.host.parsed.identity.from_byte == start).then_some(view.line_origin.first)
-                }).unwrap_or(vp.groups[first].lines.start);
+                }).unwrap_or_else(|| vp.body_index.as_ref().map_or(vp.groups[first].lines.start, |body| body.first(first)));
                 let label = canvas(|_, _, _| (), move |bounds, _, window, cx| {
                     crate::nomo_mark::line_numbers::paint_fence(first_line, bounds, window, cx);
                 }).absolute().top_0().left_0().w_full().h(px(run.header()));

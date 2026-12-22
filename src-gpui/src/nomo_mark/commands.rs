@@ -46,6 +46,20 @@ pub fn apply_semantic(
     selection: DocumentSelection,
     intent: EditIntent,
 ) -> Result<EditResult, ControlError> {
+    let cut = selection.range();
+    let repair = !cut.is_empty() && matches!(intent, EditIntent::Replace(_) | EditIntent::Backspace | EditIntent::Delete
+        | EditIntent::ParagraphBreak | EditIntent::SoftBreak);
+    let mut result = apply_with_styles(parsed, selection, intent)?;
+    if repair && result.template_update.is_none() && let [edit] = result.edits.as_mut_slice()
+        && edit.from_byte == cut.start && edit.to_byte == cut.end {
+        super::semantic_selection::balance_cut(parsed, edit, &mut result.selection);
+    }
+    Ok(result)
+}
+
+fn apply_with_styles(
+    parsed: &ParsedWindow, selection: DocumentSelection, intent: EditIntent,
+) -> Result<EditResult, ControlError> {
     let styles = &parsed.styles;
     if styles.is_empty() || !matches!(intent, EditIntent::ParagraphBreak | EditIntent::SoftBreak
         | EditIntent::Backspace | EditIntent::Delete | EditIntent::Replace(_))
@@ -1344,6 +1358,38 @@ mod tests {
             );
         }
         source
+    }
+
+    #[test]
+    fn selection_replacement_repairs_both_markdown_edges_only_in_semantic_mode() {
+        use EditIntent::{Delete, Replace};
+        for (case, expected) in [
+            ("One |**bold** then [examp|le](https://example.org/) end", "One X|[le](https://example.org/) end"),
+            ("[ex|ample](url) and **bo|ld** end", "[ex](url)X|**ld** end"),
+            ("|a [**bo|ld**](url)", "X|[**ld**](url)"),
+            ("a [**bo|ld**](url) b|c", "a [**bo**](url)X|c"),
+            ("|a `code|word`", "X|`word`"),
+            ("a **|bold** an|d", "a X|d"),
+            ("a **b|ol|d**", "a **bX|d**"),
+            ("a [link](url) |before|", "a [link](url) X|"),
+            ("a\n\n```rust\nfn |test() {}\n```\n\nEnd|.", "a\n\n```rust\nfn \n```\nX|."),
+            ("a |start\n\n```rust\nfn |test() {}\n```", "a X|\n```rust\ntest() {}\n```"),
+        ] {
+            let start = case.find('|').unwrap();
+            let end = case.rfind('|').unwrap() - 1;
+            let source = case.replace('|', "");
+            let parsed = fixture(&source);
+            for (a, b) in [(start, end), (end, start)] {
+                let selection = DocumentSelection { anchor_byte: 100 + a as u64, head_byte: 100 + b as u64 };
+                let result = apply_semantic(&parsed, selection, Replace("X".into())).unwrap();
+                let mut actual = edited(&parsed, &result.edits);
+                assert!(result.selection.range().is_empty());
+                actual.insert((result.selection.head_byte - 100) as usize, '|');
+                assert_eq!(actual, expected, "{case}");
+                let raw = apply(&parsed, selection, Delete).unwrap();
+                assert_eq!(edited(&parsed, &raw.edits), format!("{}{}", &source[..start], &source[end..]));
+            }
+        }
     }
 
     fn semantic_keys(input: &str, intents: Vec<EditIntent>) -> String {

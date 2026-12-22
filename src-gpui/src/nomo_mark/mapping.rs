@@ -2,24 +2,7 @@
 use super::protocol::ControlError;
 use std::ops::Range;
 
-pub fn utf16_to_utf8(text: &str, offset: usize) -> usize {
-    let mut units = 0;
-    for (byte, ch) in text.char_indices() {
-        if units + ch.len_utf16() > offset {
-            return byte;
-        }
-        units += ch.len_utf16();
-    }
-    text.len()
-}
-
-pub fn utf8_to_utf16(text: &str, offset: usize) -> usize {
-    let mut end = offset.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].encode_utf16().count()
-}
+pub use crate::text_boundary::{utf16_to_utf8, utf8_to_utf16};
 
 pub fn local_range(
     text: &str,

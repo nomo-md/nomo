@@ -24,6 +24,7 @@ pub(super) struct Mounted {
 pub(super) struct Viewport {
     pub mounts: Vec<Mounted>,
     pub groups: Vec<Group>,
+    pub(super) body_index: Option<crate::nomo_mark::line_numbers::BodyIndex>,
     pub heights: Heights,
     pub(super) code: crate::nomo_mark::code_projection::CodeProjection,
     pub(super) code_drag: Option<(u64, bool, f32)>,
@@ -49,7 +50,7 @@ pub(super) struct Viewport {
 }
 impl Viewport {
     pub fn new(view: Entity<NomoMark>, subscription: Subscription) -> Self {
-        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), heights:Heights::default(), code:Default::default(), code_drag:None, budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, line_lookup:None, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
+        Self { mounts: vec![Mounted { view, _subscription: subscription, height:32.0 }], groups:Vec::new(), body_index:None, heights:Heights::default(), code:Default::default(), code_drag:None, budget:ResidentLease::default(), reserved:Cost::default(), saved_scroll:gpui::point(px(0.0),px(0.0)), request:WindowRequest::default(), generation:0, loading:false, line_lookup:None, references_loading:false, references_failed:false, references_due:Instant::now(), dirty:true, groups_complete:false, groups_due:Instant::now(), groups_timer:None, failed:BTreeMap::new(), demand:ScrollDemand::default(), started:Instant::now(), last_top:0.0, timer:None }
     }
 }
 impl Drop for Viewport { fn drop(&mut self) { self.request.cancel(); } }
@@ -220,6 +221,7 @@ impl DocumentHost {
             group.estimate
         }));
         viewport.groups=groups;
+        viewport.body_index = None;
         viewport.code.dirty=true;
         viewport.dirty=false;
         viewport.groups_complete=true;
@@ -270,6 +272,7 @@ impl DocumentHost {
         self.panes[pane].viewport.groups_timer = None;
         self.panes[pane].viewport.failed.clear();
         self.panes[pane].viewport.groups.clear();
+        self.panes[pane].viewport.body_index = None;
         self.panes[pane].viewport.heights = Heights::default();
         self.panes[pane].viewport.code = Default::default();
         self.panes[pane].viewport.code_drag = None;
@@ -360,11 +363,19 @@ impl DocumentHost {
         }
         if view.read(cx).host.parsed.identity.revision != self.status().revision { return false; }
         self.cancel_pane_follow(pane,cx);
-        self.control.update(cx, |v,_| v.host.set_readonly(true));
+        let selection = self.selection(cx);
+        self.control.update(cx, |v, cx| {
+            v.host.set_readonly(true);
+            v.mirror_selection(selection, cx);
+        });
         self.active_pane=pane;
         self.control=view.clone();
         self.panes[pane].control=view.clone();
-        self.control.update(cx, |v,_| v.host.set_readonly(false));
+        self.control.update(cx, |v, cx| {
+            // Shift 点击、右键命中均需要交接前的完整锚点。
+            v.mirror_selection(selection, cx);
+            v.host.set_readonly(false);
+        });
         self.refresh_toolbar_marks(cx);
         true
     }
@@ -619,6 +630,7 @@ impl DocumentHost {
                     Ok(mut adapter)=> {
                         adapter.set_readonly(true);
                         adapter.set_editing_locked(host.editing_locked());
+                        adapter.selection = host.selection(cx);
                         let mode=host.panes[pane].mode;
                         let base_dir=host.panes[pane].control.read(cx).base_dir.clone();
                         let embedded=host.embedded;

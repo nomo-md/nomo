@@ -123,8 +123,7 @@ fn collect_review_content(layout: &crate::markdown::render::BlockLayout, origin:
                 let end = (f32::from(bounds.bottom() - start.y) / h).ceil() as usize;
                 for i in first..end.min(layout.lines.len()) {
                     let line = &layout.lines[i];
-                    let left = layout.x_in_line(line, line.start);
-                    add(x + left, y + i as f32 * h, layout.x_in_line(line, line.end) - left, h);
+                    add(*x, y + i as f32 * h, layout.line_width(line), h);
                 }
             }
             Rect { x, y, w, h, .. } | Horizontal { x, y, w, h, .. } | Image { x, y, w, h, .. }
@@ -427,7 +426,7 @@ mod tests {
         use crate::markdown::render::{BlockLayout, DisplayItem};
         let layout = BlockLayout { height: 500., items: vec![
             DisplayItem::Image { x: 0., y: 55., w: 300., h: 80., path: None, source: 0..10 },
-            DisplayItem::Embed { x: 0., y: 165., w: 150., h: 24., key: 7, source: 10 },
+            DisplayItem::Embed { x: 0., y: 165., w: 150., h: 24., key: 7, source: 10..15 },
             DisplayItem::Image { x: 0., y: 400., w: 300., h: 36., path: None, source: 11..22 },
         ] };
         let clip = Bounds::new(point(px(615.), px(80.)), size(px(100.), px(150.)));

@@ -170,6 +170,14 @@ impl Workspace {
             return;
         }
         if self.waiting_library_close { self.waiting_library_close = false; self.cancel_close(cx); }
+        if request.preview && !cx.global::<Settings>().bool("filePreviewEnabled") {
+            request.preview = false;
+        }
+        // 第二击可能晚于单击计时器。队列要等加载结束才会继续，先将同一路径的请求升级为固定打开。
+        if !request.preview && let Some(path) = &request.path
+            && let Some(opening) = self.opening.iter_mut().find(|open| open.path.as_ref() == Some(path)) {
+            opening.preview = false;
+        }
         self.cancel_preview_opens(request.path.as_deref());
         // 连续单击预览可合并；显式多选、新建和固定打开都必须保留。
         self.open_requests.pending.retain(|request| !request.preview);
@@ -179,9 +187,9 @@ impl Workspace {
     }
 
     pub(super) fn drain_open_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restore_layout_on_start {
+        if self.startup == Startup::WaitingForLayout {
             if self.startup_layout_loading(cx) || self.tab_interaction_busy(window) { return; }
-            self.restore_layout_on_start = false;
+            self.startup = Startup::Opening;
             self.restore_startup_layout(window, cx);
         }
         if self.open_requests.checking_record.is_some() || !self.opening.is_empty() || self.pending_document_transition.is_some()
@@ -211,6 +219,7 @@ impl Workspace {
         {
             self.load_saved_item(item, window, cx);
         }
+        self.finish_startup(cx);
     }
 
     fn check_record_access(&mut self, kind: home::EntryKind, path: PathBuf, generation: u64, window: &mut Window, cx: &mut Context<Self>) {

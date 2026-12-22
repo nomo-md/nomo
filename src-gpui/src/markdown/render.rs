@@ -6,7 +6,7 @@
 
 use super::highlight;
 use crate::embeds::{EmbedKind, EmbedState};
-use crate::layout::{ColorRole, InlineAsset, InlineObject, InlineStyle, OBJECT_CHAR, ParaSpec, TextLayout, Wrap, layout_text};
+use crate::layout::{Caret, ColorRole, InlineAsset, InlineObject, InlineStyle, OBJECT_CHAR, ParaSpec, TextLayout, Wrap, layout_text};
 use crate::theme::{Family, Metrics};
 use crate::nomo_mark::parse::ParsedWindow;
 use crate::nomo_mark::table::{ImplicitCell, cell_content_start};
@@ -66,7 +66,7 @@ pub enum DisplayItem {
     CalloutHeader { x: f32, y: f32, size: f32, button_offset: f32, source: usize, kind: BlockQuoteKind, role: ColorRole },
     /// 当前窗口内单元格的真实边界，供控件命中和矩形选区使用；不绘制正文。
     TableCell { x: f32, y: f32, w: f32, h: f32, table: usize, row: usize, column: usize, rowspan: usize, colspan: usize, source: Range<usize> },
-    ImplicitTableCell { x: f32, y: f32, w: f32, h: f32, caret: (f32, f32, f32), table: usize, row: usize, cell: ImplicitCell },
+    ImplicitTableCell { x: f32, y: f32, w: f32, h: f32, caret: Caret, table: usize, row: usize, cell: ImplicitCell },
     /// 宽表格及无法拆开的段落只在自己的矩形内横向滚动，宿主纵向调度保持原位。
     Horizontal {x:f32,y:f32,w:f32,h:f32,content_width:f32,source:Range<usize>,offset:Rc<std::cell::Cell<f32>>,layout:Box<BlockLayout>},
     Text { x: f32, y: f32, layout: Rc<TextLayout>, map: Vec<MapSeg> },
@@ -77,7 +77,7 @@ pub enum DisplayItem {
     CopyButton { x: f32, y: f32, size: f32, text: Rc<str> },
     Disclosure { x:f32,y:f32,size:f32,source:usize,open:bool },
     /// 已渲染的公式或 Mermaid 图（位图在 `EmbedStore` 中，以 `key` 查找）；`source` 为块内源码偏移。
-    Embed { x: f32, y: f32, w: f32, h: f32, key: u64, source: usize },
+    Embed { x: f32, y: f32, w: f32, h: f32, key: u64, source: Range<usize> },
 }
 
 pub struct BlockLayout {
@@ -111,7 +111,7 @@ impl PointHit<'_> {
                 if whole_text && let Some(next) = next_code_line { range.end = range.end.max(next); }
                 Some(range)
             }
-            Self::Object { caret, source } => Some(if whole_text { source } else { caret..caret }),
+            Self::Object { source, .. } => Some(source),
         }
     }
 }
@@ -211,14 +211,14 @@ impl BlockLayout {
         })
     }
 
-    pub(crate) fn implicit_table_caret(&self, target: ImplicitCell) -> Option<(f32, f32, f32)> {
+    pub(crate) fn implicit_table_caret(&self, target: ImplicitCell) -> Option<Caret> {
         self.items.iter().find_map(|item| match item {
-            DisplayItem::ImplicitTableCell { x, y, caret: (dx, dy, height), cell, .. } if *cell == target =>
-                Some((x + dx, y + dy, *height)),
+            DisplayItem::ImplicitTableCell { x, y, caret, cell, .. } if *cell == target =>
+                Some(caret.translated(*x, *y)),
             DisplayItem::Horizontal { x, y, w, offset, layout, .. } =>
-                layout.implicit_table_caret(target).and_then(|(cx, cy, height)| {
-                    let cx = cx - offset.get();
-                    (0.0 <= cx && cx < *w).then_some((x + cx, y + cy, height))
+                layout.implicit_table_caret(target).and_then(|caret| {
+                    let cx = f32::from(caret.line.left()) - offset.get();
+                    (0.0 <= cx && cx < *w).then(|| caret.translated(x - offset.get(), *y))
                 }),
             _ => None,
         })
@@ -268,7 +268,7 @@ impl BlockLayout {
             DisplayItem::BlockControls { x: ix, y: iy, w, h, source, .. }
                 if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => Some(source.start),
             DisplayItem::Embed { x: ix, y: iy, w, h, source, .. }
-                if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => Some(*source),
+                if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h => Some(source.start),
             DisplayItem::Text { x: ix, y: iy, layout, map } => {
                 let at = layout.object_at_point(x - ix, y - iy)?;
                 map.iter().find(|segment| segment.text.contains(&at)).map(|segment| segment.source)
@@ -293,10 +293,9 @@ impl BlockLayout {
                         else { accept(segment.source); accept(segment.source_end); }
                     }
                 }
-                DisplayItem::Image { source, .. } | DisplayItem::BlockControls { source, .. } => {
+                DisplayItem::Image { source, .. } | DisplayItem::Embed { source, .. } | DisplayItem::BlockControls { source, .. } => {
                     accept(source.start); accept(source.end);
                 }
-                DisplayItem::Embed { source, .. } => accept(*source),
                 _ => {}
             }
         }
@@ -312,8 +311,8 @@ impl BlockLayout {
             match item {
                 DisplayItem::CodeBody { body, .. } => { if let Some(next) = body.code.horizontal_caret(at, unit, forward) { accept(next); } }
                 DisplayItem::Horizontal { layout, .. } => { if let Some(next) = layout.horizontal_caret(at, unit, forward) { accept(next); } }
-                DisplayItem::Image { source, .. } => accept(if forward { if at < source.start { source.start } else { source.end } } else if at > source.end { source.end } else { source.start }),
-                DisplayItem::Embed { source, .. } => accept(*source),
+                DisplayItem::Image { source, .. } | DisplayItem::Embed { source, .. }
+                | DisplayItem::BlockControls { source, kind: "rule", .. } => accept(if forward { if at < source.start { source.start } else { source.end } } else if at > source.end { source.end } else { source.start }),
                 DisplayItem::Text { layout, map, .. } => {
                     let Some(first) = map.iter().map(|segment| segment.source).min() else { continue; };
                     let last = map.iter().map(|segment| segment.source_end).max().unwrap_or(first);
@@ -353,7 +352,8 @@ impl BlockLayout {
             match item {
                 DisplayItem::CodeBody { source, body, .. } if source.contains(&at) => return body.code.line_boundary_with_affinity(at, end, upstream),
                 DisplayItem::Horizontal { source, layout, .. } if source.start <= at && at <= source.end => return layout.line_boundary_with_affinity(at, end, upstream),
-                DisplayItem::Image { source, .. } if source.start <= at && at <= source.end => {
+                DisplayItem::Image { source, .. } | DisplayItem::Embed { source, .. }
+                | DisplayItem::BlockControls { source, kind: "rule", .. } if source.start <= at && at <= source.end => {
                     let boundary = if end { source.end } else { source.start };
                     if at < source.end || upstream { return Some(boundary); }
                     image_boundary = Some(boundary);
@@ -396,6 +396,12 @@ impl BlockLayout {
             .sum::<usize>() + self.items.capacity()*std::mem::size_of::<DisplayItem>()
     }
 
+    pub(crate) fn adjacent_paragraph(&self, x: f32, y: f32, h: f32, edge: usize, down: bool) -> Option<(usize, f32)> {
+        let (_, top, height) = self.caret_at_with_affinity(edge, down).unwrap_or((x, y, h));
+        let boundary = if down { (top + height).max(y+h) } else { top.min(y) };
+        self.adjacent_row(x, boundary, down)
+    }
+
     /// 方向键只考虑当前行之外的落点。段距和卡片留白本身不占一行。
     pub(crate) fn adjacent_row(&self, x: f32, edge: f32, down: bool) -> Option<(usize, f32)> {
         let mut best = None;
@@ -427,11 +433,12 @@ impl BlockLayout {
                     let Some(at) = body.code.source_at((x-left-body.gutter).clamp(0.0, width)+sx, local_y+sy) else { continue; };
                     (at, y + local_y, *left, left + w)
                 }
-                DisplayItem::Image { x: left, y, w, h, source, .. } => {
+                DisplayItem::Image { x: left, y, w, h, source, .. }
+                | DisplayItem::Embed { x: left, y, w, h, source, .. }
+                | DisplayItem::BlockControls { x: left, y, w, h, source, kind: "rule", .. } => {
                     let at = if x < left + w / 2.0 { source.start } else { source.end };
                     (at, y + h / 2.0, *left, left + w)
                 }
-                DisplayItem::Embed { x: left, y, w, h, source, .. } => (*source, y + h / 2.0, *left, left + w),
                 _ => continue,
             };
             let distance = if down { center - edge } else { edge - center };
@@ -500,19 +507,15 @@ impl BlockLayout {
                 }
                 continue;
             }
-            if let DisplayItem::Image { x: ix, y: iy, w, h, source, .. } = item {
+            if let DisplayItem::Image { x: ix, y: iy, w, h, source, .. }
+                | DisplayItem::Embed { x: ix, y: iy, w, h, source, .. }
+                | DisplayItem::BlockControls { x: ix, y: iy, w, h, source, kind: "rule", .. } = item {
                 if y >= *iy && y <= iy + h {
                     let distance = (0.0, (ix - x).max(x - (ix + w)).max(0.0));
                     if best.as_ref().is_none_or(|(current, _)| distance < *current) {
                         let edge = if x < ix + w / 2.0 { source.start } else { source.end };
                         best = Some((distance, PointHit::Object { caret: edge, source: source.clone() }));
                     }
-                }
-                continue;
-            }
-            if let DisplayItem::Embed { x: ix, y: iy, w, h, source, .. } = item {
-                if x >= *ix && x <= ix + w && y >= *iy && y <= iy + h {
-                    return Some(PointHit::Object { caret: *source, source: *source..*source });
                 }
                 continue;
             }
@@ -542,8 +545,17 @@ impl BlockLayout {
         self.source_ranges_rects(&[range.start as u64..range.end as u64], 0, clip)
     }
 
+    pub(crate) fn selection_rects(&self, range: Range<usize>, clip: Range<f32>, source: &str) -> Vec<(f32,f32,f32,f32)> {
+        if range.is_empty() { return Vec::new(); }
+        self.mapped_rects(&[range.start as u64..range.end as u64], 0, clip, Some(source.as_bytes()))
+    }
+
     /// 按可见显示项遍历一次，用源码有序区间定位覆盖它的搜索结果。
     pub(crate) fn source_ranges_rects(&self, ranges: &[Range<u64>], base: u64, clip: Range<f32>) -> Vec<(f32, f32, f32, f32)> {
+        self.mapped_rects(ranges, base, clip, None)
+    }
+
+    fn mapped_rects(&self, ranges: &[Range<u64>], base: u64, clip: Range<f32>, newlines: Option<&[u8]>) -> Vec<(f32, f32, f32, f32)> {
         let mut rects = Vec::new();
         if ranges.is_empty() { return rects; }
         let overlaps = |start: usize, end: usize| {
@@ -558,7 +570,7 @@ impl BlockLayout {
                 let (width, height) = body.viewport(*w, *h);
                 if y + height < clip.start || *y > clip.end { continue; }
                 let (dx, dy) = body.offset.get();
-                for (sx, sy, sw, sh) in body.code.source_ranges_rects(ranges, base, (clip.start-y+dy).max(dy)..(clip.end-y+dy).min(dy+height)) {
+                for (sx, sy, sw, sh) in body.code.mapped_rects(ranges, base, (clip.start-y+dy).max(dy)..(clip.end-y+dy).min(dy+height), newlines) {
                     let left = (sx-dx).max(0.0); let right = (sx+sw-dx).min(width);
                     let top = (sy-dy).max(0.0); let bottom = (sy+sh-dy).min(height);
                     if right > left && bottom > top { rects.push((x+body.gutter+left, y+top, right-left, bottom-top)); }
@@ -567,10 +579,10 @@ impl BlockLayout {
             }
             if let DisplayItem::Horizontal{x,y,w,h,offset,layout,..}=item{
                 if y + h < clip.start || *y > clip.end { continue; }
-                for (sx,sy,sw,sh) in layout.source_ranges_rects(ranges,base,(clip.start-y)..(clip.end-y)) {let left=(sx-offset.get()).max(0.0);let right=(sx+sw-offset.get()).min(*w);if right>left{rects.push((x+left,y+sy,right-left,sh));}}
+                for (sx,sy,sw,sh) in layout.mapped_rects(ranges,base,(clip.start-y)..(clip.end-y),newlines) {let left=(sx-offset.get()).max(0.0);let right=(sx+sw-offset.get()).min(*w);if right>left{rects.push((x+left,y+sy,right-left,sh));}}
                 continue;
             }
-            if let DisplayItem::Image{x,y,w,h,source,..}=item{
+            if let DisplayItem::Image{x,y,w,h,source,..} | DisplayItem::Embed{x,y,w,h,source,..}=item{
                 if y + h < clip.start || *y > clip.end { continue; }
                 if !overlaps(source.start,source.end).is_empty(){rects.push((*x,*y,*w,*h));}continue;
             }
@@ -586,6 +598,7 @@ impl BlockLayout {
             let first = rows.start.min(layout.lines.len());
             let last = rows.end.min(layout.lines.len());
             if first >= last { continue; }
+            let before = rects.len();
             for seg in map {
                 let mut source = seg.source..seg.source_end;
                 if seg.exact {
@@ -605,6 +618,32 @@ impl BlockLayout {
                     }
                 }
             }
+            if let Some(source) = newlines {
+                // 空行只有一个零宽锚点。仅在确实选中行尾时画出换行格，折行和单元格边界不添格子。
+                if last == layout.lines.len() && let Some(seg) = map.last()
+                    && let Some(b'\r' | b'\n') = source.get(seg.source_end)
+                    && !overlaps(seg.source_end, seg.source_end + 1).is_empty() {
+                    let width = layout.line_width(&layout.lines[last-1]);
+                    rects.push((x + width, y + (last-1) as f32 * layout.line_height, layout.line_height * 0.22, layout.line_height));
+                }
+                // 一个视觉行可能被粗体、链接等映射切成多个片段。保留双向文字之间真实的空隙。
+                let row = &mut rects[before..];
+                if row.len() > 1 {
+                    row.sort_unstable_by(|a,b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
+                    let mut keep = 0;
+                    for i in 1..row.len() {
+                        let (x,y,w,h) = row[i];
+                        let prev = &mut row[keep];
+                        if prev.1 == y && prev.3 == h && x <= prev.0 + prev.2 + 0.01 {
+                            prev.2 = prev.2.max(x + w - prev.0);
+                        } else {
+                            keep += 1;
+                            row[keep] = (x,y,w,h);
+                        }
+                    }
+                    rects.truncate(before + keep + 1);
+                }
+            }
         }
         rects
     }
@@ -614,34 +653,40 @@ impl BlockLayout {
         self.caret_at_with_affinity(source, false)
     }
     pub fn caret_at_with_affinity(&self, source: usize, upstream: bool) -> Option<(f32,f32,f32)> {
+        self.locate_caret(source, upstream).map(Caret::geometry)
+    }
+    pub(crate) fn locate_caret(&self, source: usize, upstream: bool) -> Option<Caret> {
         let mut best = None;
         let mut distance = usize::MAX;
         let mut image_end = None;
         for item in &self.items {
             if let DisplayItem::CodeBody { x, y, source: range, body, .. } = item {
                 if range.contains(&source) {
-                    if let Some((sx, sy, h)) = body.code.caret_at_with_affinity(source, upstream) {
+                    if let Some(caret) = body.code.locate_caret(source, upstream) {
                         let (dx, dy) = body.offset.get();
-                        return Some((x+body.gutter+sx-dx, y+sy-dy, h));
+                        return Some(caret.translated(x + body.gutter - dx, y - dy));
                     }
                 }
                 continue;
             }
             if let DisplayItem::Horizontal{x,y,w,source:range,offset,layout,..}=item{
                 if range.start<=source&&source<=range.end {
-                    if let Some((sx,sy,h))=layout.caret_at_with_affinity(source,upstream) {
-                        let sx = sx - offset.get();
+                    if let Some(mut caret) = layout.locate_caret(source, upstream) {
+                        let sx = f32::from(caret.line.left()) - offset.get();
                         if sx < 0.0 || sx > *w { return None; }
                         // 手动滚动后屏外光标不穿出容器；IME 与可见光标使用同一落点。
-                        return Some((x + sx.min((w - crate::layout::CARET_WIDTH).max(0.0)), y + sy, h));
+                        caret.line.origin.x = px(sx.min((w - crate::layout::CARET_WIDTH).max(0.0)));
+                        return Some(caret.translated(*x, *y));
                     }
                 }
                 continue;
             }
-            if let DisplayItem::Image { x, y, w, h, source: range, .. } = item {
+            if let DisplayItem::Image { x, y, w, h, source: range, .. }
+                | DisplayItem::Embed { x, y, w, h, source: range, .. }
+                | DisplayItem::BlockControls { x, y, w, h, source: range, kind: "rule", .. } = item {
                 if range.start <= source && source <= range.end {
                     let caret_x = if source == range.start { *x } else { x + w };
-                    let caret = (caret_x, *y, *h);
+                    let caret = Caret::new(caret_x, *y, *h);
                     if source < range.end || upstream { return Some(caret); }
                     // 文末虚拟续写行可能与图片右缘共用同一字节。
                     image_end = Some(caret);
@@ -654,13 +699,15 @@ impl BlockLayout {
                 let delta = source.abs_diff(at);
                 if delta >= distance { continue; }
                 let byte = segment.mapping().to_display(at,at>segment.source&&!segment.exact);
-                let row = layout.caret_row(byte, upstream);
-                let cx = layout.x_in_line(&layout.lines[row], byte);
-                best = Some((x+cx,y+row as f32*layout.line_height,layout.line_height));
+                best = Some((x, y, layout, byte));
                 distance = delta;
             }
         }
-        if distance == 0 { best } else { image_end.or(best) }
+        if distance != 0 && image_end.is_some() { return image_end; }
+        let (x, y, layout, byte) = best?;
+        let row = layout.caret_row(byte, upstream);
+        let cx = layout.x_in_line(&layout.lines[row], byte);
+        Some(layout.caret_box(x + cx, y + row as f32 * layout.line_height, row, byte))
     }
 }
 
@@ -1017,8 +1064,8 @@ struct Builder<'a> {
     line_height: f32,
     pending_gap: f32,
     heading: Option<u8>,
-    images: Vec<PendingImage>,
-    image_only: bool,
+    /// 本行已经输出块图，换行时不再为光标锚点单独排出空行。
+    block_images: bool,
     in_html_block: bool,
     /// `<p align="...">` 包裹图片时的对齐方式。
     html_align: Option<String>,
@@ -1030,14 +1077,6 @@ struct Builder<'a> {
     details:Vec<usize>,
     details_frames: Vec<(usize, f32)>,
     closed_details:std::collections::HashSet<usize>,
-}
-
-struct PendingImage {
-    url: String,
-    alt: String,
-    align: Option<String>,
-    width: Option<ImageWidth>,
-    source:Range<usize>,
 }
 
 /// 只处理同一语义窗口内由独立 HTML 块包围的 Markdown。遇到其它 HTML 块即放弃
@@ -1089,12 +1128,40 @@ fn alignment_marker(raw: &str) -> bool {
 pub fn layout_parsed(parsed: &ParsedWindow, revealed: &[Range<usize>], details_open:&std::collections::BTreeMap<u64,bool>,width: f32, env: &RenderEnv, window: &Window) -> BlockLayout {
     let closed:Vec<_>=parsed.details.iter().filter(|block|!details_open.get(&(parsed.identity.from_byte+block.source.start as u64)).copied().unwrap_or(block.default_open)).collect();
     let starts:Vec<_>=closed.iter().map(|block|block.source.start).collect();
-    let events=parsed.with_blank_paragraphs(parsed.display_events(revealed)).into_iter().filter(|(_,range)|!closed.iter().any(|block|block.body.start<=range.start&&range.end<=block.body.end));
-    layout_events(parsed, width, env, window, events, revealed, Some(&parsed.context), &starts)
+    let mut events = parsed.with_blank_paragraphs(parsed.display_events(revealed));
+    if !closed.is_empty() {
+        events.retain(|(_, range)| !closed.iter().any(|block| block.body.start <= range.start && range.end <= block.body.end));
+    }
+    layout_events(parsed, width, env, window, events.into_iter(), revealed, Some(&parsed.context), &starts)
+}
+
+/// 看当前行的显示事件。图片的替代文字、宽度属性和外层链接都不算正文。
+/// 只在行首图片或精细排版的软换行处查看，遇到实际文字就停。
+fn image_line(parsed: &ParsedWindow, events: &[(Event<'_>, Range<usize>)], first_end: Option<usize>) -> bool {
+    let source = &parsed.source;
+    let mut image_end = first_end.unwrap_or(0);
+    for (event, span) in events {
+        if matches!(event, Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::BlockQuote(_))) {
+            break;
+        }
+        if span.end <= image_end { continue; }
+        match event {
+            Event::Start(Tag::Image { .. }) if !parsed.context.reference_target_pending(span) => {
+                let attrs = image_properties::markdown_attributes(&source[span.end..]);
+                image_end = span.end + attrs.map_or(0, |(len, ..)| len);
+            }
+            Event::Start(Tag::Link { .. } | Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::End(TagEnd::Link | TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {}
+            Event::Text(_) if source[span.start.max(image_end)..span.end].trim().is_empty() => {}
+            Event::SoftBreak | Event::HardBreak | Event::Start(Tag::List(_)) => break,
+            _ => return false,
+        }
+    }
+    image_end > 0
 }
 
 fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window: &Window,
-    events: impl Iterator<Item=(Event<'a>, Range<usize>)>, revealed: &[Range<usize>],context:Option<&crate::nomo_mark::protocol::ParseContext>,closed_details:&[usize]) -> BlockLayout {
+    mut events: std::vec::IntoIter<(Event<'a>, Range<usize>)>, revealed: &[Range<usize>],context:Option<&crate::nomo_mark::protocol::ParseContext>,closed_details:&[usize]) -> BlockLayout {
     let source = parsed.source.as_ref();
     let html_tables = parsed.html_tables.as_slice();
     let html_fragments = parsed.html_fragments.as_slice();
@@ -1120,8 +1187,7 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
         line_height: metrics.body_line_height(),
         pending_gap: 0.0,
         heading: None,
-        images: Vec::new(),
-        image_only: true,
+        block_images: false,
         in_html_block: false,
         html_align: None,
         controlled: context.is_some(),
@@ -1163,7 +1229,6 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
         return builder.finish(context.is_some_and(|context| context.has_following_block));
     }
     use crate::nomo_mark::table_inline;
-    let mut events = events.peekable();
     let mut image_attributes = None;
     while let Some((event, range)) = events.next() {
         let Some((event, range)) = table_inline::after_atom(source, event, range, &image_attributes) else { continue; };
@@ -1172,14 +1237,14 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
             builder.items.push(DisplayItem::BlockControls { x: builder.indent, y: builder.y, w: builder.width - builder.indent,
                 h: *height, source: edited.clone(), kind: "object-edit" });
             builder.y += height; builder.gap(metrics.paragraph_gap());
-            while events.peek().is_some_and(|(_, span)| span.start < edited.end) { events.next(); }
+            while events.as_slice().first().is_some_and(|(_, span)| span.start < edited.end) { events.next(); }
             continue;
         }
         if builder.controlled && matches!(&event, Event::Html(html) if html.trim_start().starts_with("<!-- toc -->")) {
             if let Some(end) = source[range.start..].find("<!-- /toc -->") {
                 let end = range.start + end + "<!-- /toc -->".len();
                 builder.toc(range.start..end);
-                while events.peek().is_some_and(|(_, range)| range.start < end) { events.next(); }
+                while events.as_slice().first().is_some_and(|(_, range)| range.start < end) { events.next(); }
                 builder.in_html_block = false;
                 continue;
             }
@@ -1230,7 +1295,7 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                         && text_map.last().is_some_and(|seg| seg.source_end == range.end)
                         && source[..range.end].ends_with('\n');
                     let body = if open_tail { text.as_str() } else { text.strip_suffix('\n').unwrap_or(&text) };
-                    builder.code_block(&lang, body, text_start.unwrap_or(empty_start), &text_map, range.start);
+                    builder.code_block(&lang, body, text_start.unwrap_or(empty_start), &text_map, range.clone());
                 }
                 Tag::List(start) => {
                     builder.flush_paragraph();
@@ -1256,7 +1321,7 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                     builder.containers.push(Container::Item { marker_pending: true, number, depth, task: None });
                     let raw=source[range.clone()].trim_end_matches(['\r','\n']);
                     // 行尾的 "-"、"1." 也会被解析为空列表项，未输入空格时仍须保留行高和光标锚点。
-                    let empty_item = events.peek().is_some_and(|(event, _)| matches!(event, Event::End(TagEnd::Item)));
+                    let empty_item = events.as_slice().first().is_some_and(|(event, _)| matches!(event, Event::End(TagEnd::Item)));
                     if builder.controlled && (empty_item || crate::nomo_mark::commands::structural_prefix_len(raw)==Some(raw.len())) {
                         builder.empty_anchor(range.start+raw.len());
                     }
@@ -1299,24 +1364,31 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                     image_attributes = (range.end < image_source.end).then_some(range.end..image_source.end);
 
                     let style = InlineStyle { color: ColorRole::Link, ..Default::default() };
-                    if !pending && embedded_display(&image.src) {
-                        let atom = crate::nomo_mark::html_table::InlineAtom::Image {
-                            src: image.src.clone(), alt: image.alt.clone(), width: ImageWidth::parse(&image.width), height: None, align: None,
-                        };
-                        push_table_atom(&mut builder.para, &atom, image_source.clone(), style, env, builder.window);
-                    } else {
+                    if pending {
                         let label = if image.alt.is_empty() { &image.src } else { &image.alt };
                         builder.para.push(&env.locale.app_format("editor.imageLabel", &[("label", label)]), style, Some((image_source.start, false)));
                         if let Some(map) = builder.para.map.last_mut() { map.source_end = image_source.end; }
+                        continue;
                     }
-                    if !pending {
-                        builder.images.push(PendingImage {
-                            url: image.src,
-                            alt: image.alt,
-                            align: (!image.align.is_empty()).then_some(image.align).or_else(|| builder.html_align.clone()),
-                            width: ImageWidth::parse(&image.width),
-                            source: image_source,
-                        });
+                    let width = ImageWidth::parse(&image.width);
+                    // 只在第一张图判断一次，避免每张图都扫描同一行或重复请求尺寸。
+                    if builder.block_images || (builder.para.text.trim_start().is_empty()
+                        && (env.base_dir.is_some() || embedded_display(&image.src))
+                        && image_line(parsed, events.as_slice(), Some(image_source.end))) {
+                        let align = (!image.align.is_empty()).then_some(image.align).or_else(|| builder.html_align.clone());
+                        builder.apply_gap();
+                        builder.draw_marker();
+                        builder.image_with(&image.src, &image.alt, width, align.as_deref(), image_source);
+                        builder.block_images = true;
+                        continue;
+                    }
+                    let atom = crate::nomo_mark::html_table::InlineAtom::Image {
+                        src: image.src, alt: image.alt, width, height: None, align: None,
+                    };
+                    let index = builder.para.objects.len();
+                    push_table_atom(&mut builder.para, &atom, image_source, style, env, builder.window);
+                    if width.is_none() && let Some(object) = builder.para.objects.get_mut(index) {
+                        fit_inline_image(object, builder.line_height);
                     }
                 }
                 Tag::HtmlBlock => {
@@ -1392,6 +1464,8 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                     }
                 }
                 TagEnd::Item => {
+                    // 紧凑列表没有段落分隔，块图后沿用列表项自己的间距。
+                    if builder.block_images { builder.pending_gap = 0.0; }
                     builder.flush_paragraph();
                     builder.inline.end_html();
                     builder.containers.pop();
@@ -1419,7 +1493,6 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
             },
             Event::Text(text) => {
                 if builder.controlled && text.is_empty() && range.is_empty() { builder.empty_anchor(range.start); }
-                builder.image_only &= text.trim().is_empty();
                 let exact = text.len() == range.len() && source.get(range.clone()) == Some(text.as_ref());
                 let mut style = builder.inline.style(&builder.base);
                 if is_revealed(revealed, range.clone()) { style.color = ColorRole::Muted; }
@@ -1427,39 +1500,34 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                 if let Some(map) = builder.para.map.last_mut() { map.source_end = range.end; }
             }
             Event::Code(_) if !env.inline_code => {
-                builder.image_only = false;
                 let raw = &source[range.clone()];
                 let style = builder.inline.style(&builder.base);
                 builder.para.push(raw, style, Some((range.start, true)));
             }
             Event::Code(code) => {
-                builder.image_only = false;
                 let slice = &source[range.clone()];
                 let inner = slice.find(code.as_ref()).map_or(range.start, |at| range.start + at);
                 let style = InlineStyle { mono: true, code_bg: true, color: ColorRole::InlineCode, ..builder.inline.style(&builder.base) };
                 builder.para.push(&code, style, Some((inner, slice.contains(code.as_ref()))));
             }
             Event::InlineMath(tex) => {
-                builder.image_only = false;
                 if !push_math_input(&mut builder.para, &range, builder.font_size, builder.width - builder.indent, env) {
                     let delimiter = if source[range.clone()].starts_with(r"\(") { 2 } else { 1 };
                     builder.inline_math(&tex, range.start + delimiter);
                     if let Some(map) = builder.para.map.last_mut() { map.source_end = range.end; }
                 }
             }
-            Event::DisplayMath(tex) => builder.display_math(&tex, range.start + 2),
+            Event::DisplayMath(tex) => builder.display_math(&tex, range.clone()),
             Event::InlineHtml(html) if crate::nomo_mark::comments::is_lint_directive(&html) => {},
             Event::InlineHtml(html) if builder.controlled && crate::nomo_mark::comments::content(&html).is_some() => {
-                builder.image_only = false;
                 let content = crate::nomo_mark::comments::content(&html).unwrap();
                 push_comment(&mut builder.para, &content, range, builder.font_size, env, window);
             }
             Event::InlineHtml(html) => {
                 if let Some(run) = builder.controlled.then(|| crate::nomo_mark::comments::span_at(source, range.start)).flatten() {
                     if let Some(crate::nomo_mark::html_table::InlineAtom::Comment(content)) = run.atom {
-                        builder.image_only = false;
                         push_comment(&mut builder.para, &content, run.source.clone(), builder.font_size, env, window);
-                        while events.peek().is_some_and(|(event, range)| !matches!(event, Event::Start(_) | Event::End(_))
+                        while events.as_slice().first().is_some_and(|(event, range)| !matches!(event, Event::Start(_) | Event::End(_))
                             && run.source.start <= range.start && range.end <= run.source.end) { events.next(); }
                         continue;
                     }
@@ -1469,7 +1537,6 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                     && run.source == range
                     && let Some(atom @ crate::nomo_mark::html_table::InlineAtom::Image { .. }) = run.atom
                 {
-                    builder.image_only = false;
                     let style = builder.inline.style(&builder.base);
                     push_table_atom(&mut builder.para, &atom, range, style, env, window);
                     continue;
@@ -1478,7 +1545,6 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                 Some(true) => {}
                 Some(false) => builder.line_break(range),
                 None => {
-                    builder.image_only = false;
                     let style = InlineStyle { mono: true, color: ColorRole::Muted, ..Default::default() };
                     builder.para.push(&html, style, Some((range.start, html.len() == range.len())));
                 }
@@ -1496,13 +1562,12 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                 }
             }
             Event::FootnoteReference(label) => {
-                builder.image_only = false;
                 let style = InlineStyle { color: ColorRole::Link, shift: 1, footnote: true, ..builder.base.clone() };
                 builder.para.push(&label, style, Some((range.start, false)));
                 if let Some(map) = builder.para.map.last_mut() { map.source_end = range.end; }
             }
             Event::SoftBreak => {
-                if env.wrap != Wrap::KnuthPlass {
+                if env.wrap != Wrap::KnuthPlass || builder.block_images || image_line(parsed, events.as_slice(), None) {
                     builder.line_break(range);
                     continue;
                 }
@@ -1577,7 +1642,13 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
         return;
     }
     let start = para.text.len();
-    let mut fallback = atom.display_text();
+    let mut fallback = match atom {
+        InlineAtom::Image { src, alt, .. } => {
+            let label = if alt.is_empty() && !embedded_display(src) && !src.contains("://") { src } else { alt };
+            env.locale.app_format("editor.imageLabel", &[("label", label)])
+        }
+        _ => atom.display_text(),
+    };
     let object = match atom {
         InlineAtom::Math(tex) => {
             let (key, state) = (env.embed)(EmbedKind::Math { display: false }, tex);
@@ -1623,6 +1694,17 @@ fn push_table_atom(para: &mut ParaBuilder, atom: &crate::nomo_mark::html_table::
         });
     }
     if let Some(map) = para.map.last_mut() { map.source_end = range.end; }
+}
+
+/// 同一段的所有折行共用行高。未指定宽度的行内图最多占一行，避免大图撑高相邻文字行。
+fn fit_inline_image(image: &mut InlineObject, line_height: f32) {
+    let height = image.ascent + image.descent;
+    if height > line_height {
+        let scale = line_height / height;
+        image.width *= scale;
+        image.ascent *= scale;
+        image.descent *= scale;
+    }
 }
 
 fn inline_image_dimensions(w: u32, h: u32, width: Option<ImageWidth>, height: Option<f32>, zoom: f32) -> (f32, f32, Option<f32>) {
@@ -1786,8 +1868,6 @@ impl Builder<'_> {
             self.gap(self.env.metrics.paragraph_gap());
         }
         self.base = if self.heading.is_some() { self.base.clone() } else { self.base_for_container() };
-        self.image_only = true;
-        self.images.clear();
     }
 
     fn begin_heading(&mut self, level: u8) {
@@ -1809,18 +1889,7 @@ impl Builder<'_> {
     }
 
     fn end_paragraph(&mut self) {
-        // 只含图片的段落按块级图片渲染。
-        if self.image_only && !self.images.is_empty() && (self.env.base_dir.is_some()
-            || self.images.iter().all(|image| embedded_display(&image.url))) {
-            let images = std::mem::take(&mut self.images);
-            self.para = ParaBuilder::new();
-            for image in images {
-                self.image_with(&image.url, &image.alt, image.width, image.align.as_deref(),image.source);
-            }
-        } else {
-            self.flush_paragraph();
-        }
-        self.images.clear();
+        self.flush_paragraph();
         self.gap(paragraph_end_gap(&self.containers, self.env.metrics.paragraph_gap()));
     }
 
@@ -1842,6 +1911,10 @@ impl Builder<'_> {
         self.para.map.push(MapSeg{text:self.para.text.len()..self.para.text.len(),source:at,source_end:at,exact:true});
     }
     fn flush_paragraph(&mut self) {
+        if std::mem::take(&mut self.block_images) && self.para.text.trim().is_empty() {
+            self.para = ParaBuilder::new();
+            return;
+        }
         if self.para.is_empty() {
             return;
         }
@@ -1878,7 +1951,6 @@ impl Builder<'_> {
     /// 硬换行：结束当前视觉段，下一段紧贴（无段距），保持同一缩进与样式。
     fn line_break(&mut self, source: Range<usize>) {
         if self.controlled {
-            self.image_only = false;
             self.empty_anchor(source.start);
         }
         self.flush_paragraph_continued();
@@ -1984,13 +2056,14 @@ impl Builder<'_> {
         self.gap(18.0 * self.env.metrics.zoom);
     }
 
-    fn code_block(&mut self, lang: &str, text: &str, text_start: usize, text_map:&[MapSeg], block_start: usize) {
+    fn code_block(&mut self, lang: &str, text: &str, text_start: usize, text_map:&[MapSeg], span: Range<usize>) {
+        let block_start = span.start;
         self.flush_paragraph();
         if self.controlled && self.code_slice.is_none_or(|(_, bytes, _)| bytes == 0) { self.gap(18.0 * self.env.metrics.zoom); }
         self.apply_gap();
         let mut failure = None;
         if lang == "mermaid" && !text.trim().is_empty() {
-            match self.mermaid(text, text_start, block_start) {
+            match self.mermaid(text, span) {
                 Ok(()) => {
                     self.gap(self.env.metrics.paragraph_gap());
                     return;
@@ -2098,7 +2171,7 @@ impl Builder<'_> {
     }
 
     /// 块级公式：就绪时居中显示位图（过宽时等比缩小到可用宽度）；渲染中或失败时显示源码框，失败另附原因。
-    fn display_math(&mut self, tex: &str, source: usize) {
+    fn display_math(&mut self, tex: &str, span: Range<usize>) {
         self.flush_paragraph();
         self.apply_gap();
         let metrics = self.env.metrics;
@@ -2110,7 +2183,7 @@ impl Builder<'_> {
             let h = note.height();
             self.items.push(DisplayItem::Text { x: self.indent + (width - note.max_line_width()) / 2.0,
                 y: self.y + 8.0 * metrics.zoom, layout: note,
-                map: vec![MapSeg { text: 0..placeholder.len(), source, source_end: source + tex.len(), exact: false }] });
+                map: vec![MapSeg { text: 0..placeholder.len(), source: span.start, source_end: span.end, exact: false }] });
             self.y += h + 16.0 * metrics.zoom;
             self.gap(metrics.paragraph_gap());
             return;
@@ -2121,9 +2194,9 @@ impl Builder<'_> {
             let top = self.y;
             let first = self.items.len();
             let (x, w, h) = self.fit_wide(info.width, info.height);
-            self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source });
+            self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source: span.clone() });
             self.y += h + pad * 2.0;
-            self.wrap_horizontal(first, source..source + tex.len(), top, width, w);
+            self.wrap_horizontal(first, span, top, width, w);
             self.gap(metrics.paragraph_gap());
             return;
         }
@@ -2138,7 +2211,7 @@ impl Builder<'_> {
         let note_height = note.as_ref().map_or(0.0, |note| note.height());
         let height = layout.height() + note_height + 20.0 * metrics.zoom;
         self.items.push(DisplayItem::Rect { x: self.indent, y: self.y, w: width, h: height, paint: Paint::CodeBg, radius: 8.0, border: None });
-        let map = vec![MapSeg { text: 0..spec.text.len(), source, source_end: source + 1, exact: false }];
+        let map = vec![MapSeg { text: 0..spec.text.len(), source: span.start, source_end: span.end, exact: false }];
         self.items.push(DisplayItem::Text { x: self.indent + (width - text_width) / 2.0, y: self.y + 10.0 * metrics.zoom, layout: layout.clone(), map });
         if let Some(note) = note {
             self.items.push(DisplayItem::Text { x: self.indent + 16.0, y: self.y + 10.0 * metrics.zoom + layout.height(), layout: note, map: Vec::new() });
@@ -2166,7 +2239,7 @@ impl Builder<'_> {
 
     /// Mermaid 代码块：就绪时居中显示，过宽时在本节点内滚动；渲染中显示占位框。
     /// 返回 Ok 表示已按图表处理；Err 携带失败原因，调用方退回代码块并在标签中显示原因。
-    fn mermaid(&mut self, text: &str, source: usize, block_start: usize) -> Result<(), String> {
+    fn mermaid(&mut self, text: &str, span: Range<usize>) -> Result<(), String> {
         let metrics = self.env.metrics;
         let width = self.width - self.indent;
         let (key, state) = (self.env.embed)(EmbedKind::Mermaid, text);
@@ -2174,7 +2247,7 @@ impl Builder<'_> {
             // 工具栏属于节点容器，不随位图居中或横向滚动移动，也不遮住图表内容。
             let height = 32.0 * metrics.zoom;
             self.items.push(DisplayItem::BlockControls { x: self.indent, y: self.y, w: width, h: height,
-                source: block_start..source + text.len(), kind: "diagram-toolbar" });
+                source: span.clone(), kind: "diagram-toolbar" });
             self.y += height;
         }
         match state {
@@ -2183,9 +2256,9 @@ impl Builder<'_> {
                 let top = self.y;
                 let first = self.items.len();
                 let (x, w, h) = self.fit_wide(info.width, info.height);
-                self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source });
+                self.items.push(DisplayItem::Embed { x, y: self.y + pad, w, h, key, source: span.clone() });
                 self.y += h + pad * 2.0;
-                self.wrap_horizontal(first, source..source + text.len(), top, width, w);
+                self.wrap_horizontal(first, span, top, width, w);
                 Ok(())
             }
             EmbedState::Pending | EmbedState::Failed(_) if self.controlled || matches!(&state, EmbedState::Pending) => {
@@ -2197,7 +2270,8 @@ impl Builder<'_> {
                 self.items.push(DisplayItem::Rect { x: self.indent, y: self.y, w: width, h, paint: Paint::CodeBg, radius: 8.0, border: Some(Paint::CodeBorder) });
                 let note = Rc::new(self.note_layout(label, color, width - 32.0));
                 let note_width = note.max_line_width();
-                self.items.push(DisplayItem::Text { x: self.indent + (width - note_width) / 2.0, y: self.y + (h - note.height()) / 2.0, layout: note, map: Vec::new() });
+                self.items.push(DisplayItem::Text { x: self.indent + (width - note_width) / 2.0, y: self.y + (h - note.height()) / 2.0,
+                    map: vec![MapSeg { text: 0..note.text.len(), source: span.start, source_end: span.end, exact: false }], layout: note });
                 self.y += h;
                 Ok(())
             }
@@ -2888,7 +2962,7 @@ impl Builder<'_> {
                     } else {
                         let (text_x, layout, _) = &laid[column];
                         cells_out.push(DisplayItem::ImplicitTableCell {
-                            x, y, w: widths[column], h: height, caret: (*text_x - x, pad_y, layout.line_height),
+                            x, y, w: widths[column], h: height, caret: layout.caret_box(*text_x - x, pad_y, 0, 0),
                             table: table.source.start, row, cell: ImplicitCell { row_end: *row_end, column },
                         });
                     }
@@ -2964,6 +3038,27 @@ pub(crate) fn percent_decode(url: &str) -> String {
 mod tests {
     use super::{Container, ParaBuilder, map_to_source, paragraph_end_gap};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    #[test]
+    fn selection_covers_both_edges_of_block_objects() {
+        use super::{BlockLayout, DisplayItem};
+        use crate::nomo_mark::navigation::CursorUnit::Grapheme;
+        for item in [
+            DisplayItem::Embed { x: 4., y: 0., w: 60., h: 25., key: 1, source: 12..32 },
+            DisplayItem::BlockControls { x: 4., y: 0., w: 60., h: 25., source: 12..32, kind: "rule" },
+            DisplayItem::Image { x: 4., y: 0., w: 60., h: 25., source: 12..32, path: None },
+        ] {
+            let layout = BlockLayout { height: 25., items: vec![item] };
+            assert_eq!(layout.pointer_source_at(5., 4.), Some(12));
+            assert_eq!(layout.pointer_source_at(63., 4.), Some(32));
+            assert_eq!(layout.pointer_selection_at(55., 4., false), Some(12..32));
+            assert_eq!(layout.horizontal_caret(12, Grapheme, true), Some(32));
+            assert_eq!(layout.horizontal_caret(32, Grapheme, false), Some(12));
+            assert_eq!(layout.caret_at(32), Some((64.,0.,25.)));
+            assert_eq!(layout.source_rects_clipped(8..32, 0.0..30.), vec![(4.,0.,60.,25.)]);
+            assert!(layout.source_rects_clipped(32..36, 0.0..30.).is_empty());
+        }
+    }
 
     #[test]
     fn html_alignment_requires_complete_markdown_wrapper_in_window() {
@@ -3054,6 +3149,67 @@ mod tests {
             Some(crate::nomo_mark::html_table::InlineAtom::Comment(text)) => Some(text.as_str()), _ => None,
         }).collect();
         assert_eq!(comments, ["ordinary comment"]);
+    }
+
+    #[test]
+    fn markdown_image_line_keeps_caption_separate_without_blank_line() {
+        use crate::nomo_mark::{parse, table_inline};
+        let figure = "![图2-6 视网膜组织示意图](images/fig2-6.jpg)";
+        let caption = "*图2-6 视网膜组织示意图（PDF 54）*";
+        for newline in ["\n", "\r\n", "  \n", "\\\r\n"] {
+            let source = format!("{figure}{newline}{caption}");
+            let parsed = parse::fixture(&source);
+            let mut events = parsed.with_blank_paragraphs(parsed.display_events(&[])).into_iter();
+            assert!(matches!(events.next(), Some((Event::Start(Tag::Paragraph), _))));
+            let Some((Event::Start(Tag::Image { dest_url, title, .. }), span)) = events.next() else { panic!("missing image") };
+            let (image, range) = table_inline::image(&source, &mut events, &dest_url, &title, span);
+            assert_eq!(image.src, "images/fig2-6.jpg");
+            assert_eq!(image.alt, "图2-6 视网膜组织示意图");
+            assert_eq!(&source[range.clone()], figure);
+            assert!(super::image_line(&parsed, events.as_slice(), Some(range.end)));
+            assert!(matches!(events.next(), Some((Event::SoftBreak | Event::HardBreak, _))));
+            assert!(!super::image_line(&parsed, events.as_slice(), None));
+            assert!(matches!(events.next(), Some((Event::Start(Tag::Emphasis), _))));
+        }
+    }
+
+    #[test]
+    fn markdown_image_line_fits_large_inline_photo_without_enlarging_icons() {
+        let mut image = super::InlineObject {
+            at: 0, width: 640.0, width_percent: None, ascent: 315.0, descent: 45.0,
+            key: super::InlineAsset::Image("images/fig2-6.jpg".into()),
+        };
+        super::fit_inline_image(&mut image, 36.0);
+        assert_eq!((image.width, image.ascent, image.descent), (64.0, 31.5, 4.5));
+        super::fit_inline_image(&mut image, 48.0);
+        assert_eq!((image.width, image.ascent, image.descent), (64.0, 31.5, 4.5));
+    }
+
+    #[test]
+    fn markdown_image_line_distinguishes_wrapped_images_and_inline_text() {
+        use crate::nomo_mark::parse;
+        for (line, block) in [
+            ("![图](images/a.jpg)", true),
+            ("[![图](images/a.jpg)](doc.md)", true),
+            ("![图](images/a.jpg){width=75% align=right}", true),
+            ("![图](a.jpg) ![图二](b.jpg)", true),
+            ("![图标](a.png) 后文", false),
+            ("![图标](a.png){width=32}后文", false),
+            ("前文 ![图标](a.png)", false),
+            ("[![图标](a.png) 链接文字](doc.md)", false),
+            ("*普通斜体*", false),
+        ] {
+            let parsed = parse::fixture(&format!("说明\n{line}\n*图注*"));
+            let mut events = parsed.with_blank_paragraphs(parsed.display_events(&[])).into_iter();
+            events.find(|(e, _)| matches!(e, Event::SoftBreak)).unwrap();
+            assert_eq!(super::image_line(&parsed, events.as_slice(), None), block, "{line}");
+        }
+        let parsed = parse::fixture("- ![图](a.png)\n  - ![图二](b.png)\n- 下一条");
+        let mut events = parsed.with_blank_paragraphs(parsed.display_events(&[])).into_iter();
+        for _ in 0..2 {
+            events.find(|(e, _)| matches!(e, Event::Start(Tag::Item))).unwrap();
+            assert!(super::image_line(&parsed, events.as_slice(), None));
+        }
     }
 
     #[test]

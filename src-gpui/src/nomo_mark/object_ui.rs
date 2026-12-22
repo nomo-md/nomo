@@ -824,9 +824,9 @@ impl NomoMark {
         }
         self.horizontal(forward, false, false, cx);
     }
-    pub(super) fn enter_block_at(&mut self, at: usize, last: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.effective_mode() != ViewMode::Semantic || self.auxiliary_input || self.object.is_some() { return false; }
-        let target = super::super::comments::at(&self.host.parsed, at).map(|(range, _)| (range, ObjectKind::InlineComment))
+    pub(super) fn block_target(&self, at: usize) -> Option<(Range<usize>, ObjectKind)> {
+        if self.effective_mode() != ViewMode::Semantic || self.auxiliary_input || self.object.is_some() || self.host.editing_locked() { return None; }
+        super::super::comments::at(&self.host.parsed, at).map(|(range, _)| (range, ObjectKind::InlineComment))
             .or_else(|| super::super::table_inline::atom_at(&self.host.parsed, at).filter(|run| matches!(run.atom, Some(super::super::html_table::InlineAtom::Math(_)))).map(|run| (run.source, ObjectKind::InlineMath)))
             .or_else(|| self.host.parsed.events.iter().find_map(|(event, range)| {
             if !range.contains(&at) { return None; }
@@ -842,8 +842,10 @@ impl NomoMark {
                 _ => return None,
             };
             Some((range.clone(), kind))
-        }));
-        let Some((range, kind)) = target else { return false; };
+        }))
+    }
+    pub(super) fn enter_block_at(&mut self, at: usize, last: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((range, kind)) = self.block_target(at) else { return false; };
         let start = range.start;
         self.move_to(at, false, cx);
         if self.host.pending_count() != 0 || self.host.presentation == Presentation::Preparing {

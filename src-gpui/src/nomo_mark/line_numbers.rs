@@ -23,6 +23,8 @@ pub(super) fn inset(gutter: f32, left: f32, available: f32) -> f32 {
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Origin {
     pub first: u64,
+    /// 单栏语义编辑按实际显示项编号。双栏的语义侧仍使用 Markdown 源行。
+    pub continuous: bool,
     pub continuation: bool,
     pub last_window: bool,
     pub gutter: f32,
@@ -32,6 +34,55 @@ pub(super) struct Origin {
 pub(super) fn shifted(first: u64, old_end: u64, new_end: u64) -> u64 {
     if first == 0 || old_end == 0 { return first; }
     first.saturating_sub(old_end) + new_end
+}
+
+/// 单栏语义编辑的行数前缀和。每个已发布的组只存一个 u64，随分组替换或关闭行号释放。
+/// 用树状数组在本地输入、展开折叠块时修正一组，不用逐一改写后面所有窗口的行号。
+#[derive(Default)]
+pub(super) struct BodyIndex {
+    tree: Vec<u64>,
+    typography: bool,
+}
+
+impl BodyIndex {
+    pub fn sync(&mut self, groups: &[Group], typography: bool) {
+        if self.typography != typography {
+            self.tree.clear();
+            self.typography = typography;
+        }
+        // 未发布的尾部占位会被下一批分组替换，不参与累计。
+        let len = groups.len() - usize::from(groups.last().is_some_and(Group::is_pending));
+        for group in &groups[self.tree.len()..len] {
+            let rows = group.body_rows;
+            let mut total = u64::from(rows.fixed) + if typography { 0 } else { u64::from(rows.soft) };
+            // 新区间可以跨越上次追加的边界，合并左边已经完成的子区间。
+            let mut end = self.tree.len();
+            let left = end & (end + 1);
+            while end > left {
+                total += self.tree[end - 1];
+                end &= end - 1;
+            }
+            self.tree.push(total);
+        }
+    }
+
+    pub fn first(&self, mut index: usize) -> u64 {
+        let mut first = 1;
+        while index > 0 {
+            first += self.tree[index - 1];
+            index &= index - 1;
+        }
+        first
+    }
+
+    pub fn measure(&mut self, mut i: usize, rows: u64) {
+        let old = self.first(i + 1) - self.first(i);
+        if old == rows { return; }
+        while i < self.tree.len() {
+            self.tree[i] = self.tree[i] - old + rows;
+            i |= i + 1;
+        }
+    }
 }
 
 /// 仅超大对象内部的任意字节切点缺少行号。沿用最近的已知页边界，
@@ -113,45 +164,70 @@ impl Numbers {
         Self::from_anchors(source, anchors)
     }
 
-    fn from_anchors(source: &str, mut anchors: Vec<(usize, f32)>) -> Self {
+    fn from_anchors(source: &str, mut anchors: Vec<(Range<usize>, f32)>) -> Self {
         // 表格文字和块控件的绘制层次可能与源码顺序不同。只顺序走一次窗口内的换行符。
-        anchors.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        anchors.sort_unstable_by(|a, b| a.0.start.cmp(&b.0.start).then_with(|| a.1.total_cmp(&b.1)));
         let mut rows = Vec::<Row>::with_capacity(anchors.len());
         let mut breaks = 0;
         let mut previous = 0;
-        for (byte, center) in anchors {
+        let mut covered = 0;
+        for (range, center) in anchors {
+            let byte = range.start;
             let Some(span) = source.get(previous..byte) else { continue; };
             if span.ends_with('\r') && source.as_bytes().get(byte) == Some(&b'\n') { continue; }
             breaks += crate::text_document::line_count(span);
             previous = byte;
             let offset = breaks as u32;
-            if rows.last().is_some_and(|row| row.offset == offset || center - row.center < 1.0) { continue; }
-            // 标题标记、列表符号可能藏在第一个可见字之前，光标落在这些位置仍属于同一行。
-            let start = source[..byte].rfind(['\r', '\n']).map_or(0, |i| i + 1) as u32;
-            rows.push(Row { offset, start, center });
+            if rows.last().is_some_and(|row| center - row.center < 1.0) { continue; }
+            // 同一行源码可以包含多个 HTML 段落。只合并已覆盖的文字和折行，
+            // 同行下一段从自己的字节位置开始命中，首段仍包含隐藏的 Markdown 标记。
+            let start = if rows.last().is_some_and(|row| row.offset == offset) {
+                if byte < covered { continue; }
+                byte
+            } else {
+                source[..byte].rfind(['\r', '\n']).map_or(0, |i| i + 1)
+            };
+            covered = range.end.max(byte + 1);
+            rows.push(Row { offset, start: start as u32, center });
         }
         breaks += crate::text_document::line_count(&source[previous..]);
         Self { rows, breaks, ends_with_break: source.ends_with(['\r', '\n']) }
     }
 
+    /// 续片的第一行归上一片，非文末的尾部输入位置归下一片。先去重，再按屏幕裁切。
+    fn owned(&self, continuation: bool, last_window: bool) -> Range<usize> {
+        let start = usize::from(continuation && self.rows.first().is_some_and(|r| r.offset == 0));
+        let tail = !last_window && self.ends_with_break
+            && self.rows.last().is_some_and(|r| u64::from(r.offset) == self.breaks);
+        start..(self.rows.len() - usize::from(tail)).max(start)
+    }
+
+    pub fn body_count(&self, continuation: bool) -> u64 {
+        self.owned(continuation, false).len() as u64
+    }
+
+    fn number(&self, origin: Origin, first: usize, index: usize) -> u64 {
+        origin.first + if origin.continuous { (index - first) as u64 } else { u64::from(self.rows[index].offset) }
+    }
+
     fn visible(&self, origin: Origin, clip: Range<f32>) -> impl Iterator<Item = (u64, f32)> + '_ {
-        let start = self.rows.partition_point(|row| row.center < clip.start);
-        self.rows[start..].iter().take_while(move |row| row.center < clip.end).filter_map(move |row| {
-            // 续片首行属于上一窗口。中间窗口末尾换行之后的空位置由下一窗口负责。
-            let offset = u64::from(row.offset);
-            if origin.first == 0 || origin.continuation && offset == 0
-                || !origin.last_window && self.ends_with_break && offset == self.breaks { return None; }
-            Some((origin.first + offset, row.center))
-        })
+        let owned = self.owned(origin.continuation, origin.last_window);
+        let first = owned.start;
+        let start = self.rows.partition_point(|row| row.center < clip.start).max(first);
+        let end = if origin.first == 0 { 0 } else { owned.end };
+        (start..end).take_while(move |&i| self.rows[i].center < clip.end)
+            .filter(move |&i| origin.continuous || i == 0 || self.rows[i - 1].offset != self.rows[i].offset)
+            .map(move |i| (self.number(origin, first, i), self.rows[i].center))
     }
 
     pub fn has_label(&self, origin: Origin, center: f32) -> bool {
         self.visible(origin, center - 0.5..center + 0.5).next().is_some()
     }
 
-    fn active(&self, caret: usize) -> Option<u64> {
-        let index = self.rows.partition_point(|row| row.start as usize <= caret);
-        Some(u64::from(self.rows.get(index.checked_sub(1)?)?.offset))
+    fn active(&self, origin: Origin, caret: usize) -> Option<u64> {
+        let index = self.rows.partition_point(|row| row.start as usize <= caret).checked_sub(1)?;
+        let owned = self.owned(origin.continuation, origin.last_window);
+        owned.contains(&index).then(|| self.number(origin, owned.start, index))
     }
 
     pub fn paint(&self, origin: Origin, bounds: Bounds<Pixels>, caret: Option<usize>, theme: &Theme,
@@ -163,7 +239,7 @@ impl Numbers {
         if clip.left() >= right || clip.top() >= bounds.bottom() || clip.bottom() <= bounds.top() { return; }
         let half = px(SIZE * zoom * 0.65);
         let visible = f32::from(clip.top() - bounds.top() - half)..f32::from(clip.bottom() - bounds.top() + half);
-        let active = caret.and_then(|at| self.active(at)).map(|offset| origin.first + offset);
+        let active = caret.and_then(|at| self.active(origin, at));
         let mouse = window.mouse_position();
         let in_gutter = window.is_window_hovered() && window.is_window_active()
             && (bounds.left() - px(origin.gutter)..bounds.left() - px(4.0 * zoom)).contains(&mouse.x);
@@ -181,27 +257,27 @@ pub(super) fn paint_fence(first: u64, bounds: Bounds<Pixels>, window: &mut Windo
     paint_label(first, bounds.left() - px(GAP * zoom), bounds.center().y, zoom, &Theme::ui(cx), false, window);
 }
 
-fn collect(layout: &BlockLayout, top: f32, body_height: f32, out: &mut Vec<(usize, f32)>) {
+fn collect(layout: &BlockLayout, top: f32, body_height: f32, out: &mut Vec<(Range<usize>, f32)>) {
     for item in &layout.items {
-        let (byte, center) = match item {
+        let (range, center) = match item {
             // 每段排版只有一个起点，自动折出来的视觉行不另行编号。
             DisplayItem::Text { y, layout, map, .. } => {
-                let Some(first) = map.first() else { continue; };
-                (first.source, y + layout.line_height / 2.0)
+                let (Some(first), Some(last)) = (map.first(), map.last()) else { continue; };
+                (first.source..last.source_end, y + layout.line_height / 2.0)
             }
             DisplayItem::Horizontal { y, layout, .. } => {
                 collect(layout, top + y, body_height, out);
                 continue;
             }
             // 代码块只标围栏首行。内部的独立编号不进入正文行号列。
-            DisplayItem::CodeHeader { y, h, source, .. } => (*source, y + h / 2.0),
-            DisplayItem::CalloutHeader { y, size, source, .. } => (*source, y + size / 2.0),
+            DisplayItem::CodeHeader { y, h, source, .. } => (*source..*source, y + h / 2.0),
+            DisplayItem::CalloutHeader { y, size, source, .. } => (*source..*source, y + size / 2.0),
             DisplayItem::Image { y, h, source, .. } | DisplayItem::BlockControls { y, h, source, .. } =>
-                (source.start, y + h.min(body_height) / 2.0),
-            DisplayItem::Embed { y, h, source, .. } => (*source, y + h.min(body_height) / 2.0),
+                (source.clone(), y + h.min(body_height) / 2.0),
+            DisplayItem::Embed { y, h, source, .. } => (source.clone(), y + h.min(body_height) / 2.0),
             _ => continue,
         };
-        out.push((byte, top + center));
+        out.push((range, top + center));
     }
 }
 
@@ -236,7 +312,49 @@ mod tests {
     }
 
     #[test]
-    fn both_panes_share_markdown_numbers_including_blanks_and_hidden_fence_lines() {
+    fn enter_numbers_each_input_paragraph_including_intentional_empty_ones() {
+        use crate::nomo_mark::commands::{apply_semantic, EditIntent::{ParagraphBreak, Replace}};
+        use pulldown_cmark::{Event, Tag};
+        let mut text = String::from("123");
+        for (step, key) in [ParagraphBreak, Replace("456".into()), ParagraphBreak, Replace("789".into()),
+            ParagraphBreak, ParagraphBreak, Replace("末段".into())].into_iter().enumerate() {
+            let parsed = parse::fixture(&text);
+            let change = apply_semantic(&parsed, DocumentSelection::caret(parsed.identity.to_byte), key).unwrap();
+            for edit in change.edits.into_iter().rev() {
+                let local = |byte: u64| (byte - parsed.identity.from_byte) as usize;
+                text.replace_range(local(edit.from_byte)..local(edit.to_byte), &edit.inserted_text);
+            }
+            let parsed = parse::fixture(&text);
+            let anchors = parsed.with_blank_paragraphs(parsed.display_events(&[])).into_iter()
+                .filter(|(event, _)| matches!(event, Event::Start(Tag::Paragraph)))
+                .enumerate().map(|(i, (_, r))| (r, i as f32 * 28.0)).collect();
+            let numbers = Numbers::from_anchors(&text, anchors);
+            let single = Origin { continuous: true, ..origin(1) };
+            let last = [2, 2, 3, 3, 4, 5, 5][step];
+            assert_eq!(labels(&numbers, single), (1..=last).collect::<Vec<_>>(), "{text:?}");
+            assert_eq!(numbers.active(single, text.len()), Some(last));
+            if step == 3 {
+                assert_eq!(text, "123\n\n456\n\n789");
+                assert_eq!(labels(&numbers, origin(1)), [1, 3, 5]);
+            }
+        }
+    }
+
+    #[test]
+    fn html_paragraphs_on_one_source_line_share_only_the_source_label() {
+        let parsed = parse::fixture("<p>A</p><p>B</p>");
+        let anchors = parsed.html_cells().enumerate()
+            .map(|(i, cell)| (cell.content.clone(), i as f32 * 28.0)).collect();
+        let numbers = Numbers::from_anchors(&parsed.source, anchors);
+        let single = Origin { continuous: true, ..origin(1) };
+        assert_eq!(labels(&numbers, single), [1, 2]);
+        assert_eq!(numbers.active(single, 11), Some(2));
+        assert_eq!(labels(&numbers, origin(1)), [1]);
+        assert_eq!(numbers.active(origin(1), 11), Some(1));
+    }
+
+    #[test]
+    fn split_panes_share_markdown_numbers_while_single_semantic_counts_visible_rows() {
         use crate::markdown::render::MapSeg;
         use pulldown_cmark::{Event, Tag};
         let text = concat!("# 海边录音手记\r\n\r\n海边的风很大 🌊\r\n\r\n## 两个收音点\r\n\r\n",
@@ -254,7 +372,7 @@ mod tests {
         let items = rows.iter().enumerate().map(|(i, row)| item(&row.range, i as f32 * 28.0)).collect();
         let source = Numbers::new(text, &BlockLayout { height: 448.0, items }, 28.0);
         assert_eq!(labels(&source, origin(1)), (1..=16).collect::<Vec<_>>());
-        assert_eq!(source.active(rows[11].range.start), Some(11));
+        assert_eq!(source.active(origin(1), rows[11].range.start), Some(12));
         assert_eq!(source.visible(origin(1), 42.0..98.0).collect::<Vec<_>>(), [(2, 42.0), (3, 70.0)]);
         // 复用解析器返回的真实字节区间，模拟折行和横向滚动的嵌套显示项。
         let fence = parsed.events.iter().find_map(|(event, range)|
@@ -273,8 +391,12 @@ mod tests {
         });
         let formatted = Numbers::new(text, &BlockLayout { height: 448.0, items }, 28.0);
         assert_eq!(labels(&formatted, origin(1)), [1, 3, 5, 7, 8, 10, 16]);
-        assert_eq!(formatted.active(0), Some(0));
-        assert_eq!(formatted.active(rows[11].range.start), Some(9));
+        assert_eq!(formatted.active(origin(1), 0), Some(1));
+        assert_eq!(formatted.active(origin(1), rows[11].range.start), Some(10));
+        let single = Origin { continuous: true, ..origin(1) };
+        assert_eq!(labels(&formatted, single), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(formatted.active(single, rows[11].range.start), Some(6));
+        assert_eq!(formatted.visible(single, 252.0..280.0).next(), Some((6, 266.0)));
         assert!(formatted.has_label(origin(1), 266.0));
         assert!(!formatted.has_label(origin(1), 294.0));
         assert_eq!(formatted.visible(origin(1), 252.0..280.0).next(), Some((10, 266.0)));
@@ -282,15 +404,21 @@ mod tests {
 
     #[test]
     fn split_long_line_and_intermediate_trailing_empty_row_have_one_owner() {
-        let numbers = Numbers::from_anchors("续\r\n文\n", vec![(0, 10.0), (5, 30.0), (9, 50.0)]);
+        let numbers = Numbers::from_anchors("续\r\n文\n", vec![(0..3, 10.0), (5..8, 30.0), (9..9, 50.0)]);
         let middle = Origin { continuation: true, last_window: false, ..origin(83) };
         assert_eq!(labels(&numbers, middle), [84]);
+        let single = Origin { continuous: true, ..middle };
+        assert_eq!(numbers.body_count(true), 1);
+        assert_eq!(labels(&numbers, single), [83]);
+        assert_eq!(labels(&numbers, Origin { last_window: true, ..single }), [83, 84]);
+        assert_eq!(numbers.active(single, 0), None);
+        assert_eq!(numbers.active(single, 5), Some(83));
         assert_eq!(labels(&numbers, Origin { last_window: true, ..middle }), [84, 85]);
         assert_eq!(labels(&numbers, origin(83)), [83, 84, 85]);
         assert!(labels(&numbers, origin(0)).is_empty());
         assert!(!numbers.has_label(middle, 10.0));
         assert!(numbers.has_label(middle, 30.0));
-        assert_eq!(labels(&Numbers::from_anchors("", vec![(0, 12.0)]), origin(1)), [1]);
+        assert_eq!(labels(&Numbers::from_anchors("", vec![(0..0, 12.0)]), origin(1)), [1]);
     }
 
     #[test]
@@ -302,6 +430,37 @@ mod tests {
         assert_eq!(inset(gutter, 80.0, 500.0), 0.0);
         assert_eq!(inset(gutter, 16.0, 500.0), gutter - 16.0);
         assert_eq!(inset(gutter, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn body_index_preserves_measured_counts_on_append_and_rebuilds_for_typography() {
+        use crate::nomo_mark::viewport_model::{self, BlockSummary};
+        let blocks = (0..127u64).map(|i| BlockSummary {
+            id: i.to_string(), from_byte: i, to_byte: i + 1, from_line: i + 1, to_line: i + 2,
+            body_rows: crate::text_document::BodyRows { fixed: (i % 4) as u32, soft: 1 },
+            estimated_lines: None, mode: "semantic".into(), kind: "node_slice".into(), semantic_complete: true,
+            layout_units: 1, table_slice: None, code_slice: None, list_start: None,
+        });
+        let mut groups = Vec::new();
+        let mut index = BodyIndex::default();
+        let mut expected = vec![1];
+        for (i, group) in viewport_model::groups(blocks, &[]).unwrap().into_iter().enumerate() {
+            groups.push(group);
+            groups.push(Group::pending(i as u64 + 1, 128, 1.0));
+            index.sync(&groups, false);
+            groups.pop();
+            expected.push(expected.last().unwrap() + (i % 4) as u64 + 1);
+            if i % 7 == 0 {
+                index.measure(i, 9);
+                expected[i + 1] = expected[i] + 9;
+            }
+            assert_eq!(index.first(groups.len()), *expected.last().unwrap());
+        }
+        for (i, first) in expected.into_iter().enumerate() { assert_eq!(index.first(i), first); }
+        index.measure(0, 0);
+        assert_eq!(index.first(1), 1);
+        index.sync(&groups, true);
+        assert_eq!(index.first(127), 1 + (0..127).map(|i| i % 4).sum::<u64>());
     }
 
     #[test]
@@ -322,13 +481,19 @@ mod tests {
             assert_eq!(groups.first().unwrap().from, 0);
             assert!(groups.windows(2).all(|pair| pair[0].to == pair[1].from));
             assert_eq!(groups.last().unwrap().to, text.len() as u64);
+            let mut body = BodyIndex::default();
+            body.sync(&groups, false);
             let mut first = 1;
-            for group in &groups {
+            let mut semantic = 1;
+            for (i, group) in groups.iter().enumerate() {
                 let input = &text[group.from as usize..group.to as usize];
+                assert_eq!(body.first(i), semantic);
+                semantic += input.lines().filter(|line| !line.is_empty()).count() as u64;
                 let next = first + input.matches('\n').count() as u64;
                 assert_eq!(group.lines, first..next);
                 first = next;
             }
+            assert_eq!(body.first(groups.len()), semantic);
             first
         };
         let last = check(0, &original);

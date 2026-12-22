@@ -190,6 +190,9 @@ impl Sections {
     pub fn row_height(self, width: f32) -> f32 {
         if self.cards { card_height(width) + CARD_LIFT + GRID_GAP + self.extra_height() } else { list_row_height(width) }
     }
+    pub fn layout_height(self, layout: GridLayout) -> f32 {
+        if self.cards { self.row_height(layout.card_width) } else { layout.list_value(list_row_height) }
+    }
     pub fn extra_height(self) -> f32 {
         if self.cards && self.split < self.count { 26. } else { 0. }
     }
@@ -327,10 +330,22 @@ impl Home {
         Sections { columns, count, split, cards: self.views.cards }
     }
 
+    pub(super) fn sidebar_anchor(&mut self, sections: Sections, row: usize) -> usize {
+        let grid = &self.browser.grid;
+        let start = sections.index(row);
+        let end = sections.index(row + 1).min(grid.len());
+        // 只在当前行找上一次的锚点。取中间一张可减少换列时整行的横移距离。
+        let index = self.views.anchor.as_ref()
+            .and_then(|path| grid.get(start..end)?.iter().position(|node| &node.entry.path == path))
+            .map_or((start + end) / 2, |column| start + column);
+        self.views.anchor = grid.get(index).map(|node| node.entry.path.clone());
+        index
+    }
+
     fn bookmark(&self) -> Bookmark {
         let top = self.grid_layout.and_then(|layout| {
             let sections = self.sections(layout.columns, self.browser.grid.len());
-            let height = sections.row_height(layout.card_width);
+            let height = sections.layout_height(layout);
             let offset = -f32::from(self.grid_scroll.0.borrow().base_handle.offset().y);
             let previous = self
                 .views
@@ -374,7 +389,7 @@ impl Home {
         {
             let scroll = self.grid_scroll.0.borrow();
             let sections = self.sections(layout.columns, self.browser.grid.len());
-            let height = sections.row_height(layout.card_width);
+            let height = sections.layout_height(layout);
             let y = sections.row(index) as f32 * height + f32::from(scroll.base_handle.offset().y);
             if y + height > 0. && y < f32::from(scroll.base_handle.bounds().size.height) {
                 anchor.top = Some(selected.clone())

@@ -105,7 +105,7 @@ impl Workspace {
             }
         }
         // 等会话恢复和系统打开请求先选定文档。每次进入空工作区只新建一次。
-        if self.start_blank && !self.restore_layout_on_start && !self.tab_interaction_busy(window) {
+        if self.start_blank && self.startup == Startup::Ready && !self.tab_interaction_busy(window) {
             self.start_blank = false;
             if self.tabs.is_empty() && self.comparison.items.is_empty() && self.opening.is_empty()
                 && self.open_requests.pending.is_empty() && !self.waiting_library_close

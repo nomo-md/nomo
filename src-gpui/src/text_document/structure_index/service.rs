@@ -225,7 +225,7 @@ impl StructureService {
             state
                 .queue
                 .retain(|job| job.identity.index_generation != old);
-            lock(&self.owner.inner.store)?.remove(old)?;
+            state.reclaim_pending |= lock(&self.owner.inner.store)?.retire(None, &[old])?;
         }
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         let identity = Identity::new(document_id.into(), snapshot.revision, generation);
@@ -387,8 +387,9 @@ impl StructureService {
                 .queue
                 .retain(|job| job.identity.index_generation != generation);
         }
-        if release {
-            match lock(&self.owner.inner.store).and_then(|store| store.retire_document(document_id, &generations)) {
+        if release || !generations.is_empty() {
+            let closing = release.then_some(document_id);
+            match lock(&self.owner.inner.store).and_then(|store| store.retire(closing, &generations)) {
                 Ok(false) => return,
                 Ok(true) => {
                     state.reclaim_pending = true;
@@ -411,7 +412,7 @@ impl StructureService {
                 Err(error) => {
                     // 登记失败时事务已回滚，仍由原删除路径释放派生页。
                     crate::app_logger::warn("StructureIndex", &error.message);
-                    if let Ok(store) = lock(&self.owner.inner.store) {
+                    if release && let Ok(store) = lock(&self.owner.inner.store) {
                         if let Err(error) = store.release_views(document_id) {
                             crate::app_logger::warn("StructureIndex", &error.message);
                         }
@@ -492,11 +493,13 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
     if let Some(cursor) = scan.calibration {
         return Ok(Work::Calibrate(cursor));
     }
-    let mut bytes = job.snapshot.read_range(
-        scan.read,
-        16384.min((job.snapshot.len() - scan.read) as usize),
-    )?;
-    let valid = match std::str::from_utf8(&bytes) {
+    // 从编辑检查点恢复时同页带回前一个字节，识别超长正文的续行，不把它交给 UTF-8 解析器。
+    let previous = usize::from(scan.read > 0 && scan.scanned_bytes == 0);
+    let from = scan.read - previous as u64;
+    let page = job.snapshot.read_range(from, 16384.min((job.snapshot.len() - from) as usize))?;
+    if previous > 0 { scan.scanner.starts_mid_line = !matches!(page[0], b'\r' | b'\n'); }
+    let bytes = &page[previous..];
+    let valid = match std::str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
         Err(error) if error.error_len().is_none() => error.valid_up_to(),
         Err(_) => {
@@ -506,7 +509,6 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
             ))
         }
     };
-    bytes.truncate(valid);
     if valid == 0 && scan.read < job.snapshot.len() {
         return Err(TextDocumentError::new("structure-read", "结构扫描未推进"));
     }
@@ -515,7 +517,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
     let eof = scan.read == job.snapshot.len();
     let mut batch = scan
         .scanner
-        .push(std::str::from_utf8(&bytes).unwrap(), eof)
+        .push(std::str::from_utf8(&bytes[..valid]).unwrap(), eof)
         .map_err(|message| TextDocumentError::new("structure-parse", message))?;
     let mut tail = None;
     if let Some(reuse) = &scan.reuse {
@@ -583,6 +585,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
             };
             if old.mode != "semantic"
                 || old.kind != block.kind
+                || old.body_rows != block.body_rows
                 || old.table_slice != block.table_slice || old.code_slice != block.code_slice || old.list_start != block.list_start
                 || old.source_hash != block.source_hash
                 || old.from_byte != old_byte
@@ -691,10 +694,15 @@ fn worker(weak: std::sync::Weak<Inner>) {
                 store.publish(&job.identity, &batch.blocks, batch.consumed_bytes, false)?;
                 if batch.complete {
                     let mut scan=lock(&job.scan)?;
-                    if let Some(reuse)=&scan.reuse {
-                        let old_end=tail.as_ref().map_or(reuse.previous.snapshot.len(),|tail|tail.from);
-                        let new_end=tail.as_ref().map_or(job.snapshot.len(),|tail|tail.from.saturating_add_signed(tail.bytes));
-                        scan.slugs=Some(SlugScan::new(reuse.previous.identity.clone(),reuse.checkpoint.from_byte,old_end,new_end));
+                    if let Some(reuse) = &scan.reuse {
+                        let total = reuse.previous.snapshot.len();
+                        let old_end = tail.as_ref().map_or(total, |tail| tail.from);
+                        let new_end = tail.as_ref().map_or(job.snapshot.len(), |tail| {
+                            tail.from.saturating_add_signed(tail.bytes)
+                        });
+                        scan.slugs = SlugScan::for_rescan(
+                            &reuse.previous.identity, reuse.checkpoint.from_byte, old_end, new_end, total,
+                        );
                     }
                 }
                 if let Some(tail) = tail {
@@ -747,8 +755,9 @@ fn worker(weak: std::sync::Weak<Inner>) {
                     job.identity.index_generation,
                 ) {
                     state.jobs.remove(&old);
-                    if let Err(error) = store.remove(old) {
-                        crate::app_logger::warn("StructureIndex", &error.message);
+                    match store.retire(None, &[old]) {
+                        Ok(pending) => state.reclaim_pending |= pending,
+                        Err(error) => crate::app_logger::warn("StructureIndex", &error.message),
                     }
                 }
             }

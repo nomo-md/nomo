@@ -3,6 +3,7 @@ use crate::ui::components::IconName;
 
 pub enum Control {
     Toggle,
+    BoolSegments(&'static [(bool, &'static str); 2]),
     /// 二、三项横排，四项按原版排成两行；更多选项使用下拉。
     Choice(&'static [(&'static str, &'static str)]),
     Range { min: f64, max: f64, step: f64, unit: &'static str },
@@ -59,6 +60,10 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         title: "settings.category.general", icon: IconName::Settings2,
         page: Page::Groups(&[group("settings.group.basics", &[
+            item("restoreSessionOnStartup", "settings.restoreSessionOnStartup.label", "settings.restoreSessionOnStartup.description", Control::BoolSegments(&[
+                (false, "settings.restoreSessionOnStartup.choice.home"),
+                (true, "settings.restoreSessionOnStartup.choice.restore"),
+            ]), Support::Full),
             item("editorMode", "settings.editorMode.label", "settings.editorMode.description", Control::Choice(&[("semantic", "settings.editorMode.choice.semantic"), ("source", "settings.editorMode.choice.source"), ("split", "settings.editorMode.choice.split")]), Support::Full),
             item("splitViewLayout", "settings.splitViewLayout.label", "settings.splitViewLayout.description", Control::Choice(&[("semantic-source", "settings.splitViewLayout.choice.semantic-source"), ("source-semantic", "settings.splitViewLayout.choice.source-semantic")]), Support::Full),
             item("autoSaveEnabled", "settings.autoSaveEnabled.label", "settings.autoSaveEnabled.description", Control::Toggle, Support::Full),
@@ -126,7 +131,6 @@ pub const CATEGORIES: &[Category] = &[
     Category {
         title: "settings.category.files", icon: IconName::FolderOpen,
         page: Page::Groups(&[group("settings.group.files", &[
-            item("restoreSessionOnStartup", "settings.restoreSessionOnStartup.label", "settings.restoreSessionOnStartup.description", Control::Toggle, Support::Full),
             item("openDefaultBehavior", "settings.openDefaultBehavior.label", "settings.openDefaultBehavior.description", Control::Choice(&[("ask-every-time", "settings.openDefaultBehavior.choice.ask-every-time"), ("current-window", "settings.openDefaultBehavior.choice.current-window"), ("new-window", "settings.openDefaultBehavior.choice.new-window")]), Support::Full),
             item("filePreviewEnabled", "settings.filePreviewEnabled.label", "settings.filePreviewEnabled.description", Control::Toggle, Support::Full),
             item("openMarkdownReadOnly", "settings.openMarkdownReadOnly.label", "settings.openMarkdownReadOnly.description", Control::Toggle, Support::Full),

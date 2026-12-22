@@ -518,12 +518,13 @@ impl Workspace {
             let position = placement.and_then(|p| p.resolve(cx));
             // Windows 上 focus=false 会覆盖 GPUI 的最大化显示标志。
             let focus = cfg!(windows) && matches!(position, Some((gpui::WindowBounds::Maximized(_), _)));
-            let result = crate::open_workspace_window(Vec::new(), position, focus, cx).and_then(|handle| {
+            let result = crate::open_workspace_window(WindowStart::Restored, position, focus, cx).and_then(|handle| {
                 reactivate |= focus;
                 handle.update(cx, |other, secondary, cx| {
                     #[cfg(windows)]
                     crate::window_placement::place_behind(secondary, window);
                     other.apply_saved_layout(saved, secondary, cx);
+                    other.drain_open_requests(secondary, cx);
                 }).map_err(|error| error.to_string())
             });
             if let Err(error) = result {

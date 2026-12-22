@@ -354,6 +354,7 @@ impl Settings {
         if key == "shortcutPreferences" { crate::ui::reload_key_bindings(cx); crate::set_menus(cx); }
         if key == "interfaceLanguage" { crate::set_menus(cx); cx.defer(crate::ui::workspace::refresh_interface_locales); }
         if key == "reviewsEnabled" { crate::set_menus(cx); }
+        if key == "filePreviewEnabled" && value.as_bool() == Some(false) { cx.defer(crate::ui::workspace::Workspace::pin_preview_tabs); }
         if key == "respectGitIgnore" { cx.defer(crate::ui::workspace::Workspace::refresh_gitignore_preference); }
         // 影响排版结果的设置需要让文本与块布局缓存失效。
         if matches!(key, "documentFontFamily" | "monoFontFamily" | "codeBlockLineNumbersVisible" | "codeBlockPreviewLines" | "inlineCodeRenderingEnabled") {
@@ -576,6 +577,31 @@ mod startup_tests {
         assert!(settings.bool("restoreSessionOnStartup"));
         settings.values.insert("restoreSessionOnStartup".into(), json!(false));
         assert!(!settings.bool("restoreSessionOnStartup"));
+    }
+
+    #[test]
+    fn startup_segments_preserve_boolean_preferences() {
+        use crate::ui::settings_schema::{CATEGORIES, Control, Page};
+
+        let Page::Groups(groups) = CATEGORIES[0].page else { panic!("expected general settings") };
+        let item = &groups[0].items[0];
+        assert_eq!(CATEGORIES[0].title, "settings.category.general");
+        assert_eq!(item.key, "restoreSessionOnStartup");
+        let Control::BoolSegments(options) = item.control else { panic!("expected two startup buttons") };
+        assert_eq!(options, &[
+            (false, "settings.restoreSessionOnStartup.choice.home"),
+            (true, "settings.restoreSessionOnStartup.choice.restore"),
+        ]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for &(restore, _) in options {
+            write_setting_at(path.clone(), item.key, &Value::from(restore), true).unwrap();
+            let config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let settings = Settings::from_config(Some(config));
+            assert_eq!(settings.value(item.key), Value::Bool(restore));
+            assert_eq!(settings.bool(item.key), restore);
+        }
     }
 }
 

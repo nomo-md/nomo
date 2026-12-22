@@ -21,13 +21,36 @@ fn toolbar_bounds(image: Bounds<Pixels>, clip: Bounds<Pixels>) -> Option<Bounds<
     if width < px(100.0) || height < px(22.0) { return None; }
     let inset = px(5.0);
     let right = image.right() - if image.size.width >= width + inset * 2.0 { inset } else { px(0.0) };
-    let top = image.top() + if image.size.height >= height + inset * 2.0 { inset } else { px(0.0) };
+    // 矮图上按钮会盖住双击查看的位置。贴着图外沿放，指针可直接移入按钮。
+    let top = if image.size.height >= (height + inset) * 2.0 {
+        image.top() + inset
+    } else if image.top() - height >= clip.top() {
+        image.top() - height
+    } else if image.bottom() + height <= clip.bottom() {
+        image.bottom()
+    } else {
+        return None;
+    };
     let max_x = clip.left() + (clip.size.width - width).max(px(0.0));
     let max_y = clip.top() + (clip.size.height - height).max(px(0.0));
     Some(Bounds::new(
         point((right - width).clamp(clip.left(), max_x), top.clamp(clip.top(), max_y)),
         size(width, height),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn image_width_toolbar_leaves_short_images_clickable() {
+    let clip = Bounds::new(point(px(10.0), px(50.0)), size(px(400.0), px(280.0)));
+    let image = |top, h| Bounds::new(point(px(22.0), px(top)), size(px(50.0), px(h)));
+    let inline = image(110.0, 28.0);
+    let bar = toolbar_bounds(inline, clip).unwrap();
+    assert_eq!(bar.bottom(), inline.top());
+    assert!(!bar.contains(&inline.center()));
+    let near_top = image(52.0, 28.0);
+    assert_eq!(toolbar_bounds(near_top, clip).unwrap().top(), near_top.bottom());
+    assert_eq!(toolbar_bounds(image(110.0, 100.0), clip).unwrap().top(), px(115.0));
 }
 
 impl NomoMark {

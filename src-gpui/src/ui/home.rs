@@ -4,6 +4,9 @@ mod thumbnail;
 pub(super) use thumbnail::decode_head;
 mod browser;
 mod navigation;
+mod sidebar;
+pub(super) use sidebar::SidebarSlide;
+use sidebar::{CardRow, Slide};
 mod views;
 mod layout;
 mod history;
@@ -161,6 +164,7 @@ impl CardMotion {
 struct GridLayout {
     columns: usize,
     card_width: f32,
+    slide: Option<Slide>,
 }
 
 struct HomeLayout {
@@ -179,7 +183,7 @@ impl HomeLayout {
         let grid = if cards {
             GridLayout::for_width(available - 2.0 * GRID_SHADOW_INSET, sidebar)
         } else {
-            GridLayout { columns: 1, card_width: (available - sidebar.occupied_width()).max(1.0) }
+            GridLayout::for_list(available, sidebar)
         };
         Self { header_padding, content_padding, grid }
     }
@@ -187,25 +191,35 @@ impl HomeLayout {
 
 impl GridLayout {
     fn for_width(available: f32, sidebar: motion::SidebarFrame) -> Self {
-        let columns_for_width = |width: f32| {
-            // 先让现有列长到上限，再在新列能维持最小宽度时平分空间。
-            let span = width + GRID_GAP;
+        Self::between(available, sidebar, |width| {
+            let span = width.max(MIN_CARD_WIDTH) + GRID_GAP;
             let preferred = (span / (MAX_CARD_WIDTH + GRID_GAP)).ceil();
             let fit = (span / (MIN_CARD_WIDTH + GRID_GAP)).floor();
-            preferred.min(fit).max(1.0) as usize
-        };
-        let width_with_sidebar = (available - sidebar.full_width).max(MIN_CARD_WIDTH);
-        let columns_with_sidebar = columns_for_width(width_with_sidebar);
-        // 动画期间保持展开态列数，只让现有列跟随侧栏占位连续伸缩。
-        let columns = if sidebar.target_visible || sidebar.progress > 0.0 {
-            columns_with_sidebar
-        } else {
-            columns_for_width(available)
-        };
-        let layout_width = (available - sidebar.occupied_width()).max(MIN_CARD_WIDTH);
-        let card_width = ((layout_width - (columns - 1) as f32 * GRID_GAP)
-            / columns as f32).min(MAX_CARD_WIDTH);
-        Self { columns, card_width }
+            let columns = preferred.min(fit).max(1.0) as usize;
+            (columns, (span / columns as f32 - GRID_GAP).min(MAX_CARD_WIDTH))
+        })
+    }
+
+    fn for_list(available: f32, sidebar: motion::SidebarFrame) -> Self {
+        Self::between(available, sidebar, |width| (1, width.max(1.0)))
+    }
+
+    fn between(available: f32, sidebar: motion::SidebarFrame, measure: impl Fn(f32) -> (usize, f32)) -> Self {
+        if sidebar.progress <= 0.0 || sidebar.progress >= 1.0 {
+            let (columns, card_width) = measure(available - sidebar.occupied_width());
+            return Self { columns, card_width, slide: None };
+        }
+        let (columns, open_width) = measure(available - sidebar.full_width);
+        let (closed_columns, closed_width) = measure(available);
+        let slide = Slide { progress: sidebar.progress, closed_columns, open_width, closed_width, shift: 0 };
+        Self { columns, card_width: slide.mix(closed_width, open_width), slide: Some(slide) }
+    }
+
+    fn list_value(self, measure: impl Fn(f32) -> f32) -> f32 {
+        match self.slide {
+            Some(slide) => slide.mix(measure(slide.closed_width), measure(slide.open_width)),
+            None => measure(self.card_width),
+        }
     }
 }
 
@@ -242,20 +256,17 @@ mod grid_layout_tests {
     }
 
     #[test]
-    fn closing_sidebar_expands_existing_columns_to_the_live_width() {
-        let available = 940.0;
-        let sidebar = SidebarFrame {
-            full_width: 250.0,
-            progress: 0.75,
-            target_visible: false,
-        };
-
-        let layout = GridLayout::for_width(available, sidebar);
-
+    fn sidebar_interpolates_width_without_stretching_before_the_column_change() {
+        let sidebar = SidebarFrame { full_width: 250.0, progress: 0.75, target_visible: false };
+        let layout = GridLayout::for_width(940.0, sidebar);
         assert_eq!(layout.columns, 3);
-        let occupied = layout.card_width * layout.columns as f32
-            + GRID_GAP * (layout.columns - 1) as f32;
-        assert!((occupied - (available - sidebar.occupied_width())).abs() < 0.01);
+        let slide = layout.slide.unwrap();
+        assert_eq!(slide.closed_columns, 4);
+        let open = (690.0 - 2.0 * GRID_GAP) / 3.0;
+        let closed = (940.0 - 3.0 * GRID_GAP) / 4.0;
+        assert!((layout.card_width - (open * 0.75 + closed * 0.25)).abs() < 0.01);
+        let reverse = GridLayout::for_width(940.0, SidebarFrame { target_visible: true, ..sidebar });
+        assert_eq!(layout.card_width, reverse.card_width);
     }
 
     #[test]
@@ -263,6 +274,20 @@ mod grid_layout_tests {
         let sidebar = SidebarFrame { full_width: 250.0, progress: 0.5, target_visible: false };
         let layout = GridLayout::for_width(1040.0, sidebar);
         assert_eq!((layout.columns, layout.card_width), (3, 248.0));
+    }
+
+    #[test]
+    fn sidebar_keeps_list_right_edge_fixed_and_interpolates_stacked_rows() {
+        for (width, full_width, padding) in [(760., 208., 18.), (1280., 250., 36.)] {
+            for i in 0..=20 {
+                let progress = i as f32 / 20.;
+                let sidebar = SidebarFrame { full_width, progress, target_visible: false };
+                let grid = HomeLayout::for_window(width, sidebar, false).grid;
+                assert!((grid.card_width + sidebar.occupied_width() + 2. * padding - width).abs() < 0.001);
+                let expected = if width == 760. { 42. + 4. * progress } else { 42. };
+                assert!((grid.list_value(list_row_height) - expected).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
@@ -290,7 +315,7 @@ mod grid_layout_tests {
     }
 
     #[test]
-    fn fully_closed_sidebar_adds_columns_after_the_spring_finishes() {
+    fn fully_closed_sidebar_fills_the_new_columns() {
         let available = 1040.0;
         let layout = GridLayout::for_width(available, SidebarFrame {
             full_width: 250.0,
@@ -675,10 +700,20 @@ impl Home {
             }))
     }
 
-    fn update_grid_layout(&mut self, layout: GridLayout, rows: usize, row_height: f32) -> bool {
-        let Some(previous) = self.grid_layout.replace(layout) else { return false; };
+    fn update_grid_layout(&mut self, layout: &mut GridLayout, sections: views::Sections, closed: Option<views::Sections>, scale: f32) -> bool {
+        let Some(previous) = self.grid_layout else { self.grid_layout = Some(*layout); return false; };
+        let rows = sections.rows();
+        let row_height = sections.layout_height(*layout);
+        let old_height = sections.layout_height(previous);
+        if layout.slide.is_some() || previous.slide.is_some() {
+            // 侧栏本身已经插值，不能再让每个条目用另一条弹簧追逐变化中的尺寸。
+            if self.dragging.is_none() { self.grid_positions.clear(); }
+            self.follow_sidebar(layout, previous, sections, closed, scale);
+            self.grid_layout = Some(*layout);
+            return false;
+        }
+        self.grid_layout = Some(*layout);
         if !self.views.cards {
-            let old_height = list_row_height(previous.card_width);
             if old_height != row_height {
                 // 路径在单行和双行间切换时，保持首个可见条目和行内滚动比例。
                 let scroll = self.grid_scroll.0.borrow();
@@ -717,7 +752,8 @@ impl Home {
 
     // 重排时旧条目会短暂经过指针，稳定后再为新落点提供路径提示。
     fn still(&self, path: &Path) -> bool {
-        self.dragging.is_none() && !self.grid_positions.get(path).is_some_and(CardPosition::running)
+        self.dragging.is_none() && self.grid_layout.is_none_or(|layout| layout.slide.is_none())
+            && !self.grid_positions.get(path).is_some_and(CardPosition::running)
     }
 
     fn card(&self, node: &Node, width: f32, theme: &Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -805,8 +841,8 @@ impl Render for Home {
         let theme = Theme::ui(cx);
         let viewport_width = f32::from(window.viewport_size().width);
         let cards = self.views.cards;
-        let HomeLayout { header_padding, content_padding, grid: grid_layout } = HomeLayout::for_window(viewport_width, self.sidebar_frame, cards);
-        let GridLayout { columns, card_width } = grid_layout;
+        let HomeLayout { header_padding, content_padding, grid: mut grid_layout } = HomeLayout::for_window(viewport_width, self.sidebar_frame, cards);
+        let GridLayout { columns, card_width, .. } = grid_layout;
         let grid = self.browser.grid.clone();
         self.grid_drag.check_commit(self.browser.revision as usize, || Self::drag_rows(&grid), reduced_motion(cx));
         if self.browser.error.is_some() && self.grid_drag.committing { self.grid_drag.end(reduced_motion(cx)); }
@@ -817,8 +853,11 @@ impl Render for Home {
         let count = layout.len(grid.len());
         let sections = self.sections(columns, count);
         let rows = sections.rows();
-        let row_height = sections.row_height(card_width);
-        let reflow = self.update_grid_layout(grid_layout, rows, row_height);
+        let row_height = sections.layout_height(grid_layout);
+        let closed = grid_layout.slide.filter(|_| cards).map(|s| self.sections(s.closed_columns, count));
+        let reflow = self.update_grid_layout(&mut grid_layout, sections, closed, window.scale_factor());
+        let transition = grid_layout.slide.zip(closed);
+        let card_row = move |row| CardRow::new(row, sections, transition);
         if let Some(path) = self.views.pending_top.take()
             && let Some(index) = grid.iter().position(|node| node.entry.path == path)
         {
@@ -844,8 +883,6 @@ impl Render for Home {
         } else {
             let grid_theme = theme.clone();
             let list = uniform_list("home-document-grid", rows, cx.processor(move |home, range: std::ops::Range<usize>, window, cx| {
-                let start = sections.index(range.start);
-                let end = sections.index(range.end);
                 let archived = ToolbarLocale::current(cx).app_text("home.archived");
                 let heading = || div().w_full().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
                     .text_color(grid_theme.muted).child(archived);
@@ -858,27 +895,29 @@ impl Render for Home {
                         let Some(node) = layout.original(index).or(dragged_index).and_then(|i| grid.get(i)) else {
                             return div().w_full().h(px(row_height));
                         };
-                        let row = home.list_row(node, card_width, &grid_theme, cx);
+                        let row = home.list_row(node, grid_layout, &grid_theme, cx);
                         let row = home.animate_card(&node.entry.path, index, grid_layout, row_height, reflow, row, reduced_motion(cx), &grid_theme);
                         div().w_full().h(px(row_height)).child(row)
                     }).collect::<Vec<_>>();
                     if home.grid_positions.values().any(CardPosition::running) { window.request_animation_frame(); }
                     return items;
                 }
-                let visible: Vec<_> = (start..end).filter_map(|index| layout.original(index).or(dragged_index).and_then(|index| grid.get(index))).collect();
+                let mut indices = Vec::new();
+                for row in range.clone() { indices.extend(card_row(row).items().map(|(i, _, _)| i)); }
+                if transition.is_some() { indices.sort_unstable(); indices.dedup(); }
+                let visible: Vec<_> = indices.into_iter().filter_map(|index| layout.original(index).or(dragged_index).and_then(|index| grid.get(index))).collect();
                 let paths: Vec<_> = visible.iter().filter(|node| !node.directory && home.dragging.as_ref() != Some(&node.entry.path)).map(|node| node.entry.path.clone()).collect();
                 let folders: Vec<_> = visible.iter().filter(|node| node.directory).map(|node| node.entry.path.clone()).collect();
                 let first_visible = range.start;
                 let items = range.map(|row| {
-                    let first = sections.index(row);
-                    let last = sections.index(row + 1);
+                    let slots = card_row(row);
+                    let heading_height = sections.extra_height() * slots.heading;
                     let paths = paths.clone();
                     let folders = folders.clone();
                     let weak = cx.entity().downgrade();
-                    div().relative().w_full().h(px(row_height)).px(px(GRID_SHADOW_INSET)).flex().gap(px(GRID_GAP))
-                        .when(sections.heading(row), |el| el.pt(px(sections.extra_height()))
-                            .child(heading().absolute().left(px(GRID_SHADOW_INSET)).top_0()))
-                        .children((first..last).filter_map(|index| {
+                    div().relative().w_full().h(px(row_height))
+                        .when(slots.heading > 0., |el| el.child(heading().absolute().left(px(GRID_SHADOW_INSET)).top_0().opacity(slots.heading)))
+                        .children(slots.items().filter_map(|(index, column, opacity)| {
                             let node = grid.get(layout.original(index).or(dragged_index)?)?;
                             let card = if node.directory { home.folder_card(node, card_width, &grid_theme, cx) } else { home.card(node, card_width, &grid_theme, cx) };
                             let card = if home.views.selected.as_ref() == Some(&node.entry.path) {
@@ -886,7 +925,12 @@ impl Render for Home {
                                     .child(div().absolute().inset_0().rounded(px(14.0)).border_1().border_color(grid_theme.accent)).into_any_element()
                             } else { card };
                             let card = home.animate_card(&node.entry.path, index, grid_layout, row_height, reflow, card, reduced_motion(cx), &grid_theme);
-                            Some(div().w(px(card_width)).h(px(card_height(card_width) + CARD_LIFT)).flex_none().child(card))
+                            let x = GRID_SHADOW_INSET + column * (card_width + GRID_GAP);
+                            Some(div().absolute().left(px(x)).top(px(heading_height)).w(px(card_width))
+                                .h(px(card_height(card_width) + CARD_LIFT)).opacity(opacity)
+                                .child(if transition.is_some() {
+                                    div().id(("home-slide-slot", row * count + index)).size_full().child(card).into_any_element()
+                                } else { card }))
                         }).collect::<Vec<_>>())
                         .when(row == first_visible, |row| row.on_children_prepainted(move |_, window, cx| {
                             let _ = weak.update(cx, |home, cx| {
