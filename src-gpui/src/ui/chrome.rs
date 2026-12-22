@@ -407,9 +407,13 @@ impl Chrome {
         if cfg!(target_os = "macos") && !window.is_fullscreen() { 88.0 } else { TITLEBAR_EDGE_INSET }
     }
 
-    /// 侧栏、主页和菜单始终靠左，标签栏按同一宽度避让。
+    // macOS 使用系统菜单栏，精简顶栏只保留侧栏按钮和快速入口。
+    const SHOW_COMPACT_MENU: bool = !cfg!(target_os = "macos");
+
+    /// 标签栏按左侧实际按钮数量避让。
     pub fn compact_left_width(sidebar_width: f32, window: &Window) -> f32 {
-        let controls = Self::titlebar_left_padding(window) + 3.0 * TITLEBAR_BUTTON_HEIGHT + 4.0;
+        let count = if Self::SHOW_COMPACT_MENU { 3.0 } else { 2.0 };
+        let controls = Self::titlebar_left_padding(window) + count * TITLEBAR_BUTTON_HEIGHT + 4.0;
         sidebar_width.max(controls)
     }
 
@@ -648,9 +652,6 @@ impl Chrome {
 
     fn render_compact(&mut self, root: Stateful<Div>, theme: &Theme, locale: ToolbarLocale, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let left_width = Self::compact_left_width(self.state.compact_sidebar_width, window);
-        let menu_open = self.menu.is_some() && self.menu != Some(Menu::Window);
-        let active_menu = self.menu.filter(|menu| *menu != Menu::Window).unwrap_or(Menu::CompactRoot);
-
         let sidebar_btn = self.sidebar_button(theme, locale, cx);
         let navigation_btn = self.icon_button("chrome-quick-open", IconName::Grid, theme)
             .tooltip(tooltip(format!("{} {}", locale.app_text("quickOpen.title"), super::shortcuts::current("show-home", cx)).trim_end().to_owned()))
@@ -658,7 +659,9 @@ impl Chrome {
                 this.dismiss(window, cx);
                 window.dispatch_action(Box::new(action::ShowHome), cx);
             }));
-        let menu_button = {
+        let menu_button = Self::SHOW_COMPACT_MENU.then(|| {
+            let menu_open = self.menu.is_some() && self.menu != Some(Menu::Window);
+            let active_menu = self.menu.filter(|menu| *menu != Menu::Window).unwrap_or(Menu::CompactRoot);
             let trigger = self.toggle_button("chrome-compact-menu", IconName::Menu, menu_open, theme)
                 .tooltip(tooltip(locale.app_text("chrome.menu")))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -672,13 +675,13 @@ impl Chrome {
                     PopupAnchor::Parent, PopupPlacement::BelowLeft, panel, reduced_motion(cx))).with_priority(2));
             }
             wrap
-        };
+        });
 
         // 两侧图标和标签内容共用整行的中心线。
         let left_zone = div().id("chrome-compact-left").relative().h_full().w(px(left_width)).flex_none()
             .flex().items_center().pl(px(Self::titlebar_left_padding(window)));
         let left_zone = self.attach_compact_drag(left_zone, "chrome-left-drag", cx);
-        root.justify_between().child(left_zone.child(sidebar_btn).child(navigation_btn).child(menu_button))
+        root.justify_between().child(left_zone.child(sidebar_btn).child(navigation_btn).children(menu_button))
     }
 
     fn render_standard(&mut self, root: Stateful<Div>, theme: &Theme, locale: ToolbarLocale, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -745,6 +748,10 @@ impl Chrome {
 impl Render for Chrome {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = ToolbarLocale::current(cx);
+        // 切换到没有菜单按钮的布局时，同步收起普通菜单及其遮罩。
+        if !Self::SHOW_COMPACT_MENU && self.state.compact_document && self.menu.is_some_and(|menu| menu != Menu::Window) {
+            self.dismiss(window, cx);
+        }
         let animate_theme = Theme::ui_transition_active(cx);
         let theme = Theme::ui(cx);
         let viewport = window.viewport_size();
