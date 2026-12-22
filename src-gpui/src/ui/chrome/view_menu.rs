@@ -7,6 +7,8 @@ pub(crate) struct ViewMenuState {
     pub mode: Option<EditorMode>,
     pub editing_locked: bool,
     pub split_available: bool,
+    /// 拆分出多个编辑器组后，编辑模式不能切换。
+    pub mode_locked: bool,
     pub outline_visible: bool,
     pub sidebar_visible: bool,
     toolbar_visible: bool,
@@ -64,18 +66,21 @@ impl ViewMenuState {
 
     pub(super) fn items(self, menu: Menu, locale: ToolbarLocale) -> Vec<MenuItem> {
         let document = self.mode.is_some();
+        let switchable = document && !self.mode_locked;
         let action = |key, shortcut, action: fn() -> Box<dyn Action>, enabled| {
             MenuItem::new(locale.app_text(key), shortcut, MenuAction::Dispatch(action), enabled)
         };
         let separator = MenuItem::separator;
         match menu {
             Menu::View => [
-                action("menu.modeSemantic", "", || Box::new(action::ModeSemantic), document)
+                action("menu.modeSemantic", "", || Box::new(action::ModeSemantic), switchable)
                     .checked(self.mode == Some(EditorMode::Semantic)),
-                action("menu.modeSource", "", || Box::new(action::ModeSource), document)
+                action("menu.modeSource", "", || Box::new(action::ModeSource), switchable)
                     .checked(self.mode == Some(EditorMode::Source)),
-                action("menu.modeSplit", "", || Box::new(action::ModeSplit), document && self.split_available)
+                action("menu.modeSplit", "", || Box::new(action::ModeSplit), switchable && self.split_available)
                     .checked(self.mode == Some(EditorMode::Split)),
+                action("split.right", "", || Box::new(action::SplitRight), document),
+                action("split.down", "", || Box::new(action::SplitDown), document),
                 separator(),
                 action("menu.toggleSidebar", "", || Box::new(action::ToggleSidebar), true).checked(self.sidebar_visible),
                 action("menu.toggleToolbar", "", || Box::new(action::ToggleToolbar), true).checked(self.toolbar_visible),

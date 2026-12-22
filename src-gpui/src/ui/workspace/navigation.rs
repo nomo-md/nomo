@@ -76,7 +76,7 @@ impl Workspace {
     pub(super) fn tree_panel_visible(&self, settings: &Settings) -> bool {
         !self.home_visible && !self.mini.active() && self.explorer.sidebar_visible(settings)
             && match settings.document_navigation_layout {
-                DocumentNavigationLayout::RightOutline => true,
+                DocumentNavigationLayout::LeftOutline | DocumentNavigationLayout::RightOutline => true,
                 DocumentNavigationLayout::LeftTabs => settings.string("documentNavigationTab") != "outline",
                 DocumentNavigationLayout::LeftSplit => true,
             }
@@ -116,6 +116,7 @@ impl Workspace {
         let visible = self.outline_visible(cx);
         if !visible {
             if self.outline_ui.contains_focus(window, cx) && !window.has_active_prompt() { self.focus_document(window, cx); }
+            // 右侧浮层要保留退场快照；左栏隐藏即移除，和侧栏一样直接停用。
             if settings.document_navigation_layout != DocumentNavigationLayout::RightOutline || self.home_visible {
                 self.outline_ui.suspend_for_navigation();
             }
@@ -179,7 +180,7 @@ impl Workspace {
                 .child(navigation)
         });
         let content = match layout {
-            DocumentNavigationLayout::RightOutline => self.render_explorer_tree(width, theme, cx),
+            DocumentNavigationLayout::LeftOutline | DocumentNavigationLayout::RightOutline => self.render_explorer_tree(width, theme, cx),
             DocumentNavigationLayout::LeftTabs if !outline_tab => self.render_explorer_tree(width, theme, cx),
             DocumentNavigationLayout::LeftTabs => self.render_navigation_outline(theme, window, cx),
             DocumentNavigationLayout::LeftSplit => self.render_navigation_split(width, theme, window, cx),
@@ -232,7 +233,11 @@ impl Workspace {
             .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| workspace.show_home(window, cx)));
         div().relative().w(px(width)).h_full().min_h_0().flex_none().flex().flex_col().bg(theme.rail_bg)
             .child(gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().size_full())
-            .child(div().w_full().h(px(TAB_RAIL_HEIGHT)).flex_none().px(px(8.0)).flex().items_center().child(home))
+            .child(div().w_full().h(px(TAB_RAIL_HEIGHT)).flex_none().px(px(8.0)).flex().items_center().gap(px(4.0))
+                .child(div().flex_1().min_w_0().child(home))
+                .children((!self.mini.active()).then(|| small_icon_button("sidebar-collapse", IconName::PanelLeft, false, theme)
+                    .tooltip(tooltip(ToolbarLocale::current(cx).app_text("chrome.hideSidebar")))
+                    .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| workspace.toggle_sidebar(window, cx))))))
             .children(header).child(div().w_full().flex_1().min_h_0().overflow_hidden().child(content)).child(resize).child(tracking)
     }
 

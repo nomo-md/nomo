@@ -16,7 +16,7 @@ impl Workspace {
 
     pub(super) fn mount_opened_tab(&mut self, tab: Tab, window: &Window, cx: &mut Context<Self>) -> usize {
         // 文件、模式和阅读位置已准备完毕，才允许释放旧预览。
-        if tab.preview && let Some((index, position)) = self.take_preview_slot(window, cx) {
+        if tab.preview && let Some((index, position)) = self.take_preview_slot(tab.key, window, cx) {
             // 拖动排序和组合标签会使展示顺序与宿主下标不同。
             self.comparison.items.insert(position, TabItem::Single(tab.key));
             self.tabs.insert(index, tab);
@@ -29,13 +29,16 @@ impl Workspace {
         self.tabs.len() - 1
     }
 
-    fn take_preview_slot(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+    fn take_preview_slot(&mut self, new: u64, window: &Window, cx: &mut Context<Self>) -> Option<(usize, usize)> {
         let index = self.tabs.iter().position(|tab| tab.preview)?;
         let tab = &mut self.tabs[index];
         // 加载期间可能发生编辑、组合或保存。无法安全释放时保留旧标签并固定。
         tab.preview = false;
-        let item = self.comparison.item(tab.key);
+        let key = tab.key;
+        let item = self.comparison.item(key);
         let document = tab.document.clone();
+        // 拆分窗口时只接替焦点组独有的预览，另一侧正在看的文件保留并固定。
+        if !self.group_owns_only(key) { return None; }
         let host = document.read(cx);
         if self.tab_interaction_busy(window) || self.pending_document_transition.is_some()
             || self.review_ui.has_draft(&document) || self.exporting_document(&document)
@@ -57,7 +60,9 @@ impl Workspace {
             self.failure_notice = Some(error.to_string().into());
         }
         if let Some(reading) = reading { self.remember_positions(vec![reading], cx); }
+        self.groups_replace(key, new);
         let position = self.remove_closed_tab(&document, false, cx)?;
+        self.group_next = None;
         Some((index, position))
     }
 }

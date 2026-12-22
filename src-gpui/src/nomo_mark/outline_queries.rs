@@ -1,6 +1,6 @@
 //! 窗口大纲的有界分页投影。正文和折叠树仍由文档会话及结构索引持有。
 use super::*;
-use crate::settings::{DocumentNavigationLayout, Settings};
+use crate::settings::Settings;
 use crate::text_document::{StructureIdentity, StructureQuery};
 use crate::nomo_mark::session_window::structure_error;
 use std::{collections::VecDeque, rc::Rc, time::{Duration, Instant}};
@@ -37,7 +37,6 @@ struct Page {
     visible_count: usize,
     projection_complete: bool,
     from_index: usize,
-    has_collapsed: Option<bool>,
     has_expandable: Option<bool>,
     rows: Vec<OutlineHeading>,
 }
@@ -66,7 +65,6 @@ pub(crate) struct OutlineSnapshot {
     pub active_byte: Option<u64>,
     pub revision: u64,
     pub view_generation: u64,
-    pub has_collapsed: bool,
     pub has_expandable: bool,
 }
 impl OutlineSnapshot {
@@ -103,7 +101,6 @@ pub(super) struct OutlineState {
     active_request: super::super::session_window::WindowRequest,
     active_task: Option<gpui::Task<()>>,
     serial: u64,
-    has_collapsed: bool,
     has_expandable: bool,
     request: super::super::session_window::WindowRequest,
     refresh_task: Option<gpui::Task<()>>,
@@ -126,7 +123,7 @@ impl OutlineState {
         self.follow_scroll = None;
         self.active_range = 0..0;
     }
-    fn clear_pages(&mut self) { self.pages.clear(); self.bytes = 0; self.count = 0; self.complete = false; self.has_collapsed = false; self.has_expandable = false; }
+    fn clear_pages(&mut self) { self.pages.clear(); self.bytes = 0; self.count = 0; self.complete = false; self.has_expandable = false; }
     fn insert(&mut self, page: Page) -> Result<(), ControlError> {
         let bytes = std::mem::size_of::<CachedPage>() + page.rows.capacity() * std::mem::size_of::<OutlineHeading>()
             + page.rows.iter().map(|h| h.text.capacity() + h.block_id.capacity()).sum::<usize>();
@@ -139,7 +136,6 @@ impl OutlineState {
             self.count = page.visible_count;
             self.complete = page.projection_complete;
         }
-        if let Some(has_collapsed) = page.has_collapsed { self.has_collapsed = has_collapsed; }
         if let Some(has_expandable) = page.has_expandable { self.has_expandable = has_expandable; }
         if !page.rows.is_empty() {
             if let Some(i) = self.pages.iter().position(|p| p.from == page.from_index) {
@@ -164,7 +160,6 @@ impl OutlineState {
         self.count = next.count;
         self.complete = next.complete;
         self.view_generation = next.view_generation;
-        self.has_collapsed = next.has_collapsed;
         self.has_expandable = next.has_expandable;
         Ok(())
     }
@@ -184,7 +179,7 @@ fn read_refresh_page(port: &NativeWindowPort, identity: &StructureIdentity, view
     anchor: Option<(String, u64)>, request: &super::super::session_window::WindowRequest) -> Result<(Page, bool), ControlError> {
     let (page, incomplete) = read_page(port, identity, view, 0, None)?;
     if from == 0 || page.visible_count == 0 { return Ok((page, incomplete)); }
-    let flags = (page.has_collapsed, page.has_expandable);
+    let has_expandable = page.has_expandable;
     drop(page);
     let mut target = from;
     let started = Instant::now();
@@ -205,7 +200,7 @@ fn read_refresh_page(port: &NativeWindowPort, identity: &StructureIdentity, view
             continue;
         }
         if page.rows.is_empty() && !page.projection_complete { continue; }
-        page.has_collapsed = flags.0; page.has_expandable = flags.1;
+        page.has_expandable = has_expandable;
         return Ok((page, incomplete));
     }
 }
@@ -216,7 +211,7 @@ impl DocumentHost {
         OutlineSnapshot { pages: s.pages.iter().cloned().collect(), count: s.count, complete: s.complete,
             pending: s.pending, incomplete: s.incomplete, error: s.error.clone(), active_byte: s.active_byte,
             revision: s.identity.as_ref().map_or(0, |id| id.revision), view_generation: s.view_generation,
-            has_collapsed: s.has_collapsed, has_expandable: s.has_expandable }
+            has_expandable: s.has_expandable }
     }
     pub(crate) fn set_outline_enabled(&mut self, enabled: bool, level: u8, cx: &mut Context<Self>) {
         let level = level.clamp(1, 6);
@@ -229,7 +224,7 @@ impl DocumentHost {
             if changed { self.suspend_outline(cx); }
             return;
         }
-        let docked = cx.global::<Settings>().document_navigation_layout != DocumentNavigationLayout::RightOutline;
+        let docked = cx.global::<Settings>().document_navigation_layout.outline_in_sidebar();
         let layout_changed = self.queries.outline_state.docked != docked;
         if layout_changed {
             self.suspend_outline(cx);
@@ -515,7 +510,10 @@ impl DocumentHost {
         }).detach();
     }
     pub(crate) fn set_outline_level(&mut self, level: u8, cx: &mut Context<Self>) {
-        self.mutate_outline(StructureQuery::SetOutlineLevel { view_id: self.queries.outline_state.view_id.clone().unwrap_or_default(), level: level.clamp(1, 6) }, cx);
+        self.mutate_outline(StructureQuery::SetOutlineLevel { view_id: self.queries.outline_state.view_id.clone().unwrap_or_default(), level: level.clamp(1, 6), keep_single_root: false }, cx);
+    }
+    pub(crate) fn collapse_outline(&mut self, cx: &mut Context<Self>) {
+        self.mutate_outline(StructureQuery::SetOutlineLevel { view_id: self.queries.outline_state.view_id.clone().unwrap_or_default(), level: 1, keep_single_root: true }, cx);
     }
     fn mutate_outline(&mut self, query: StructureQuery, cx: &mut Context<Self>) {
         let revision = self.status().revision;
@@ -704,7 +702,7 @@ mod tests {
 
     fn page(index: usize, title_bytes: usize) -> Page {
         Page { view_id: "test".into(), view_generation: 1, visible_count: 20,
-            projection_complete: true, from_index: index, has_collapsed: None, has_expandable: None,
+            projection_complete: true, from_index: index, has_expandable: None,
             rows: vec![OutlineHeading { position: index, block_id: format!("block-{index}"), block_heading_index: 0,
                 byte: index as u64, to_byte: index as u64 + 1, line: index as u64 + 1, level: 1,
                 text: "a".repeat(title_bytes), collapsed: false, has_children: false }] }

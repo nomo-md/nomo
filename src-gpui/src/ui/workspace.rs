@@ -61,6 +61,8 @@ mod recovery_ui;
 mod export;
 mod print;
 mod comparison;
+mod groups;
+use groups::{EditorGroups, SplitAxis};
 #[cfg(feature = "automation")]
 mod automation;
 use comparison::{TabItem, ComparisonState};
@@ -72,7 +74,7 @@ actions!(
     [
         NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, ExportCleanMarkdown, PrintDocument,
         CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind,
-        ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
+        ToggleSource, ModeSemantic, ModeSource, ModeSplit, SplitRight, SplitDown, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
         ResetOutlinePosition, ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
@@ -127,6 +129,7 @@ const TREE_CHEVRON_SIZE: f32 = 12.0;
 const TREE_SELECTION_DURATION: Duration = Duration::from_millis(180);
 const TREE_CHEVRON_DURATION: Duration = Duration::from_millis(200);
 const PAGE_TITLE_FADE: Duration = Duration::from_millis(120);
+const SIDEBAR_STRIP_WIDTH: f32 = 36.0;
 
 fn tree_row(indent: f32) -> gpui::Div {
     sidebar_row().pl(px(indent)).pr(px(4.0))
@@ -280,6 +283,10 @@ pub struct Workspace {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
     comparison: ComparisonState,
+    /// 编辑器组；只有一组时为空。
+    groups: Option<EditorGroups>,
+    /// 标签移除后焦点组接下来显示的标签。
+    group_next: Option<u64>,
     tab_scroll: ScrollHandle,
     toolbar_visible_tools: usize,
     toolbar_trigger_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -468,6 +475,8 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             comparison: ComparisonState::new(cx),
+            groups: None,
+            group_next: None,
             tab_scroll: ScrollHandle::new(),
             toolbar_visible_tools: 0,
             toolbar_trigger_bounds: Rc::new(Cell::new(None)),
@@ -533,6 +542,7 @@ impl Workspace {
         self.explorer.reduce_motion = reduced;
         self.outline_ui.set_reduced_motion(reduced);
         self.surface.set_reduced_motion(reduced);
+        if let Some(groups) = &mut self.groups { groups.set_reduced_motion(reduced); }
         self.tab_action_hover.retime(reduced, Duration::from_millis(150));
         for tab in &mut self.tabs {
             tab.hover.retime(reduced, Duration::from_millis(150));
@@ -1149,7 +1159,8 @@ impl Workspace {
         self.close_status(cx);
         self.active=index;
         self.tab_menu_open=false;
-        if let Some(position)=self.comparison.position(key) {self.tab_scroll.scroll_to_item(position);}
+        self.groups_show(key);
+        if let Some(position)=self.visible_tab_items().iter().position(|item|item.contains(key)) {self.tab_scroll.scroll_to_item(position);}
         self.record_layout(cx);
         self.sync_tree_selection(!from_home && !self.explorer.has_folder_reveal(), cx);
         window.set_window_title(&format!("{} — Nomo",document.read(cx).display_title(cx)));
@@ -1167,6 +1178,11 @@ impl Workspace {
     }
     pub(crate) fn set_mode(&mut self,mode:EditorMode,window:&mut Window,cx:&mut Context<Self>) {
         let Some(document)=self.document() else{return;};
+        if self.groups.is_some() {
+            self.notice=Some(ToolbarLocale::current(cx).app_text("split.modeLocked").into());
+            cx.notify();
+            return;
+        }
         if let Some(pair)=self.active_pair() {
             if mode != EditorMode::Split { self.change_pair_mode(pair, mode, window, cx); }
             return;
@@ -1186,9 +1202,27 @@ impl Workspace {
         }
         cx.notify();
     }
+    /// 向右 / 向下拆分出新的编辑器组，可以连续拆分。
+    pub(crate) fn split_editor(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.document() else { return; };
+        if self.close_prompt || self.closing_window || window.has_active_prompt() { return; }
+        let target = document.downgrade();
+        if !self.prepare_document_transition(&document, false, window, cx, move |workspace, window, cx| {
+            if workspace.document().as_ref() == target.upgrade().as_ref() { workspace.split_editor(axis, window, cx); }
+        }) { return; }
+        if !self.leave_mini(window, cx) { return; }
+        // 拆分后编辑模式固定，语义 / 源码分栏先退回语义模式。
+        if self.groups.is_none() && self.tabs[self.active].mode == EditorMode::Split {
+            self.set_mode(EditorMode::Semantic, window, cx);
+            if self.tabs[self.active].mode == EditorMode::Split { return; }
+        }
+        self.split_group(axis, window, cx);
+    }
     fn close_tab(&mut self,index:usize,window:&mut Window,cx:&mut Context<Self>) {
         if self.mini.origin().is_some() { self.return_from_mini(window, cx); return; }
         if self.close_prompt || self.comparison.closing.is_some() || self.folder_open_pending() || window.has_active_prompt() {return;}
+        let Some(key)=self.tabs.get(index).map(|tab|tab.key) else{return;};
+        if self.close_in_group(key, window, cx) {return;}
         let Some(tab)=self.tabs.get(index) else{return;};
         if let Some(pair)=self.comparison.item(tab.key).and_then(TabItem::pair) {
             self.close_pair(pair, window, cx); return;
@@ -1252,10 +1286,12 @@ impl Workspace {
         let key=self.tabs.remove(index).key;
         self.note_closed_layout(key,document,discard,cx);
         self.comparison.remove_member(key);
+        self.groups_forget(key);
         Some(pos)
     }
     fn finish_tab_removal(&mut self,previous:Option<u64>,pos:usize,window:&mut Window,cx:&mut Context<Self>) {
-        let next=previous.filter(|key|self.tab_index(*key).is_some()).or_else(||self.comparison.items.get(pos.min(self.comparison.items.len().saturating_sub(1))).map(|item|item.focused()));
+        let group_next=self.group_next.take().filter(|key|self.comparison.item(*key).is_some());
+        let next=group_next.or_else(||previous.filter(|key|self.tab_index(*key).is_some())).or_else(||self.comparison.items.get(pos.min(self.comparison.items.len().saturating_sub(1))).map(|item|item.focused()));
         self.active=next.and_then(|key|self.tab_index(key)).unwrap_or(0);
         self.record_layout(cx);
         if let Some(item)=next.and_then(|key|self.comparison.item(key)) && !self.closing_window && !self.folder_open_pending() && self.comparison.batch.is_empty() && self.load_saved_item(item,window,cx) {return;}
@@ -1620,6 +1656,7 @@ impl Workspace {
             ChromeEvent::LinkPicker=>self.open_editor_popover(EditorPopoverKind::Link,window,cx),
             ChromeEvent::TablePicker=>self.open_editor_popover(EditorPopoverKind::Table,window,cx),
             ChromeEvent::ToggleSidebar => self.toggle_sidebar(window, cx),
+            ChromeEvent::Split { down } => self.split_editor(if *down { SplitAxis::Down } else { SplitAxis::Right }, window, cx),
             ChromeEvent::ToggleMini=>self.toggle_mini(window,cx),
             ChromeEvent::SoftwareUpdate=>crate::ui::updates::action(window,cx),
         }
@@ -1702,6 +1739,7 @@ impl Workspace {
         let focused=self.tabs.get(self.active).map(|tab|tab.key);
         let highlight=self.comparison.highlight;
         let show_tooltips = !self.tab_menu_open && self.tab_tooltips_enabled();
+        let grouped = self.groups.is_some();
         let weak_workspace = cx.entity().downgrade();
         let tabs: Vec<AnyElement> = rows.into_iter().enumerate().map(|(index,row)| {
                 let item=row.item;
@@ -1720,8 +1758,10 @@ impl Workspace {
                 let enter_duration = Duration::from_millis(if reduced { 90 } else { 180 });
                 let animate = tab.is_some_and(|tab| tab.opened_at.elapsed() < enter_duration);
                 let tab_id = tab.map(|tab| tab.document.entity_id());
-                let hover = tab.map_or(0.0, |tab| tab.hover.value());
-                let close_hover = tab.map_or(0.0, |tab| tab.close_hover.value());
+                // 分组后同一文档可能在多组出现，按文档记录的悬停动效会串到别组。
+                let css_hover = tab.is_none() || grouped;
+                let hover = tab.filter(|_| !grouped).map_or(0.0, |tab| tab.hover.value());
+                let close_hover = tab.filter(|_| !grouped).map_or(0.0, |tab| tab.close_hover.value());
                 let active_color = tab.map_or(0.0, |tab| tab.active_color.value());
                 // 新标签已有独立入场，回到已打开标签时才叠加页头过渡。
                 let title_opacity = if active && !animate { page_title_opacity } else { 1.0 };
@@ -1736,13 +1776,13 @@ impl Workspace {
                     } else { dot.into_any_element() }
                 });
                 let close = div().id(("close", index)).size(px(14.0)).flex().flex_none()
-                    .when(tab.is_none(), |el| el.group("document-tab-close"))
+                    .when(css_hover, |el| el.group("document-tab-close"))
                     .items_center().justify_center().rounded_full().cursor_default()
                     .bg(gpui::Hsla::from(gpui::rgba(0x80808033)).opacity(close_hover))
                     .child(icon(IconName::Close, 12.0, motion::color(theme.muted, theme.palette_fg[0], close_hover))
-                        .when(tab.is_none(), |icon| icon.group_hover("document-tab-close", |style| style.text_color(theme.palette_fg[0]))))
+                        .when(css_hover, |icon| icon.group_hover("document-tab-close", |style| style.text_color(theme.palette_fg[0]))))
                     .opacity(if active { 1.0 } else { hover })
-                    .when(tab.is_none(), |el| el.group_hover("document-tab", |style| style.opacity(1.0))
+                    .when(css_hover, |el| el.group_hover("document-tab", |style| style.opacity(1.0))
                         .hover(|style| style.bg(gpui::rgba(0x80808033))))
                     .on_hover(cx.listener(move |workspace, hovered: &bool, _, cx| {
                         let reduced = workspace.explorer.reduce_motion;
@@ -1759,7 +1799,7 @@ impl Workspace {
                 let (min_width, max_width) = if item.pair().is_some() { (200.0, 320.0) } else { (120.0, 180.0) };
                 let tab_element = div()
                     .id(("tab", key))
-                    .when(tab.is_none(), |el| el.group("document-tab"))
+                    .when(css_hover, |el| el.group("document-tab"))
                     .relative()
                     .flex()
                     .flex_none()
@@ -1774,7 +1814,7 @@ impl Workspace {
                     .cursor_default()
                     .text_color(tab_text)
                     .bg(gpui::Hsla::from(gpui::rgba(0x8080800f)).opacity(hover * (1.0 - active_color)))
-                    .when(tab.is_none(), |el| el.hover(|style| style.text_color(theme.fg).bg(gpui::rgba(0x8080800f))))
+                    .when(css_hover, |el| el.hover(|style| style.text_color(theme.fg).bg(gpui::rgba(0x8080800f))))
                     .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .children(tab_id.filter(|_| active).map(|tab_id| surface.tab_marker(tab_id, index, tab_count, tab_scroll.clone())))
                     .child(icon(if row.favorite { IconName::StarFilled } else { IconName::FileText }, 14.0, tab_icon_color.opacity(title_opacity)))
@@ -1835,10 +1875,12 @@ impl Workspace {
             move |bounds, _, _| button_bounds.set(Some(bounds)),
             |_, _, _, _| {},
         ).absolute().top_0().left_0().size_full();
-        let action_hover = self.tab_action_hover.value();
+        // 多组各有一个按钮，共用的悬停动效会让它们一起高亮。
+        let action_hover = if grouped { 0.0 } else { self.tab_action_hover.value() };
         let action_button = |id, name| div().id(id).size(px(28.0)).flex().flex_none()
             .items_center().justify_center().rounded(px(5.0)).cursor_pointer()
             .bg(gpui::Hsla::from(gpui::rgba(0x8080801a)).opacity(action_hover))
+            .when(grouped, |el| el.hover(|style| style.bg(gpui::rgba(0x8080801a))))
             .child(icon(name, 14.0, motion::color(theme.muted, theme.fg, action_hover)))
             .on_hover(cx.listener(|workspace, hovered: &bool, _, cx| {
                 workspace.tab_action_hover.set(*hovered, workspace.explorer.reduce_motion, Duration::from_millis(150));
@@ -2053,9 +2095,11 @@ impl Render for Workspace {
                 window.request_animation_frame();
             }
         }
+        self.sync_groups(window, cx);
         let active_item=self.tabs.get(self.active).and_then(|tab|self.comparison.item(tab.key));
+        let group_actives: Vec<u64> = self.groups.iter().flat_map(|groups|groups.layout.groups.iter().map(|group|group.active)).collect();
         for tab in &mut self.tabs {
-            tab.active_color.set(active_item.is_some_and(|item|item.contains(tab.key)), reduced, Duration::from_millis(150));
+            tab.active_color.set(active_item.is_some_and(|item|item.contains(tab.key)) || group_actives.contains(&tab.key), reduced, Duration::from_millis(150));
         }
         let animate_ui = Theme::ui_transition_active(cx) || self.tab_action_hover.running()
             || self.tabs.iter().any(|tab| tab.hover.running() || tab.close_hover.running()
@@ -2101,6 +2145,8 @@ impl Render for Workspace {
         view_menu.mode = mode;
         view_menu.editing_locked = status.as_ref().is_some_and(|status| status.editing_locked);
         view_menu.split_available = self.active_pair().is_none();
+        view_menu.mode_locked = self.groups.is_some();
+        let grouped = self.groups.is_some() && mode.is_some() && !mini;
         view_menu.outline_visible = outline_visible;
         #[cfg(target_os = "macos")]
         if cx.try_global::<crate::LastActiveWorkspace>().is_some_and(|active| active.0 == window.window_handle()) {
@@ -2108,7 +2154,8 @@ impl Render for Workspace {
         }
         // 编辑页始终保留标签栏，单个文档也通过标签显示名称与修改状态。
         let show_tabs = page.has_workspace() && shell_visible;
-        self.surface.set_rail_hidden(!show_tabs);
+        // 分组后每组有自己的标签轮廓，外层不再画整块面板。
+        if !grouped { self.surface.set_rail_hidden(!show_tabs); }
         let snapshot = &self.library.read(cx).snapshot;
         let recent = snapshot.recent.iter().filter(|entry| !snapshot.catalog.is_archived(&entry.path)).take(10).map(|entry| crate::ui::chrome::ChromeRecentEntry {
             path: entry.path.clone(), label: home::entry_name(&entry.path), folder: false, missing: false,
@@ -2128,7 +2175,7 @@ impl Render for Workspace {
             ..Default::default()
         },cx));
         let chrome = shell_visible.then(|| mini::shell_row(self.chrome.clone().into_any_element(), px(crate::ui::chrome::TITLEBAR_HEIGHT), shell_visibility));
-        let tabs = show_tabs.then(|| {
+        let tabs = (show_tabs && !grouped).then(|| {
             let tabs = self.render_tabs(&theme, page_title_opacity, cx).into_any_element();
             mini::shell_row(tabs, px(TAB_RAIL_HEIGHT), shell_visibility)
         });
@@ -2147,6 +2194,16 @@ impl Render for Workspace {
             self.render_workspace_sidebar(sidebar_frame, &theme, window, cx)
         };
         let mut floating_outline = None;
+        let reveal_toolbar = (mode.is_some() && shell_visible && !settings.show_toolbar && self.toolbar_motion.is_none()).then(|| {
+            div().id("reveal-toolbar").absolute().top_0().right(px(16.0)).w(px(32.0)).h(px(18.0))
+                .opacity(shell_visibility)
+                .flex().items_center().justify_center().rounded_b(px(4.0)).border_1()
+                .border_color(theme.border).bg(theme.rail_bg).cursor_pointer()
+                .hover(|style| style.bg(theme.hover))
+                .tooltip(tooltip(locale.tooltip("show-toolbar", "⌘⇧B")))
+                .child(icon(IconName::ChevronDown, 15.0, theme.muted))
+                .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| workspace.toggle_toolbar(cx)))
+        });
         let main: AnyElement = match page {
             WorkspacePage::Waiting => div().flex_1().bg(theme.surface).into_any_element(),
             WorkspacePage::Home => {
@@ -2157,6 +2214,14 @@ impl Render for Workspace {
                 self.home.clone().into_any_element()
             }
             WorkspacePage::Empty => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),
+            WorkspacePage::Document(mode) if grouped => {
+                let toolbar = if !shell_visible { None } else { self.render_toolbar_animated(settings.show_toolbar, &theme, mode, window, cx) };
+                let (editors, area) = self.render_groups(&theme, animate_ui, window, cx);
+                floating_outline = area;
+                div().size_full().min_w_0().flex().flex_col().bg(theme.rail_bg).children(toolbar)
+                    .child(div().relative().flex_1().min_h_0().flex().flex_col().child(editors).children(reveal_toolbar))
+                    .into_any_element()
+            }
             WorkspacePage::Document(mode) => {
                 let toolbar = if !shell_visible { None } else { self.render_toolbar_animated(settings.show_toolbar, &theme, mode, window, cx) };
                 let tab = self.tab().expect("active tab");
@@ -2180,26 +2245,19 @@ impl Render for Workspace {
                     self.render_review_list(floating_outline, &theme, cx)
                 } else { None };
                 let search = self.render_search(floating_outline, &theme, cx);
-                let reveal_toolbar = (shell_visible && !settings.show_toolbar && self.toolbar_motion.is_none()).then(|| {
-                    div().id("reveal-toolbar").absolute().top_0().right(px(16.0)).w(px(32.0)).h(px(18.0))
-                        .opacity(shell_visibility)
-                        .flex().items_center().justify_center().rounded_b(px(4.0)).border_1()
-                        .border_color(theme.border).bg(theme.rail_bg).cursor_pointer()
-                        .hover(|style| style.bg(theme.hover))
-                        .tooltip(tooltip(locale.tooltip("show-toolbar", "⌘⇧B")))
-                        .child(icon(IconName::ChevronDown, 15.0, theme.muted))
-                        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| workspace.toggle_toolbar(cx)))
-                });
-                div()
-                    .size_full()
+                let outline_column = if shell_visible { self.render_outline_column(&theme, mode, window, cx) } else { None };
+                let page = div()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .children(toolbar)
                     .child(div().relative().flex_1().min_h_0()
                         .children((shell_visible || self.search.is_some()).then_some(outline_measure))
                         .child(self.mini.render_paper(editors, &theme)).children(outline)
-                        .children(reviews).children(search).children(reveal_toolbar))
-                    .into_any_element()
+                        .children(reviews).children(search).children(reveal_toolbar));
+                div().size_full().flex().children(outline_column).child(page).into_any_element()
             }
         };
         let popover=self.popover.as_ref().map(|pending|gpui::deferred(pending.view.clone()).with_priority(4));
@@ -2214,6 +2272,14 @@ impl Render for Workspace {
         let status = if waiting || !shell_visible { None } else { self.render_status_controls(&theme, window, cx)
             .map(|status| div().absolute().inset_0().opacity(shell_visibility).child(status).into_any_element()) };
         let status_popup = self.render_status_popup(&theme, cx);
+        // 文件树收起后在最左侧留一条窄栏用于展开。
+        let sidebar_strip = (show_tabs && !self.home_visible && !mini && sidebar_frame.progress < 1.0).then(|| {
+            div().h_full().w(px(SIDEBAR_STRIP_WIDTH * (1.0 - sidebar_frame.progress.clamp(0.0, 1.0)))).flex_none().overflow_hidden()
+                .flex().flex_col().items_center().pt(px(3.0))
+                .child(small_icon_button("sidebar-expand", IconName::PanelLeft, false, &theme)
+                    .tooltip(tooltip(locale.app_text("chrome.showSidebar")))
+                    .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| workspace.toggle_sidebar(window, cx))))
+        });
         let mini_bar = self.render_mini_bar(cx);
         let root = div().id("workspace");
         #[cfg(windows)]
@@ -2245,9 +2311,9 @@ impl Render for Workspace {
                     if !workspace.home_visible { window.refresh(); }
                 }
             }))
-            .on_mouse_move(cx.listener(|workspace, event: &gpui::MouseMoveEvent, _, cx| {workspace.comparison_mouse_move(event,cx);workspace.outline_mouse_move(event,cx);}))
-            .on_mouse_up(MouseButton::Left, cx.listener(|workspace, _, window, cx| {workspace.finish_comparison_resize(cx);workspace.outline_mouse_up(window, cx);workspace.finish_navigation_resize(cx);}))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|workspace, event: &gpui::MouseUpEvent, window, cx| {workspace.finish_comparison_resize(cx);workspace.outline_mouse_up_out(event, window, cx);workspace.finish_navigation_resize(cx);}))
+            .on_mouse_move(cx.listener(|workspace, event: &gpui::MouseMoveEvent, _, cx| {workspace.comparison_mouse_move(event,cx);workspace.outline_mouse_move(event,cx);workspace.group_mouse_move(event,cx);}))
+            .on_mouse_up(MouseButton::Left, cx.listener(|workspace, _, window, cx| {workspace.finish_group_resize(cx);workspace.finish_comparison_resize(cx);workspace.outline_mouse_up(window, cx);workspace.finish_navigation_resize(cx);}))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|workspace, event: &gpui::MouseUpEvent, window, cx| {workspace.finish_group_resize(cx);workspace.finish_comparison_resize(cx);workspace.outline_mouse_up_out(event, window, cx);workspace.finish_navigation_resize(cx);}))
             .on_action(cx.listener(|w, _: &NewFile, window, cx| w.new_file(window, cx)))
             .on_action(cx.listener(|w, _: &ShowHome, window, cx| w.show_home(window, cx)))
             .on_action(cx.listener(|w, _: &RecoverDocuments, window, cx| w.show_recovery_list(window, cx)))
@@ -2302,6 +2368,8 @@ impl Render for Workspace {
             .when(mode.is_some(), |root| root
                 .on_action(cx.listener(|w, _: &ModeSemantic, window, cx| w.set_mode(EditorMode::Semantic, window, cx)))
                 .on_action(cx.listener(|w, _: &ModeSource, window, cx| w.set_mode(EditorMode::Source, window, cx)))
+                .on_action(cx.listener(|w, _: &SplitRight, window, cx| w.split_editor(SplitAxis::Right, window, cx)))
+                .on_action(cx.listener(|w, _: &SplitDown, window, cx| w.split_editor(SplitAxis::Down, window, cx)))
                 .on_action(cx.listener(|w, _: &ToggleEditLock, window, cx| w.toggle_editing_lock(window, cx)))
                 .on_action(cx.listener(|w, _: &ToggleOutline, _, cx| w.toggle_outline(cx))))
             .when(settings.reviews_enabled && mode.is_some(), |root| root
@@ -2383,6 +2451,7 @@ impl Render for Workspace {
                     .min_h(px(0.0))
                     .flex()
                     .children(sidebar)
+                    .children(sidebar_strip)
                     .child(
                         div()
                             .relative()
@@ -2392,19 +2461,19 @@ impl Render for Workspace {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .when(shell_visible, |el| el.child(mini::surface_layer(self.surface.background(theme.clone(), animate_ui), shell_visibility)))
+                            .when(shell_visible && !grouped, |el| el.child(mini::surface_layer(self.surface.background(theme.clone(), animate_ui), shell_visibility)))
                             .children(tabs)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .min_w(px(0.0))
-                                    .bg(theme.surface)
-                                    .rounded_tl(px(12.0 * shell_visibility))
+                                    .bg(if grouped { theme.rail_bg } else { theme.surface })
+                                    .rounded_tl(px(if grouped { 0.0 } else { 12.0 * shell_visibility }))
                                     .overflow_hidden()
                                     .child(main),
                             )
-                            .when(shell_visible, |el| el.child(mini::surface_layer(self.surface.outline(theme), shell_visibility)))
+                            .when(shell_visible && !grouped, |el| el.child(mini::surface_layer(self.surface.outline(theme.clone()), shell_visibility)))
                             .children(status),
                     ).into_any_element()
                 },

@@ -19,6 +19,9 @@ impl Workspace {
         if self.folder_open_pending() || self.comparison.item(item.first()) != Some(item) {
             return;
         }
+        if self.close_in_group(item.first(), window, cx) {
+            return;
+        }
         if self.load_to_close(item, window, cx) {
             return;
         }

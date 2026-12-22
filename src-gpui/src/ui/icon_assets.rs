@@ -2,6 +2,7 @@
 
 pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
     match path {
+        "icons/split-editor.svg" => Some(include_bytes!("../../assets/icons/split-editor.svg")),
         "icons/heading.svg" => Some(include_bytes!("../../assets/icons/heading.svg")),
         "icons/wrap-text.svg" => Some(include_bytes!("../../assets/icons/wrap-text.svg")),
         "icons/image.svg" => Some(include_bytes!("../../assets/icons/image.svg")),

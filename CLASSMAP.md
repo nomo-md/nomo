@@ -10,12 +10,13 @@
 | 旧版记录兼容 | `src-gpui/src/legacy_records.rs`、`legacy_records/workspace_cleanup.rs`、`text_document/markdown_session/legacy.rs`、`ui/workspace/comparison_legacy.rs` | 按标签结构导入旧布局，清理坏记录前保留可恢复的草稿；读取失败静默重试，已导入的布局与已处理的草稿按标记去重 |
 | 旧派生缓存回收 | `src-gpui/src/text_document/markdown_session/{recovery,cache_cleanup}.rs`、`ui/updates/installer.rs` | 后台扫描已退出且可独占租约的旧会话，只回收结构／统计索引；保留正文、历史和草稿，拒绝链接目录；更新缓存租约覆盖下载至安装准备，启动清理超过 24 小时且未占用的残留安装包 |
 | 应用数据清理 | `src-gpui/src/app_data.rs`、`main.rs`、`ui/settings_window.rs`、`scripts/packaging/windows.nsi` | 设置分别恢复偏好／清除使用数据，卸载可全清；共享／独占锁、退出后按原范围清理和失败重试，不删除外部文档 |
-| 默认应用外壳 | `src-gpui/src/ui/workspace.rs`、`workspace/toolbar.rs`、`workspace/search.rs`、`workspace/navigation.rs`、`workspace_surface.rs` | 多标签、连体边框与阴影、三种文档导航布局和显隐生命周期、主页往返、模式、工具栏、搜索、自动保存；仅工作区左侧栏顶部显示主页入口，主页隐藏文档标签栏；侧栏宽度、左栏标签、分区比例与大纲显隐独立持久化 |
+| 默认应用外壳 | `src-gpui/src/ui/workspace.rs`、`workspace/toolbar.rs`、`workspace/search.rs`、`workspace/navigation.rs`、`workspace_surface.rs` | 多标签、连体边框与阴影、四种文档导航布局（默认正文左侧独立大纲栏）和显隐生命周期、主页往返、模式、工具栏、搜索、自动保存；仅工作区左侧栏顶部显示主页入口，主页隐藏文档标签栏；侧栏宽度、左栏标签、分区比例与大纲显隐独立持久化 |
 | 文件预览标签 | `src-gpui/src/ui/workspace.rs`、`workspace/open_requests.rs`、`workspace/preview_tab.rs` | 文件树单击复用预览标签，双击或编辑后固定。新文件就绪后只替换无修改、无撤销和重做历史的独立预览，保留原位置。文件树悬停卡由 `explorer_preview.rs` 负责 |
-| Windows 组合标签 | `src-gpui/src/ui/workspace/comparison.rs`、`comparison_ui.rs`、`comparison_close.rs`、`comparison_drag.rs`、`comparison_layout.rs` | 展示项与文档会话分离；双文档焦点、标签/成员拖放、批量关闭、跨窗归属移交及按需恢复 |
+| Windows 组合标签 | `src-gpui/src/ui/workspace/comparison.rs`、`comparison_ui.rs`、`comparison_close.rs`、`comparison_drag.rs`、`comparison_layout.rs` | 展示项与文档会话分离；左右排列、双文档焦点、标签/成员拖放、批量关闭、跨窗归属移交及按需恢复 |
+| 编辑器组（拆分窗口） | `src-gpui/src/ui/workspace/groups.rs` | 向右/向下无限拆分，每组独立标签栏、大纲和视图；拆分树与组成员是纯数据并带单元测试，同一文档跨组共用一个宿主、各占一个窗格；分组期间停用模式切换、组合标签和标签拖放，分组布局不随重启恢复 |
 | 普通工作区恢复 | `src-gpui/src/ui/workspace/comparison_layout.rs`、`comparison_close.rs`、`folder_workspace.rs`、`workspace.rs` | 三平台记录标签顺序、活动文档、模式、选区、阅读位置及文件夹；关闭时保留草稿，未命名草稿随目录切换，已有文件的修改随原目录恢复；默认启动恢复上次一起退出的窗口和布局，可在「设置 → 通用 → 启动时打开」选择「主页」，文件启动复用或追加并激活指定标签；macOS／Linux 将组合记录展开，沿用有界清单与按需恢复 |
 | 编辑收尾与文档切换 | `src-gpui/src/ui/workspace/document_transition.rs`、`nomo_mark/workspace_host.rs`、`nomo_mark/object_ui.rs` | 组字和对象草稿收尾、确认后继续切换或关闭；单个待执行意图、临时订阅，无正文镜像或轮询 |
-| 右下角控件 | `src-gpui/src/ui/workspace/status.rs` | 缩放、统计、格式检查和锁图标各自显隐，隐藏时清理对应弹层状态；发布可见控件范围供搜索面板和右侧大纲避让；切换编辑锁先收尾输入 |
+| 右下角控件 | `src-gpui/src/ui/workspace/status.rs` | 缩放、统计、格式检查和锁图标各自显隐，隐藏时清理对应弹层状态；常驻配色按钮（`workspace/theme_switcher.rs`）按亮色 / 暗色切换主题；发布可见控件范围供搜索面板和右侧大纲避让；切换编辑锁先收尾输入 |
 | Markdown 格式检查 | `src-gpui/src/text_document/markdown_lint/`、`markdown_session/lint.rs`、`nomo_mark/markdown_lint.rs`、`ui/workspace/markdown_lint.rs` | 固定修订的原生只读规则扫描；默认／宽松规则、注释作用域、按字节定位的有界诊断；活动文档调度、取消及超预算跳过，不修改正文 |
 | Markdown Mini 小窗 | `src-gpui/src/ui/workspace/mini.rs`、`ui/mini.rs`、`ui/mini/{native,bounds_motion}.rs`、`ui/mini/native/`、`nomo_mark/window_panes.rs` | Windows 原地小窗在当前屏幕按 DPI 恢复大小或最大化，同屏共用进度收放；macOS 原生操作在 GPUI 更新借用外执行，X11 等待窗口管理器确认，Wayland 使用受限紧凑模式；原地 Mini 复用窗口，Windows 标签菜单也可将原会话弹出并按原工作区收回，任务按代次失效 |
 | 小窗文件切换 | `src-gpui/src/ui/mini/{folder,tabs}.rs`、`ui/workspace/mini/files.rs`、`ui/workspace/mini/files/view.rs`、`ui/workspace/mini.rs` | 点击文件夹浏览或搜索项目文件，点击文件名按普通标签顺序切换文档，同名时补充目录。两个入口共用点击开关，点列表外收起，保留正文点击和顶栏拖动。切换时复用工作区的打开队列、文档会话和输入收尾流程，各标签分别恢复原编辑模式 |
@@ -42,7 +43,7 @@
 | 图片／公式／图表 | `src-gpui/src/images.rs`、`embedded_images.rs`、`images/{gif,animation,animation_visibility_windows}.rs`、`embeds.rs`、`embeds_native.rs`、`nomo_mark/resource_lifecycle.rs` | 本地／HTTP(S)／内嵌 Base64 图片解码预检、有限任务队列、失败与位图预算、CPU／atlas 淘汰；GIF 首帧优先、流式合成与两帧预读、可见绘制驱动循环、Windows 全遮挡时暂停动图、静态降级提示；关闭文档按其他窗口与后台标签的有界资源键回收，旧异步请求失效；无视图 SVG 管线供编辑器、导出和 Quick Look 共用 |
 | macOS Quick Look | `src-gpui/macos-quick-look/`、`src-gpui/src/quick_look.rs`、`quick_look_model.rs`、`scripts/build-macos-quick-look.sh` | 按需沙箱预览扩展，AppKit 原生排版、内嵌图片和用户选定目录的相对图片；正文 1 MiB、可取消串行渲染、有限图片和增强结果，关闭释放；无编辑会话、网络或 WebView |
 | 公式字体回退 | `src-gpui/src/math_fallback.rs`、`vendor/latex-rust/NOMO-PATCH.md` | 固定版 TeX 引擎扩展缺字接口，系统字体度量及轮廓参与正常排版；缓存只活到单次公式完成，复用现有位图缓存 |
-| 主题、动效与平台字体 | `src-gpui/src/theme.rs`、`theme_catalog.rs`、`resources/color-themes.json`、`src-gpui/src/ui/motion.rs` | 四套原版主题、有限用户主题目录及 JSON 导入／导出；同明暗配色与字体变更也失效可见区布局，图表配色与正文字体进入共享缓存键；图表测量、位图、预览和导出共用字体选择 |
+| 主题、动效与平台字体 | `src-gpui/src/theme.rs`、`theme_catalog.rs`、`theme_palettes.rs`、`resources/color-themes.json`、`resources/palette-themes.json`、`src-gpui/src/ui/motion.rs` | 四套原版主题及移植配色（含单一明暗主题，启动时展开为完整令牌）、有限用户主题目录及 JSON 导入／导出；同明暗配色与字体变更也失效可见区布局，图表配色与正文字体进入共享缓存键；图表测量、位图、预览和导出共用字体选择 |
 | 配置与设置窗口 | `src-gpui/src/settings.rs`、`ui/settings_schema.rs`、`ui/settings_window.rs`、`ui/settings_pages.rs`、`ui/settings_fonts.rs` | 设置分区（快捷键和云端独立）、文档导航布局、主题导入／导出、从本机字体中搜索选用或恢复主题、图片策略；按原有配置原子保存 |
 | 文件管理器定位 | `src-gpui/src/ui/file_manager.rs` | 文件树、文档标签和本地图片共用定位入口。Windows 在后台线程解析路径并选中条目，失败时通过界面提示 |
 | Windows 文件集成 | `src-gpui/src/windows_integration.rs`、`ui/settings_pages.rs`、`src-gpui/windows-shell-extension/`、`scripts/msix/`、`scripts/packaging/{open-with.nsh,msix/}` | NSIS／ZIP 的当前用户默认应用候选与经典右键菜单；MSIX 的原生 IExplorerCommand、新式菜单与包内启停标记；注册／卸载按副本或包身份核对 |
@@ -64,7 +65,7 @@
 | 脚注悬停预览 | `src-gpui/src/nomo_mark/footnote_preview.rs`、`workspace_queries.rs` | 共享结构索引定位，最多读取 8 KiB／显示 360 字；提示关闭、文档隐藏和后续悬停取消旧请求 |
 | 键盘与局部资源失效 | `src-gpui/src/nomo_mark/keyboard.rs`、`keyboard_session.rs`、`navigation.rs`、`resources.rs` | 按词、行、文档与翻页动作；有界跨窗查询；按资源依赖失效，无全文镜像 |
 | 连续窗口与预算 | `src-gpui/src/nomo_mark/native_port.rs`、`session_actions.rs`、`session_window.rs`、`viewport_ui.rs`、`viewport_model.rs`、`resident_budget.rs`、`src-gpui/src/text_document/structure_index/store.rs`、`table_scan.rs`、`code_scan.rs` | 正式/开发共用会话连接、按源映射分页读取块摘要并增量分组、未索引尾部估算占位与阅读锚点、大编辑重分配、表格和围栏的语义续页、对象窗口、失败重试、预取、回收和驻留预算 |
-| 同会话单栏/双栏 | `src-gpui/src/nomo_mark/window_panes.rs`、`src-gpui/src/ui/workspace/outline.rs` | 按需 Pane、唯一输入控件、全局导航、局部窗口同步、模式/历史阅读锚点与取消，不持有完整正文/历史。单栏按编辑区百分比排正文；右侧大纲随编辑区自动调宽，也可拖边并保存宽度。正文按实际宽度和留白避让，浮层按顶边到安全底边限高，左栏大纲不参与正文偏移；两种容器共用分页、折叠、定位和章节拖动 |
+| 同会话单栏/双栏 | `src-gpui/src/nomo_mark/window_panes.rs`、`src-gpui/src/ui/workspace/outline.rs` | 按需 Pane（语义/源码分栏，或每个编辑器组一个窗格且各自滚动）、唯一输入控件、全局导航、局部窗口同步、模式/历史阅读锚点与取消，不持有完整正文/历史。单栏按编辑区百分比排正文；右侧大纲随编辑区自动调宽，也可拖边并保存宽度。正文按实际宽度和留白避让，浮层按顶边到安全底边限高，左栏大纲不参与正文偏移；两种容器共用分页、折叠、定位和章节拖动 |
 | 页面全文查询 | `src-gpui/src/nomo_mark/workspace_queries.rs`、`search_highlights.rs` | 后台搜索分页、全文统计、大纲（`outline_queries.rs`）；隐藏大纲取消查询并保留有界标题分页，重新展开复用同修订缓存，过期时后台更新；按文档保留磁盘折叠投影，关闭会话释放；查找与批量替换独立调度，按文档校验请求身份与修订 |
 | 应用界面语言 | `src-gpui/src/ui/toolbar_i18n.rs`、`resources/app-locales.json`、`resources/markdown-lint-locales.json`、`main.rs`、`settings.rs` | 五种语言与系统语言、稳定消息键及延迟解析；菜单、托盘与已缓存提示跟随界面语言，用户内容及底层错误原文不翻译 |
 | 工具栏文档命令与语言 | `src-gpui/src/nomo_mark/toolbar_commands.rs`、`toolbar_global.rs`、`semantic_selection.rs`、`semantic_global.rs`、`toc_update.rs`、`src-gpui/src/ui/toolbar_i18n.rs`、`src-gpui/resources/toolbar-locales.json` | 脚注和目录分页、派生事务、跨窗口语义补丁、五种界面语言；按需和预算内处理 |

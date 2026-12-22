@@ -26,10 +26,19 @@ pub enum EditorMode {
 /// 文档辅助导航的位置；不改变编辑模式或文档会话。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DocumentNavigationLayout {
+    /// 大纲独占正文左侧一列，与文件树侧栏分开显隐。
     #[default]
+    LeftOutline,
     RightOutline,
     LeftTabs,
     LeftSplit,
+}
+
+impl DocumentNavigationLayout {
+    /// 大纲嵌在文件树侧栏内；其余布局的大纲单独显隐。
+    pub fn outline_in_sidebar(self) -> bool {
+        matches!(self, Self::LeftTabs | Self::LeftSplit)
+    }
 }
 
 /// 主题模式：默认跟随系统外观（与 Web 版 `themeMode: 'system'` 一致）。
@@ -95,8 +104,8 @@ pub fn default_value(key: &str) -> Value {
         "externalFileChangeBehavior" => json!("reload-external"),
         "homeSidebarHidden" | "sidebarHidden" => json!(false),
         "toolbarHidden" => json!(false),
-        "outlineVisible" => json!(false),
-        "documentNavigationLayout" => json!("right-outline"),
+        "outlineVisible" => json!(true),
+        "documentNavigationLayout" => json!("left-outline"),
         "documentNavigationTab" => json!("files"),
         "documentNavigationSplitRatio" => json!(0.55),
         "documentNavigationFilesCollapsed" | "documentNavigationOutlineCollapsed" => json!(false),
@@ -188,9 +197,9 @@ impl Default for Settings {
             content_width_percent: 0.6,
             default_mode: EditorMode::Semantic,
             split_source_first: false,
-            right_outline_open: false,
+            right_outline_open: true,
             outline_panel_width: None,
-            document_navigation_layout: DocumentNavigationLayout::RightOutline,
+            document_navigation_layout: DocumentNavigationLayout::LeftOutline,
             show_home_sidebar: true,
             show_sidebar: true,
             show_toolbar: true,
@@ -393,7 +402,8 @@ impl Settings {
         self.document_navigation_layout = match self.string("documentNavigationLayout").as_str() {
             "left-tabs" => DocumentNavigationLayout::LeftTabs,
             "left-split" => DocumentNavigationLayout::LeftSplit,
-            _ => DocumentNavigationLayout::RightOutline,
+            "right-outline" => DocumentNavigationLayout::RightOutline,
+            _ => DocumentNavigationLayout::LeftOutline,
         };
         self.show_home_sidebar = !self.bool("homeSidebarHidden");
         self.show_sidebar = !self.bool("sidebarHidden");

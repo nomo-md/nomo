@@ -157,7 +157,7 @@ impl Workspace {
         pos = self.search_position.unwrap_or(pos);
         pos.x = pos.x.clamp(px(0.), (area.size.width - width).max(px(0.)));
         let panel_left = area.left() + pos.x;
-        let safe_height = self.status_ui.controls_bounds(cx.global::<Settings>())
+        let safe_height = self.status_ui.controls_bounds()
             .filter(|r| !self.mini.active() && r.left() < panel_left + width && panel_left < r.right())
             .map_or(area.size.height, |r| (r.top() - area.top() - px(6.)).clamp(px(0.), area.size.height));
         pos.y = pos.y.clamp(px(0.), safe_height);

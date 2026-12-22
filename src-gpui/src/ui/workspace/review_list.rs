@@ -133,7 +133,7 @@ impl Workspace {
         }
         let area = self.outline_ui.bounds.get()?;
         let settings = cx.global::<Settings>();
-        let controls = self.status_ui.controls_bounds(settings);
+        let controls = self.status_ui.controls_bounds();
         let position = list.drag.as_ref().map(|d| d.position).or_else(|| saved_position(settings));
         let mut indices = list.filter.map(|f| items.iter().enumerate()
             .filter_map(|(i, r)| f.matches(r).then_some(i)).collect::<Vec<_>>());
@@ -256,7 +256,7 @@ impl Workspace {
                     let Some(list) = &mut w.review_ui.list else { return; };
                     let Some(drag) = &mut list.drag else { return; };
                     if !cancel && let Some(area) = w.outline_ui.bounds.get() {
-                        let controls = w.status_ui.controls_bounds(cx.global::<Settings>());
+                        let controls = w.status_ui.controls_bounds();
                         let pos = panel_bounds(area, count, Some(pointer - drag.grab), None, controls).origin;
                         drag.position = pos;
                         if release {

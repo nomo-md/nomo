@@ -110,6 +110,8 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     shortcut!("mode-semantic", "shortcuts.semantic", "view", Workspace, action::ModeSemantic, &[], &[]),
     shortcut!("mode-source", "menu.modeSource", "view", Workspace, action::ModeSource, &[], &[]),
     shortcut!("mode-split", "shortcuts.split", "view", Workspace, action::ModeSplit, &[], &[]),
+    shortcut!("split-right", "split.right", "view", Workspace, action::SplitRight, &["Ctrl+Alt+\\"], &["Command+Alt+\\"]),
+    shortcut!("split-down", "split.down", "view", Workspace, action::SplitDown, &["Ctrl+Alt+Shift+\\"], &["Command+Alt+Shift+\\"]),
     shortcut!("toggle-edit-lock", "menu.toggleEditLock", "view", Workspace, action::ToggleEditLock, &["Ctrl+Shift+R"], &["Command+Shift+R"]),
     shortcut!("toggle-theme", "shortcuts.toggleTheme", "view", Workspace, action::ToggleTheme, &["Ctrl+Shift+L"], &["Command+Shift+L"]),
     shortcut!("toggle-focus", "shortcuts.toggleSidebar", "view", Workspace, action::ToggleSidebar, &["Ctrl+Alt+S"], &["Command+Alt+S"]),

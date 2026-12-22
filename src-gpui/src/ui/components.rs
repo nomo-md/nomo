@@ -99,6 +99,7 @@ pub enum IconName {
     History,
     Settings2,
     Palette,
+    SplitEditor,
     FileImage,
     ChartColumn,
     SlidersHorizontal,
@@ -200,6 +201,7 @@ impl IconName {
             IconName::History => "icons/history.svg",
             IconName::Settings2 => "icons/settings-2.svg",
             IconName::Palette => "icons/palette.svg",
+            IconName::SplitEditor => "icons/split-editor.svg",
             IconName::FileImage => "icons/file-image.svg",
             IconName::ChartColumn => "icons/chart-column.svg",
             IconName::SlidersHorizontal => "icons/sliders-horizontal.svg",
@@ -238,18 +240,51 @@ pub(crate) fn pane_divider(
     id: &'static str,
     focus: &gpui::FocusHandle,
     dragging: bool,
+    stacked: bool,
     theme: &Theme,
     window: &Window,
 ) -> Stateful<Div> {
     let active = dragging || (focus.is_focused(window) && window.last_input_was_keyboard());
-    let grip = div().absolute().w(px(2.)).h(px(24.)).rounded(px(1.))
+    // `stacked` 表示上下两栏，分隔条横置。
+    let grip = div().absolute().rounded(px(1.))
+        .when(stacked, |grip| grip.w(px(24.)).h(px(2.)))
+        .when(!stacked, |grip| grip.w(px(2.)).h(px(24.)))
         .when(active, |grip| grip.bg(theme.accent))
         .when(!active, |grip| grip.group_hover(id, |style| style.bg(theme.muted)));
-    div().id(id).group(id).track_focus(focus).cursor_col_resize()
-        .relative().w(px(8.)).h_full().flex_none().flex().items_center().justify_center()
+    let line = div().bg(theme.border)
+        .when(stacked, |line| line.w_full().h(px(1.)))
+        .when(!stacked, |line| line.w(px(1.)).h_full());
+    div().id(id).group(id).track_focus(focus)
+        .when(stacked, |divider| divider.cursor_row_resize().w_full().h(px(8.)))
+        .when(!stacked, |divider| divider.cursor_col_resize().w(px(8.)).h_full())
+        .relative().flex_none().flex().items_center().justify_center()
         .bg(theme.surface)
-        .child(div().w(px(1.)).h_full().bg(theme.border))
+        .child(line)
         .child(grip)
+}
+
+/// 分栏容器的按下激活层，返回须分别作为首个和末个子元素的两层；容器自身须为 `relative`。
+///
+/// 大纲、滚动条、代码块等会遮挡其后的命中区域，容器自己的 `capture_any_mouse_down` 收不到落在它们上面的
+/// 按下。末层的命中区域排在全部内容之后，因此不受内部遮挡影响，盖在容器上方的弹层仍能挡住它；
+/// 首层先于内容登记捕获监听，内容处理按下时容器已经激活。
+pub(crate) fn press_capture_layers(
+    on_press: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> (impl IntoElement, impl IntoElement) {
+    let hit = std::rc::Rc::new(std::cell::Cell::new(None::<gpui::HitboxId>));
+    let area = hit.clone();
+    let listener = gpui::canvas(|_, _, _| (), move |_, _, window, _| {
+        window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Capture && hit.get().is_some_and(|hit| hit.is_hovered(window)) {
+                on_press(event, window, cx);
+            }
+        });
+    }).absolute().top_0().left_0().size_full();
+    let area = gpui::canvas(
+        move |bounds, window, _| area.set(Some(window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal).id)),
+        |_, _, _, _| {},
+    ).absolute().top_0().left_0().size_full();
+    (listener, area)
 }
 
 /// 仅绘制下载中的箭头；两份相同的 SVG 在固定裁剪区首尾相接，数字和点击区域不移动。

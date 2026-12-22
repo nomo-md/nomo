@@ -178,6 +178,7 @@ impl Workspace {
     pub(super) fn toggle_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_pair().is_some() { return; }
         if window.has_active_prompt() || self.closing_window { return; }
+        self.close_groups(cx);
         if let Some(restoring) = &mut self.mini.restoring {
             match restoring.restore(window) {
                 Ok(true) => self.mini.restoring = None,

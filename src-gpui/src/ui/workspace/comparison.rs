@@ -209,11 +209,13 @@ impl Workspace {
         true
     }
     pub(super) fn show_members(&mut self, keys: &[u64], cx: &mut Context<Self>) -> bool {
+        // 其他编辑器组正在显示的文档保持可见；传空列表表示全部隐藏。
+        let others = if keys.is_empty() { Vec::new() } else { self.other_group_keys() };
         let changes: Vec<_> = self
             .tabs
             .iter()
             .filter_map(|tab| {
-                let show = keys.contains(&tab.key);
+                let show = keys.contains(&tab.key) || others.contains(&tab.key);
                 (tab.document.read(cx).is_visible() != show).then(|| (tab.document.clone(), show))
             })
             .collect();
@@ -413,17 +415,18 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let Some(pos) = self.comparison.position(tab.key) else {
+        let items = self.visible_tab_items();
+        let Some(pos) = items.iter().position(|item| item.contains(tab.key)) else {
             return;
         };
-        let count = self.comparison.items.len();
+        let count = items.len();
         if self.mini.active() {
-            if let Some(key) = super::mini::adjacent_single(&self.comparison.items, pos, forward) {
+            if let Some(key) = super::mini::adjacent_single(&items, pos, forward) {
                 self.select_mini_tab(key, window, cx);
             }
             return;
         }
-        let item = self.comparison.items[(pos + if forward { 1 } else { count - 1 }) % count];
+        let item = items[(pos + if forward { 1 } else { count - 1 }) % count];
         self.activate_item(item, window, cx);
     }
     pub(super) fn activate_item(

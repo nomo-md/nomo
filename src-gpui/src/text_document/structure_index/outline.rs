@@ -165,9 +165,17 @@ impl Store {
                 .map_err(sql)?;
                 self.reset_outline(&view_id, generation)?;
             }
-            Query::SetOutlineLevel { view_id, level } => {
+            Query::SetOutlineLevel { view_id, level, keep_single_root } => {
                 db.execute("DELETE FROM outline_folds WHERE view_id=?1", [&view_id])
                     .map_err(sql)?;
+                if keep_single_root {
+                    // 首个标题之后没有同级或更高级标题时，它是唯一根节点。
+                    db.execute(
+                        "INSERT INTO outline_folds SELECT ?1,r.block_id||':'||r.heading_index,0 FROM raw_headings r WHERE r.generation=?2 AND r.byte=(SELECT MIN(byte) FROM raw_headings WHERE generation=?2) AND NOT EXISTS(SELECT 1 FROM raw_headings n WHERE n.generation=?2 AND n.byte>r.byte AND n.level<=r.level)",
+                        params![view_id, generation],
+                    )
+                    .map_err(sql)?;
+                }
                 db.execute(
                     "UPDATE outline_views SET default_level=?2 WHERE view_id=?1",
                     params![view_id, level.clamp(1, 6)],
@@ -262,9 +270,8 @@ impl Store {
                     bytes += size;
                     rows.push(row);
                 }
-                let has_collapsed: Option<bool> = if from_index == 0 { Some(db.query_row("SELECT EXISTS(SELECT 1 FROM raw_headings h LEFT JOIN outline_folds f ON f.view_id=?2 AND f.heading_id=h.block_id||':'||h.heading_index WHERE h.generation=?1 AND (?4 OR h.level>1) AND COALESCE(f.collapsed,h.level>=?3) AND COALESCE((SELECT n.level>h.level FROM raw_headings n WHERE n.generation=h.generation AND n.byte>h.byte ORDER BY n.byte LIMIT 1),0))",params![generation,view_id,level,fold_root],|r|r.get(0)).map_err(sql)?) } else { None };
                 let has_expandable: Option<bool> = if from_index == 0 { Some(db.query_row("SELECT EXISTS(SELECT 1 FROM raw_headings h WHERE h.generation=?1 AND (?2 OR h.level>1) AND COALESCE((SELECT n.level>h.level FROM raw_headings n WHERE n.generation=h.generation AND n.byte>h.byte ORDER BY n.byte LIMIT 1),0))",params![generation,fold_root],|r|r.get(0)).map_err(sql)?) } else { None };
-                response.items.push(json!({"viewId":view_id,"viewGeneration":epoch,"visibleCount":count,"projectionComplete":complete,"fromIndex":from_index,"hasCollapsed":has_collapsed,"hasExpandable":has_expandable,"rows":rows}));
+                response.items.push(json!({"viewId":view_id,"viewGeneration":epoch,"visibleCount":count,"projectionComplete":complete,"fromIndex":from_index,"hasExpandable":has_expandable,"rows":rows}));
             }
             _ => unreachable!(),
         }
