@@ -285,7 +285,7 @@ export async function runOpeningSuite(config, tests, dataset, build) {
         assert.equal((await host.raw('digest')).sha256, target.sha256, '撤销后正文与原始样本不符');
         assert.equal(await hashFile(path), target.sha256, '原始文档副本被意外保存');
         row.assertions = ['目标文档身份', '首屏资源无失败', '桌面目标像素可见', '首屏画面稳定', '真实按键正文及屏幕回显', '撤销及磁盘正文一致'];
-        while ((await host.raw('diagnostics')).tabs.length) await host.call('close', { discard: true });
+        await host.closeAll({discard:true});
         await host.call('exit'); await host.waitExit();
         row.status = 'passed';
         row.phase = 'complete';

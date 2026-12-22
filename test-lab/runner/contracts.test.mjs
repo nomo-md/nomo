@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseArgs, validateConfig } from './cli.mjs';
 import { selectCases } from './cases.mjs';
+import { TestHost } from './host.mjs';
 import { compareReports, aggregateCases, summarizeProcesses } from './report.mjs';
 import { quantiles, json, lab, within, hashOutsideToc, hashJson, run } from './common.mjs';
 import { join } from 'node:path';
@@ -11,6 +12,28 @@ import { Distribution, samplingQuality, baselineEligibility } from './statistics
 import { assertMarkdown, inlineResults } from './oracles.mjs';
 import { stopOwnedProcess } from './process-lifecycle.mjs';
 import { summarizeSteps, performanceMetrics, absoluteWarnings } from './report.mjs';
+
+test('关闭原始标签后只接受全新、干净且没有其他会话残留的空白页', async () => {
+  const host=new TestHost(null,null,{actionTimeoutMs:500},{}), closed=[];
+  const blank={activeTabId:3,tabs:[{id:3}],opening:0,document:{documentId:'empty',path:null,dirty:false,byteLength:0},
+    runtimeResources:{documentRuntimes:1,snapshots:0}};
+  host.raw=async()=>({tabs:[{id:1,documentId:'a'},{id:2,documentId:'b'}],activeTabId:1});
+  host.call=async(method,params)=>{
+    assert.equal(method,'close');assert.equal(params.discard,true);
+    closed.push(method);return closed.length===1?{activeTabId:2}:blank;
+  };
+  host.wait=async(stage,timeout,accept)=>{
+    assert.equal(stage,'editable');assert.equal(timeout,500);
+    assert.ok(accept(blank));
+    for(const change of [{documentId:'b'},{path:'saved.md'},{dirty:true},{byteLength:1}])
+      assert.ok(!accept({...blank,document:{...blank.document,...change}}));
+    assert.ok(!accept({...blank,runtimeResources:{documentRuntimes:2,snapshots:0}}));
+    assert.ok(!accept({...blank,runtimeResources:{documentRuntimes:1,snapshots:1}}));
+    return blank;
+  };
+  assert.equal(await host.closeAll({discard:true}),blank);
+  assert.equal(closed.length,2);
+});
 
 test('原生延迟指标要求足量样本，不能误读旧浏览器指标', () => {
   const values=performanceMetrics({finalState:{telemetry:{frameCpu:{count:25,p95_ms:7},inputToPaint:{count:30,p95_ms:14}}}});

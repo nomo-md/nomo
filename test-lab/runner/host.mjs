@@ -1,5 +1,5 @@
 import { mkdir, writeFile, rename, unlink, readFile, appendFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, resolve, toNamespacedPath } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { launch, run, lab, pause, exists, saveJson } from './common.mjs';
 import { stopOwnedProcess } from './process-lifecycle.mjs';
@@ -21,7 +21,9 @@ export class TestHost {
     }
     const started=performance.now();
     this.child=launch(this.build.binary,path?[path]:[],{log:join(this.directory,`app-${this.boot}.log`),windowsHide:false,env:{...process.env,
-      NOMO_AUTOMATION_DIR:this.directory,NOMO_AUTOMATION_TOKEN:this.token,NOMO_DATA_DIR:join(this.directory,'profile'),
+      NOMO_AUTOMATION_DIR:this.directory,NOMO_AUTOMATION_TOKEN:this.token,
+      // Windows 保存点的临时文件名包含文档 ID、进程号与时间戳，深层工作树可能超过 MAX_PATH。
+      NOMO_DATA_DIR:toNamespacedPath(join(this.directory,'profile')),
       NOMO_FRAME_PROFILE:join(this.directory,`frames-${this.boot}.json`),NOMO_OPEN_PROFILE:join(this.directory,`open-${this.boot}.json`),NOMO_FRAME_PROFILE_PAGES:'0'}});
     this.child.once('exit',(code,signal)=>{this.exit={code,signal};});
     this.child.once('error',error=>{this.exit={error:String(error)};});
@@ -120,6 +122,25 @@ export class TestHost {
     await appendFile(join(this.directory,'steps.jsonl'),JSON.stringify({method:`settled.${method}`,startedAt:new Date().toISOString(),status:'passed',roundTripMs:performance.now()-started})+'\n');
     if(method==='replaceAll')return {count:before.search.count,state};
     return state;
+  }
+  // Nomo creates an empty untitled document when the last tab closes.
+  // Bound the cleanup to the original tabs and verify all their sessions retired.
+  async closeAll({discard=false}={}) {
+    const initial=await this.raw('diagnostics');
+    if(!initial.tabs.length)return;
+    let state=initial;
+    for(const tab of initial.tabs) {
+      if(state.activeTabId!==tab.id)await this.call('switch',{tabId:tab.id});
+      state=await this.call('close',{discard});
+    }
+    return this.waitForBlank(initial.tabs.map(tab=>tab.documentId));
+  }
+  async waitForBlank(previous) {
+    return this.wait('editable',this.config.actionTimeoutMs,s=>
+      s.opening===0 && s.tabs.length===1 && s.tabs[0].id===s.activeTabId &&
+      s.document.path===null && !s.document.dirty && s.document.byteLength===0 &&
+      !previous.includes(s.document.documentId) && s.runtimeResources.documentRuntimes===1 &&
+      s.runtimeResources.snapshots===0);
   }
   async native(params) {
     await this.call('focus');await pause(100);
