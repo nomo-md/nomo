@@ -21,9 +21,10 @@ pub(super) struct ApplicationDialogs {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     tray_generation: u64,
     pub(super) tray_hidden: bool,
+    visibility_subscription: Option<Subscription>,
     watch: Option<Task<()>>,
+    resume_pending: bool,
     probe: Option<Task<()>>,
-    checking: bool,
     /// 只记录最近一次失败的身份摘要，避免每 1.2 秒的检查反复弹出相同错误。
     probe_failure: Option<u64>,
     generation: u64,
@@ -95,28 +96,59 @@ impl Workspace {
             }
         }
         self.application_dialogs.tray_hidden = false;
+        self.sync_application_watch(window, cx);
         #[cfg(not(target_os = "macos"))]
         window.activate_window();
         if let Some(document)=self.document(){let _=document.update(cx,|host,cx|host.set_active(true,cx));}
     }
-    pub(super) fn start_application_dialogs(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+    pub(super) fn start_application_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_recovery_catalog(cx);
-        self.application_dialogs.watch=Some(cx.spawn_in(window,async move |this,cx| {
+        self.application_dialogs.visibility_subscription = Some(cx.observe_window_visibility(window, |workspace, _, window, cx| {
+            workspace.sync_application_watch(window, cx);
+        }));
+        self.sync_application_watch(window, cx);
+        crate::ui::updates::startup(window, cx);
+    }
+
+    fn sync_application_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 托盘隐藏可能先于平台可见性通知。释放任务，避免隐藏期间定时唤醒或弹出旧探测结果。
+        if self.application_dialogs.tray_hidden || !window.is_visible() {
+            self.application_dialogs.watch.take();
+            self.application_dialogs.probe.take();
+            self.application_dialogs.resume_pending = true;
+            return;
+        }
+        if self.application_dialogs.watch.is_some() { return; }
+        let resume = self.application_dialogs.resume_pending;
+        self.application_dialogs.watch = Some(cx.spawn_in(window, async move |this, cx| {
+            // 在当前打开请求处理完后补查，避免恢复窗口时重入打开队列。
+            if resume && this.update_in(cx, Self::resume_application_dialogs).is_err() { return; }
             loop {
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
-                if this.update_in(cx,|workspace,window,cx| {
-                    if workspace.application_dialogs.busy || window.has_active_prompt() || workspace.closing_window || workspace.comparison.closing.is_some() || !workspace.opening.is_empty() {return;}
-                    workspace.update_sync_indicator(window.is_window_active(),cx);
-                    workspace.continue_folder_open(window, cx);
-                    workspace.drain_open_requests(window,cx);
-                    if workspace.application_dialogs.busy || window.has_active_prompt() || !workspace.opening.is_empty() || workspace.pending_document_transition.is_some() || workspace.folder_open_pending() {return;}
-                    if workspace.offer_document_recovery(window,cx) {return;}
-                    if crate::ui::updates::present_pending(window,cx){return;}
-                    if window.is_window_active() {workspace.check_external_change(window,cx);}
-                }).is_err(){break;}
+                if this.update_in(cx, Self::poll_application_dialogs).is_err() { break; }
             }
         }));
-        crate::ui::updates::startup(window,cx);
+    }
+
+    pub(super) fn resume_application_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.application_dialogs.resume_pending && self.application_dialogs.watch.is_some() {
+            self.poll_application_dialogs(window, cx);
+        }
+    }
+
+    fn poll_application_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 显示和激活可能分两次到达，活动文档的补查留到窗口获得焦点。
+        if window.is_window_active() { self.application_dialogs.resume_pending = false; }
+        if self.application_dialogs.busy || window.has_active_prompt() || self.closing_window
+            || self.comparison.closing.is_some() || !self.opening.is_empty() { return; }
+        self.update_sync_indicator(window.is_window_active(), cx);
+        self.continue_folder_open(window, cx);
+        self.drain_open_requests(window, cx);
+        if self.application_dialogs.busy || window.has_active_prompt() || !self.opening.is_empty()
+            || self.pending_document_transition.is_some() || self.folder_open_pending() { return; }
+        if self.offer_document_recovery(window, cx) { return; }
+        if crate::ui::updates::present_pending(window, cx) { return; }
+        if window.is_window_active() { self.check_external_change(window, cx); }
     }
 
     pub(super) fn route_open_request(&mut self,mut request:OpenRequest,window:&mut Window,cx:&mut Context<Self>) {
@@ -203,13 +235,12 @@ impl Workspace {
     }
 
     pub(super) fn check_external_change(&mut self,window:&mut Window,cx:&mut Context<Self>) {
-        if self.application_dialogs.checking || window.has_active_prompt() || self.application_dialogs.busy {return;}
+        if self.application_dialogs.probe.is_some() || window.has_active_prompt() || self.application_dialogs.busy {return;}
         let Some(document)=self.document() else {return;};
         if document.read(cx).ready(cx).is_err() || document.read(cx).path().is_none() {return;}
         let port=document.read(cx).port();
         self.application_dialogs.ignored.retain(|id,change|self.tabs.iter().any(|tab|{let host=tab.document.read(cx);host.status().document_id==*id&&host.path().as_ref()==Some(&change.path)}));
         self.application_dialogs.mini_deferred.retain(|id| self.application_dialogs.ignored.contains_key(id));
-        self.application_dialogs.checking=true;
         let generation=self.application_dialogs.generation;
         let previous = self.application_dialogs.ignored.get(&port.document_id).cloned();
         let save_conflict = document.read(cx).save_conflict();
@@ -217,7 +248,7 @@ impl Workspace {
         self.application_dialogs.probe=Some(cx.spawn_in(window,async move |this,cx| {
             let result=task.await;
             let _=this.update_in(cx,|workspace,window,cx| {
-                workspace.application_dialogs.checking=false;
+                workspace.application_dialogs.probe = None;
                 if generation!=workspace.application_dialogs.generation || workspace.document().as_ref()!=Some(&document) || window.has_active_prompt() || workspace.application_dialogs.busy || !workspace.opening.is_empty() || workspace.pending_document_transition.is_some() || document.read(cx).ready(cx).is_err() {return;}
                 // 侧栏编辑尚未提交，待草稿收尾后再由下一轮检测处理外部变更。
                 if workspace.review_ui.has_draft(&document) { return; }
@@ -392,6 +423,7 @@ impl Workspace {
         let result = crate::ui::tray::windows::hide_window(window, cx);
         if let Err(error)=result {self.failure_notice=Some(tray_error(error, cx));if let Some(document)=self.document(){let _=document.update(cx,|host,cx|host.set_active(true,cx));}cx.notify();return false;}
         self.application_dialogs.tray_hidden = true;
+        self.sync_application_watch(window, cx);
         true
     }
 
@@ -479,6 +511,7 @@ impl Workspace {
             Ok(task) => {
                 self.application_dialogs.tray_visibility=task;
                 self.application_dialogs.tray_hidden=true;
+                self.sync_application_watch(window, cx);
                 if remember {Settings::set(cx,"closeWindowBehavior",serde_json::json!("close-to-tray"));}
             }
             Err(error) => {
@@ -494,6 +527,7 @@ impl Workspace {
                         self.failure_notice=Some(tray_error(error, cx));
                     }
                     Err(restore) => {
+                        self.sync_application_watch(window, cx);
                         eprintln!("关闭到托盘失败，恢复窗口也失败：{restore}");
                         self.failure_notice=Some(ToolbarLocale::current(cx).app_format("tray.restoreFailed", &[("error", &error), ("restore", &restore)]).into());
                     }
