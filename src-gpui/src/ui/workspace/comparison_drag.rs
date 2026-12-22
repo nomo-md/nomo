@@ -844,7 +844,7 @@ impl Workspace {
                         document: document.clone(),
                         mode: actual,
                         preview: false,
-                        opened_at: Instant::now(),
+                        enter_started: Some(Instant::now()),
                         dirty: saved.dirty,
                         dirty_animation_started: None,
                         hover: Default::default(),

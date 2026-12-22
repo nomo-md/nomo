@@ -4,6 +4,12 @@ use std::collections::VecDeque;
 
 const MAX_PENDING_OPENS: usize = 64;
 
+// 撤销到零字节的草稿仍可能重做，已有路径的空文件也不是占位页。
+fn pristine_blank(status: &crate::text_document::markdown_session::MarkdownStatus) -> bool {
+    status.path.is_none() && status.byte_length == 0 && !status.dirty && !status.editing_locked
+        && !status.can_undo && !status.can_redo && !status.has_reviews && !status.has_derived_edits
+}
+
 #[derive(Clone, Default)]
 pub(super) struct OpenRequest {
     pub path: Option<PathBuf>,
@@ -28,6 +34,7 @@ pub(super) struct OpenRequest {
 
 #[derive(Clone, Default)]
 pub(super) struct AfterOpen {
+    pub replace_blank: Option<u64>,
     pub anchor: Option<String>,
     pub selection: Option<crate::nomo_mark::protocol::DocumentSelection>,
     pub save_as: bool,
@@ -43,6 +50,39 @@ pub(super) struct OpenRequests {
 }
 
 impl Workspace {
+    pub(super) fn replaceable_blank(&self, cx: &App) -> Option<u64> {
+        let tab = self.tab()?;
+        let host = tab.document.read(cx);
+        (pristine_blank(host.status())
+            && self.comparison.item(tab.key) == Some(TabItem::Single(tab.key))
+            && !self.mini.active() && !self.closing_window && !self.folder_open_pending()
+            && self.comparison.closing.is_none() && !self.close_prompt
+            && !self.pending_saves.iter().any(|save| save.document == tab.document)
+            && !self.review_ui.has_draft(&tab.document)
+            && !host.is_dirty(cx) && !host.has_composition(cx) && host.ready(cx).is_ok())
+            .then_some(tab.key)
+    }
+
+    // 到这里文件与视图都已就绪。加载期间若切过标签或有新输入，保留旧页和历史。
+    pub(super) fn replace_blank_after_open(&mut self, blank: u64, key: u64, cx: &mut Context<Self>) {
+        if self.replaceable_blank(cx) != Some(blank) || blank == key
+            || self.comparison.item(key) != Some(TabItem::Single(key)) { return; }
+        let Some(document) = self.document() else { return; };
+        self.cancel_export_for(&document);
+        if let Err(error) = document.update(cx, |host, cx| host.close_document(false, cx)) {
+            self.failure_notice = Some(error.to_string().into());
+            return;
+        }
+        if let Some(pos) = self.remove_closed_tab(&document, false, cx) {
+            move_into_blank_slot(&mut self.comparison.items, key, pos);
+        }
+        if let Some(index) = self.tab_index(key) {
+            self.surface.clear();
+            self.tabs[index].enter_started = None;
+            self.tabs[index].active_color = ScalarMotion::settled(true);
+        }
+    }
+
     pub(super) fn open_record(&mut self, path: &Path, directory: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.open_batch([OpenRequest {
             path: Some(path.to_path_buf()),
@@ -278,5 +318,58 @@ impl Workspace {
             if reused { return true; }
         }
         false
+    }
+}
+
+fn move_into_blank_slot(items: &mut Vec<TabItem>, key: u64, pos: usize) {
+    if let Some(from) = items.iter().position(|item| *item == TabItem::Single(key)) {
+        let item = items.remove(from);
+        items.insert(pos.min(items.len()), item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nomo_mark::protocol::{DocumentSelection, DocumentTransaction, SourceEdit};
+
+    #[test]
+    fn file_replaces_only_a_pristine_untitled_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = NativeWindowPort::open(dir.path().join("sessions"), "draft".into(), None, Some(String::new())).unwrap();
+        let clean = port.status().unwrap();
+        assert!(pristine_blank(&clean));
+        let mut changed = clean.clone();
+        changed.path = Some("empty.md".into());
+        assert!(!pristine_blank(&changed));
+        changed = clean.clone();
+        changed.has_reviews = true;
+        assert!(!pristine_blank(&changed));
+        let revision = port.submit(DocumentTransaction {
+            base_revision: clean.revision, operation_id: "type".into(), history_group_id: "type".into(),
+            edits: vec![SourceEdit { from_byte: 0, to_byte: 0, inserted_text: " ".into() }],
+            selection_before: DocumentSelection::caret(0), selection_after: DocumentSelection::caret(1),
+            template_update: None,
+        }).unwrap();
+        assert!(!pristine_blank(&port.status().unwrap()));
+        let (revision, _) = port.history(revision, false).unwrap();
+        let undone = port.status().unwrap();
+        assert_eq!(undone.byte_length, 0);
+        assert!(undone.can_redo);
+        assert!(!pristine_blank(&undone));
+        port.history(revision, true).unwrap();
+        assert_eq!(port.status().unwrap().byte_length, 1);
+        port.close(true).unwrap();
+    }
+
+    #[test]
+    fn replacement_occupies_the_same_tab_slot_without_reordering_neighbours() {
+        use TabItem::Single;
+        let mut items = vec![Single(1), Single(3), Single(4)];
+        move_into_blank_slot(&mut items, 4, 1);
+        assert_eq!(items, [Single(1), Single(4), Single(3)]);
+        let mut only = vec![Single(4)];
+        move_into_blank_slot(&mut only, 4, 0);
+        assert_eq!(only, [Single(4)]);
     }
 }

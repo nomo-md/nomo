@@ -89,6 +89,7 @@ pub(super) struct ComparisonState {
     ghost: Option<(gpui::Point<gpui::Pixels>, String)>,
     suppress_click: Option<Instant>,
     pub(super) closing: Option<close::GroupClose>,
+    pub(super) last_close: Option<close::PendingLastClose>,
     pub(super) batch: std::collections::VecDeque<u64>,
     layout: layout::LayoutState,
 }
@@ -108,6 +109,7 @@ impl ComparisonState {
             ghost: None,
             suppress_click: None,
             closing: None,
+            last_close: None,
             batch: Default::default(),
             layout: Default::default(),
         }

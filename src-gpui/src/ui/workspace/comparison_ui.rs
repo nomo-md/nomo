@@ -46,6 +46,7 @@ pub(in crate::ui::workspace) struct TabRow {
     right_title: Option<SharedString>,
     pub dirty: bool,
     pub favorite: bool,
+    pub can_close: bool,
     pub show_member_names: bool,
 }
 
@@ -229,6 +230,7 @@ impl Workspace {
     }
 
     pub(in crate::ui::workspace) fn tab_rows(&self, cx: &App) -> Vec<TabRow> {
+        let can_close = self.can_close_document_tab(cx);
         let indices: HashMap<_, _> = self
             .tabs
             .iter()
@@ -285,6 +287,7 @@ impl Workspace {
                     right_title,
                     dirty,
                     favorite,
+                    can_close,
                     show_member_names,
                 }
             })
@@ -543,7 +546,8 @@ impl Workspace {
                         choices.push((locale.app_text("mini.popOut").into(), PopOut, true));
                     }
                 }
-                choices.push((locale.text("tab_close").into(), Close, true));
+                let can_close = self.can_close_document_tab(cx);
+                choices.push((locale.text("tab_close").into(), Close, can_close));
                 choices.push((
                     locale.text("tab_close_others").into(),
                     Others,
@@ -556,7 +560,7 @@ impl Workspace {
                         .position(key)
                         .is_some_and(|p| p + 1 < self.comparison.items.len()),
                 ));
-                choices.push((locale.text("tab_close_all").into(), All, true));
+                choices.push((locale.text("tab_close_all").into(), All, can_close));
                 if item.pair().is_some() {
                     if item.keys().iter().any(|&key| self.tab_favorite_path(key, cx).is_some()) {
                         choices.push((format!("{}  ›", locale.app_text("tab.favorites")), Page(MenuPage::Favorites), true));

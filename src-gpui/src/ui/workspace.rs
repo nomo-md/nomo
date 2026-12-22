@@ -84,7 +84,7 @@ pub(crate) struct Tab {
     document: Entity<DocumentHost>,
     pub(crate) mode: EditorMode,
     preview: bool,
-    opened_at: Instant,
+    enter_started: Option<Instant>,
     dirty: bool,
     dirty_animation_started: Option<Instant>,
     hover: ScalarMotion,
@@ -800,7 +800,9 @@ impl Workspace {
 
     fn open_document_from(&mut self,path:Option<PathBuf>,preview:bool,anchor:Option<String>,source:application_dialogs::OpenSource,generation:u64,window:&mut Window,cx:&mut Context<Self>) {
         let Some(manager)=self.services.clone() else {return;};
-        if let Some(current)=self.document() {
+        // 已核准关闭的标签走关闭门禁，不能再次提交已明确放弃的失败输入。
+        let blank_after_close = matches!(source, application_dialogs::OpenSource::BlankAfterClose);
+        if !blank_after_close && let Some(current)=self.document() {
             let (path, anchor, source) = (path.clone(), anchor.clone(), source.clone());
             if !self.prepare_document_transition(&current, false, window, cx, move |workspace, window, cx| {
                 workspace.open_document_from(path, preview, anchor, source, generation, window, cx);
@@ -814,6 +816,9 @@ impl Workspace {
         // 查询服务按 owner 取消任务；每文档独立 owner 防止后台标签误取消活动文档。
         let id=comparison::next_tab_key();
         let layout_doc=self.saved_open_document(&source);
+        let replace_blank = if path.is_some() && matches!(source, application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile) {
+            self.replaceable_blank(cx)
+        } else { None };
         let owner=match &source { application_dialogs::OpenSource::Reload(document,_) | application_dialogs::OpenSource::DiskRecovery(_,Some(document),_) | application_dialogs::OpenSource::Recovery(_,false,Some(document),_) => document.read(cx).port().owner, _ => format!("{}:document-{}",self.owner,id) };
         let first_file_open = path.is_some() && anchor.is_none()
             && matches!(&source, application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile);
@@ -823,7 +828,7 @@ impl Workspace {
         let requested=path.clone();
         let recovery=match &source {application_dialogs::OpenSource::Recovery(candidate,copy,_,_)=>Some((candidate.clone(),*copy)),application_dialogs::OpenSource::Layout(_,Some(candidate))=>Some((candidate.clone(),false)),_=>None};
         let fresh=matches!(&source,application_dialogs::OpenSource::Reload(_,_)|application_dialogs::OpenSource::DiskRecovery(_,_,_));
-        self.last_notice=Some(ToolbarLocale::current(cx).app_text("workspace.opening").into());
+        if !blank_after_close { self.last_notice=Some(ToolbarLocale::current(cx).app_text("workspace.opening").into()); }
         let mut restored_layout=layout_doc;
         let task=cx.background_executor().spawn(async move {
             request.check()?;
@@ -948,8 +953,9 @@ impl Workspace {
                         let document=cx.new(|cx|DocumentHost::workspace(port,adapter,status,if mode==EditorMode::Source {ViewMode::Source}else{ViewMode::Semantic},open_profile,cx));
                         application_dialogs::mark_recovered_change(workspace,&document,&source,cx);
                         if mode==EditorMode::Split {if let Err(e)=document.update(cx,|host,cx|host.change_mode(mode,cx)) {workspace.notice=Some(e.to_string().into());return false;}}
+                        if blank_after_close && !workspace.finish_last_tab_close(window, cx) { return false; }
                         let subscriptions=workspace.subscribe_document(&document,window,cx);
-                        let _=document.update(cx,|host,cx|host.set_active(false,cx));
+                        if !blank_after_close { let _=document.update(cx,|host,cx|host.set_active(false,cx)); }
                         if let Some(FileStart::Reading(position)) = file_start {
                             document.update(cx, |host, cx| host.restore_file_viewport(position.byte, position.fraction, cx));
                         }
@@ -967,7 +973,13 @@ impl Workspace {
                         if preview {for tab in &mut workspace.tabs {tab.preview=false;}}
                         let dirty=document.read(cx).is_dirty(cx);
                         if !workspace.comparison.items.iter().any(|item|item.contains(tab_key)) {workspace.comparison.items.push(TabItem::Single(tab_key));}
-                        workspace.tabs.push(Tab {key:tab_key,document,mode,preview,opened_at:Instant::now(),dirty,dirty_animation_started:dirty.then(Instant::now),hover:ScalarMotion::default(),close_hover:ScalarMotion::default(),active_color:ScalarMotion::default(),hidden_hover:ScalarMotion::default(),autosave:None,outline_scroll:UniformListScrollHandle::new(),_subscriptions:subscriptions});
+                        workspace.tabs.push(Tab {
+                            key: tab_key, document, mode, preview, enter_started: (!blank_after_close).then(Instant::now),
+                            dirty, dirty_animation_started: dirty.then(Instant::now), hover: ScalarMotion::default(),
+                            close_hover: ScalarMotion::default(), active_color: ScalarMotion::settled(blank_after_close),
+                            hidden_hover: ScalarMotion::default(), autosave: None, outline_scroll: UniformListScrollHandle::new(),
+                            _subscriptions: subscriptions,
+                        });
                         if let Some(index)=focus_before_open.and_then(|key|workspace.tab_index(key)) {workspace.active=index;}
                         if generation!=workspace.open_requests.generation && tab_key!=id && !workspace.home_visible {
                             if let Some(item)=workspace.tab().and_then(|tab|workspace.comparison.item(tab.key)) {workspace.show_members(&item.keys(),cx);}
@@ -982,7 +994,9 @@ impl Workspace {
                                 host.restore_workspace_position(saved.byte,saved.fraction,selection,cx);
                             });
                         } else {
-                            workspace.activate_after_open(workspace.tabs.len()-1,generation,AfterOpen {anchor,selection:reload_selection,save_as,..Default::default()},window,cx);
+                            // 期间排队的文件随后接管这个空白页，先确保它有可用的编辑器和焦点。
+                            let generation = if blank_after_close { workspace.open_requests.generation } else { generation };
+                            workspace.activate_after_open(workspace.tabs.len()-1,generation,AfterOpen {anchor,selection:reload_selection,save_as,replace_blank,..Default::default()},window,cx);
                             workspace.record_layout(cx);
                         }
                         true
@@ -1037,7 +1051,11 @@ impl Workspace {
                         workspace.open_path_now(request,window,cx);
                     }
                 }
+                if blank_after_close && !accepted && workspace.comparison.closing.is_some() {
+                    workspace.cancel_close(cx);
+                }
                 workspace.finish_recovery_attempt(&source,recovery_finished,cx);
+                workspace.resume_last_tab_close(window, cx);
                 if let application_dialogs::OpenSource::Layout(key,_) = &source {workspace.finish_saved_open(*key,accepted,window,cx);} else {workspace.advance_saved_open(window,cx);}
                 workspace.drain_open_requests(window,cx);
                 cx.notify();
@@ -1129,6 +1147,11 @@ impl Workspace {
             if !self.show_members(&desired, cx) { return; }
         }
         if let Some(item)=self.comparison.item_mut(key) { item.focus(key); }
+        let index = if let Some(blank) = after.replace_blank {
+            self.replace_blank_after_open(blank, key, cx);
+            let Some(index) = self.tab_index(key) else { return; };
+            index
+        } else { index };
         if self.active != index { self.dismiss_search(cx); }
         if self.active!=index && desired.len()==2 {
             self.outline_ui.clear_document();
@@ -1196,6 +1219,7 @@ impl Workspace {
                 workspace.close_tab(index, window, cx);
             }
         }) { return; }
+        if !self.closing_window && !self.can_close_document_tab(cx) { return; }
         if !self.leave_mini(window,cx) {return;}
         if !document.read(cx).is_dirty(cx) {self.remove_tab(&document,false,window,cx);return;}
         self.close_prompt=true;
@@ -1226,8 +1250,9 @@ impl Workspace {
     }
 
     fn remove_tab(&mut self,document:&Entity<DocumentHost>,discard:bool,window:&mut Window,cx:&mut Context<Self>) {
-        if !self.tabs.iter().any(|tab|tab.document==*document) {return;}
+        let Some(key) = self.tabs.iter().find(|tab| tab.document == *document).map(|tab| tab.key) else { return; };
         self.cancel_export_for(document);
+        if self.prepare_last_tab_close(key, document.read(cx).status().revision, discard, window, cx) { return; }
         let position = Self::file_reading_position(document.read(cx), cx);
         if let Err(e)=document.update(cx,|host,cx|host.close_document(discard,cx)) {self.notice=Some(e.to_string().into());self.cancel_close(cx);cx.notify();return;}
         if let Some(position) = position { self.remember_positions(vec![position], cx); }
@@ -1256,6 +1281,7 @@ impl Workspace {
         self.record_layout(cx);
         if let Some(item)=next.and_then(|key|self.comparison.item(key)) && !self.closing_window && !self.folder_open_pending() && self.comparison.batch.is_empty() && self.load_saved_item(item,window,cx) {return;}
         self.after_tabs_removed(window,cx);
+        self.refill_after_close(window, cx);
     }
     fn after_tabs_removed(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         if self.tabs.is_empty() {
@@ -1287,6 +1313,10 @@ impl Workspace {
     }
 
     pub(crate) fn request_close_window(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool {
+        if let Some(close) = &mut self.comparison.last_close {
+            close.close_window = true;
+            return false;
+        }
         if window.has_active_prompt() || self.close_prompt || self.comparison.closing.is_some() {return false;}
         if self.folder_open_pending() {self.cancel_close(cx);}
         if self.closing_window && !self.tabs.is_empty() {return false;}
@@ -1314,7 +1344,16 @@ impl Workspace {
         if !self.closing_window {self.begin_window_close(window,cx);}
         false
     }
-    fn cancel_close(&mut self,cx:&mut Context<Self>){self.cancel_folder_open();self.comparison.closing=None;self.comparison.batch.clear();self.closing_window=false;self.application_dialogs.close_approved=false;self.record_layout(cx);crate::cancel_quit(cx);}
+    fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.cancel_folder_open();
+        self.comparison.closing = None;
+        self.comparison.last_close = None;
+        self.comparison.batch.clear();
+        self.closing_window = false;
+        self.application_dialogs.close_approved = false;
+        self.record_layout(cx);
+        crate::cancel_quit(cx);
+    }
     pub(crate) fn can_quit_to_install(&mut self, window:&mut Window,cx:&mut Context<Self>) -> bool {
         if window.has_active_prompt() || self.closing_window || self.application_dialogs.busy || !self.opening.is_empty()
             || !self.open_requests.pending.is_empty() || self.pending_document_transition.is_some() || !self.pending_saves.is_empty() {
@@ -1705,7 +1744,7 @@ impl Workspace {
                 // 恢复中的标签只读取布局元数据，共用外观但不创建文档宿主或动画状态。
                 let tab=row.tab.map(|index| &self.tabs[index]);
                 let enter_duration = Duration::from_millis(if reduced { 90 } else { 180 });
-                let animate = tab.is_some_and(|tab| tab.opened_at.elapsed() < enter_duration);
+                let animate = tab.and_then(|tab| tab.enter_started).is_some_and(|start| start.elapsed() < enter_duration);
                 let tab_id = tab.map(|tab| tab.document.entity_id());
                 let hover = tab.map_or(0.0, |tab| tab.hover.value());
                 let close_hover = tab.map_or(0.0, |tab| tab.close_hover.value());
@@ -1805,7 +1844,7 @@ impl Workspace {
                             cx.stop_propagation();
                         })))
                     .children(dirty_indicator)
-                    .child(close)
+                    .when(row.can_close, |el| el.child(close))
                     .on_hover(cx.listener(move |workspace, hovered: &bool, _, cx| {
                         let reduced = workspace.explorer.reduce_motion;
                         if let Some(tab) = workspace.tabs.iter_mut().find(|tab| tab.key == key) {
@@ -2182,6 +2221,7 @@ impl Render for Workspace {
         }).collect();
         self.chrome.update(cx,|chrome,cx|chrome.set_state(ChromeState {
             view_menu,
+            can_close_tab: self.can_close_document_tab(cx),
             can_undo:status.as_ref().is_some_and(|s|s.can_undo && !s.editing_locked),
             can_redo:status.as_ref().is_some_and(|s|s.can_redo && !s.editing_locked),
             recent, update: update_state,
@@ -2359,11 +2399,8 @@ impl Render for Workspace {
                     w.request_manual_save(&buffer,true,window,cx);
                 }
             }))
-            .on_action(cx.listener(|w, _: &CloseTab, window, cx| {
-                if w.home_visible { return; }
-                let index = w.active;
-                w.close_tab(index, window, cx);
-            }))
+            .when(!self.home_visible && self.can_close_document_tab(cx), |root| root
+                .on_action(cx.listener(|w, _: &CloseTab, window, cx| w.close_tab(w.active, window, cx))))
             .on_action(cx.listener(|w, _: &NextTab, window, cx| {
                 if !w.tabs.is_empty() {
                     w.cycle_item(true, window, cx);

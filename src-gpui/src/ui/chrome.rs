@@ -77,6 +77,7 @@ pub enum ChromeUpdateState { Available, Downloading(u8), Verifying, Cancelling, 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChromeState {
     pub(crate) view_menu: ViewMenuState,
+    pub can_close_tab: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub word_export_busy: bool,
@@ -98,7 +99,7 @@ pub struct ChromeState {
 impl Default for ChromeState {
     fn default() -> Self {
         Self {
-            view_menu: ViewMenuState::default(), can_undo: false, can_redo: false, word_export_busy: false,
+            view_menu: ViewMenuState::default(), can_close_tab: false, can_undo: false, can_redo: false, word_export_busy: false,
             recent: Vec::new(), document_title: None, compact_document: false, compact_unified_tabs: false, compact_sidebar_width: 0.0,
             tab_count: 0, capabilities: Vec::new(), update: None,
         }
@@ -249,7 +250,7 @@ impl Chrome {
                 action(locale.app_text("menu.saveAs"), "Ctrl + Shift + S", || Box::new(action::SaveAs), doc), separator(),
                 MenuItem::submenu(Menu::Export, locale),
                 action(locale.app_text("menu.print"), "", || Box::new(action::PrintDocument), doc && self.capable(C::Print)), separator(),
-                action(locale.app_text("chrome.closeFile"), "Ctrl + W", || Box::new(action::CloseTab), doc),
+                action(locale.app_text("chrome.closeFile"), "Ctrl + W", || Box::new(action::CloseTab), doc && self.state.can_close_tab),
                 action(locale.app_text("settings.closeWindowBehavior.choice.close-window"), "Alt + F4", || Box::new(action::CloseWorkspace), true), separator(),
                 MenuItem::new(locale.app_text("chrome.quit"), "", A::Emit(E::Quit), true),
             ],
