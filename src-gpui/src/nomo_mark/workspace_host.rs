@@ -11,6 +11,8 @@ pub(super) struct Metadata {
     pub active_review: Option<String>,
     pub review_outline: Option<gpui::Bounds<gpui::Pixels>>,
     pub status: MarkdownStatus,
+    draft_title: Option<DraftTitle>,
+    draft_title_task: Option<gpui::Task<()>>,
     pub webdav_save_error: Option<String>,
     webdav_save_queued: bool,
     pub save_dialog: super::save_dialog::SaveDialog,
@@ -18,7 +20,7 @@ pub(super) struct Metadata {
 }
 impl Metadata {
     pub fn new(status: MarkdownStatus) -> Self {
-        Self { status, reviews: Default::default(), active_review: None, review_outline: None, webdav_save_error: None, webdav_save_queued: false, save_dialog: Default::default(), front_matter_entry: None }
+        Self { status, draft_title: None, draft_title_task: None, reviews: Default::default(), active_review: None, review_outline: None, webdav_save_error: None, webdav_save_queued: false, save_dialog: Default::default(), front_matter_entry: None }
     }
 }
 
@@ -60,6 +62,102 @@ fn read_preview_head(port: &NativeWindowPort, revision: u64, end: u64) -> Option
         text.truncate(cut);
     }
     Some(text)
+}
+
+const DRAFT_HEAD_BYTES: usize = 4096;
+const DRAFT_TITLE_CHARS: usize = 24;
+
+#[derive(Debug, PartialEq, Eq)]
+struct DraftTitle {
+    text: String,
+    break_at: u64,
+}
+
+/// 正文修改不碰标题。改写首段时只跟踪分隔符的字节位置，等再次换段才取文字。
+fn draft_title_needs_refresh(title: &mut Option<DraftTitle>, edits: &[SourceEdit]) -> bool {
+    let boundary = title.as_ref().map_or(u64::MAX, |title| title.break_at);
+    let mut touches_first = false;
+    for edit in edits {
+        if edit.from_byte > boundary { continue; }
+        touches_first = true;
+        if edit.to_byte > boundary || first_draft_break(&edit.inserted_text, 0).is_some() {
+            return true;
+        }
+    }
+    if touches_first && let Some(title) = title {
+        title.break_at = super::super::commands::map_selection(DocumentSelection::caret(boundary), edits).head_byte;
+        return title.break_at == 0;
+    }
+    false
+}
+
+fn first_draft_break(source: &str, mut start: usize) -> Option<u64> {
+    // 语义模式 Shift+Enter 写入两个空格和换行，仍处在同一段。
+    let end = source.floor_char_boundary(source.len().min(DRAFT_HEAD_BYTES));
+    for line in source.get(start..end)?.split_inclusive('\n') {
+        let body = line.strip_suffix('\n')?;
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        if !body.ends_with("  ") && !body.ends_with('\\') {
+            return Some((start + body.len()) as u64);
+        }
+        start += line.len();
+    }
+    None
+}
+
+/// 借用首段的可见文字。链接、标题和强调标记都不进入标签，也不持有正文片段。
+fn draft_title<'a, E: std::borrow::Borrow<pulldown_cmark::Event<'a>>>(
+    source: &str, events: impl IntoIterator<Item = (E, usize)>, outside_break: Option<u64>,
+) -> Option<DraftTitle> {
+    use pulldown_cmark::{Event, TagEnd};
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut title = String::new();
+    let mut break_at = None;
+    let mut space = false;
+    let mut left = DRAFT_TITLE_CHARS;
+    'events: for (event, start) in events {
+        if start >= DRAFT_HEAD_BYTES { break; }
+        match event.borrow() {
+            Event::Text(text) | Event::Code(text) | Event::InlineMath(text) => {
+                let end = text.floor_char_boundary(text.len().min(DRAFT_HEAD_BYTES - start));
+                for ch in text[..end].graphemes(true) {
+                    if ch.trim().is_empty() {
+                        space = !title.is_empty();
+                        continue;
+                    }
+                    if break_at.is_none() {
+                        break_at = Some(first_draft_break(source, start).or(outside_break)?);
+                    }
+                    if space {
+                        if left < 2 { break 'events; }
+                        title.push(' ');
+                        left -= 1;
+                        space = false;
+                    }
+                    title.push_str(ch);
+                    left -= 1;
+                    if left == 0 { break 'events; }
+                }
+            }
+            Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph | TagEnd::Heading(_)
+                | TagEnd::CodeBlock | TagEnd::Item | TagEnd::TableCell) if !title.is_empty() => break,
+            _ => {}
+        }
+    }
+    Some(DraftTitle { text: title, break_at: break_at? })
+}
+
+fn draft_title_from_head(source: &str, outside_break: Option<u64>) -> Option<DraftTitle> {
+    use pulldown_cmark::{Options, Parser};
+
+    let end = source.floor_char_boundary(source.len().min(DRAFT_HEAD_BYTES));
+    let head = &source[..end];
+    let start = super::super::nomo_syntax::front_matter_end(head).unwrap_or(0);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH | Options::ENABLE_GFM | Options::ENABLE_SUPERSCRIPT | Options::ENABLE_SUBSCRIPT;
+    let events = Parser::new_ext(&head[start..], options).into_offset_iter();
+    draft_title(head, events.map(|(event, range)| (event, start + range.start)), outside_break)
 }
 
 impl DocumentHost {
@@ -117,6 +215,7 @@ impl DocumentHost {
             quick: Default::default(),
 
         };
+        host.refresh_draft_title(None, cx);
         host.refresh_reviews(cx);
         host.panes[0].reveal_selection = host.selection(cx).head_byte != 0;
         host.reset_viewport(cx);
@@ -214,6 +313,63 @@ impl DocumentHost {
     pub(crate) fn display_title(&self, cx: &App) -> String {
         if self.status().path.is_none() { ToolbarLocale::current(cx).app_text("document.untitled").into() }
         else { self.title() }
+    }
+    /// 只改变标签显示，文件名、窗口标题和保存建议名保持各自原有规则。
+    pub(crate) fn tab_title(&self, cx: &App) -> String {
+        if self.status().path.is_none() && let Some(title) = &self.metadata.draft_title {
+            return title.text.clone();
+        }
+        self.display_title(cx)
+    }
+    fn refresh_draft_title(&mut self, edits: Option<&[SourceEdit]>, cx: &mut Context<Self>) {
+        if self.closed || self.status().path.is_some() || self.total_bytes == 0 {
+            self.metadata.draft_title_task = None;
+            self.metadata.draft_title = None;
+            return;
+        }
+        if let Some(edits) = edits && !draft_title_needs_refresh(&mut self.metadata.draft_title, edits) {
+            return;
+        }
+        // 长首段的末尾可能超出页首预算。单笔 Enter 已给出换段位置，无需读取中间正文。
+        let outside_break = match edits {
+            Some([edit]) if edit.from_byte >= DRAFT_HEAD_BYTES as u64 =>
+                first_draft_break(&edit.inserted_text, 0).map(|at| edit.from_byte + at),
+            _ => None,
+        };
+        let revision = self.status().revision;
+        let end = self.total_bytes.min(DRAFT_HEAD_BYTES as u64);
+        let view = self.control.read(cx);
+        let parsed = &view.host.parsed;
+        // 已确认普通输入时，当前控件仍持有提交队列。只在需要检查换段时借用页首。
+        if edits.is_some() && view.host.pending_count() == 1 && parsed.identity.from_byte == 0 {
+            let events = parsed.events.iter().map(|(event, range)| (event, range.start));
+            let title = draft_title(&parsed.source, events, outside_break);
+            if title.is_some() || parsed.identity.to_byte >= end {
+                self.metadata.draft_title_task = None;
+                self.metadata.draft_title = title;
+                return;
+            }
+        }
+        // 恢复、撤销和跨窗口编辑可能没有最新页首。只读当前修订的前 4 KiB。
+        let port = self.port.clone();
+        let task = cx.background_executor().spawn(async move {
+            read_preview_head(&port, revision, end).map(|head| draft_title_from_head(&head, outside_break))
+        });
+        self.metadata.draft_title_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |host, cx| {
+                host.metadata.draft_title_task = None;
+                if host.closed || host.status().path.is_some() { return; }
+                if host.status().revision != revision {
+                    host.refresh_draft_title(None, cx);
+                    return;
+                }
+                if let Some(title) = result && title != host.metadata.draft_title {
+                    host.metadata.draft_title = title;
+                    cx.notify();
+                }
+            });
+        }));
     }
     pub(crate) fn title_message(&self) -> crate::ui::toolbar_i18n::UiMessage {
         if self.status().path.is_none() { crate::ui::toolbar_i18n::UiMessage::new("document.untitled") }
@@ -418,6 +574,7 @@ impl DocumentHost {
     /// 会话已由批量事务关闭或移交，只拆除旧控件和任务。
     pub(crate) fn release_closed_view(&mut self, discard: bool, cx: &mut Context<Self>) -> Result<(), ControlError> {
         self.closed = true;
+        self.metadata.draft_title_task = None;
         self.retained_resources = Default::default();
         super::resource_lifecycle::schedule_collection(cx);
         self.attachment_open = None;
@@ -437,6 +594,9 @@ impl DocumentHost {
         Ok(())
     }
     pub(crate) fn refresh_status(&mut self, cx: &mut Context<Self>) {
+        self.refresh_status_with_edits(None, cx);
+    }
+    fn refresh_status_with_edits(&mut self, edits: Option<&[SourceEdit]>, cx: &mut Context<Self>) {
         match self.port.status() {
             Ok(status) => {
                 let file_state_changed = self.status().dirty != status.dirty
@@ -444,6 +604,7 @@ impl DocumentHost {
                 self.total_bytes = status.byte_length;
                 let new_revision = self.status().revision != status.revision;
                 self.metadata.status = status;
+                if new_revision || file_state_changed { self.refresh_draft_title(edits, cx); }
                 if new_revision { self.refresh_reviews(cx); }
                 cx.emit(if file_state_changed { DocumentEvent::FileStateChanged } else { DocumentEvent::Status });
             }
@@ -475,12 +636,12 @@ impl DocumentHost {
         true
     }
     pub(super) fn document_changed(&mut self, cx: &mut Context<Self>) {
-        let changed = self
-            .port
-            .status()
-            .is_ok_and(|status| status.revision != self.status().revision);
-        self.refresh_status(cx);
-        if !changed {
+        self.document_edited(None, cx);
+    }
+    pub(super) fn document_edited(&mut self, edits: Option<&[SourceEdit]>, cx: &mut Context<Self>) {
+        let revision = self.status().revision;
+        self.refresh_status_with_edits(edits, cx);
+        if self.status().revision == revision {
             return;
         }
         self.invalidate_other_panes(cx);
@@ -702,6 +863,102 @@ impl Render for DocumentHost {
             .children(animate_theme.then(crate::ui::motion::theme_frame))
             .children(save_error).children(error_bar).child(self.render_panes(window,cx)).children(overlay).into_any_element()
     }
+}
+
+#[test]
+fn draft_tab_title_uses_first_visible_line_and_keeps_inline_text() {
+    for (source, expected) in [
+        ("今天的计划", None),
+        ("# **今天的计划**", None),
+        ("\n\n尚未写完", None),
+        ("段内  \n换行", None),
+        ("段内  \n换行\n\n", Some("段内")),
+        ("# 今天的 **计划**\n\n第一段", Some("今天的 计划")),
+        ("\n\n第一段   [链接](https://example.org)\n下一行\n\n# 后面的标题", Some("第一段 链接")),
+        ("- [x] 读书\n- 写作", Some("读书")),
+        ("标题\n====\n\n正文", Some("标题")),
+        ("段落\r\n\r\n", Some("段落")),
+        ("源码\n", Some("源码")),
+        ("\n \t\n", None),
+    ] {
+        let parsed = super::super::parse::fixture(source);
+        let from_view = draft_title(source, parsed.events.iter().map(|(event, range)| (event, range.start)), None);
+        let from_head = draft_title_from_head(source, None);
+        assert_eq!(from_view, from_head, "{source:?}");
+        assert_eq!(from_head.as_ref().map(|title| title.text.as_str()), expected, "{source:?}");
+    }
+    assert_eq!(draft_title_from_head("---\ntitle: meta\n---\n\n# 正文标题", None), None);
+    assert_eq!(draft_title_from_head("---\ntitle: meta\n---\n\n# 正文标题\n", None).unwrap().text, "正文标题");
+}
+
+#[test]
+fn draft_tab_title_waits_for_completion_and_skips_later_paragraphs() {
+    let edit = |from_byte, to_byte, text: &str| SourceEdit { from_byte, to_byte, inserted_text: text.into() };
+    let mut title = None;
+    assert!(!draft_title_needs_refresh(&mut title, &[edit(0, 0, "one")]));
+    assert!(draft_title_needs_refresh(&mut title, &[edit(3, 3, "\n\n")]));
+    assert!(!draft_title_needs_refresh(&mut title, &[edit(3, 3, "  \n")]));
+    title = draft_title_from_head("one\n\n", None);
+    assert_eq!(title.as_ref().unwrap().break_at, 3);
+    assert!(!draft_title_needs_refresh(&mut title, &[edit(5, 5, "正文\n\n更多")]));
+    assert!(!draft_title_needs_refresh(&mut title, &[edit(0, 3, "改写")]));
+    assert_eq!(title.as_ref().unwrap().text, "one");
+    assert_eq!(title.as_ref().unwrap().break_at, 6);
+    assert!(draft_title_needs_refresh(&mut title, &[edit(6, 6, "\n\n")]));
+    title = draft_title_from_head("改写\n\n\n\n正文", None);
+    assert_eq!(title.as_ref().unwrap().text, "改写");
+    assert!(draft_title_needs_refresh(&mut title, &[edit(0, 16, "")]));
+    assert!(draft_title_needs_refresh(&mut None, &[edit(0, 0, "粘贴\n\n正文")]));
+}
+
+#[test]
+fn draft_tab_title_bounds_work_and_preserves_graphemes() {
+    let title = "👩‍💻".repeat(DRAFT_TITLE_CHARS);
+    assert_eq!(draft_title_from_head(&format!("{title}后文\n\n"), None).unwrap().text, title);
+    assert_eq!(draft_title_from_head(&format!("{}后文\n\n", "\n".repeat(DRAFT_HEAD_BYTES)), None), None);
+    let long = "字".repeat(DRAFT_HEAD_BYTES);
+    assert_eq!(draft_title_from_head(&long, None), None);
+    let completed = draft_title_from_head(&long, Some(long.len() as u64)).unwrap();
+    assert_eq!(completed.text, "字".repeat(DRAFT_TITLE_CHARS));
+    assert_eq!(completed.break_at, long.len() as u64);
+}
+
+#[test]
+fn draft_tab_title_reads_only_the_current_revision_without_naming_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = NativeWindowPort::open(dir.path().join("sessions"), "draft".into(), None, Some(String::new())).unwrap();
+    let mut before = port.status().unwrap().revision;
+    for (id, text, expected) in [
+        ("typing", "草稿", None),
+        ("first", "草稿\n\n正文", Some("草稿")),
+        ("rewrite", "# 新标题", None),
+        ("finish", "# 新标题\n\n", Some("新标题")),
+        ("clear", "  ", None),
+    ] {
+        let revision = port.submit(DocumentTransaction {
+            base_revision: before, operation_id: id.into(), history_group_id: id.into(),
+            edits: vec![SourceEdit { from_byte: 0, to_byte: port.status().unwrap().byte_length, inserted_text: text.into() }],
+            selection_before: DocumentSelection::caret(0), selection_after: DocumentSelection::caret(0),
+            template_update: None,
+        }).unwrap();
+        let status = port.status().unwrap();
+        assert!(read_preview_head(&port, before, 1).is_none());
+        let head = read_preview_head(&port, revision, status.byte_length.min(DRAFT_HEAD_BYTES as u64)).unwrap();
+        let title = draft_title_from_head(&head, None);
+        assert_eq!(title.as_ref().map(|title| title.text.as_str()), expected);
+        assert!(status.path.is_none());
+        before = revision;
+    }
+    for (redo, expected) in [(false, Some("新标题")), (true, None)] {
+        let (revision, _) = port.history(before, redo).unwrap();
+        let status = port.status().unwrap();
+        let head = read_preview_head(&port, revision, status.byte_length).unwrap();
+        let title = draft_title_from_head(&head, None);
+        assert_eq!(title.as_ref().map(|title| title.text.as_str()), expected);
+        assert!(status.path.is_none());
+        before = revision;
+    }
+    port.close(true).unwrap();
 }
 
 #[test]

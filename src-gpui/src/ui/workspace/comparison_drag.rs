@@ -358,7 +358,7 @@ impl Workspace {
             .map(|k| vec![k])
             .unwrap_or_else(|| item.keys())
             .iter()
-            .filter_map(|key| self.host_for(*key).map(|doc| doc.read(cx).display_title(cx)))
+            .filter_map(|key| self.host_for(*key).map(|doc| doc.read(cx).tab_title(cx)))
             .collect::<Vec<_>>()
             .join("｜");
         let release = Rc::new(Cell::new(None));

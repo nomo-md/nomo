@@ -243,7 +243,7 @@ impl DocumentHost {
                     let _ = this.update(cx, |host, cx| {
                         match result {
                             Ok(revision) => {
-                                host.document_changed(cx);
+                                host.document_edited(Some(&edits), cx);
                                 if let Ok(status) = host.port.status() {
                                     host.total_bytes = status.byte_length;
                                 }
