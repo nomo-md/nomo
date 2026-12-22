@@ -4286,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "nomo-gpui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arboard",
  "ashpd 0.11.1",
