@@ -1,7 +1,7 @@
 //! 依据虚拟行最终布局宽度截断文本，避免弹性布局测量阶段丢失省略号。
 use gpui::{
     App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, Hsla, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Point, ShapedLine, SharedString, Style, TextRun, TextStyle,
+    LayoutId, Pixels, Point, ShapedLine, SharedString, Style, TextRun, TextStyle,
     Window, point, px, relative,
 };
 use std::ops::Range;
@@ -38,11 +38,6 @@ impl TreeLabel {
         }
         self
     }
-}
-
-impl IntoElement for TreeLabel {
-    type Element = Self;
-    fn into_element(self) -> Self { self }
 }
 
 impl Element for TreeLabel {

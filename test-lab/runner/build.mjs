@@ -1,10 +1,11 @@
-import { cp, mkdir } from 'node:fs/promises';
+import { cp, mkdir, readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { lab, repo, walk, hashFile, hashJson, exists, json, saveJson, run, stamp } from './common.mjs';
 
 export async function sourceFingerprint() {
   const files = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'test-lab/runner/cargo.ps1'].map(p => join(repo,p));
-  for (const root of ['src-gpui/src','src-gpui/resources','src-gpui/assets','vendor/latex-rust/src']) files.push(...await walk(join(repo,root)));
+  const platforms=(await readdir(join(repo,'vendor'))).filter(name=>name.startsWith('gpui')).map(name=>join('vendor',name));
+  for (const root of ['src-gpui/src','src-gpui/resources','src-gpui/assets','vendor/latex-rust/src',...platforms]) files.push(...await walk(join(repo,root)));
   files.push(...['src-gpui/Cargo.toml','src-gpui/build.rs','vendor/latex-rust/Cargo.toml'].map(p=>join(repo,p)));
   return hashJson(await Promise.all(files.sort().map(async file=>[relative(repo,file).replaceAll('\\','/'),await hashFile(file)])));
 }
@@ -18,8 +19,11 @@ export async function buildApp(configuration='release') {
   const sha256=await hashFile(binary),id=`native-${configuration}-${sha256.slice(0,12)}`;
   const target=join(lab,'apps',id);await mkdir(target,{recursive:true});
   await cp(binary,join(target,'nomo.exe'));
+  const dependencies=await run('cargo',['tree','--locked','--offline','--depth','1','--prefix','none','--features','automation']);
+  const gpui=dependencies.match(/^gpui(?:-pre)? v(\S+)/m)?.[1];
+  if(!gpui)throw new Error('未取得实际构建的 GPUI 版本');
   const manifest={protocol:3,backend:'gpui',id,configuration,sourceFingerprint:fingerprint,sha256,
-    binary:join(target,'nomo.exe'),builtAt:new Date().toISOString(),features:['automation'],gpui:'0.3.10',
+    binary:join(target,'nomo.exe'),builtAt:new Date().toISOString(),features:['automation'],gpui,
     commit:await run('git',['rev-parse','HEAD']),dirty:Boolean(await run('git',['status','--porcelain'])),log};
   await saveJson(join(target,'manifest.json'),manifest);await saveJson(join(lab,'apps',`latest-${configuration}.json`),manifest);
   return manifest;

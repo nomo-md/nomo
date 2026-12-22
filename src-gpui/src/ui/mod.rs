@@ -38,7 +38,7 @@ pub(crate) fn community_url(locale: toolbar_i18n::ToolbarLocale) -> &'static str
     }
 }
 
-/// gpui-pre 的静态 KeyBinding::new 不再解析 secondary，须根据实际平台加载。
+/// GPUI 的静态 KeyBinding::new 不再解析 secondary，须根据实际平台加载。
 pub(crate) fn key_binding<A: gpui::Action>(
     keys: &str,
     action: A,

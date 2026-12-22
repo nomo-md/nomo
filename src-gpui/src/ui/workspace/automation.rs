@@ -10,7 +10,7 @@ impl Workspace {
         let bounds = window.viewport_size();
         let ready = json!({"ok":true,"result":{"protocol":automation::PROTOCOL,"backend":"gpui","pid":std::process::id(),
             "environment":{"width":f32::from(bounds.width),"height":f32::from(bounds.height),"scaleFactor":window.scale_factor(),
-            "theme":format!("{:?}",window.appearance()),"gpui":"0.3.10","version":env!("CARGO_PKG_VERSION")},
+            "theme":format!("{:?}",window.appearance()),"gpui":"0.3.0","version":env!("CARGO_PKG_VERSION")},
             "capabilities":["open","new","close","switch","mode","select","reveal","insert","command","undo","redo","save",
                 "readRange","digest","progress","outline","outlineNavigate","search","searchCancel","replaceAll","scroll","focus","telemetry","diagnostics","autosave","exit"]}});
         cx.spawn_in(window, async move |this,cx| {

@@ -58,8 +58,8 @@ struct Geometry {
 
 struct Paths {
     geometry: Geometry,
-    fill: Path<Pixels>,
-    outline: Path<Pixels>,
+    fill: Path,
+    outline: Path,
     corner: Bounds<Pixels>,
 }
 
@@ -301,7 +301,7 @@ fn surface_contour(geometry: Geometry) -> Vec<Segment> {
     path
 }
 
-fn surface_path(contour: &[Segment], mut path: PathBuilder) -> gpui::Result<Path<Pixels>> {
+fn surface_path(contour: &[Segment], mut path: PathBuilder) -> gpui::Result<Path> {
     let pt = |x, y| point(px(x), px(y));
     for segment in contour {
         match *segment {

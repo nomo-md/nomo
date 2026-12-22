@@ -553,6 +553,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.transfer_to_window(item, member, destination, placement, None, window, cx);
+    }
+
+    fn transfer_to_window(
+        &mut self,
+        item: TabItem,
+        member: Option<u64>,
+        destination: Destination,
+        placement: Placement,
+        opened: Option<WindowHandle<Workspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !cfg!(windows)
             || self.workspace_transition_busy(window)
             || (self.mini.active() && destination != Destination::Origin)
@@ -586,6 +599,46 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // 创建新窗期间不持有文档或布局快照，完成后重新检查源标签和保存状态。
+        let target = match destination {
+            Destination::NewWindow | Destination::Mini => {
+                let Some(target) = opened else {
+                    let opening = crate::open_workspace_window(WindowStart::Restored, None, true, cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        match opening.await {
+                            Ok(target) => {
+                                let _ = this.update_in(cx, |w, win, cx| {
+                                    w.transfer_to_window(item, member, destination, placement, Some(target), win, cx);
+                                });
+                                // 源窗已关闭、请求过期或移交失败时收回这次创建的空窗。
+                                let _ = target.update(cx, |w, win, _| {
+                                    if w.tabs.is_empty() && w.opening.is_empty() && w.tree.is_none() {
+                                        win.remove_window();
+                                    }
+                                });
+                            }
+                            Err(error) => {
+                                let _ = this.update(cx, |w, cx| {
+                                    w.failure_notice = Some(error.to_string().into());
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }).detach();
+                    return;
+                };
+                target
+            }
+            Destination::Window(handle) => handle,
+            Destination::Origin => {
+                let Some(origin) = self.mini.origin() else { return; };
+                if !origin.available(cx) {
+                    self.return_from_mini(window, cx);
+                    return;
+                }
+                origin.window
+            }
+        };
         let mut prepared = Vec::new();
         for key in &keys {
             let Some(doc) = self.host_for(*key) else {
@@ -613,27 +666,6 @@ impl Workspace {
                 .get(source_pos.min(source_layout.items.len().saturating_sub(1)))
                 .map(|i| i.focused());
         }
-        let fresh = matches!(destination, Destination::NewWindow | Destination::Mini);
-        let target = match destination {
-            Destination::NewWindow | Destination::Mini => crate::try_open_workspace(Vec::new(), cx),
-            Destination::Window(handle) => Ok(handle),
-            Destination::Origin => {
-                let Some(origin) = self.mini.origin() else { return; };
-                if !origin.available(cx) {
-                    self.return_from_mini(window, cx);
-                    return;
-                }
-                Ok(origin.window)
-            }
-        };
-        let target = match target {
-            Ok(handle) => handle,
-            Err(error) => {
-                self.failure_notice = Some(error.into());
-                cx.notify();
-                return;
-            }
-        };
         #[cfg(windows)]
         if destination == Destination::NewWindow && self.drag_suppresses_click() {
             let _ = target.update(cx, |_, win, _| native::position_new(win));
@@ -865,6 +897,7 @@ impl Workspace {
                     dest.tabs[index].preview = false;
                 }
                 dest.activate_key(dest_item.focused(), win, cx);
+                if opened.is_some() { dest.finish_startup(cx); }
                 if let Some((native, origin)) = popout {
                     let document = dest.host_for(dest_item.focused()).expect("transferred document");
                     dest.mount_mini(document, native, Some(origin), win, cx);
@@ -915,13 +948,6 @@ impl Workspace {
             }
             Ok(false) => {}
             Err(error) => {
-                if fresh {
-                    let _ = target.update(cx, |w, win, _| {
-                        if w.tabs.is_empty() {
-                            win.remove_window();
-                        }
-                    });
-                }
                 self.failure_notice = Some(ToolbarLocale::current(cx).app_format("drag.failed", &[("error", &error)]).into());
                 cx.notify();
             }

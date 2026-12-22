@@ -145,7 +145,7 @@ export async function main(argv = process.argv.slice(2)) {
             record.workloadDurationMs = performance.now() - workloadStarted;
           }
           record.finalState = await host.capture();
-          while ((await host.raw('diagnostics')).tabs.length) await host.call('close',{discard:true});
+          await host.closeAll({discard:true});
           await host.call('exit'); await host.waitExit();
           if (record.status === 'running') record.status = record.profileError ? 'failed' : 'passed';
         } catch (error) {

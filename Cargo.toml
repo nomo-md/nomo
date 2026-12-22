@@ -1,15 +1,16 @@
 [workspace]
 members = ["src-gpui"]
-exclude = ["vendor/latex-rust", "vendor/gpui-pre-windows", "vendor/gpui-pre-macos", "vendor/merman-export"]
+exclude = ["vendor/latex-rust", "vendor/gpui_platform_windows", "vendor/gpui_renderer_d3d11", "vendor/gpui_platform_macos", "vendor/merman-export"]
 resolver = "3"
 
 [patch.crates-io]
 # 固定 3.0.1 的本地补丁：宿主缺字回退、运算符上下限和 TeX 数学样式。
 latex-rust = { path = "vendor/latex-rust" }
-# 0.3.10 的 Windows 补丁：隐藏窗口停帧、可复用的 GIF 独立纹理和选段反向箭头。
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
-# 0.3.10 macOS Touch Bar 关窗崩溃修复，参考 zed-industries/zed#65186。
-gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
+# 官方 GPUI 0.3.0 的平台补丁。窗口与 D3D11 已拆分，保留 Nomo 特有的交互和资源回收。
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
+# Touch Bar 关窗崩溃修复，参考 zed-industries/zed#65186。
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
 # 0.9.2 的字体读取补丁，按已核验的文件长度分配字体快照。
 merman-export = { path = "vendor/merman-export" }
 

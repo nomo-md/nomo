@@ -34,7 +34,7 @@ fn selection_follows_the_current_fragment_in_both_directions() {
     };
     let left = fragment("Row 64");
     let right = fragment("Row 65");
-    let app = gpui::Application::with_platform(Rc::new(gpui_windows::WindowsPlatform::new(true).unwrap()));
+    let app = gpui::Application::with_platform(Rc::new(gpui_platform_windows::WindowsPlatform::new(true).unwrap()));
     app.run(move |cx| {
         cx.set_global(crate::settings::Settings::default());
         cx.set_global(crate::images::ImageStore::default());

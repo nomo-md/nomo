@@ -141,7 +141,7 @@ export async function executeCase(test,host,root,config,result) {
   }
   if(test.kind==='persistence.restart') {
     await reset('# Restart\n\nOriginal.\n');await call('mode',{mode:'source'});await replace(0,0,mark);await call('save');const expected=await digest();
-    while((await raw('diagnostics')).tabs.length)await call('close');await call('exit');await host.waitExit();await host.stop();await host.start(scratch);
+    await host.closeAll();await call('exit');await host.waitExit();await host.stop();await host.start(scratch);
     check('进程重启后全文保留',(await digest()).sha256,expected.sha256);return;
   }
   if(test.kind==='persistence.autosave') {
@@ -150,7 +150,7 @@ export async function executeCase(test,host,root,config,result) {
     truth('自动保存真实落盘',(await readFile(scratch,'utf8')).startsWith(mark));await call('autosave',{enabled:false});return;
   }
   if(test.kind==='resources.lifecycle') {
-    while((await raw('diagnostics')).tabs.length)await call('close');
+    await host.closeAll();
     const content='$$x^2+y^2=z^2$$\n\n```mermaid\nflowchart LR\n A[Shared] --> B[Resource]\n```\n\n'+await readFile(path,'utf8');
     const a=join(dirname(path),'native-resource-a.md'),b=join(dirname(path),'native-resource-b.md');
     await writeFile(a,content);await writeFile(b,content);
@@ -215,8 +215,9 @@ export async function executeCase(test,host,root,config,result) {
       truth('阅读锚点比例保留',Math.abs(restored.reading.fraction-anchor.reading.fraction)<.01);
       truth('阅读滚动位置保留',Math.abs(restored.panes[0].scrollTop-anchor.panes[0].scrollTop)<1);
       for(let i=0;i<ids.length;i++){await call('switch',{tabId:ids[i]});check('后台标签全文保留',(await digest()).sha256,hashes[i]);}
-      for(const id of ids){await call('switch',{tabId:id});await call('close');}
-      check('全部标签关闭后会话释放',(await raw('diagnostics')).runtimeResources.documentRuntimes,0);
+      const blank=await host.closeAll();
+      check('原标签均已释放，仅保留自动新建的空白会话',blank.runtimeResources.documentRuntimes,1);
+      truth('没有旧标签残留',!ids.includes(blank.activeTabId));
       await open(path);result.cycles=config.cycles;
     }else{
       await nativeInput('source');let id=(await raw('diagnostics')).activeTabId;

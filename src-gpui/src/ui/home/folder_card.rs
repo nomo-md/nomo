@@ -233,7 +233,7 @@ impl Paper {
         let (sin, cos) = self.angle.sin_cos();
         origin + point(px(self.x + self.width * 0.5 + x * cos - y * sin), px(self.y + self.height * 0.5 + x * sin + y * cos))
     }
-    fn outline(&self, origin: Point<Pixels>, radius: f32, mut path: PathBuilder) -> gpui::Result<gpui::Path<Pixels>> {
+    fn outline(&self, origin: Point<Pixels>, radius: f32, mut path: PathBuilder) -> gpui::Result<gpui::Path> {
         let p = |x, y| self.point(origin, x, y);
         let (w, h, r) = (self.width, self.height, radius);
         path.move_to(p(r, 0.0)); path.line_to(p(w - r, 0.0)); path.curve_to(p(w, r), p(w, 0.0));

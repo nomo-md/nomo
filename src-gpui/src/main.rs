@@ -150,19 +150,37 @@ fn finish_quit(cx:&mut App){
     if let Some(placement) = placement { placement.save(); }
     if let QuitReason::Reset(scope) = _reason && let Err(error) = app_data::launch_after_close(scope) {
         app_data::show_error(&error);
-        open_workspace(Vec::new(), cx);
+        reopen_after_failed_quit(cx, |_, _| {});
         return;
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if matches!(_reason, QuitReason::Install) && let Err(error)=ui::updates::launch_after_close(cx) {
-        match try_open_workspace(Vec::new(),cx) {
-            Ok(handle)=>{ let _=handle.update(cx,|_,window,cx|ui::updates::show_error(error,window,cx)); }
-            Err(e)=>app_data::show_error(&format!("{error}\n{e}")),
-        }
+        reopen_after_failed_quit(cx, move |handle, cx| {
+            let _ = handle.update(cx, |_, window, cx| ui::updates::show_error(error, window, cx));
+        });
         return;
     }
     for handle in cx.windows(){let _=handle.update(cx,|_,window,_|window.remove_window());}
     cx.quit();
+}
+
+// 在最后一个窗口的关闭回调中安排异步重开时，先阻止 GPUI 自动退出。
+fn reopen_after_failed_quit(cx: &mut App, ready: impl FnOnce(gpui::WindowHandle<Workspace>, &mut App) + 'static) {
+    cx.set_quit_mode(gpui::QuitMode::Explicit);
+    let opening = try_open_workspace(Vec::new(), cx);
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| {
+            cx.set_quit_mode(gpui::QuitMode::Default);
+            match result {
+                Ok(handle) => ready(handle, cx),
+                Err(error) => {
+                    app_data::show_error(&format!("重新打开窗口失败：{error}"));
+                    if cx.windows().is_empty() { cx.quit(); }
+                }
+            }
+        });
+    }).detach();
 }
 
 fn save_closing_workspace_placement(workspace: &Workspace, window: &gpui::Window, cx: &mut App) {
@@ -219,7 +237,7 @@ fn main() {
     });
     #[cfg(windows)]
     let application = gpui::Application::with_platform(std::rc::Rc::new(
-        gpui_windows::WindowsPlatform::new(false).expect("初始化 Windows 平台"),
+        gpui_platform_windows::WindowsPlatform::new(false).expect("初始化 Windows 平台"),
     ));
     let application = application.with_assets(ui::components::Assets);
     // 平台可能在启动完成前送达文件 URL；只暂存尚未交给 Workspace 的路径。
@@ -244,7 +262,10 @@ fn main() {
                 context.update(|cx| open_paths(paths, cx));
             }
         });
-        application.on_reopen(|cx| open_paths(Vec::new(), cx));
+        let state = open_state.clone();
+        application.on_reopen(move |cx| {
+            if state.borrow().0.is_some() { open_paths(Vec::new(), cx); }
+        });
     }
     application.run(move |cx: &mut App| {
         // 先放浅色主题占位，窗口创建后按系统外观立即校正。
@@ -282,10 +303,14 @@ fn main() {
         if nomo_mark_demo || nomo_mark_file {
             cx.on_window_closed(|cx, _| { if cx.windows().is_empty() { cx.quit(); } }).detach();
             let bounds = Bounds::centered(None, size(px(1100.0), px(800.0)), cx);
-            cx.open_window(WindowOptions { app_id: Some("com.nomo.desktop".into()), window_bounds: Some(WindowBounds::Windowed(bounds)),
+            let opening = cx.open_window(WindowOptions { app_id: Some("com.nomo.desktop".into()), window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {title:Some("NomoMark · 开发".into()),..Default::default()}),..Default::default()},
-                |window,cx| {theme::Theme::apply(window.appearance(),cx);cx.new(|cx| if nomo_mark_file { nomo_mark::demo::NomoMarkDemo::file(paths.first().cloned(), window, cx) } else { nomo_mark::demo::NomoMarkDemo::new(window,cx) })}).expect("打开 NomoMark 开发窗口");
-            cx.activate(true);return;
+                move |window,cx| {theme::Theme::apply(window.appearance(),cx);cx.new(|cx| if nomo_mark_file { nomo_mark::demo::NomoMarkDemo::file(paths.first().cloned(), window, cx) } else { nomo_mark::demo::NomoMarkDemo::new(window,cx) })});
+            cx.spawn(async move |cx| {
+                opening.await.expect("打开 NomoMark 开发窗口");
+                cx.update(|cx| cx.activate(true));
+            }).detach();
+            return;
         }
 
         // 系统直接请求退出时仍可读取当前窗口。应用内退出已在关闭路径保存。
@@ -301,23 +326,35 @@ fn main() {
         }).detach();
         let mut paths = paths;
         paths.append(&mut open_state.borrow_mut().1);
-        open_workspace(paths, cx);
-        #[cfg(windows)]
-        if let Err(error) = ui::tray::windows::install(cx) {
-            app_logger::warn("Tray", &error);
-        }
-        open_state.borrow_mut().0 = Some(cx.to_async());
-        #[cfg(windows)]
-        if let Some(mut instance)=instance {
-            let mut receiver=instance.receiver.take().expect("instance receiver");
-            cx.set_global(instance);
-            cx.spawn(async move |cx| {
-                while let Some(paths)=receiver.recv().await {
-                    cx.update(|cx| open_paths(paths, cx));
+        let opening = try_open_workspace(paths, cx);
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                app_data::show_error(&format!("打开窗口失败：{error}"));
+                cx.update(|cx| cx.quit());
+                return;
+            }
+            cx.update(|cx| {
+                #[cfg(windows)]
+                if let Err(error) = ui::tray::windows::install(cx) {
+                    app_logger::warn("Tray", &error);
                 }
-            }).detach();
-        }
-        cx.activate(true);
+                // 等待首窗时收到的系统请求仍交给首窗处理。
+                open_state.borrow_mut().0 = Some(cx.to_async());
+                let pending = std::mem::take(&mut open_state.borrow_mut().1);
+                if !pending.is_empty() { open_paths(pending, cx); }
+                #[cfg(windows)]
+                if let Some(mut instance)=instance {
+                    let mut receiver=instance.receiver.take().expect("instance receiver");
+                    cx.set_global(instance);
+                    cx.spawn(async move |cx| {
+                        while let Some(paths)=receiver.recv().await {
+                            cx.update(|cx| open_paths(paths, cx));
+                        }
+                    }).detach();
+                }
+                cx.activate(true);
+            });
+        }).detach();
     });
 }
 
@@ -343,9 +380,12 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
 }
 
 fn open_workspace(paths: Vec<PathBuf>, cx: &mut App) {
-    try_open_workspace(paths,cx).expect("打开窗口失败");
+    let opening = try_open_workspace(paths, cx);
+    cx.spawn(async move |_| {
+        if let Err(error) = opening.await { app_data::show_error(&format!("打开窗口失败：{error}")); }
+    }).detach();
 }
-fn try_open_workspace(paths: Vec<PathBuf>, cx: &mut App) -> Result<gpui::WindowHandle<Workspace>,String> {
+fn try_open_workspace(paths: Vec<PathBuf>, cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHandle<Workspace>>> {
     let first_workspace = !cx.windows().iter().any(|window| window.downcast::<Workspace>().is_some());
     let placement = if first_workspace { WindowPlacement::restore(cx) } else { None };
     open_workspace_window(workspace::WindowStart::Open(paths), placement, true, cx)
@@ -353,7 +393,7 @@ fn try_open_workspace(paths: Vec<PathBuf>, cx: &mut App) -> Result<gpui::WindowH
 
 fn open_workspace_window(
     start: workspace::WindowStart, placement: Option<(WindowBounds, gpui::DisplayId)>, focus: bool, cx: &mut App,
-) -> Result<gpui::WindowHandle<Workspace>, String> {
+) -> gpui::Task<gpui::Result<gpui::WindowHandle<Workspace>>> {
     let (window_bounds, display_id) = placement.map_or_else(
         || (WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(820.0)), cx)), None),
         |(bounds, display)| (bounds, Some(display)),
@@ -372,7 +412,7 @@ fn open_workspace_window(
         window_min_size: Some(size(px(640.0), px(420.0))),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    cx.open_window(options, move |window, cx| {
         if !show { window.activate_window(); }
         theme::Theme::apply(window.appearance(), cx);
         // 跟随系统深浅色：外观变化时重新应用主题（手动指定模式时 apply 会忽略外观）。
@@ -381,7 +421,6 @@ fn open_workspace_window(
         window.observe_window_visibility(|_, _, cx| cx.defer(ui::tray::windows::refresh_icon)).detach();
         cx.new(|cx| Workspace::new(start, window_bounds.get_bounds(), window, cx))
     })
-    .map_err(|error|error.to_string())
 }
 
 fn set_menus(cx: &mut App) {

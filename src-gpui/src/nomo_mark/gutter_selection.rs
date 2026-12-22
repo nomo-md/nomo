@@ -2,7 +2,7 @@
 use super::*;
 
 #[cfg(windows)]
-pub(crate) const GUTTER_CURSOR: CursorStyle = gpui_windows::LINE_SELECTION_CURSOR;
+pub(crate) const GUTTER_CURSOR: CursorStyle = gpui_platform_windows::LINE_SELECTION_CURSOR;
 #[cfg(not(windows))]
 pub(crate) const GUTTER_CURSOR: CursorStyle = CursorStyle::Arrow;
 

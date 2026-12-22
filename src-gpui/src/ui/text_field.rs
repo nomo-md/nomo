@@ -687,14 +687,6 @@ struct FieldElement {
     field: Entity<TextField>,
 }
 
-impl IntoElement for FieldElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for FieldElement {
     type RequestLayoutState = ();
     type PrepaintState = ();

@@ -46,6 +46,7 @@ pub(super) struct OpenRequests {
     pub generation: u64,
     pub pending: VecDeque<OpenRequest>,
     pub fallback_tab: Option<u64>,
+    pub awaiting_window: bool,
     pub checking_record: Option<Task<()>>,
 }
 
@@ -192,6 +193,8 @@ impl Workspace {
             self.startup = Startup::Opening;
             self.restore_startup_layout(window, cx);
         }
+        // 副窗登记保存的文档后，系统打开请求才能正确复用原窗口。
+        if self.open_requests.awaiting_window { return; }
         if self.open_requests.checking_record.is_some() || !self.opening.is_empty() || self.pending_document_transition.is_some()
             || self.application_dialogs.busy || window.has_active_prompt() || self.closing_window
             || self.folder_open_pending()
@@ -210,6 +213,7 @@ impl Workspace {
             let request=self.open_requests.pending.pop_front().expect("pending open");
             if request.mini_file && request.generation != self.open_requests.generation { continue; }
             self.route_open_request(request, window, cx);
+            if self.open_requests.awaiting_window { return; }
             if !self.opening.is_empty() || self.pending_document_transition.is_some()
                 || self.application_dialogs.busy || window.has_active_prompt() || self.folder_open_pending() { break; }
         }
@@ -264,9 +268,28 @@ impl Workspace {
             .filter(|handle| *handle != current)
             .filter_map(|handle| handle.downcast::<Workspace>())
             .find(|handle| handle.read(cx).is_ok_and(|w| w.mini.origin().is_none() && !w.closing_window));
-        let target = match target.map(Ok).unwrap_or_else(|| crate::try_open_workspace(Vec::new(), cx)) {
-            Ok(target) => target,
-            Err(error) => { self.failure_notice = Some(error.into()); cx.notify(); return; }
+        let Some(target) = target else {
+            // 仅剩独立 Mini 时，后续请求排队复用同一个普通窗口。
+            self.open_requests.awaiting_window = true;
+            let opening = crate::open_workspace_window(WindowStart::Restored, None, true, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let result = match opening.await {
+                    Ok(target) => target.update(cx, |w, win, cx| {
+                        w.reveal_window(win, cx);
+                        w.open_batch([request], win, cx);
+                    }),
+                    Err(error) => Err(error),
+                };
+                let _ = this.update_in(cx, |w, window, cx| {
+                    w.open_requests.awaiting_window = false;
+                    if let Err(error) = result {
+                        w.failure_notice = Some(error.to_string().into());
+                        cx.notify();
+                    }
+                    w.drain_open_requests(window, cx);
+                });
+            }).detach();
+            return;
         };
         if let Err(error) = target.update(cx, |w, win, cx| {
             w.reveal_window(win, cx);

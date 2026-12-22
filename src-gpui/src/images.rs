@@ -232,7 +232,7 @@ impl ImageStore {
             };
             #[cfg(windows)]
             if frame.id != poster.id {
-                let _ = gpui_windows::paint_animation_frame(poster.id, frame, bounds, corners, window);
+                let _ = gpui_platform_windows::paint_animation_frame(poster.id, frame, bounds, corners, window);
                 return;
             }
             frame
@@ -850,7 +850,7 @@ mod tests {
             received
         });
 
-        let app = gpui::Application::with_platform(Rc::new(gpui_windows::WindowsPlatform::new(true).unwrap()));
+        let app = gpui::Application::with_platform(Rc::new(gpui_platform_windows::WindowsPlatform::new(true).unwrap()));
         let result = Rc::new(Cell::new(None));
         let image_size = result.clone();
         app.run(move |cx| {

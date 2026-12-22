@@ -42,9 +42,9 @@ pub(crate) fn save_path(
     };
     let (reply, result) = oneshot::channel();
     cx.spawn(async move |cx| {
-        cx.update(|cx| cx.open_window(options, |window, cx| cx.new(|cx| {
+        cx.open_window(options, move |window, cx| cx.new(|cx| {
             Picker::new(root, directory, filename, request, reply, window, cx)
-        }))).map_err(|error| error.to_string())?;
+        })).await.map_err(|error| error.to_string())?;
         Ok(result.await.ok())
     })
 }
