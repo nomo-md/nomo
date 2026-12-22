@@ -34,6 +34,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod explorer;
+mod empty_sidebar;
 mod explorer_actions;
 mod explorer_delete;
 mod explorer_ui;
@@ -44,6 +45,7 @@ mod outline;
 mod reviews;
 mod search;
 mod global_search;
+mod quick_open;
 use search::SearchPanel;
 mod navigation;
 mod toolbar;
@@ -254,6 +256,8 @@ pub struct Workspace {
     page_title_started: Option<Instant>,
     link_modifier: bool,
     home: Entity<Home>,
+    quick_open: Option<quick_open::Panel>,
+    start_blank: bool,
     library: Entity<Library>,
     _home_subscription: Subscription,
     _library_subscription: Subscription,
@@ -318,6 +322,7 @@ pub struct Workspace {
     outline_ui: outline::OutlineUi,
     review_ui: reviews::ReviewUi,
     navigation: navigation::NavigationState,
+    empty_sidebar: empty_sidebar::EmptySidebar,
     tree_scroll: UniformListScrollHandle,
     /// 待显示的短提示；渲染时消费，同一条消息再次出现也会重新计时。
     notice: Option<SharedString>,
@@ -343,7 +348,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let home_visible = paths.is_empty();
+        let start_blank = paths.is_empty() && cx.global::<Settings>().compact_mode;
+        let home_visible = paths.is_empty() && !start_blank;
         // 只有进程首窗续接上次会话。显式打开目录由目录自己的布局接管。
         let first_window = cx.try_global::<DocumentServices>().is_none();
         let library = home::library::shared(cx);
@@ -383,6 +389,7 @@ impl Workspace {
                 if let Some(error) = error { workspace.failure_notice = Some(error.render(super::toolbar_i18n::ToolbarLocale::current(cx)).into()); }
             }
             last_library_error = error_key;
+            workspace.refresh_quick_library(cx);
             if workspace.waiting_library_close && !library.read(cx).is_busy() {
                 workspace.waiting_library_close = false;
                 if workspace.tabs.is_empty() && workspace.opening.is_empty() {
@@ -449,6 +456,7 @@ impl Workspace {
         let mut workspace = Self {
             focus: cx.focus_handle(),
             home_visible, home, library, link_modifier: false,
+            quick_open: None, start_blank,
             rendered_home_visible: home_visible,
             sidebar_motion: None,
             page_title_started: None,
@@ -502,6 +510,7 @@ impl Workspace {
             outline_ui: outline::OutlineUi::new(window, cx),
             review_ui: reviews::ReviewUi::default(),
             navigation: navigation::NavigationState::new(cx),
+            empty_sidebar: empty_sidebar::EmptySidebar::default(),
             tree_scroll: UniformListScrollHandle::new(),
             notice: None,
             failure_notice: service_error,
@@ -582,6 +591,10 @@ impl Workspace {
     }
 
     pub(crate) fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.global::<Settings>().compact_mode {
+            self.toggle_quick_open(window, cx);
+            return;
+        }
         if self.closing_window || window.has_active_prompt() { return; }
         if self.folder_open_pending() { self.cancel_close(cx); }
         self.next_open_intent();
@@ -1157,6 +1170,8 @@ impl Workspace {
             self.outline_ui.clear_document();
         }
         let from_home = self.home_visible;
+        self.quick_open = None;
+        self.start_blank = false;
         self.home_visible = false;
         self.home.update(cx, |home, cx| home.set_active(false, cx));
         if let Some(path) = document.read(cx).path().filter(|_| after.record_recent) {
@@ -2096,6 +2111,7 @@ fn insert_code_block(buffer: &mut DocumentHost, cx: &mut Context<DocumentHost>) 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_profile::frame_begin();
+        self.sync_compact_workspace(window, cx);
         match crate::frame_profile::autoscroll_step() {
             Some(true) => window.on_next_frame(|window, cx| {
                 crate::frame_profile::input();
@@ -2289,6 +2305,7 @@ impl Render for Workspace {
             });
             self.home.clone().into_any_element()
         } else { match mode {
+            None if self.quick_open.is_some() || self.start_blank || !self.opening.is_empty() => div().size_full().into_any_element(),
             None => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),
             Some(mode) => {
                 let toolbar = if !shell_visible || compact_doc { None } else { self.render_toolbar_animated(settings.show_toolbar, &theme, mode, window, cx) };
@@ -2545,7 +2562,8 @@ impl Render for Workspace {
                     ).into_any_element()
                 },
             )
-            .children(chrome_overlay);
+            .children(chrome_overlay)
+            .children(self.quick_open.as_ref().map(|panel| panel.view.clone()));
         #[cfg(target_os = "linux")]
         let root = root.when(!mini, |root| root.children(super::window_chrome::resize_edges(window)));
         // 帧采样终点：作为根节点最后一个子元素在常规绘制末尾执行（延迟弹层除外）。

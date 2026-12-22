@@ -205,6 +205,7 @@ impl Workspace {
             if let Some(item) = self.comparison.items.first().copied() {
                 self.load_saved_item(item, window, cx);
             } else {
+                self.start_blank = cx.global::<Settings>().compact_mode;
                 self.record_layout(cx);
             }
             cx.notify();

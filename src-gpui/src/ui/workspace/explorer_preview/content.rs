@@ -3,16 +3,16 @@ use crate::ui::toolbar_i18n::ToolbarLocale;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{fs, io::Read, path::Path, time::SystemTime};
 
-pub(super) const LIMIT: usize = 8192;
+pub(in crate::ui::workspace) const LIMIT: usize = 8192;
 const MAX_CHARS: usize = 350;
 
-pub(super) struct PreviewContent {
-    pub(super) excerpt: String,
-    pub(super) modified: Option<SystemTime>,
-    pub(super) size: Option<u64>,
+pub(in crate::ui::workspace) struct PreviewContent {
+    pub(in crate::ui::workspace) excerpt: String,
+    pub(in crate::ui::workspace) modified: Option<SystemTime>,
+    pub(in crate::ui::workspace) size: Option<u64>,
 }
 
-pub(super) fn load(path: &Path, live: Option<&str>) -> Option<PreviewContent> {
+pub(in crate::ui::workspace) fn load(path: &Path, live: Option<&str>) -> Option<PreviewContent> {
     // WebDAV 仅解析已挂载的离线副本。不能用可能触发同步下载的 read_file。
     let local;
     let disk = if crate::webdav::is_remote(path) {
@@ -78,7 +78,7 @@ fn markdown_text(source: &str) -> String {
     text
 }
 
-pub(super) fn format_size(size: u64) -> String {
+pub(in crate::ui::workspace) fn format_size(size: u64) -> String {
     if size < 1024 { return format!("{size} B"); }
     let mut value = size as f64 / 1024.0;
     for unit in ["KB", "MB", "GB", "TB"] {
@@ -88,7 +88,7 @@ pub(super) fn format_size(size: u64) -> String {
     format!("{value:.1} PB")
 }
 
-pub(super) fn format_time(modified: SystemTime, locale: ToolbarLocale) -> String {
+pub(in crate::ui::workspace) fn format_time(modified: SystemTime, locale: ToolbarLocale) -> String {
     let pattern = match locale.code() {
         "en-US" => "%b %-d, %Y %H:%M",
         "ru-RU" => "%d.%m.%Y %H:%M",

@@ -11,6 +11,7 @@ const TAB_CONTENT_DURATION: Duration = Duration::from_millis(160);
 
 pub(super) struct NavigationState {
     layout: Option<DocumentNavigationLayout>,
+    pub(super) standalone_outline: bool,
     pub tree_visible: bool,
     bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     split_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -24,7 +25,7 @@ pub(super) struct NavigationState {
 
 impl NavigationState {
     pub fn new(cx: &mut Context<Workspace>) -> Self {
-        Self { layout: None, tree_visible: false, bounds: Rc::new(Cell::new(None)),
+        Self { layout: None, standalone_outline: false, tree_visible: false, bounds: Rc::new(Cell::new(None)),
             split_bounds: Rc::new(Cell::new(None)), split_grab_offset: None, split_ratio: None,
             split_shadow: motion::ScalarMotion::default(),
             divider_focus: cx.focus_handle(), tab_motion: None, tab_content_started: None }
@@ -73,8 +74,12 @@ fn split_heights(height: f32, ratio: f32) -> (f32, f32) {
 }
 
 impl Workspace {
+    pub(super) fn standalone_sidebar(&self, settings: &Settings) -> bool {
+        settings.compact_mode && self.tree.is_none() && !self.mini.active()
+    }
+
     pub(super) fn tree_panel_visible(&self, settings: &Settings) -> bool {
-        !self.home_visible && !self.mini.active() && !self.zen.active() && self.explorer.sidebar_visible(settings)
+        self.tree.is_some() && !self.home_visible && !self.mini.active() && !self.zen.active() && self.explorer.sidebar_visible(settings)
             && match settings.document_navigation_layout {
                 DocumentNavigationLayout::RightOutline => true,
                 DocumentNavigationLayout::LeftTabs => settings.string("documentNavigationTab") != "outline",
@@ -85,7 +90,12 @@ impl Workspace {
     pub(super) fn sync_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = cx.global::<Settings>().clone();
         let changed = self.navigation.layout != Some(settings.document_navigation_layout);
-        if changed || settings.document_navigation_layout != DocumentNavigationLayout::LeftTabs
+        let standalone = self.standalone_sidebar(&settings);
+        if changed || !standalone { self.navigation.standalone_outline = false; }
+        if !standalone || self.navigation.standalone_outline || self.home_visible {
+            self.empty_sidebar.reset();
+        }
+        if changed || standalone || settings.document_navigation_layout != DocumentNavigationLayout::LeftTabs
             || self.home_visible || self.mini.active() || !self.explorer.sidebar_visible(&settings) {
             // 隐藏后丢弃短时动效，重新显示直接落在当前标签，不续播旧速度。
             self.navigation.tab_motion = None;
@@ -145,7 +155,8 @@ impl Workspace {
         let settings = cx.global::<Settings>().clone();
         let layout = settings.document_navigation_layout;
         let outline_tab = settings.string("documentNavigationTab") == "outline";
-        let tab_progress = (layout == DocumentNavigationLayout::LeftTabs)
+        let standalone = self.standalone_sidebar(&settings);
+        let tab_progress = (!standalone && layout == DocumentNavigationLayout::LeftTabs)
             .then(|| self.navigation.tab_progress(outline_tab, self.explorer.reduce_motion, window));
         let header = tab_progress.map(|(progress, _)| {
             let locale = ToolbarLocale::current(cx);
@@ -179,6 +190,11 @@ impl Workspace {
                 .child(navigation)
         });
         let content = match layout {
+            _ if standalone && self.navigation.standalone_outline => {
+                let outline = self.render_navigation_outline(theme, window, cx);
+                self.outline_region(outline, cx)
+            }
+            _ if standalone => self.render_empty_sidebar(width, theme, window, cx),
             DocumentNavigationLayout::RightOutline => self.render_explorer_tree(width, theme, cx),
             DocumentNavigationLayout::LeftTabs if !outline_tab => self.render_explorer_tree(width, theme, cx),
             DocumentNavigationLayout::LeftTabs => self.render_navigation_outline(theme, window, cx),

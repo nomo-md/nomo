@@ -4,7 +4,7 @@ use crate::ui::file_tree::{Entry, Row};
 use gpui::{AvailableSpace, Pixels, point, size};
 use std::sync::Arc;
 
-mod content;
+pub(super) mod content;
 
 const DWELL: Duration = Duration::from_millis(400);
 const SWITCH: Duration = Duration::from_millis(100);

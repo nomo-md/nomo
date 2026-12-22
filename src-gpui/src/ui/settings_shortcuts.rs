@@ -138,7 +138,7 @@ impl SettingsWindow {
         let keys = shortcuts::current_keys(id, cx);
         let mut panel = div().id("shortcut-editor").w(px(360.0))
             .child(div().flex().items_center().justify_between().gap(px(8.0))
-                .child(div().flex_1().min_w(px(0.0)).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(locale.app_text(entry.label)))
+                .child(div().flex_1().min_w(px(0.0)).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(locale.app_text(entry.display_label(cx))))
                 .child(shortcut_button("shortcut-editor-close", "×", ButtonKind::Ghost, theme, cx, |this, window, cx| this.close_shortcut_popup(window, cx))
                     .tooltip(tooltip(locale.text("close")))))
             .child(div().text_size(px(12.0)).text_color(theme.muted).child(locale.app_text(entry.scope.label())));
@@ -228,7 +228,7 @@ impl SettingsWindow {
             for entry in SHORTCUTS.iter().filter(|entry| entry.group == group) {
                 let id = entry.id;
                 let keys = shortcuts::current_keys(id, cx);
-                let label = locale.app_text(entry.label);
+                let label = locale.app_text(entry.display_label(cx));
                 let modified = keys != entry.defaults();
                 let open = self.shortcut_popup == Some(ShortcutPopup::Editor(id));
                 let searchable = format!("{label} {id} {} {}", keys.join(" "), shortcuts::current(id, cx)).to_lowercase();

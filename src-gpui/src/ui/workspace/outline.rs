@@ -453,6 +453,7 @@ impl Workspace {
         if self.home_visible || (self.mini.active() && self.mini.shell_frame().is_none()) || self.document().is_none() { return false; }
         match settings.document_navigation_layout {
             DocumentNavigationLayout::RightOutline => settings.right_outline_open,
+            _ if self.standalone_sidebar(settings) => self.explorer.sidebar_visible(settings) && self.navigation.standalone_outline,
             DocumentNavigationLayout::LeftTabs => self.explorer.sidebar_visible(settings) && settings.string("documentNavigationTab") == "outline",
             DocumentNavigationLayout::LeftSplit => self.explorer.sidebar_visible(settings) && !settings.bool("documentNavigationOutlineCollapsed"),
         }
@@ -464,7 +465,12 @@ impl Workspace {
 
     fn set_outline_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.mini.active() || self.document().is_none() { return; }
-        match cx.global::<Settings>().document_navigation_layout {
+        let settings = cx.global::<Settings>();
+        match settings.document_navigation_layout {
+            // 无目录时只在本窗口临时切换，打开目录后沿用用户原来的左栏配置。
+            DocumentNavigationLayout::LeftTabs | DocumentNavigationLayout::LeftSplit if self.standalone_sidebar(settings) => {
+                self.navigation.standalone_outline = open;
+            }
             DocumentNavigationLayout::LeftTabs => {
                 Settings::set(cx, "documentNavigationTab", serde_json::json!(if open { "outline" } else { "files" }));
             }

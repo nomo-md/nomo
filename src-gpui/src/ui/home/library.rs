@@ -8,7 +8,7 @@ use std::{collections::VecDeque, path::{Path, PathBuf}, sync::Arc, time::{Durati
 mod order;
 #[path = "catalog.rs"]
 mod catalog;
-pub(super) use catalog::{Catalog, Organize};
+pub(in crate::ui) use catalog::{Catalog, Organize};
 pub(crate) use order::TreeOrder;
 
 pub(super) const RECENT_LIMIT: usize = 200;
@@ -30,7 +30,7 @@ pub(crate) struct Entry {
 pub(crate) struct FavoriteEntry {
     pub path: PathBuf,
     pub directory: bool,
-    added: i64,
+    pub(in crate::ui) added: i64,
 }
 
 #[derive(Clone, Default)]
@@ -54,7 +54,7 @@ impl Snapshot {
         self.favorites.iter().any(|entry| entry.directory && entry.path == path.as_ref())
     }
 
-    pub(super) fn home_entries(&self) -> Vec<(&Entry, bool)> {
+    pub(in crate::ui) fn home_entries(&self) -> Vec<(&Entry, bool)> {
         let mut entries: Vec<_> = self.folders.iter().map(|entry| (entry, true))
             .chain(self.recent.iter().map(|entry| (entry, false))).collect();
         entries.sort_by(|(a, _), (b, _)| b.opened.cmp(&a.opened).then_with(|| a.path.cmp(&b.path)));
@@ -192,7 +192,7 @@ pub(super) fn path_key(path: &Path) -> Result<String, String> { path_key_message
 
 /// 文件会话使用 Windows 的扩展路径，历史导入和选择器也会给出普通绝对路径。
 /// 这里只统一盘符和共享路径的前缀，不解析链接、不探测设备，WebDAV 仍使用虚拟根。
-fn record_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+pub(in crate::ui) fn record_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};

@@ -698,7 +698,7 @@ impl Workspace {
             Choice::Page(_) => {}
         }
     }
-    fn dismiss_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui::workspace) fn dismiss_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.comparison.menu.take().is_some() {
             if let Some(doc) = self.document() {
                 window.focus(&doc.focus_handle(cx), cx);

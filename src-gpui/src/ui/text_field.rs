@@ -36,11 +36,14 @@ pub struct TextField {
     popover_style: bool,
     settings_style: bool,
     settings_mono: bool,
-    emoji_search_style: bool,
+    search_style: Option<SearchStyle>,
     code_language_style: bool,
     invalid: bool,
     pub(crate) password: bool,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum SearchStyle { Emoji, QuickOpen }
 
 impl EventEmitter<FieldEvent> for TextField {}
 
@@ -68,7 +71,7 @@ impl TextField {
             popover_style: false,
             settings_style: false,
             settings_mono: false,
-            emoji_search_style: false,
+            search_style: None,
             code_language_style: false,
             invalid: false,
             password: false,
@@ -119,8 +122,12 @@ impl TextField {
     }
     pub fn set_emoji_search_style(&mut self, cx: &mut Context<Self>) {
         self.popover_style = true;
-        self.emoji_search_style = true;
+        self.search_style = Some(SearchStyle::Emoji);
         cx.notify();
+    }
+    pub fn set_quick_open_style(&mut self) {
+        self.popover_style = true;
+        self.search_style = Some(SearchStyle::QuickOpen);
     }
     pub fn set_invalid(&mut self, invalid:bool, cx:&mut Context<Self>) {
         self.invalid=invalid;
@@ -383,7 +390,8 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let animate_theme = Theme::ui_transition_active(cx);
         let theme = Theme::ui(cx);
-        let border=if self.invalid {gpui::rgb(0xef4444).into()}else if self.emoji_search_style {theme.rail_bg}else if self.popover_style && self.focus.is_focused(window) {theme.accent}else{theme.border};
+        let search_bg = self.search_style.map(|style| if style == SearchStyle::Emoji { theme.rail_bg } else { theme.surface });
+        let border=if self.invalid {gpui::rgb(0xef4444).into()}else if let Some(bg) = search_bg {bg}else if self.popover_style && self.focus.is_focused(window) {theme.accent}else{theme.border};
         div()
             .relative().children(animate_theme.then(crate::ui::motion::theme_frame))
             .flex_1().min_w_0()
@@ -392,9 +400,9 @@ impl Render for TextField {
             .cursor(CursorStyle::IBeam)
             .when(self.multiline.is_none(), |field| field
                 .h(px(if self.code_language_style {30.0}else if self.popover_style {34.0}else{26.0}))
-                .px(px(if self.emoji_search_style {0.0}else if self.popover_style || self.code_language_style {10.0}else{8.0}))
+                .px(px(if self.search_style.is_some() {0.0}else if self.popover_style || self.code_language_style {10.0}else{8.0}))
                 .rounded(px(if self.popover_style {4.0}else{6.0}))
-                .bg(if self.emoji_search_style {theme.rail_bg}else if self.popover_style && !self.settings_style {theme.app_bg}else{theme.surface})
+                .bg(search_bg.unwrap_or(if self.popover_style && !self.settings_style {theme.app_bg}else{theme.surface}))
                 .border_1()
                 .border_color(border)
                 .when(self.code_language_style, |field| field.border_0().rounded_none().bg(theme.surface)))
@@ -502,7 +510,9 @@ impl Element for FieldElement {
             .collect(),
             None => vec![base],
         };
-        let line = window.text_system().shape_line(text, px(if field.code_language_style {12.0}else if field.popover_style {14.0}else{13.0}), &runs, None);
+        let font_size = if field.search_style == Some(SearchStyle::QuickOpen) { 15. }
+            else if field.code_language_style { 12. } else if field.popover_style { 14. } else { 13. };
+        let line = window.text_system().shape_line(text, px(font_size), &runs, None);
         let caret_x = line.x_for_index(field.display_offset(field.cursor()));
         let width = (bounds.size.width - px(2.)).max(px(0.));
         let scroll_x = if field.content.is_empty() { px(0.) } else {

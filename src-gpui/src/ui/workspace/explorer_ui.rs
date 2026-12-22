@@ -38,7 +38,11 @@ impl Workspace {
                     .opacity(mini_frame.visibility).child(sidebar))
                 .child(div().absolute().inset_0().occlude()).into_any_element());
         }
-        if frame.occupied_width() <= 0.0 { return None; }
+        if frame.occupied_width() <= 0.0 {
+            // 退场期间仍在画侧栏，等完全收起后再释放目录索引和焦点。
+            if !frame.target_visible { self.empty_sidebar.reset(); }
+            return None;
+        }
         if self.explorer.drag.running() { window.request_animation_frame(); }
         let sidebar = self.render_navigation_sidebar(frame.full_width, theme, window, cx);
         Some(frame.clip(sidebar).into_any_element())

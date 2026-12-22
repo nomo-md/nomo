@@ -15,7 +15,7 @@ impl Scope {
         match self {
             Self::Application => "!ShortcutRecorder && !ConfirmationDialog",
             Self::Workspace => "Workspace && !ShortcutRecorder",
-            Self::Document => "(Workspace || NomoMark) && !TextField && !ShortcutRecorder",
+            Self::Document => "(Workspace || NomoMark) && !TextField && !ShortcutRecorder && !QuickOpen",
             Self::Editor => "NomoMark && !TextField && !ShortcutRecorder",
             Self::History => "(NomoMark || Outline) && !TextField && !ShortcutRecorder",
         }
@@ -129,6 +129,17 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
 ];
 
 impl Shortcut {
+    fn predicate(&self) -> &'static str {
+        // 快速入口内仍可切换模式或再次按入口快捷键，禁止透过面板操作下面的文档。
+        if matches!(self.scope, Scope::Workspace)
+            && !matches!(self.id, "show-home" | "toggle-compact-mode" | "new-file" | "open-file" | "open-folder") {
+            "Workspace && !ShortcutRecorder && !QuickOpen"
+        } else { self.scope.predicate() }
+    }
+
+    pub(super) fn display_label(&self, cx: &App) -> &'static str {
+        if self.id == "show-home" && cx.global::<Settings>().compact_mode { "quickOpen.title" } else { self.label }
+    }
     pub fn defaults(&self) -> Vec<String> {
         (if MACOS { self.macos } else { self.windows }).iter().map(|key| normalize(key).expect("内置键位").0).collect()
     }
@@ -223,7 +234,7 @@ fn binding(entry: &Shortcut, value: &str, cx: &App) -> Result<KeyBinding, UiMess
         "ctrl-shift--" => "ctrl-_",
         _ => keys,
     };
-    KeyBinding::load(keys, (entry.action)(), Some(KeyBindingContextPredicate::parse(entry.scope.predicate()).expect("快捷键上下文").into()), false, None, cx)
+    KeyBinding::load(keys, (entry.action)(), Some(KeyBindingContextPredicate::parse(entry.predicate()).expect("快捷键上下文").into()), false, None, cx)
         .map_err(|e| UiMessage::new("shortcuts.parseFailed").arg("error", e))
 }
 
@@ -318,6 +329,20 @@ pub(crate) fn bind_keys(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_open_blocks_workspace_commands_behind_the_input() {
+        let path = ["Workspace", "QuickOpen", "TextField"].map(|s| KeyContext::parse(s).unwrap());
+        for id in ["find", "replace", "close-tab", "next-tab", "show-home", "toggle-compact-mode", "new-file", "open-file", "open-folder", "heading-1", "bold"] {
+            let entry = SHORTCUTS.iter().find(|entry| entry.id == id).unwrap();
+            let predicate = KeyBindingContextPredicate::parse(entry.predicate()).unwrap();
+            assert!(predicate.depth_of(&path[..1]).is_some());
+            // 行菜单有独立焦点，路径中没有 TextField。
+            assert_eq!(predicate.depth_of(&path[..2]), predicate.depth_of(&path), "{id}");
+            assert_eq!(predicate.depth_of(&path).is_some(),
+                matches!(id, "show-home" | "toggle-compact-mode" | "new-file" | "open-file" | "open-folder"), "{id}");
+        }
+    }
 
     #[test]
     fn clipboard_defaults_leave_inline_code_and_code_blocks_accessible() {

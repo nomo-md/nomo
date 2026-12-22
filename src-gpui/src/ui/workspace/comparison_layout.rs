@@ -574,6 +574,7 @@ impl Workspace {
                 }),
             };
         }
+        self.start_blank = items.is_empty() && cx.global::<Settings>().compact_mode;
         self.home_visible = false;
         self.home.update(cx, |home, cx| home.set_active(false, cx));
         window.focus(&self.focus, cx);

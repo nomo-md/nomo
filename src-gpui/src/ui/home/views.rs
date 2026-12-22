@@ -31,11 +31,21 @@ impl Page {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Filter {
+pub(in crate::ui) enum Filter {
     #[default]
     All,
     Ungrouped,
     Group(i64),
+}
+
+impl Filter {
+    pub(in crate::ui) fn includes(self, group: Option<i64>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ungrouped => group.is_none(),
+            Self::Group(id) => group == Some(id),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -63,14 +73,7 @@ impl Projection {
             if archived != (page == Page::Archive) && page != Page::Search {
                 return;
             }
-            if page == Page::Folders {
-                let group = catalog.members.get(path);
-                match self.filter {
-                    Filter::Group(id) if group != Some(&id) => return,
-                    Filter::Ungrouped if group.is_some() => return,
-                    _ => {}
-                }
-            }
+            if page == Page::Folders && !self.filter.includes(catalog.members.get(path).copied()) { return; }
             if page == Page::Search {
                 if !seen.insert(path.clone()) {
                     return;

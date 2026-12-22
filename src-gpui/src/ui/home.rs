@@ -9,7 +9,7 @@ mod layout;
 mod history;
 mod menus;
 use views::{Page, Views};
-pub(super) use views::duplicate_path_hints;
+pub(super) use views::{duplicate_path_hints, Filter as GroupFilter};
 pub(crate) mod folder_card;
 pub(crate) mod document_card;
 
@@ -979,7 +979,7 @@ fn document_file_name(path: &Path) -> &std::ffi::OsStr {
     name.unwrap_or_else(|| path.as_os_str())
 }
 
-fn document_name(path: &Path) -> SharedString {
+pub(super) fn document_name(path: &Path) -> SharedString {
     document_file_name(path).to_string_lossy().chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>().into()
 }
 

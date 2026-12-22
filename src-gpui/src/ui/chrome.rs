@@ -235,7 +235,7 @@ impl Chrome {
                 action(locale.app_text("menu.zenMode"), "", || Box::new(action::ToggleZenMode), true)
                     .checked(self.state.view_menu.zen_mode),
                 separator(),
-                action(locale.app_text("navigation.home"), "", || Box::new(action::ShowHome), true),
+                action(locale.app_text("quickOpen.title"), "", || Box::new(action::ShowHome), true),
                 action(locale.app_text("chrome.settings"), "", || Box::new(action::OpenSettings), true),
                 action(locale.app_text("chrome.exitCompact"), "", || Box::new(action::ToggleCompactMode), true),
             ],
