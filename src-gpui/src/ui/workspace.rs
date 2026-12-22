@@ -326,7 +326,7 @@ pub struct Workspace {
     pub(crate) search: Option<SearchPanel>,
     search_position: Option<gpui::Point<gpui::Pixels>>,
     last_search: String,
-    global_search: Option<gpui::WindowHandle<global_search::SearchWindow>>,
+    global_search: Option<global_search::SearchWindowState>,
     search_destination: Option<(u64, global_search::Jump)>,
     popover: Option<PendingPopover>,
     outline_scroll: UniformListScrollHandle,

@@ -51,21 +51,24 @@ fn eid(prefix: &str, key: &str) -> gpui::ElementId {
     gpui::ElementId::Name(format!("{prefix}:{key}").into())
 }
 
-#[derive(Default)]
-struct SettingsWindowHandle(Option<WindowHandle<SettingsWindow>>);
+#[derive(Clone, Copy)]
+enum SettingsWindowHandle {
+    Opening,
+    Ready(WindowHandle<SettingsWindow>),
+}
 impl Global for SettingsWindowHandle {}
 
 pub(crate) fn close_if_orphaned(cx: &mut App) {
-    let Some(handle) = cx.try_global::<SettingsWindowHandle>().and_then(|state| state.0) else { return; };
+    let Some(SettingsWindowHandle::Ready(handle)) = cx.try_global::<SettingsWindowHandle>().copied() else { return; };
     let windows = cx.windows();
     if !windows.contains(&handle.into()) {
-        cx.global_mut::<SettingsWindowHandle>().0 = None;
+        cx.remove_global::<SettingsWindowHandle>();
         return;
     }
     // 设置由所有主窗口共享；正式工作区和开发窗口全部关闭后才释放设置。
     if windows.len() > 1 { return; }
     match handle.update(cx, |_, window, _| window.remove_window()) {
-        Ok(()) => cx.global_mut::<SettingsWindowHandle>().0 = None,
+        Ok(()) => { cx.remove_global::<SettingsWindowHandle>(); }
         Err(error) => eprintln!("关闭设置窗口失败：{error}"),
     }
 }
@@ -93,8 +96,16 @@ fn confirm_clear_data(scope: crate::app_data::Scope, window: &mut Window, cx: &m
 }
 
 pub fn open(cx: &mut App) {
-    if let Some(handle) = cx.try_global::<SettingsWindowHandle>().and_then(|handle| handle.0) {
-        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() { return; }
+    match cx.try_global::<SettingsWindowHandle>().copied() {
+        Some(SettingsWindowHandle::Opening) => return,
+        Some(SettingsWindowHandle::Ready(handle)) => {
+            // 在设置窗口内再次触发快捷键时，GPUI 可能正借用这个窗口。
+            if cx.windows().contains(&handle.into()) {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                return;
+            }
+        }
+        None => {}
     }
     let bounds = Bounds::centered(None, size(px(860.0), px(620.0)), cx);
     let options = WindowOptions {
@@ -106,7 +117,9 @@ pub fn open(cx: &mut App) {
         window_decorations: Some(gpui::WindowDecorations::Client),
         ..Default::default()
     };
-    if let Ok(handle) = cx.open_window(options, |window, cx| {
+    let had_owner = !cx.windows().is_empty();
+    cx.set_global(SettingsWindowHandle::Opening);
+    let opening = cx.open_window(options, |window, cx| {
         #[cfg(target_os = "windows")]
         if let Err(error) = window_chrome::disable_maximize(window) {
             eprintln!("禁用设置窗口最大化失败：{error}");
@@ -114,9 +127,21 @@ pub fn open(cx: &mut App) {
         let view = cx.new(|cx| SettingsWindow::new(window,cx));
         window.focus(&view.read(cx).focus.clone(), cx);
         view
-    }) {
-        cx.set_global(SettingsWindowHandle(Some(handle)));
-    }
+    });
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| match result {
+            Ok(handle) => {
+                cx.set_global(SettingsWindowHandle::Ready(handle));
+                // 打开期间最后一个主窗口可能已关闭。
+                if had_owner { close_if_orphaned(cx); }
+            }
+            Err(error) => {
+                cx.remove_global::<SettingsWindowHandle>();
+                eprintln!("打开设置窗口失败：{error}");
+            }
+        });
+    }).detach();
 }
 
 pub struct SettingsWindow {

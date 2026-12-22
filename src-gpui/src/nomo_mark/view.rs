@@ -1792,7 +1792,7 @@ impl NomoMark {
     }
     fn scroll_horizontal(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3366,7 +3366,7 @@ impl Render for NomoMark {
                 v.open_context_menu(event.position, window, cx);
                 cx.stop_propagation();
             }))
-            .on_scroll_wheel(cx.listener(Self::scroll_horizontal))
+            .on_scroll(cx.listener(Self::scroll_horizontal))
             .child(ControlElement {
                 control: cx.entity(),
             })
@@ -3439,12 +3439,6 @@ pub fn bind_keys(cx: &mut App) {
 }
 struct ControlElement {
     control: Entity<NomoMark>,
-}
-impl IntoElement for ControlElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 impl Element for ControlElement {
     type RequestLayoutState = ();

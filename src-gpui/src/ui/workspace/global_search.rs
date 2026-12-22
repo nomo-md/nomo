@@ -81,6 +81,11 @@ impl Jump {
     }
 }
 
+pub(super) enum SearchWindowState {
+    Opening { seed: Option<Seed>, _task: Task<()> },
+    Ready(WindowHandle<SearchWindow>),
+}
+
 pub(super) struct SearchWindow {
     owner: WindowHandle<Workspace>,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -164,7 +169,11 @@ impl Workspace {
                 return;
             }
         }
-        if let Some(handle) = self.global_search
+        if let Some(SearchWindowState::Opening { seed: pending, .. }) = &mut self.global_search {
+            if transferring { *pending = seed; }
+            return;
+        }
+        if let Some(SearchWindowState::Ready(handle)) = &self.global_search
             && handle
                 .update(cx, |view, win, cx| {
                     view.focus(seed.clone(), win, cx);
@@ -180,8 +189,7 @@ impl Workspace {
         let Some(owner) = window.window_handle().downcast::<Self>() else {
             return;
         };
-        let owner_entity = cx.entity();
-        let root = self.global_root().map(Path::to_owned);
+        let owner_entity = cx.weak_entity();
         let options = WindowOptions {
             app_id: Some("com.nomo.desktop".into()),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -199,8 +207,10 @@ impl Workspace {
             }),
             ..Default::default()
         };
-        match cx.open_window(options, |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
+                let owner_entity = owner_entity.upgrade();
+                let root = owner_entity.as_ref().and_then(|owner| owner.read(cx).global_root().map(Path::to_owned));
                 let locale = ToolbarLocale::current(cx);
                 let field = cx.new(|cx| {
                     let mut field = TextField::new(query_placeholder(locale, root.as_deref()), cx);
@@ -212,16 +222,21 @@ impl Workspace {
                     FieldEvent::Cancel => w.remove_window(),
                     FieldEvent::Submit { .. } => s.open_selected(cx),
                 });
-                let scope = cx.observe_in(&owner_entity, window, |s: &mut SearchWindow, owner, _, cx| {
-                    let next = owner.read(cx).global_root();
-                    if next != s.root.as_deref() {
-                        s.root = next.map(Path::to_owned);
-                        let placeholder = query_placeholder(s.locale, next);
-                        s.field.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
-                        s.restart(cx);
-                    }
-                });
-                let close = cx.observe_release_in(&owner_entity, window, |_, _, w, _| w.remove_window());
+                let mut subscriptions = vec![events];
+                if let Some(owner_entity) = owner_entity {
+                    subscriptions.push(cx.observe_in(&owner_entity, window, |s: &mut SearchWindow, owner, _, cx| {
+                        let next = owner.read(cx).global_root();
+                        if next != s.root.as_deref() {
+                            s.root = next.map(Path::to_owned);
+                            let placeholder = query_placeholder(s.locale, next);
+                            s.field.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+                            s.restart(cx);
+                        }
+                    }));
+                    subscriptions.push(cx.observe_release_in(&owner_entity, window, |_, _, w, _| w.remove_window()));
+                } else {
+                    window.remove_window();
+                }
                 let mut view = SearchWindow {
                     owner,
                     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -244,23 +259,33 @@ impl Workspace {
                     running: false,
                     notice: None,
                     locale,
-                    _subscriptions: vec![events, scope, close],
+                    _subscriptions: subscriptions,
                 };
-                view.focus(seed, window, cx);
+                view.focus(None, window, cx);
                 view
             })
-        }) {
-            Ok(handle) => {
-                self.global_search = Some(handle);
-                if transferring {
-                    self.dismiss_search(cx);
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update(cx, |workspace, cx| {
+                let Some(SearchWindowState::Opening { seed, .. }) = workspace.global_search.take() else { return; };
+                match result {
+                    Ok(handle) => {
+                        let transferring = seed.is_some();
+                        if handle.update(cx, |view, win, cx| {
+                            if transferring { view.focus(seed, win, cx); }
+                        }).is_err() { return; }
+                        workspace.global_search = Some(SearchWindowState::Ready(handle));
+                        if transferring { workspace.dismiss_search(cx); }
+                    }
+                    Err(error) => {
+                        workspace.failure_notice = Some(error.to_string().into());
+                        cx.notify();
+                    }
                 }
-            }
-            Err(error) => {
-                self.failure_notice = Some(error.to_string().into());
-                cx.notify();
-            }
-        }
+            });
+        });
+        self.global_search = Some(SearchWindowState::Opening { seed, _task: task });
     }
 
     pub(super) fn reveal_search_hit(

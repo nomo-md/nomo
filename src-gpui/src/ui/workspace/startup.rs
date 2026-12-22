@@ -3,7 +3,7 @@ use super::*;
 
 pub(crate) enum WindowStart {
     Open(Vec<PathBuf>),
-    /// 首窗创建此窗口后立即交付它在上次退出时的布局。
+    /// 等待其他窗口交付已保存的布局或移交的文档，精简模式也不预建空白标签。
     Restored,
 }
 

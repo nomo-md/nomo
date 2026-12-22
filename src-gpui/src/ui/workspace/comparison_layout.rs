@@ -493,7 +493,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.tabs.is_empty() || !self.opening.is_empty() || self.tab_interaction_busy(window) {
+        if self.open_requests.awaiting_window || !self.tabs.is_empty() || !self.opening.is_empty() || self.tab_interaction_busy(window) {
             return;
         }
         if cx.try_global::<Store>().is_some_and(|store|store.importing) {
@@ -512,27 +512,48 @@ impl Workspace {
         if let Some(id) = store.legacy_draft_source(primary) {
             saved = self.include_untitled_drafts(id, saved, cx);
         }
+        self.open_requests.awaiting_window = !others.is_empty();
         self.apply_saved_layout(saved, window, cx);
-        let mut reactivate = false;
-        for (saved, placement) in others {
-            let position = placement.and_then(|p| p.resolve(cx));
-            // Windows 上 focus=false 会覆盖 GPUI 的最大化显示标志。
-            let focus = cfg!(windows) && matches!(position, Some((gpui::WindowBounds::Maximized(_), _)));
-            let result = crate::open_workspace_window(WindowStart::Restored, position, focus, cx).and_then(|handle| {
-                reactivate |= focus;
-                handle.update(cx, |other, secondary, cx| {
-                    #[cfg(windows)]
-                    crate::window_placement::place_behind(secondary, window);
-                    other.apply_saved_layout(saved, secondary, cx);
-                    other.drain_open_requests(secondary, cx);
-                }).map_err(|error| error.to_string())
-            });
-            if let Err(error) = result {
-                self.failure_notice = Some(error.into());
-                cx.notify();
+        if others.is_empty() { return; }
+        // 依保存顺序开窗。每次等待后重新取得主窗，避免使用已关闭的视图。
+        cx.spawn_in(window, async move |this, cx| {
+            let mut reactivate = false;
+            for (saved, placement) in others {
+                let Ok((opening, focus)) = this.update_in(cx, |_, _, cx| {
+                    let position = placement.and_then(|p| p.resolve(cx));
+                    // Windows 上 focus=false 会覆盖 GPUI 的最大化显示标志。
+                    let focus = cfg!(windows) && matches!(position, Some((gpui::WindowBounds::Maximized(_), _)));
+                    (crate::open_workspace_window(WindowStart::Restored, position, focus, cx), focus)
+                }) else { return; };
+                let result = opening.await;
+                let opened = result.as_ref().ok().copied();
+                if this.update_in(cx, |workspace, _primary, cx| {
+                    let result = result.and_then(|handle| {
+                        reactivate |= focus;
+                        handle.update(cx, |other, secondary, cx| {
+                            #[cfg(windows)]
+                            crate::window_placement::place_behind(secondary, _primary);
+                            other.apply_saved_layout(saved, secondary, cx);
+                            other.drain_open_requests(secondary, cx);
+                        })
+                    });
+                    if let Err(error) = result {
+                        workspace.failure_notice = Some(error.to_string().into());
+                        cx.notify();
+                    }
+                }).is_err() {
+                    if let Some(handle) = opened {
+                        let _ = handle.update(cx, |_, win, _| win.remove_window());
+                    }
+                    return;
+                }
             }
-        }
-        if reactivate { window.activate_window(); }
+            let _ = this.update_in(cx, |workspace, window, cx| {
+                workspace.open_requests.awaiting_window = false;
+                if reactivate { window.activate_window(); }
+                workspace.drain_open_requests(window, cx);
+            });
+        }).detach();
     }
     fn include_untitled_drafts(&mut self, source_id: u64, saved: SavedLayout, cx: &mut Context<Self>) -> SavedLayout {
         let Some(store) = cx.try_global::<Store>() else { return saved; };

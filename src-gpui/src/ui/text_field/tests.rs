@@ -26,7 +26,7 @@ fn field_utf16_ime_cannot_split_a_surrogate_or_a_combining_sequence() {
 #[cfg(windows)]
 #[test]
 fn text_field_moves_selects_cancels_composition_and_commits_from_the_original_range() {
-    let app = gpui::Application::with_platform(std::rc::Rc::new(gpui_windows::WindowsPlatform::new(true).unwrap()));
+    let app = gpui::Application::with_platform(std::rc::Rc::new(gpui_platform_windows::WindowsPlatform::new(true).unwrap()));
     app.run(move |cx| {
         let field = cx.new(|cx| TextField::new("test", cx));
         field.update(cx, |f, cx| {

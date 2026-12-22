@@ -143,7 +143,7 @@ mod tests {
 
 fn outline_drag_cursor(held: bool) -> gpui::CursorStyle {
     use gpui::CursorStyle::{ClosedHand, OpenHand, PointingHand};
-    // GPUI 0.3.10 的 Windows 后端把 OpenHand 和 ClosedHand 都映射为普通箭头。
+    // GPUI 的 Windows 后端把 OpenHand 和 ClosedHand 都映射为普通箭头。
     if cfg!(windows) { PointingHand } else if held { ClosedHand } else { OpenHand }
 }
 
@@ -854,7 +854,7 @@ impl Workspace {
                     }).collect()
                 })
             }).track_scroll(&self.outline_scroll).w_full().h_full().pt(px(row_style.list_top_padding()))
-                .on_scroll_wheel(cx.listener(|workspace, _, _, cx| {
+                .on_scroll(cx.listener(|workspace, _, _, cx| {
                     workspace.outline_ui.follow_motion = None;
                     cx.notify();
                 }));
