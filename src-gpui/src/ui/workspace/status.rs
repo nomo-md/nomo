@@ -8,6 +8,8 @@ use crate::ui::{
 use gpui::{BoxShadow, Bounds, Div, EntityId, KeyDownEvent, Pixels, Stateful, point, relative, rgba};
 #[path = "markdown_lint.rs"]
 mod markdown_lint;
+#[path = "theme_switcher.rs"]
+mod theme_switcher;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel { Zoom, Stats, Lint }
@@ -44,6 +46,10 @@ pub(super) struct StatusUi {
     pulse: Option<Instant>,
     stats: StatsTransition,
     lint_hint: bool,
+    themes_open: bool,
+    themes_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    themes_trigger: FocusHandle,
+    themes_focus: FocusHandle,
 }
 
 impl StatusUi {
@@ -63,15 +69,15 @@ impl StatusUi {
             last_zoom: None, pulse: None,
             stats: StatsTransition::default(),
             lint_hint: false,
+            themes_open: false,
+            themes_anchor: Rc::new(Cell::new(None)),
+            themes_trigger: cx.focus_handle(), themes_focus: cx.focus_handle(),
         }
     }
 
-    pub(super) fn controls_bounds(&self, settings: &Settings) -> Option<Bounds<Pixels>> {
-        if settings.zoom_control_visible || settings.stats_visible || settings.lint_indicator_visible || settings.edit_lock_button_visible {
-            self.controls_bounds.get()
-        } else {
-            None
-        }
+    /// 配色按钮常驻；未跟踪或没有文档时渲染阶段会清空测量值。
+    pub(super) fn controls_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.controls_bounds.get()
     }
 }
 
@@ -143,6 +149,7 @@ impl Workspace {
             Settings::set_with(cx, "zoomPercent", serde_json::json!(percent), true);
         }
         self.status_ui.open = None;
+        self.status_ui.themes_open = false;
         self.status_ui.lint_hint = false;
         self.status_ui.dragging = false;
         self.status_ui.slider_hover = false;
@@ -492,7 +499,6 @@ impl Workspace {
             else { window.focus(&self.focus, cx); }
         }
         let cloud = self.sync_control(theme, cx);
-        let has_cloud = cloud.is_some();
         let Some(doc) = doc else {
             self.status_ui.controls_bounds.set(None);
             return cloud.map(|cloud| gpui::deferred(div().absolute().right(px(16.)).bottom(px(14.)).child(cloud))
@@ -515,6 +521,7 @@ impl Workspace {
         }
         if !stats_visible { self.status_ui.stats = StatsTransition::default(); }
         let edit_lock = edit_lock_visible.then(|| self.edit_lock_button(doc.read(cx).editing_locked(), theme, cx));
+        let theme_switcher = self.theme_switcher(theme, cx);
         let settings = cx.global::<Settings>();
         let track_controls = self.search.is_some() || (settings.right_outline_open && settings.document_navigation_layout == DocumentNavigationLayout::RightOutline);
         let controls = div().absolute().right(px(16.0)).bottom(px(14.0)).flex().items_center().gap(px(8.0)).children(cloud)
@@ -535,11 +542,11 @@ impl Workspace {
                     }
                 })
             });
-        if !track_controls || (!zoom_visible && !stats_visible && !lint_visible && !edit_lock_visible && !has_cloud) {
+        if !track_controls {
             self.status_ui.controls_bounds.set(None);
         }
         if !zoom_visible && !stats_visible && !lint_visible {
-            return (has_cloud || edit_lock.is_some()).then(||gpui::deferred(controls.children(edit_lock)).with_priority(3).into_any_element());
+            return Some(gpui::deferred(controls.children(edit_lock).child(theme_switcher)).with_priority(3).into_any_element());
         }
         let settings = cx.global::<Settings>();
         let percent = (settings.zoom * 100.0).round() as i64;
@@ -586,7 +593,8 @@ impl Workspace {
             .when(zoom_visible, |controls| controls.child(self.status_trigger(Panel::Zoom, format!("{percent}%"), scale, theme, cx)))
             .children(stats_label.map(|label| self.status_trigger(Panel::Stats, label, 1.0, theme, cx)))
             .when(lint_visible, |controls| controls.child(self.status_trigger(Panel::Lint, self.lint_label(cx), 1.0, theme, cx)))
-            .children(edit_lock);
+            .children(edit_lock)
+            .child(theme_switcher);
         Some(gpui::deferred(controls).with_priority(3).into_any_element())
     }
 

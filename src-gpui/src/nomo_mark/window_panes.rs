@@ -235,6 +235,10 @@ pub(super) struct Pane {
     pub id: u64,
     pub control: Entity<NomoMark>,
     pub mode: ViewMode,
+    /// 所属编辑器组；0 表示没有分组。
+    pub group: u64,
+    /// 所在组是左右拆分出的窄栏，按窄纸面排版。
+    compact: bool,
     pub viewport: viewport_ui::Viewport,
     pub scroll: gpui::ScrollHandle,
     pub(super) review_hover: super::super::view::ReviewHover,
@@ -255,7 +259,7 @@ impl Pane {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self { id:NEXT.fetch_add(1,Ordering::Relaxed), control:control.clone(), mode,
             viewport:viewport_ui::Viewport::new(control,subscription), scroll:gpui::ScrollHandle::new(), wheel_scroll:None,
-            review_hover: Default::default(),
+            review_hover: Default::default(), group:0, compact:false,
             scrollbar_drag:None, scrollbar_activity:ScrollbarActivity::default(), reveal_selection:false, stale:false, load_error:None, reading_restore:None, last_visible_position:None, sync_requested:false, layout_width:None }
     }
 
@@ -587,6 +591,8 @@ impl DocumentHost {
 
     /// 小窗只调整已挂载 Pane 的纸面留白，复用阅读锚点与窗口预算。
     pub(crate) fn set_mini_layout(&mut self, active: bool, cx: &mut Context<Self>) {
+        // 迷你纸面只容纳一栏；正在组字等无法收起时保留现状。
+        if active && let Err(error) = self.set_group_panes(&[], None, cx) { eprintln!("收起分屏：{error}"); }
         if self.mini_layout == active { return; }
         if self.mini_paper_padding.is_none() { self.prepare_paper_reflow(cx); }
         self.mini_paper_padding = None;
@@ -626,16 +632,16 @@ impl DocumentHost {
         cx.notify();
     }
 
-    fn paper_padding(&self, width: f32) -> gpui::Edges<gpui::Pixels> {
+    fn paper_padding(&self, pane: usize, width: f32) -> gpui::Edges<gpui::Pixels> {
         self.mini_paper_padding.unwrap_or_else(|| {
-            let gutter = px(if self.mini_layout { mini_paper_gutter(width) } else if self.panes.len() == 2 { 32.0 } else { 0.0 });
+            let gutter = px(if self.mini_layout { mini_paper_gutter(width) } else if self.compact_pane(pane) { 32.0 } else { 0.0 });
             gpui::Edges { left: gutter, right: gutter, top: px(if self.mini_layout { 48.0 } else { 32.0 }),
                 bottom: px(if self.mini_layout { 56.0 } else { 32.0 }) }
         })
     }
-    fn number_inset(&self, width: f32, padding: Edges<Pixels>, settings: &Settings) -> f32 {
+    fn number_inset(&self, pane: usize, width: f32, padding: Edges<Pixels>, settings: &Settings) -> f32 {
         if self.number_gutter == 0.0 { return 0.0; }
-        let (left, available) = if self.mini_layout || self.panes.len() == 2 {
+        let (left, available) = if self.mini_layout || self.compact_pane(pane) {
             (f32::from(padding.left), width - f32::from(padding.left + padding.right))
         } else {
             let margin = (1.0 - settings.content_width_percent) * 0.5;
@@ -882,86 +888,212 @@ impl DocumentHost {
         self.ready(cx)?;
         for pane in 0..self.panes.len() { self.cancel_pane_animation(pane); }
         let anchor=self.reading_anchor(self.active_pane,cx);
-        let width=self.panes.iter().map(|pane|f32::from(pane.scroll.bounds().size.width)).sum::<f32>()+if self.panes.len()==2 {8.0}else{0.0};
+        let width=self.split_width();
         if mode==EditorMode::Split {
+            // 语义 / 源码分栏与编辑器组互斥，分组期间由工作区禁用。
+            if self.has_group_panes() { return Err(ControlError::Busy); }
             if self.panes.len()==2 {return Ok(());}
-            let existing_mode=self.panes[0].mode;
-            let other_mode=if existing_mode==ViewMode::Source {ViewMode::Semantic}else{ViewMode::Source};
-            // 从阅读锚点所在的已挂载片段创建新栏；活动光标可能仍在远处的旧片段。
-            let revision=self.control.read(cx).host.parsed.identity.revision;
-            let seed=anchor.and_then(|anchor| self.panes[self.active_pane].viewport.mounts.iter().find(|mount| {
-                let id=&mount.view.read(cx).host.parsed.identity;
-                id.revision==revision && id.from_byte<=anchor.byte && (anchor.byte<id.to_byte || anchor.byte==self.total_bytes && anchor.byte==id.to_byte)
-            })).map(|mount| &mount.view).unwrap_or(&self.control);
-            let view=seed.read(cx);
-            let identity=&view.host.parsed.identity;
-            let input=self.port.read_window(identity.revision,identity.from_byte..identity.to_byte)?;
-            let context=WindowContext::Resolved(view.host.parsed.context.clone());
-            static NEXT_WINDOW:AtomicU64=AtomicU64::new(1);
-            let window_id=format!("split-{}-{}",identity.window_id,NEXT_WINDOW.fetch_add(1,Ordering::Relaxed));
-            let mut adapter=WindowHostAdapter::new(input,window_id,0,context)?;
-            adapter.set_editing_locked(self.editing_locked());
-            let base_dir=view.base_dir.clone();
-            let selected=self.control.read(cx).host.selection;
-            let control=cx.new(|cx| {let mut view=NomoMark::new(adapter,cx);view.code_view_port=Some(self.port.clone());view.mode=other_mode;view.base_dir=base_dir;view.workspace_hosted=self.embedded;view.windowed_navigation=self.production;view.host.set_readonly(true);view.host.selection=selected;view});
-            let subscription=cx.subscribe(&control,Self::event);
-            let mut pane=Pane::new(control,subscription,other_mode);
-            pane.reading_restore=anchor;
-            let current=&self.panes[self.active_pane];
-            let mut neighbors=Vec::new();
-            if !current.viewport.dirty && !current.viewport.groups.is_empty() {
-                // 复用同修订的已发布分组；新栏不能先把尾部短片段当作整篇文档。
-                pane.viewport.groups=current.viewport.groups.clone();
-                pane.viewport.heights=super::super::viewport_model::Heights::new(pane.viewport.groups.iter().map(|group|group.estimate));
-                pane.viewport.dirty=false;
-                if !current.viewport.budget.pressured() {
-                    let visible=current.scroll.bounds();
-                    for mount in current.viewport.mounts.iter().filter(|mount|mount.view!=*seed).filter(|mount| {
-                        mount.view.read(cx).content_bounds().is_some_and(|bounds|bounds.bottom()>visible.top() && bounds.top()<visible.bottom())
-                    }).take(2) {
-                        let view=mount.view.read(cx);
-                        let id=&view.host.parsed.identity;
-                        if id.revision!=revision {continue;}
-                        let input=self.port.read_window(revision,id.from_byte..id.to_byte)?;
-                        let bytes=input.text.len();
-                        let context=WindowContext::Resolved(view.host.parsed.context.clone());
-                        let id=format!("split-{}-{}",id.window_id,NEXT_WINDOW.fetch_add(1,Ordering::Relaxed));
-                        neighbors.push((WindowHostAdapter::new(input,id,0,context)?,view.base_dir.clone(),bytes));
-                    }
+            let other_mode=if self.panes[0].mode==ViewMode::Source {ViewMode::Semantic}else{ViewMode::Source};
+            self.open_pane(other_mode, anchor, cx)?;
+        } else {
+            let mode=if mode==EditorMode::Source {ViewMode::Source}else{ViewMode::Semantic};
+            if self.has_group_panes() {
+                // 各组的视图一起换模式，布局保持不变。
+                for pane in 0..self.panes.len() {
+                    self.panes[pane].reading_restore=self.reading_anchor(pane,cx);
+                    self.panes[pane].reveal_selection=false;
+                }
+                self.pause_viewport(cx);
+            } else {
+                self.collapse_to_active_pane(cx)?;
+            }
+            for pane in &mut self.panes {
+                pane.mode=mode;
+                for mount in &pane.viewport.mounts {mount.view.update(cx,|v,cx|v.set_mode(mode,cx))?;}
+            }
+        }
+        self.finish_pane_layout(anchor, width, cx);
+        Ok(())
+    }
+
+    fn has_group_panes(&self) -> bool { self.panes.iter().any(|pane| pane.group != 0) }
+
+    /// 语义 / 源码左右分栏。
+    fn columns_mode(&self) -> bool { self.panes.len()==2 && !self.has_group_panes() }
+
+    /// 左右并排的窄栏按窄纸面排版，不套用正文宽度百分比。
+    fn compact_pane(&self, pane:usize) -> bool {
+        let state=&self.panes[pane];
+        if state.group != 0 { state.compact } else { self.panes.len()==2 }
+    }
+
+    /// 分栏时返回含分隔条的总宽度，否则返回活动栏宽度。
+    fn split_width(&self) -> f32 {
+        if self.columns_mode() { self.panes.iter().map(|pane|f32::from(pane.scroll.bounds().size.width)).sum::<f32>()+8.0 }
+        else { f32::from(self.panes[self.active_pane].scroll.bounds().size.width) }
+    }
+
+    /// 窗格是否已经与 `groups`（组号、是否窄栏）一一对应。
+    pub(crate) fn group_panes_match(&self, groups:&[(u64,bool)]) -> bool {
+        if groups.is_empty() { return !self.has_group_panes(); }
+        self.panes.len()==groups.len()
+            && groups.iter().all(|&(group,compact)| self.panes.iter().any(|p|p.group==group && p.compact==compact))
+    }
+
+    /// 编辑器组模式：显示本文档的每个组各有一个窗格，空列表退回单窗格。
+    /// 正在组字等暂时无法调整时返回错误，调用方下一帧再试。
+    pub(crate) fn set_group_panes(&mut self, groups:&[(u64,bool)], focused:Option<u64>, cx:&mut Context<Self>) -> Result<(),ControlError> {
+        if self.closed || self.group_panes_match(groups) { return Ok(()); }
+        self.ready(cx)?;
+        for pane in 0..self.panes.len() { self.cancel_pane_animation(pane); }
+        let anchor=self.reading_anchor(self.active_pane,cx);
+        if groups.is_empty() {
+            self.collapse_to_active_pane(cx)?;
+            self.finish_pane_layout(anchor, 0.0, cx);
+            return Ok(());
+        }
+        // 语义 / 源码分栏先收起，再按组建立窗格。
+        if self.columns_mode() { self.collapse_to_active_pane(cx)?; }
+        for pane in 0..self.panes.len() {
+            let current=self.reading_anchor(pane,cx);
+            let state=&mut self.panes[pane];
+            state.reading_restore=state.reading_restore.or(current);
+            state.reveal_selection=false;
+        }
+        self.pause_viewport(cx);
+        let wanted=|group:u64| groups.iter().any(|g|g.0==group);
+        let preferred=focused.filter(|group|wanted(*group)).unwrap_or(groups[0].0);
+        // 活动窗格没有归属时直接交给焦点组，避免多建一个视图。
+        if !wanted(self.panes[self.active_pane].group) && !self.panes.iter().any(|p|p.group==preferred) {
+            self.panes[self.active_pane].group=preferred;
+        }
+        for &(group,_) in groups {
+            if self.panes.iter().any(|p|p.group==group) { continue; }
+            self.open_pane(self.panes[self.active_pane].mode, anchor, cx)?;
+            if let Some(pane)=self.panes.last_mut() { pane.group=group; }
+        }
+        // 活动窗格的组已经不在时，先把编辑控件交给保留的窗格。
+        if !wanted(self.panes[self.active_pane].group) {
+            let Some(view)=self.panes.iter().find(|p|p.group==preferred).map(|p|p.control.clone()) else { return Err(ControlError::Busy); };
+            if !self.promote(&view, cx) { return Err(ControlError::Busy); }
+        }
+        let keep=self.panes[self.active_pane].id;
+        let mut index=0;
+        while index<self.panes.len() {
+            if wanted(self.panes[index].group) { index+=1; continue; }
+            // 离开的组立即回收窗口、请求及预算。
+            for mount in &self.panes[index].viewport.mounts { mount.view.update(cx,|v,cx|v.detach(false,cx))?; }
+            self.panes.remove(index);
+        }
+        self.active_pane=self.panes.iter().position(|p|p.id==keep).unwrap_or(0);
+        for pane in &mut self.panes {
+            if let Some(&(_,compact))=groups.iter().find(|g|g.0==pane.group) {
+                pane.compact=compact;
+                pane.layout_width=None;
+            }
+        }
+        self.split_dragging=false;
+        self.schedule_viewport(16,cx);
+        let search = &self.queries.search;
+        if !search.query.is_empty() && !search.replacing {
+            self.set_search(search.query.clone(), search.case_sensitive, search.whole_word, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// 把唯一可编辑的控件交给指定组的窗格。
+    pub(crate) fn focus_group_pane(&mut self, group:u64, cx:&mut Context<Self>) -> bool {
+        let Some(index)=self.panes.iter().position(|p|p.group==group) else { return false; };
+        if index==self.active_pane { return true; }
+        let view=self.panes[index].control.clone();
+        self.promote(&view, cx)
+    }
+
+    fn open_pane(&mut self, mode:ViewMode, anchor:Option<ReadingAnchor>, cx:&mut Context<Self>) -> Result<(),ControlError> {
+        // 从阅读锚点所在的已挂载片段创建新栏；活动光标可能仍在远处的旧片段。
+        let revision=self.control.read(cx).host.parsed.identity.revision;
+        let seed=anchor.and_then(|anchor| self.panes[self.active_pane].viewport.mounts.iter().find(|mount| {
+            let id=&mount.view.read(cx).host.parsed.identity;
+            id.revision==revision && id.from_byte<=anchor.byte && (anchor.byte<id.to_byte || anchor.byte==self.total_bytes && anchor.byte==id.to_byte)
+        })).map(|mount| &mount.view).unwrap_or(&self.control);
+        let view=seed.read(cx);
+        let identity=&view.host.parsed.identity;
+        let input=self.port.read_window(identity.revision,identity.from_byte..identity.to_byte)?;
+        let context=WindowContext::Resolved(view.host.parsed.context.clone());
+        static NEXT_WINDOW:AtomicU64=AtomicU64::new(1);
+        let window_id=format!("split-{}-{}",identity.window_id,NEXT_WINDOW.fetch_add(1,Ordering::Relaxed));
+        let mut adapter=WindowHostAdapter::new(input,window_id,0,context)?;
+        adapter.set_editing_locked(self.editing_locked());
+        let base_dir=view.base_dir.clone();
+        let selected=self.control.read(cx).host.selection;
+        let control=cx.new(|cx| {let mut view=NomoMark::new(adapter,cx);view.code_view_port=Some(self.port.clone());view.mode=mode;view.base_dir=base_dir;view.workspace_hosted=self.embedded;view.windowed_navigation=self.production;view.host.set_readonly(true);view.host.selection=selected;view});
+        let subscription=cx.subscribe(&control,Self::event);
+        let mut pane=Pane::new(control,subscription,mode);
+        pane.reading_restore=anchor;
+        let current=&self.panes[self.active_pane];
+        let mut neighbors=Vec::new();
+        if !current.viewport.dirty && !current.viewport.groups.is_empty() {
+            // 复用同修订的已发布分组；新栏不能先把尾部短片段当作整篇文档。
+            pane.viewport.groups=current.viewport.groups.clone();
+            pane.viewport.heights=super::super::viewport_model::Heights::new(pane.viewport.groups.iter().map(|group|group.estimate));
+            pane.viewport.dirty=false;
+            if !current.viewport.budget.pressured() {
+                let visible=current.scroll.bounds();
+                for mount in current.viewport.mounts.iter().filter(|mount|mount.view!=*seed).filter(|mount| {
+                    mount.view.read(cx).content_bounds().is_some_and(|bounds|bounds.bottom()>visible.top() && bounds.top()<visible.bottom())
+                }).take(2) {
+                    let view=mount.view.read(cx);
+                    let id=&view.host.parsed.identity;
+                    if id.revision!=revision {continue;}
+                    let input=self.port.read_window(revision,id.from_byte..id.to_byte)?;
+                    let bytes=input.text.len();
+                    let context=WindowContext::Resolved(view.host.parsed.context.clone());
+                    let id=format!("split-{}-{}",id.window_id,NEXT_WINDOW.fetch_add(1,Ordering::Relaxed));
+                    neighbors.push((WindowHostAdapter::new(input,id,0,context)?,view.base_dir.clone(),bytes));
                 }
             }
-            self.panes.push(pane);
-            self.update_pane_cost(1,cx);
-            // 最多提前创建两个原本可见的邻窗，受既有共享预算约束；屏外预取仍交给调度器。
-            for (mut adapter,base_dir,bytes) in neighbors {
-                if !self.panes[1].viewport.budget.reserve(super::super::resident_budget::Cost {views:1,source:bytes,layout:0},false) {break;}
-                adapter.set_editing_locked(self.editing_locked());
-                let view=cx.new(|cx| {let mut view=NomoMark::new(adapter,cx);view.code_view_port=Some(self.port.clone());view.mode=other_mode;view.base_dir=base_dir;view.workspace_hosted=self.embedded;view.windowed_navigation=self.production;view.host.set_readonly(true);view.host.selection=selected;view});
-                let subscription=cx.subscribe(&view,Self::event);
-                self.panes[1].viewport.mounts.push(viewport_ui::Mounted {view,_subscription:subscription,height:32.0});
-                self.update_pane_cost(1,cx);
-            }
-        } else {
-            // 离开双栏立即回收另一栏的窗口、请求及预算，不留下隐藏的重复渲染。
-            self.pause_viewport(cx);
-            let keep=self.active_pane;
-            for (index,pane) in self.panes.iter().enumerate() {
-                if index!=keep {for mount in &pane.viewport.mounts {mount.view.update(cx,|v,cx|v.detach(false,cx))?;}}
-            }
-            let kept=self.panes.remove(keep);
-            self.panes.clear();self.panes.push(kept);self.active_pane=0;
-            let mode=if mode==EditorMode::Source {ViewMode::Source}else{ViewMode::Semantic};
-            self.panes[0].mode=mode;
-            for mount in &self.panes[0].viewport.mounts {mount.view.update(cx,|v,cx|v.set_mode(mode,cx))?;}
         }
+        self.panes.push(pane);
+        let added=self.panes.len()-1;
+        self.update_pane_cost(added,cx);
+        // 最多提前创建两个原本可见的邻窗，受既有共享预算约束；屏外预取仍交给调度器。
+        for (mut adapter,base_dir,bytes) in neighbors {
+            if !self.panes[added].viewport.budget.reserve(super::super::resident_budget::Cost {views:1,source:bytes,layout:0},false) {break;}
+            adapter.set_editing_locked(self.editing_locked());
+            let view=cx.new(|cx| {let mut view=NomoMark::new(adapter,cx);view.code_view_port=Some(self.port.clone());view.mode=mode;view.base_dir=base_dir;view.workspace_hosted=self.embedded;view.windowed_navigation=self.production;view.host.set_readonly(true);view.host.selection=selected;view});
+            let subscription=cx.subscribe(&view,Self::event);
+            self.panes[added].viewport.mounts.push(viewport_ui::Mounted {view,_subscription:subscription,height:32.0});
+            self.update_pane_cost(added,cx);
+        }
+        Ok(())
+    }
+
+    fn collapse_to_active_pane(&mut self, cx:&mut Context<Self>) -> Result<(),ControlError> {
+        // 离开双栏立即回收另一栏的窗口、请求及预算，不留下隐藏的重复渲染。
+        self.pause_viewport(cx);
+        let keep=self.active_pane;
+        for (index,pane) in self.panes.iter().enumerate() {
+            if index!=keep {for mount in &pane.viewport.mounts {mount.view.update(cx,|v,cx|v.detach(false,cx))?;}}
+        }
+        let kept=self.panes.remove(keep);
+        self.panes.clear();self.panes.push(kept);self.active_pane=0;
+        self.panes[0].group=0;
+        self.panes[0].compact=false;
+        self.split_dragging=false;
+        Ok(())
+    }
+
+    fn finish_pane_layout(&mut self, anchor:Option<ReadingAnchor>, width:f32, cx:&mut Context<Self>) {
         self.panes[self.active_pane].reading_restore=anchor;
         self.panes[self.active_pane].reveal_selection=false;
         if width>0.0 {
             let source_first=cx.global::<Settings>().split_source_first;
-            for pane in &mut self.panes {
-                pane.layout_width=Some(if mode!=EditorMode::Split {width}
-                    else if (pane.mode==ViewMode::Source)==source_first {width*self.split_ratio}
-                    else {width*(1.0-self.split_ratio)-8.0});
+            let ratio=self.split_ratio;
+            let full=!self.columns_mode();
+            for pane in self.panes.iter_mut() {
+                let first=(pane.mode==ViewMode::Source)==source_first;
+                pane.layout_width=Some(if full {width} else if first {width*ratio} else {width*(1.0-ratio)-8.0});
             }
         }
         self.schedule_viewport(16,cx);
@@ -969,8 +1101,9 @@ impl DocumentHost {
         if !search.query.is_empty() && !search.replacing {
             self.set_search(search.query.clone(), search.case_sensitive, search.whole_word, cx);
         }
-        cx.notify();Ok(())
+        cx.notify();
     }
+
     fn restore_reading(&mut self, pane:usize, cx:&mut Context<Self>) {
         let Some(anchor)=self.panes[pane].reading_restore else{return;};
         if anchor.revision.is_some_and(|revision| revision != self.status().revision) {
@@ -1086,7 +1219,7 @@ impl DocumentHost {
             return;
         }
         self.restore_reading(pane,cx);
-        if self.panes.len()==2 && self.panes[pane].sync_requested && !self.panes[pane].reveal_selection && self.panes[pane].reading_restore.is_none() {
+        if self.columns_mode() && self.panes[pane].sync_requested && !self.panes[pane].reveal_selection && self.panes[pane].reading_restore.is_none() {
             if let Some(anchor)=self.reading_anchor(pane,cx) {
                 self.panes[pane].sync_requested=false;
                 let other=1-pane;
@@ -1379,7 +1512,7 @@ impl DocumentHost {
         // 左栏大纲不占正文留白，也不受右侧浮层的空间阈值控制。
         let settings = cx.global::<Settings>();
         if settings.document_navigation_layout != crate::settings::DocumentNavigationLayout::RightOutline { return; }
-        let layout = match self.outline_layout.for_area(width, percent, self.panes.len() == 2, outline_width) {
+        let layout = match self.outline_layout.for_area(width, percent, self.columns_mode(), outline_width) {
             narrow @ (OutlineLayout::Hidden | OutlineLayout::ManualOverlay) => narrow.with_manual_open(settings.right_outline_open),
             visible => visible,
         };
@@ -1394,10 +1527,10 @@ impl DocumentHost {
         let id=self.panes[pane].id;
         let width=self.panes[pane].layout_width.unwrap_or_else(||f32::from(self.panes[pane].scroll.bounds().size.width));
         let settings=cx.global::<Settings>();
-        let padding = self.paper_padding(width);
-        let inset = self.number_inset(width, padding, settings);
+        let padding = self.paper_padding(pane, width);
+        let inset = self.number_inset(pane, width, padding, settings);
         let bottom_padding = self.panes[pane].measured_bottom_padding(padding);
-        let single_column = !self.mini_layout && self.panes.len() == 1;
+        let single_column = !self.mini_layout && !self.compact_pane(pane);
         let scroll_host = host.clone();
         let scroll = self.panes[pane].scroll.clone();
         // 注册在纸面内容之前：冒泡先经过代码块等子控件，再经过此处，最后才到 GPUI 默认滚动。
@@ -1469,7 +1602,7 @@ impl DocumentHost {
             if host.panes.get(pane).is_some_and(|p|p.id==id) {
                 // 首次布局、换行或窗口缩放可能改变留白，按新的滚动范围恢复阅读位置。
                 let allocated = f32::from(host.panes[pane].scroll.bounds().size.width);
-                if (host.number_inset(allocated, host.paper_padding(allocated), cx.global::<Settings>()) - inset).abs() > 0.5 {
+                if (host.number_inset(pane, allocated, host.paper_padding(pane, allocated), cx.global::<Settings>()) - inset).abs() > 0.5 {
                     // 模式切换预量可能沿用旧栏宽，下一帧必须以实际分配的宽度为准。
                     host.panes[pane].layout_width = None;
                     cx.notify();
@@ -1522,11 +1655,11 @@ impl DocumentHost {
             if height<=0.0 {continue;}
             let width=width.or_else(|| (bounds.size.width>px(0.0)).then_some(f32::from(bounds.size.width)));
             let settings=cx.global::<Settings>();
-            let padding=self.paper_padding(width.unwrap_or_default());
+            let padding=self.paper_padding(pane, width.unwrap_or_default());
             let content_width=width.map(|width| {
-                let content=if self.mini_layout || self.panes.len()==2 {width-f32::from(padding.left+padding.right)}
+                let content=if self.mini_layout || self.compact_pane(pane) {width-f32::from(padding.left+padding.right)}
                     else {width * settings.content_width_percent};
-                let content = content - self.number_inset(width, padding, settings);
+                let content = content - self.number_inset(pane, width, padding, settings);
                 (content*window.scale_factor()).round()/window.scale_factor()
             });
             let views:Vec<_>=self.panes[pane].viewport.mounts.iter().map(|mount|mount.view.clone()).collect();
@@ -1561,7 +1694,8 @@ impl DocumentHost {
             self.panes[pane].scroll.set_offset(gpui::point(px(0.0),px(-top)));
         }
     }
-    pub(super) fn render_panes(&mut self, window:&mut Window, cx:&mut Context<Self>) -> gpui::AnyElement {
+    /// 一帧内只做一次：同步各窗格共享的投影，并推进滚轮动画。
+    pub(crate) fn sync_panes_frame(&mut self, window:&mut Window, cx:&mut Context<Self>) {
         self.sync_line_numbers(cx);
         self.sync_code_projection(window,cx);
         self.sync_search_marks(cx);
@@ -1579,12 +1713,25 @@ impl DocumentHost {
             self.schedule_pane(pane, 16, cx);
             if self.panes[pane].wheel_scroll.is_some() { window.request_animation_frame(); }
         }
-        if self.panes.len()==1 {return div().flex_1().min_h_0().child(self.render_pane(0,cx)).into_any_element();}
+    }
+
+    /// 指定组的窗格正文；窗格尚未建立时返回空。
+    pub(super) fn group_pane_body(&self, group:u64, cx:&Context<Self>) -> Option<gpui::AnyElement> {
+        let index=self.panes.iter().position(|p|p.group==group)?;
+        Some(div().flex_1().min_h_0().min_w_0().child(self.render_pane(index,cx)).into_any_element())
+    }
+
+    pub(super) fn render_panes(&mut self, window:&mut Window, cx:&mut Context<Self>) -> gpui::AnyElement {
+        self.sync_panes_frame(window,cx);
+        // 分组期间由工作区逐组排版；这里只会画活动窗格。
+        if self.panes.len()==1 || self.has_group_panes() {
+            return div().flex_1().min_h_0().child(self.render_pane(self.active_pane,cx)).into_any_element();
+        }
         let source_first=cx.global::<Settings>().split_source_first;
         let left=self.panes.iter().position(|p|(p.mode==ViewMode::Source)==source_first).unwrap_or(0);
-        let right=1-left;
+        let (first,second)=(left,1-left);
         let theme=Theme::ui(cx);
-        let divider=crate::ui::components::pane_divider("split-divider", &self.split_focus, self.split_dragging, &theme, window)
+        let divider=crate::ui::components::pane_divider("split-divider", &self.split_focus, self.split_dragging, false, &theme, window)
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(|host,_,window,cx| {
                 cx.stop_propagation();
                 if host.control.read(cx).prepare_unmount().is_err() {return;}
@@ -1603,14 +1750,15 @@ impl DocumentHost {
         div().flex_1().min_h_0().flex().min_w_0()
             .on_mouse_move(cx.listener(move |host,event:&gpui::MouseMoveEvent,_,cx| {
                 if !host.split_dragging {return;}
-                let l=host.panes[left].scroll.bounds();let r=host.panes[right].scroll.bounds();
+                let (Some(l),Some(r))=(host.panes.get(first),host.panes.get(second)) else {return;};
+                let (l,r)=(l.scroll.bounds(),r.scroll.bounds());
                 let width=f32::from(r.right()-l.left());
                 if width>0.0 {host.split_ratio=(f32::from(event.position.x-l.left())/width).clamp(0.25,0.75);cx.notify();}
             }))
             .on_mouse_up(gpui::MouseButton::Left,cx.listener(|host,_,_,cx|{host.split_dragging=false;cx.notify();}))
             .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(|host,_,_,cx|{host.split_dragging=false;cx.notify();}))
-            .child(div().w(gpui::relative(self.split_ratio)).min_w_0().h_full().child(self.render_pane(left,cx)))
+            .child(div().w(gpui::relative(self.split_ratio)).min_w_0().h_full().child(self.render_pane(first,cx)))
             .child(divider)
-            .child(div().flex_1().min_w_0().h_full().child(self.render_pane(right,cx))).into_any_element()
+            .child(div().flex_1().min_w_0().h_full().child(self.render_pane(second,cx))).into_any_element()
     }
 }

@@ -54,6 +54,8 @@ pub enum ChromeEvent {
     Command(ChromeCommand),
     ToggleSidebar,
     ToggleMini,
+    /// 拆分编辑器组；`down` 表示拆到下方。
+    Split { down: bool },
     SoftwareUpdate,
     /// 必须由 Workspace 执行未保存确认，不能在标题栏直接移除窗口。
     CloseWindow,
@@ -597,6 +599,12 @@ impl Render for Chrome {
                 .on_click(cx.listener(move |this, _, window, cx| { if enabled { this.dismiss(window, cx); cx.emit(ChromeEvent::SoftwareUpdate); } })));
         }
         if self.state.view_menu.mode.is_some() {
+            let tip = format!("{} {}", locale.app_text("split.buttonTip"), super::shortcuts::current("split-right", cx));
+            right = right.child(self.icon_button("chrome-split", IconName::SplitEditor, &theme)
+                .tooltip(tooltip(tip.trim_end().to_owned()))
+                .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                    this.dismiss(window, cx); cx.emit(ChromeEvent::Split { down: event.modifiers().alt });
+                })));
             let mini_enabled = self.capable(ChromeCapability::Mini);
             right = right.child(self.basic_button("chrome-mini", &theme).child(icon(IconName::PictureInPicture2, 15.0, theme.fg))
                 .when(!mini_enabled, |el| el.opacity(0.45)).tooltip(tooltip(if mini_enabled { "Markdown Mini (Ctrl+Alt+M)" } else { super::mini::unavailable_reason_key(window).map(|key| locale.app_text(key)).unwrap_or(locale.app_text("chrome.miniBusy")) }))

@@ -659,6 +659,26 @@ impl Render for DocumentHost {
             let overlay=self.quick_insert_overlay(cx);
             return div().size_full().relative().child(body).children(overlay).into_any_element();
         }
+        let body=self.render_panes(window,cx);
+        self.render_embedded(body,window,cx)
+    }
+}
+
+impl DocumentHost {
+    /// 编辑器组模式由工作区逐组排版，宿主不再整体作为子视图。调用前先 `sync_panes_frame`。
+    /// 焦点组带上错误栏、快捷插入浮层和待处理焦点；其他组只画正文。
+    pub(crate) fn render_group(&mut self, group:u64, focused:bool, window:&mut Window, cx:&mut Context<Self>) -> Option<gpui::AnyElement> {
+        if focused {
+            self.process_quick_insert(window,cx);
+            self.open_pending_front_matter(window, cx);
+        }
+        let body=self.group_pane_body(group,cx)?;
+        if focused { return Some(self.render_embedded(body,window,cx)); }
+        Some(div().size_full().min_w_0().relative().flex().flex_col().bg(Theme::ui(cx).surface)
+            .child(body).into_any_element())
+    }
+
+    fn render_embedded(&mut self, body:gpui::AnyElement, window:&mut Window, cx:&mut Context<Self>) -> gpui::AnyElement {
         if self.focus_pending && self.accepts_workspace_focus && !self.hidden && !window.has_active_prompt() {
             self.focus_pending = false;
             window.focus(&self.control.focus_handle(cx), cx);
@@ -712,7 +732,7 @@ impl Render for DocumentHost {
         let overlay=self.quick_insert_overlay(cx);
         div().size_full().min_w_0().relative().flex().flex_col().bg(Theme::ui(cx).surface)
             .children(animate_theme.then(crate::ui::motion::theme_frame))
-            .children(save_error).children(error_bar).child(self.render_panes(window,cx)).children(overlay).into_any_element()
+            .children(save_error).children(error_bar).child(body).children(overlay).into_any_element()
     }
 }
 

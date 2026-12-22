@@ -194,10 +194,12 @@ impl Workspace {
                 .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| action(workspace, window, cx)))
                 .into_any_element()
         };
-        let available = self.outline_ui.bounds.get().map_or(0.0, |bounds| f32::from(bounds.size.width));
+        // 分组后工具栏横跨全部组，按整个组区域收纳按钮。
+        let available = self.groups.as_ref().map_or(&self.outline_ui.bounds, |groups| &groups.bounds)
+            .get().map_or(0.0, |bounds| f32::from(bounds.size.width));
         let narrow = available <= 820.0;
         let gap = if available <= 620.0 { 0.0 } else { 16.0 };
-        let show_outline_button = settings.document_navigation_layout == DocumentNavigationLayout::RightOutline;
+        let show_outline_button = !settings.document_navigation_layout.outline_in_sidebar();
         // 固定右侧控件优先；剩余按钮按真实按钮宽度折入菜单，保持工具栏高度稳定。
         let right_width = 78.0 + if show_outline_button { 36.0 } else { 0.0 } + if narrow { 72.0 } else { 152.0 }
             + 6.0 + if self.active_pair().is_some() { 68.0 } else { 102.0 }
@@ -230,10 +232,15 @@ impl Workspace {
                 .when(!locked, |button| button.on_click(cx.listener(move |w, event: &ClickEvent, win, cx| (item.action)(w, event.position(), win, cx))))
                 .into_any_element()
         }).collect();
+        // 拆分出多个编辑器组后，模式切换整体停用。
+        let modes_locked = self.groups.is_some();
         let mode_segment = |id: &'static str, name: IconName, _label: &'static str, _tip: &'static str, target: EditorMode, cx: &mut Context<Self>| {
+            let tip = if modes_locked { locale.app_text("split.modeLocked").to_string() }
+                else { format!("{} {}", locale.text(id), crate::ui::shortcuts::toolbar_label(id, cx)).trim_end().to_owned() };
             toolbar_mode_button(id, name, mode == target, theme)
-                 .tooltip(tooltip(format!("{} {}", locale.text(id), crate::ui::shortcuts::toolbar_label(id, cx)).trim_end().to_owned()))
-                .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| workspace.set_mode(target, window, cx)))
+                .tooltip(tooltip(tip))
+                .when(modes_locked, |button| button.opacity(0.4).tab_index(-1).cursor(gpui::CursorStyle::OperationNotAllowed))
+                .when(!modes_locked, |button| button.on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| workspace.set_mode(target, window, cx))))
         };
         let target = match mode { EditorMode::Semantic => 0.0, EditorMode::Source => 34.0, EditorMode::Split => 68.0 };
         let previous = self.toolbar_mode_target.unwrap_or(target);
@@ -261,9 +268,12 @@ impl Workspace {
         } else { indicator.into_any_element() };
         // 内容宽度滑杆（Web 版工具栏同款，45%–90%）：拖动中只改内存，松手写入设置。
         let width_percent = (settings.content_width_percent * 100.0).round();
+        // 语义 / 源码分栏和左右拆分按栏宽排版，宽度百分比不起作用。
+        let adaptive = mode == EditorMode::Split
+            || self.groups.as_ref().is_some_and(|groups| groups.layout.narrow(groups.layout.focused));
         let entity = cx.entity().downgrade();
         let on_width = std::rc::Rc::new(move |fraction: f32, dragging: bool, _: &mut Window, cx: &mut App| {
-            if mode==EditorMode::Split {return;}
+            if adaptive {return;}
             let percent = (45.0 + 45.0 * fraction).round() as i64;
             Settings::set_with(cx, "contentWidthPercent", serde_json::json!(percent), !dragging);
             entity.update(cx, |workspace, cx| {
@@ -278,22 +288,22 @@ impl Workspace {
                 .relative().children(self.toolbar_popup.as_ref().is_some_and(|p| p.kind == ToolbarPopupKind::Width).then(|| trigger_marker(self.toolbar_trigger_bounds.clone())))
                 .rounded(px(4.0)).border_1().border_color(theme.border).text_color(theme.muted).text_size(px(12.0))
                 .font_family(crate::theme::font_for(crate::theme::Family::Mono, true, false).family)
-                .when(mode == EditorMode::Split, |el| el.opacity(0.48))
+                .when(adaptive, |el| el.opacity(0.48))
                 .child(icon(IconName::AlignHorizontalSpaceAround, 15.0, theme.muted)).child(format!("{width_percent:.0}%"))
-                .tooltip(tooltip(locale.text(if mode == EditorMode::Split { "width_adaptive" } else { "width" })))
+                .tooltip(tooltip(locale.text(if adaptive { "width_adaptive" } else { "width" })))
                 .on_click(cx.listener(move |w, event: &ClickEvent, win, cx| {
-                    if mode != EditorMode::Split { w.open_toolbar_popup(ToolbarPopupKind::Width, event.position(), win, cx); }
+                    if !adaptive { w.open_toolbar_popup(ToolbarPopupKind::Width, event.position(), win, cx); }
                 })).into_any_element()
         } else {
             div().id("content-width").flex().items_center().gap(px(4.0)).tab_index(0)
                 .on_key_down(cx.listener(move |_, event: &gpui::KeyDownEvent, _, cx| {
-                    if mode == EditorMode::Split { return; }
+                    if adaptive { return; }
                     let value = (cx.global::<Settings>().content_width_percent * 100.0).round() as i64;
                     let next = match event.keystroke.key.as_str() { "left" | "down" => value - 1, "right" | "up" => value + 1, "home" => 45, "end" => 90, _ => return };
                     Settings::set(cx, "contentWidthPercent", serde_json::json!(next.clamp(45, 90))); cx.stop_propagation();
                 }))
-                .tooltip(tooltip(locale.text(if mode==EditorMode::Split {"width_adaptive"}else{"width"})))
-                .when(mode==EditorMode::Split,|el|el.opacity(0.48))
+                .tooltip(tooltip(locale.text(if adaptive {"width_adaptive"}else{"width"})))
+                .when(adaptive,|el|el.opacity(0.48))
                 .child(div().w(px(18.0)).child(icon(IconName::AlignHorizontalSpaceAround, 16.0, theme.muted)))
                 .child(div().w(px(34.0)).flex().justify_end().text_size(px(13.0)).text_color(theme.muted)
                     .font_family(crate::theme::font_for(crate::theme::Family::Mono, true, false).family).child(format!("{width_percent:.0}%")))

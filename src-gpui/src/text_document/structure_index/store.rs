@@ -103,6 +103,9 @@ pub enum Query {
     SetOutlineLevel {
         view_id: String,
         level: u8,
+        /// 只有一个顶层标题时保持它展开，全部收起后仍能看到各章节。
+        #[serde(default)]
+        keep_single_root: bool,
     },
     #[serde(skip_deserializing)]
     SetOutlineRootFoldable {

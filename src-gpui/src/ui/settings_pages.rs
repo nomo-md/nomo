@@ -94,6 +94,10 @@ impl SettingsWindow {
                 .when(value == "left-split", |el| el.child(div().flex_1().min_h_0().border_t_1().border_color(theme.border).child(lines())));
             let preview = div().relative().w_full().h(px(64.0)).flex_none().flex().overflow_hidden().rounded(px(4.0)).border_1().border_color(theme.border).bg(theme.surface)
                 .child(rail)
+                .when(value == "left-outline", |el| el.child(div().w(px(30.0)).h_full().flex_none().flex().flex_col().justify_center().gap(px(4.0)).px(px(4.0))
+                    .border_r_1().border_color(theme.border)
+                    .children([(0.0, 1.0), (4.0, 0.7), (4.0, 0.8), (0.0, 0.9)].into_iter()
+                        .map(|(indent, width)| div().ml(px(indent)).w(gpui::relative(width * 0.8)).h(px(2.0)).rounded_full().bg(ink.opacity(0.6))))))
                 .child(div().flex_1().min_w_0().h_full().px(px(8.0)).py(px(14.0)).flex().flex_col().gap(px(5.0))
                     .children([0.65, 1.0, 0.85, 0.95].into_iter().map(|width| div().w(gpui::relative(width)).h(px(2.0)).rounded_full().bg(theme.muted.opacity(0.25)))))
                 .when(value == "right-outline", |el| el.child(
@@ -183,7 +187,8 @@ impl SettingsWindow {
                         .bg(theme.surface).text_color(theme.fg).cursor_pointer().hover(|style| style.border_color(theme.accent))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Settings::set(cx, "colorThemeId", json!(id))))
                         .child(div().h(px(74.0)).flex().border_b_1().border_color(theme.border)
-                            .child(preview_variant(preview.variant(false))).child(preview_variant(preview.variant(true))))
+                            .children([false, true].into_iter().filter(|&dark| preview.supports(dark))
+                                .map(|dark| preview_variant(preview.variant(dark)))))
                         .child(div().min_h(px(42.0)).px(px(12.0)).flex().items_center().justify_between().gap(px(10.0))
                             .text_size(px(13.0)).font_weight(FontWeight(650.0)).child(preview.name(language).to_string())
                             .when(active, |el| el.child(div().size(px(18.0)).rounded_full().bg(theme.accent_fill)

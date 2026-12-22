@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 #[path = "theme_catalog.rs"]
 pub(crate) mod catalog;
+#[path = "theme_palettes.rs"]
+mod palettes;
 
 #[derive(Clone, PartialEq)]
 pub struct Theme {
@@ -241,6 +243,7 @@ impl Theme {
     }
 
     fn from_definition(definition: &catalog::ColorTheme, dark: bool) -> Self {
+        let dark = definition.resolve_dark(dark);
         let mut theme = if dark { Self::dark() } else { Self::light() };
         let variant = definition.variant(dark);
         theme.id = definition.id.clone().into();
@@ -299,8 +302,9 @@ impl Theme {
         theme.callout_caution = variant.color("calloutCautionBorder");
         theme.callout_caution_fg = variant.color("calloutCautionForeground");
         theme.workspace_edge = theme.border.opacity(if dark { 0.9 } else { 0.76 });
-        theme.inline_code_bg = motion::color(theme.document_bg, theme.accent, if dark { 0.12 } else { 0.08 });
-        theme.inline_code_fg = theme.accent_strong;
+        theme.inline_code_bg = variant.optional_color("inlineCodeBackground")
+            .unwrap_or_else(|| motion::color(theme.document_bg, theme.accent, if dark { 0.12 } else { 0.08 }));
+        theme.inline_code_fg = variant.optional_color("inlineCodeForeground").unwrap_or(theme.accent_strong);
         theme.marker = theme.muted.opacity(0.6);
         theme.radius_sm = variant.length("radiusSm");
         theme.radius_md = variant.length("radiusMd");
@@ -310,12 +314,20 @@ impl Theme {
         theme.raised_shadow = variant.shadow("shadowRaised");
         theme.floating_shadow = variant.shadow("shadowFloating");
         // 语法角色沿用既有高亮器；按主题切换其调色板，不重复解析代码。
-        let palette = match variant.shiki_theme.as_str() {
+        let mut palette = match variant.shiki_theme.as_str() {
             "github-dark" => [0xe1e4e8, 0xf97583, 0x9ecbff, 0x79b8ff, 0x6a737d, 0xe1e4e8, 0xb392f0, 0x85e89d, 0xffab70, 0x85e89d, 0xfdaeb7],
             "gruvbox-light-medium" => [0x3c3836, 0x9d0006, 0x79740e, 0x8f3f71, 0x928374, 0x665c54, 0x427b58, 0x076678, 0x076678, 0x79740e, 0x9d0006],
             "gruvbox-dark-medium" => [0xebdbb2, 0xfb4934, 0xb8bb26, 0xd3869b, 0x928374, 0xa89984, 0x8ec07c, 0x83a598, 0x83a598, 0xb8bb26, 0xfb4934],
             _ => [0x24292e, 0xd73a49, 0x032f62, 0x005cc5, 0x6a737d, 0x24292e, 0x6f42c1, 0x22863a, 0xe36209, 0x22863a, 0xb31d28],
         }.map(c);
+        // 移植的配色直接用自身令牌给语法角色上色。
+        if variant.shiki_theme == "tokens" {
+            let keys = ["codeForeground", "codeKeyword", "codeString", "codeNumber", "codeComment", "codePunctuation",
+                "codeFunction", "codeTag", "codeParameter", "codeInserted", "codeDeleted"];
+            for (slot, key) in palette.iter_mut().zip(keys) {
+                if let Some(color) = variant.optional_color(key) { *slot = color; }
+            }
+        }
         [theme.code_fg, theme.code_keyword, theme.code_string, theme.code_number, theme.code_comment, theme.code_punct,
             theme.code_function, theme.code_tag, theme.code_parameter, theme.code_inserted, theme.code_deleted] = palette;
         theme
@@ -324,6 +336,10 @@ impl Theme {
     /// 手动切换深浅色：之后固定为所选模式（写入设置 `themeMode`），不再跟随系统。
     pub fn toggle(cx: &mut App) {
         let dark = !cx.global::<Theme>().dark;
+        // 当前配色只有一种明暗时，切换深浅色回到默认配色，否则切换不会有任何变化。
+        let single = cx.try_global::<catalog::ThemeCatalog>()
+            .is_some_and(|catalog| !catalog.selected(cx.global::<Settings>()).supports(dark));
+        if single { Settings::set(cx, "colorThemeId", serde_json::json!("nomo-default")); }
         Settings::set(cx, "themeMode", serde_json::json!(if dark { "dark" } else { "light" }));
     }
 

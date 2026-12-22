@@ -5,12 +5,24 @@ use crate::ui::toolbar_i18n::ToolbarLocale;
 use crate::nomo_mark::document_host::{OutlineLayout, OutlineSnapshot};
 
 const OUTLINE_PADDING: f32 = 14.0;
+/// 编辑器组窄于此值时不显示大纲列。
+const OUTLINE_GROUP_HIDE_BELOW: f32 = 320.0;
+
+/// 宽为 `group` 的编辑器组最多分给大纲列多少。
+fn group_column_limit(group: f32) -> Option<f32> {
+    (group >= OUTLINE_GROUP_HIDE_BELOW).then(|| (group * 0.35).max(130.0))
+}
 const OUTLINE_MIN_WIDTH: f32 = 180.0;
 const OUTLINE_MAX_WIDTH: f32 = 500.0;
+const OUTLINE_COLUMN_WIDTH: f32 = 260.0;
 const OUTLINE_EDGE_GAP: f32 = 8.0;
 const MAX_ANIMATED_ROWS: usize = 64;
 const FOLLOW_SCROLL_DURATION: Duration = Duration::from_millis(130);
 const ACTIVE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(120);
+
+/// 大纲所在的容器：右侧浮层、文件树侧栏内嵌，或正文左侧独立一栏。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelHost { Floating, Sidebar, Column }
 
 #[derive(Clone, Copy)]
 struct OutlineRowStyle {
@@ -30,7 +42,7 @@ impl OutlineRowStyle {
     }
 
     fn current(cx: &App) -> Self {
-        Self::new(cx.global::<Settings>().document_navigation_layout != DocumentNavigationLayout::RightOutline)
+        Self::new(cx.global::<Settings>().document_navigation_layout.outline_in_sidebar())
     }
 
     fn list_top_padding(self) -> f32 {
@@ -337,6 +349,7 @@ struct SectionDrag {
 pub(super) struct OutlineUi {
     pub bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub sidebar_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    column_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub(super) panel_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     focus: FocusHandle,
     keyboard_focus_visible: bool,
@@ -355,7 +368,6 @@ pub(super) struct OutlineUi {
     active_motion: Option<ActiveMotion>,
     follow_motion: Option<FollowScrollMotion>,
     row_hovers: Vec<RowHover>,
-    bulk_hover: ScalarMotion,
     panel_drag: Option<PanelDrag>,
     menu: Option<OutlineMenu>,
     section_drag: Option<SectionDrag>,
@@ -369,9 +381,9 @@ impl OutlineUi {
         let activation = cx.observe_window_activation(window, |workspace, window, cx| {
             if !window.is_window_active() { workspace.outline_ui.panel_drag = None; workspace.outline_ui.section_drag = None; workspace.outline_ui.auto_scroll = None; workspace.outline_ui.menu = None; workspace.outline_ui.follow_motion = None; cx.notify(); }
         });
-        Self { bounds: Rc::new(Cell::new(None)), sidebar_bounds: Rc::new(Cell::new(None)), panel_bounds: Rc::new(Cell::new(None)), focus: cx.focus_handle(), keyboard_focus_visible: true, selected: 0, selected_key: None, selected_revision: 0, min_panel_height: 0.0, list_height: 24.0, document_id: None,
+        Self { bounds: Rc::new(Cell::new(None)), sidebar_bounds: Rc::new(Cell::new(None)), column_bounds: Rc::new(Cell::new(None)), panel_bounds: Rc::new(Cell::new(None)), focus: cx.focus_handle(), keyboard_focus_visible: true, selected: 0, selected_key: None, selected_revision: 0, min_panel_height: 0.0, list_height: 24.0, document_id: None,
             showing: false, visibility: ScalarMotion::default(), exit_snapshot: None, pending_projection: None,
-            projection_motion: None, active_target: None, active_motion: None, follow_motion: None, row_hovers: Vec::new(), bulk_hover: ScalarMotion::default(),
+            projection_motion: None, active_target: None, active_motion: None, follow_motion: None, row_hovers: Vec::new(),
             panel_drag: None, menu: None, section_drag: None, auto_scroll: None, suppress_click: false, drag_generation: 0, _activation: activation }
     }
 
@@ -386,10 +398,19 @@ impl OutlineUi {
         preferred.min((area_width - 2.0 * OUTLINE_EDGE_GAP).max(0.0))
     }
 
+    /// 左栏宽度：拖动中的值优先，其次保存值；窄窗口最多占四成。
+    fn column_width(&self, viewport_width: f32, settings: &Settings) -> f32 {
+        let preferred = match self.panel_drag {
+            Some(PanelDrag::Resize { width, .. }) => width,
+            _ => settings.outline_panel_width.map_or(OUTLINE_COLUMN_WIDTH, |width| width.clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH)),
+        };
+        preferred.min((viewport_width * 0.4).max(OUTLINE_MIN_WIDTH))
+    }
+
     pub(super) fn clear_document(&mut self) {
         self.document_id = None; self.showing = false; self.visibility.reset();
         self.exit_snapshot = None; self.pending_projection = None; self.projection_motion = None;
-        self.active_target = None; self.active_motion = None; self.follow_motion = None; self.row_hovers.clear(); self.bulk_hover.reset();
+        self.active_target = None; self.active_motion = None; self.follow_motion = None; self.row_hovers.clear();
         self.panel_drag = None; self.section_drag = None; self.auto_scroll = None; self.menu = None;
     }
 
@@ -398,7 +419,7 @@ impl OutlineUi {
         self.panel_bounds.set(None);
         self.visibility = ScalarMotion::settled(self.showing);
         self.exit_snapshot = None; self.pending_projection = None; self.projection_motion = None;
-        self.active_motion = None; self.follow_motion = None; self.row_hovers.clear(); self.bulk_hover.reset();
+        self.active_motion = None; self.follow_motion = None; self.row_hovers.clear();
         self.panel_drag = None; self.section_drag = None; self.auto_scroll = None; self.menu = None;
         self.suppress_click = false;
         self.drag_generation += 1;
@@ -415,7 +436,6 @@ impl OutlineUi {
 
     pub(super) fn set_reduced_motion(&mut self, reduced: bool) {
         self.visibility.retime(reduced, Duration::from_millis(160));
-        self.bulk_hover.retime(reduced, Duration::from_millis(140));
         for entry in &mut self.row_hovers { entry.motion.retime(reduced, Duration::from_millis(160)); }
         if reduced {
             if let Some(animation) = &mut self.projection_motion { animation.duration = animation.duration.min(Duration::from_millis(90)); }
@@ -431,6 +451,15 @@ fn number_prefix_len(text: &str) -> usize {
     while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') { end += 1; }
     while end < bytes.len() && bytes[end].is_ascii_whitespace() { end += 1; }
     end
+}
+
+fn outline_header_button(id: &'static str, name: IconName, tip: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let hover = theme.hover;
+    div().id(id).size(px(26.0)).flex_none().flex().items_center().justify_center().rounded(px(4.0)).cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .tooltip(tooltip(tip))
+        .child(icon(name, 14.0, theme.muted))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 fn fading_outline_row(row: &OutlineVisualRow, style: OutlineRowStyle, theme: &Theme) -> AnyElement {
@@ -452,7 +481,7 @@ impl Workspace {
         let settings = cx.global::<Settings>();
         if self.home_visible || (self.mini.active() && self.mini.shell_frame().is_none()) || self.document().is_none() { return false; }
         match settings.document_navigation_layout {
-            DocumentNavigationLayout::RightOutline => settings.right_outline_open,
+            DocumentNavigationLayout::LeftOutline | DocumentNavigationLayout::RightOutline => settings.right_outline_open,
             DocumentNavigationLayout::LeftTabs => self.explorer.sidebar_visible(settings) && settings.string("documentNavigationTab") == "outline",
             DocumentNavigationLayout::LeftSplit => self.explorer.sidebar_visible(settings) && !settings.bool("documentNavigationOutlineCollapsed"),
         }
@@ -469,7 +498,7 @@ impl Workspace {
                 Settings::set(cx, "documentNavigationTab", serde_json::json!(if open { "outline" } else { "files" }));
             }
             DocumentNavigationLayout::LeftSplit => Settings::set(cx, "documentNavigationOutlineCollapsed", serde_json::json!(!open)),
-            DocumentNavigationLayout::RightOutline => {
+            DocumentNavigationLayout::LeftOutline | DocumentNavigationLayout::RightOutline => {
                 Settings::set(cx, "outlineVisible", serde_json::json!(open));
                 cx.notify();
                 return;
@@ -515,6 +544,12 @@ impl Workspace {
         }
     }
 
+    fn collapse_outline_animated(&mut self, cx: &mut Context<Self>) {
+        if let Some(document) = self.begin_outline_projection_change(cx) {
+            document.update(cx, |host, cx| host.collapse_outline(cx));
+        }
+    }
+
     fn set_outline_row_hover(&mut self, key: String, hovered: bool, cx: &mut Context<Self>) {
         let reduced = self.explorer.reduce_motion;
         let duration = Duration::from_millis(160);
@@ -535,14 +570,46 @@ impl Workspace {
 
     pub(super) fn render_outline_panel(&mut self, theme: &Theme, mode: EditorMode, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if cx.global::<Settings>().document_navigation_layout != DocumentNavigationLayout::RightOutline { return None; }
-        self.render_outline(theme, mode, false, window, cx)
+        self.render_outline(theme, mode, PanelHost::Floating, window, cx)
     }
 
     pub(super) fn render_docked_outline(&mut self, theme: &Theme, mode: EditorMode, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.render_outline(theme, mode, true, window, cx)
+        self.render_outline(theme, mode, PanelHost::Sidebar, window, cx)
     }
 
-    fn render_outline(&mut self, theme: &Theme, mode: EditorMode, docked: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 正文左侧的独立大纲栏；隐藏时不占宽度。
+    pub(super) fn render_outline_column(&mut self, theme: &Theme, mode: EditorMode, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if cx.global::<Settings>().document_navigation_layout != DocumentNavigationLayout::LeftOutline
+            || self.mini.active() || !self.outline_visible(cx) {
+            self.outline_ui.column_bounds.set(None);
+            return None;
+        }
+        let mut width = self.outline_ui.column_width(f32::from(window.viewport_size().width), cx.global::<Settings>());
+        // 分组后大纲按本组宽度收窄，组太窄时让位给正文。
+        if let Some(groups) = &self.groups && let Some(area) = groups.bounds.get() {
+            let Some(limit) = group_column_limit(f32::from(area.size.width) * groups.layout.width_share(groups.layout.focused)) else {
+                self.outline_ui.column_bounds.set(None);
+                return None;
+            };
+            width = width.min(limit);
+        }
+        let outline = self.render_outline(theme, mode, PanelHost::Column, window, cx);
+        let bounds = self.outline_ui.column_bounds.clone();
+        let weak = cx.entity().downgrade();
+        // 大纲栏与纸面同属一张卡片，底色一致：描边层会按纸面色补画左上圆角，灰底上会露出白色扇形。
+        Some(div().id("outline-column").relative().h_full().w(px(width)).flex_none().overflow_hidden().bg(theme.surface)
+            .child(gpui::canvas(move |area, window, _| {
+                if bounds.replace(Some(area)) != Some(area) {
+                    let weak = weak.clone();
+                    window.on_next_frame(move |_, cx| { let _ = weak.update(cx, |_, cx| cx.notify()); });
+                }
+            }, |_, _, _, _| {}).absolute().size_full())
+            .children(outline).into_any_element())
+    }
+
+    fn render_outline(&mut self, theme: &Theme, mode: EditorMode, host: PanelHost, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let docked = host == PanelHost::Sidebar;
+        let column = host == PanelHost::Column;
         let row_style = OutlineRowStyle::new(docked);
         self.outline_ui.panel_bounds.set(None);
         let document = self.document()?;
@@ -566,11 +633,15 @@ impl Workspace {
             self.outline_ui.active_motion = None;
             self.outline_ui.follow_motion = None;
             self.outline_ui.row_hovers.clear();
-            self.outline_ui.bulk_hover.reset();
-            self.outline_scroll = self.tab()?.outline_scroll.clone();
+            // 分组后每组保留自己的大纲滚动，不能换成按文档记录的那一份。
+            if self.groups.is_none() { self.outline_scroll = self.tab()?.outline_scroll.clone(); }
         }
         let settings = cx.global::<Settings>().clone();
-        let area = if docked { self.outline_ui.sidebar_bounds.get()? } else { self.outline_ui.bounds.get()? };
+        let area = match host {
+            PanelHost::Sidebar => self.outline_ui.sidebar_bounds.get()?,
+            PanelHost::Column => self.outline_ui.column_bounds.get()?,
+            PanelHost::Floating => self.outline_ui.bounds.get()?,
+        };
         let width = f32::from(area.size.width);
         let can_show = width > 0.0;
         let visible = self.outline_visible(cx) && can_show;
@@ -592,7 +663,7 @@ impl Workspace {
                 self.outline_ui.auto_scroll = None; self.outline_ui.menu = None;
                 self.outline_ui.pending_projection = None; self.outline_ui.projection_motion = None; self.outline_ui.active_motion = None;
                 self.outline_ui.follow_motion = None;
-                self.outline_ui.row_hovers.clear(); self.outline_ui.bulk_hover.reset();
+                self.outline_ui.row_hovers.clear();
             }
         }
         if !can_show { self.outline_ui.visibility.reset(); self.outline_ui.exit_snapshot = None; }
@@ -608,7 +679,6 @@ impl Workspace {
             return None;
         }
         let snapshot = if visible { document.read(cx).outline_snapshot() } else { self.outline_ui.exit_snapshot.clone()? };
-        if !snapshot.has_expandable { self.outline_ui.bulk_hover.reset(); }
         if let Some(before) = self.outline_ui.pending_projection.take() {
             if snapshot.pending && before.revision == snapshot.revision {
                 self.outline_ui.pending_projection = Some(before);
@@ -628,7 +698,7 @@ impl Workspace {
         if self.outline_ui.active_motion.as_ref().is_some_and(|animation| !animation.running()) { self.outline_ui.active_motion = None; }
         self.outline_ui.row_hovers.retain(|entry| entry.motion.running() || entry.motion.value() > 0.001);
         if self.outline_ui.visibility.running() || self.outline_ui.projection_motion.is_some() || self.outline_ui.active_motion.is_some()
-            || self.outline_ui.bulk_hover.running() || self.outline_ui.row_hovers.iter().any(|entry| entry.motion.running()) {
+            || self.outline_ui.row_hovers.iter().any(|entry| entry.motion.running()) {
             window.request_animation_frame();
         }
         if self.outline_ui.selected_revision != snapshot.revision {
@@ -643,12 +713,12 @@ impl Workspace {
         let count = snapshot.count + usize::from(!snapshot.complete && snapshot.count > 0);
         let area_height = f32::from(area.size.height);
         let notice_height = if snapshot.error.is_some() || snapshot.incomplete { 40.0 } else { 0.0 };
-        let header_height = if docked { 0.0 } else { 54.0 };
+        let header_height = if docked { 0.0 } else if column { 44.0 } else { 54.0 };
         let top_padding = if count == 0 { row_style.list_top_padding() } else { 0.0 };
         let bottom_padding = if docked { 6.0 } else if count == 0 { OUTLINE_PADDING } else { OUTLINE_PADDING - 8.0 };
-        let border_height = if docked { 0.0 } else { 2.0 };
+        let border_height = if docked || column { 0.0 } else { 2.0 };
         let chrome_height = header_height + top_padding + bottom_padding + notice_height + border_height;
-        let floating = (!docked).then(|| {
+        let floating = (host == PanelHost::Floating).then(|| {
             let saved = SavedOutlinePosition::load(area, window, cx);
             let drag = match self.outline_ui.panel_drag {
                 Some(PanelDrag::Move { current, moved: true, .. }) => Some(current),
@@ -660,17 +730,17 @@ impl Workspace {
             let min_rows_height = (count.min(2) as f32 * row_style.height).max(24.0);
             self.outline_ui.min_panel_height = chrome_height + min_rows_height;
             let (top, max_height) = panel_vertical_space(
-                area, self.status_ui.controls_bounds(&settings), inset, width, requested_top, self.outline_ui.min_panel_height,
+                area, self.status_ui.controls_bounds(), inset, width, requested_top, self.outline_ui.min_panel_height,
             );
             FloatingPanel { inset, top, width, max_height }
         });
         if floating.is_some_and(|panel| panel.max_height <= border_height) { return None; }
         let max_list_height = (floating.map_or(area_height, |panel| panel.max_height) - chrome_height).max(0.0);
         let min_list_height = max_list_height.min(24.0);
-        let target_list_height = if docked { max_list_height } else { (count as f32 * row_style.height).clamp(min_list_height, max_list_height) };
+        let target_list_height = if floating.is_none() { max_list_height } else { (count as f32 * row_style.height).clamp(min_list_height, max_list_height) };
         let animation = self.outline_ui.projection_motion.clone();
         let progress = animation.as_ref().map_or(1.0, ProjectionMotion::progress);
-        let list_height = if docked { target_list_height } else { animation.as_ref().map_or(target_list_height, |animation|
+        let list_height = if floating.is_none() { target_list_height } else { animation.as_ref().map_or(target_list_height, |animation|
             (animation.before.list_height + (target_list_height - animation.before.list_height) * progress).clamp(min_list_height, max_list_height))
         };
         self.outline_ui.list_height = list_height;
@@ -687,7 +757,8 @@ impl Workspace {
                 follow_motion = None;
                 self.outline_scroll.scroll_to_item_strict(index, ScrollStrategy::Top);
             }
-            if let Some(index) = follow {
+            // 按住标题时列表不跟随滚动：激活另一组会更新当前章节，行若移开这次点击就会落空。
+            if let Some(index) = follow.filter(|_| self.outline_ui.section_drag.is_none()) {
                 let interrupted = follow_motion.is_some_and(|motion| motion.row != index);
                 if interrupted { follow_motion = None; }
                 let scroll_y = f32::from(scroll.offset().y);
@@ -863,25 +934,24 @@ impl Workspace {
                 .child(div().relative().size_full().overflow_hidden().child(list).children(ghosts)).into_any_element()
         };
         let header = (!docked).then(|| {
-            let bulk_expand = snapshot.has_collapsed;
-            let bulk_hover = self.outline_ui.bulk_hover.value();
-            let bulk_border = motion::color(theme.border, motion::color(theme.border, theme.accent, 0.38), bulk_hover);
-            let bulk = div().id(if bulk_expand { "outline-bulk-expand" } else { "outline-bulk-default" }).size(px(28.0)).flex_none().flex().items_center().justify_center().rounded(px(4.0))
-                .border_1().border_color(bulk_border).bg(theme.accent.opacity(0.08 * bulk_hover)).cursor_pointer()
-                .tooltip(tooltip(if bulk_expand { ToolbarLocale::current(cx).app_text("outline.expandAll") } else { ToolbarLocale::current(cx).app_text("outline.defaultLevel") }))
-                .child(icon(if bulk_expand { IconName::ChevronsUpDown } else { IconName::ChevronsDownUp }, 15.0,
-                    motion::color(theme.muted, theme.accent_strong, bulk_hover)))
-                .on_hover(cx.listener(|workspace, hovered: &bool, _, cx| {
-                    workspace.outline_ui.bulk_hover.set(*hovered, workspace.explorer.reduce_motion, Duration::from_millis(140)); cx.notify();
-                }))
-                .on_mouse_down(MouseButton::Left, cx.listener(|workspace, _, _, cx| { workspace.outline_ui.keyboard_focus_visible = false; cx.stop_propagation(); cx.notify(); }))
-                .on_click(cx.listener(move |workspace, _, _, cx| { cx.stop_propagation(); let level = if bulk_expand { 6 } else { cx.global::<Settings>().outline_level }; workspace.set_outline_level_animated(level,cx); }));
-            let title = ToolbarLocale::current(cx).app_text("outline.title");
-            div().h(px(header_height)).flex_none().px(px(14.0)).flex().items_center().justify_between().gap(px(4.0)).cursor(outline_drag_cursor(false))
+            let locale = ToolbarLocale::current(cx);
+            let title = locale.app_text("outline.title");
+            let mut actions = div().flex().flex_none().items_center().gap(px(2.0));
+            if snapshot.has_expandable {
+                actions = actions
+                    .child(outline_header_button("outline-expand-all", IconName::ChevronsUpDown, locale.app_text("outline.expandAll"), &theme)
+                        .on_click(cx.listener(|workspace, _, _, cx| { cx.stop_propagation(); workspace.set_outline_level_animated(6, cx); })))
+                    .child(outline_header_button("outline-collapse-all", IconName::ChevronsDownUp, locale.app_text("outline.collapseAll"), &theme)
+                        .on_click(cx.listener(|workspace, _, _, cx| { cx.stop_propagation(); workspace.collapse_outline_animated(cx); })));
+            }
+            let actions = actions.child(outline_header_button("outline-hide", IconName::Close, locale.app_text("outline.hide"), &theme)
+                .on_click(cx.listener(|workspace, _, _, cx| { cx.stop_propagation(); workspace.set_outline_open(false, cx); })));
+            div().h(px(header_height)).flex_none().pl(px(14.0)).pr(px(8.0)).flex().items_center().justify_between().gap(px(4.0))
+                .when(!column, |el| el.cursor(outline_drag_cursor(false)))
                 .child(div().id("outline-document-title").min_w_0().truncate().text_size(px(14.0))
                     .font_weight(FontWeight::EXTRA_BOLD).text_color(theme.heading).tooltip(tooltip(title)).child(title))
-                .when(snapshot.has_expandable, |el| el.child(bulk))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |workspace, event: &gpui::MouseDownEvent, window, cx| {
+                .child(actions)
+                .when(!column, |el| el.on_mouse_down(MouseButton::Left, cx.listener(move |workspace, event: &gpui::MouseDownEvent, window, cx| {
                     if !workspace.outline_ui.showing { return; }
                     let (Some(card), Some(area)) = (workspace.outline_ui.panel_bounds.get(), workspace.outline_ui.bounds.get()) else { return; };
                     workspace.outline_ui.keyboard_focus_visible = false;
@@ -891,7 +961,7 @@ impl Workspace {
                     workspace.outline_ui.follow_motion = None;
                     workspace.outline_ui.panel_drag = Some(PanelDrag::Move { start: event.position, origin, current: origin, moved: false });
                     cx.notify();
-                }))
+                })))
         });
         let notice = if let Some(error) = snapshot.error.clone() {
             Some(div().flex_none().px(px(14.0)).pb(px(6.0)).text_size(px(11.0)).text_color(theme.callout_caution)
@@ -907,6 +977,7 @@ impl Workspace {
         let card = div().id("outline-card").key_context("Outline").relative().w_full()
             .opacity(visibility)
             .when(docked, |el| el.h_full().pt(px(top_padding)).overflow_hidden().bg(theme.rail_bg))
+            .when(column, |el| el.h_full().flex().flex_col().overflow_hidden().bg(theme.surface).border_r_1().border_color(theme.border.opacity(0.82)))
             .when_some(floating, |el, panel| el.flex().flex_col().max_h(px(panel.max_height)).overflow_hidden()
                 .rounded(px(8.0)).bg(motion::color(theme.surface, theme.app_bg, 0.04)).border_1().border_color(theme.border.opacity(0.82)).shadow(shadows))
             .occlude().track_focus(&self.outline_ui.focus).tab_index(0)
@@ -915,6 +986,9 @@ impl Workspace {
             .on_key_down(cx.listener(|workspace, event: &gpui::KeyDownEvent, _, cx| workspace.outline_key(event, cx)))
             .children(header).children(notice).child(rows).pb(px(bottom_padding));
         let panel_bounds = self.outline_ui.panel_bounds.clone();
+        let card = card.when(column && visible, |card| {
+            card.child(self.outline_width_handle(PanelInset::Left(0.0), width, &theme, cx))
+        });
         let Some(FloatingPanel { inset, top, width: panel_width, .. }) = floating else {
             return Some(div().size_full().on_children_prepainted(move |bounds, _, _| panel_bounds.set(bounds.first().copied()))
                 .child(card).into_any_element());
@@ -998,7 +1072,9 @@ impl Workspace {
         let Some(area) = self.outline_ui.bounds.get() else { return false; };
         let dx = f32::from(x - *start_x);
         let (offset, delta) = match *anchor { PanelInset::Left(left) => (left, dx), PanelInset::Right(right) => (right, -dx) };
-        let max = (f32::from(area.size.width) - offset - OUTLINE_EDGE_GAP).clamp(0.0, OUTLINE_MAX_WIDTH);
+        // 左栏与正文此消彼长，上限按两者合计宽度算，避免拖动中上限跟着变化而来回跳。
+        let column = self.outline_ui.column_bounds.get().map_or(0.0, |bounds| f32::from(bounds.size.width));
+        let max = (f32::from(area.size.width) + column - offset - OUTLINE_EDGE_GAP).clamp(0.0, OUTLINE_MAX_WIDTH);
         let next = (*start_width + delta).clamp(OUTLINE_MIN_WIDTH.min(max), max);
         if next == *width { return false; }
         *width = next;
@@ -1120,7 +1196,7 @@ impl Workspace {
                 let settings = cx.global::<Settings>();
                 let panel_width = self.outline_ui.floating_width(width, settings);
                 let left = clamp_panel_inset(current.0, width, panel_width);
-                let (top, _) = panel_vertical_space(area, self.status_ui.controls_bounds(settings),
+                let (top, _) = panel_vertical_space(area, self.status_ui.controls_bounds(),
                     PanelInset::Left(left), panel_width, current.1, self.outline_ui.min_panel_height);
                 SavedOutlinePosition { left, top, right: None }.save(width, panel_width, cx);
             }
@@ -1164,11 +1240,12 @@ impl Workspace {
             items.push(("fold", ToolbarLocale::current(cx).app_text("outline.toggle")));
         }
         items.extend([("expand", ToolbarLocale::current(cx).app_text("outline.expandAll")), ("collapse", ToolbarLocale::current(cx).app_text("outline.collapseAll")), ("default", ToolbarLocale::current(cx).app_text("outline.defaultLevel"))]);
-        if cx.global::<Settings>().document_navigation_layout == DocumentNavigationLayout::RightOutline {
+        let layout = cx.global::<Settings>().document_navigation_layout;
+        if layout == DocumentNavigationLayout::RightOutline {
             items.push(("reset", ToolbarLocale::current(cx).app_text("outline.resetPosition")));
-            if cx.global::<Settings>().outline_panel_width.is_some() {
-                items.push(("reset-width", ToolbarLocale::current(cx).app_text("outline.resetWidth")));
-            }
+        }
+        if !layout.outline_in_sidebar() && cx.global::<Settings>().outline_panel_width.is_some() {
+            items.push(("reset-width", ToolbarLocale::current(cx).app_text("outline.resetWidth")));
         }
         items.push(("hide", ToolbarLocale::current(cx).app_text("outline.hide")));
         let mut panel = div().id("outline-context-menu").w(px(if ToolbarLocale::current(cx).is_chinese() { 190.0 } else { 280.0 })).py(px(5.0)).flex().flex_col().rounded(px(8.0))
@@ -1184,7 +1261,8 @@ impl Workspace {
                         "copy" => if let Some(h)=&heading { cx.write_to_clipboard(gpui::ClipboardItem::new_string(h.text.clone())); },
                         "jump" => if let (Some(doc),Some(h))=(workspace.document(),&heading) { doc.update(cx,|host,cx|host.navigate_outline_entry(h,revision,cx)); },
                         "fold" => if let Some(h)=&heading { if h.has_children { workspace.toggle_outline_heading(h,cx); } },
-                        "expand" | "collapse" => workspace.set_outline_level_animated(if action=="expand" {6}else{1},cx),
+                        "expand" => workspace.set_outline_level_animated(6, cx),
+                        "collapse" => workspace.collapse_outline_animated(cx),
                         "default" => { let level = cx.global::<Settings>().outline_level; workspace.set_outline_level_animated(level,cx); },
                         "reset" => workspace.reset_outline_position(cx),
                         "reset-width" => Settings::set(cx, "outlinePanelWidth", serde_json::json!("auto")),

@@ -343,6 +343,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 拖动重排、组合和移出窗口只在单组下提供。
+        if self.groups.is_some() {
+            return;
+        }
         let Some(item) = self
             .comparison
             .item(item.first())

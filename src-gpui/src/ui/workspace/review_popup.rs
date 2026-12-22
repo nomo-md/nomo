@@ -292,7 +292,7 @@ impl Workspace {
         let state = self.review_ui.popup.as_ref()?;
         let kind = state.kind.clone();
         let place = if !kind.at_corner() && let Some((pane, body)) = host.review_popup_area()
-            && let Some(slot) = review_slot(anchor, state.at_margin, pane, body, outline, self.status_ui.controls_bounds(cx.global::<Settings>())) {
+            && let Some(slot) = review_slot(anchor, state.at_margin, pane, body, outline, self.status_ui.controls_bounds()) {
             panel = panel.max_h(slot.max_height(anchor));
             let doc = document.downgrade();
             let note = kind.id().map(str::to_owned);

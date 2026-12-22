@@ -21,12 +21,18 @@ pub(crate) struct ColorTheme {
     pub author: String,
     pub localized_names: BTreeMap<String, String>,
     pub style_profile: String,
+    /// 自定义主题所基于的内置主题；保留它，重新加载时才能还原单一明暗和扩展令牌。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_theme_id: Option<String>,
     pub variants: BTreeMap<String, Variant>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Variant {
+    /// 一个主题族里区分明暗配色的名称（如 Latte / Mocha）；其余主题沿用主题名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub tokens: BTreeMap<String, String>,
     pub style_tokens: BTreeMap<String, String>,
     pub shiki_theme: String,
@@ -41,13 +47,18 @@ impl ColorTheme {
         self.localized_names.get(locale).or_else(|| self.localized_names.get("en-US"))
             .map(String::as_str).unwrap_or(&self.id)
     }
-    pub fn variant(&self, dark: bool) -> &Variant { &self.variants[if dark { "dark" } else { "light" }] }
+    pub fn supports(&self, dark: bool) -> bool { self.variants.contains_key(if dark { "dark" } else { "light" }) }
+    /// 只有单一明暗的主题固定使用自身配色。
+    pub fn resolve_dark(&self, dark: bool) -> bool { if self.supports(dark) { dark } else { !dark } }
+    pub fn variant(&self, dark: bool) -> &Variant { &self.variants[if self.resolve_dark(dark) { "dark" } else { "light" }] }
     pub fn builtin(&self) -> bool { !self.id.starts_with("user-") }
     fn bytes(&self) -> usize { serde_json::to_vec(self).map_or(MAX_TOTAL_BYTES, |data| data.len()) }
 }
 
 impl Variant {
     pub fn color(&self, key: &str) -> Hsla { parse_color(&self.tokens[key]).expect("已校验主题颜色") }
+    /// 仅部分内置配色提供的扩展令牌。
+    pub fn optional_color(&self, key: &str) -> Option<Hsla> { self.tokens.get(key).and_then(|value| parse_color(value)) }
     pub fn length(&self, key: &str) -> f32 { parse_length(&self.style_tokens[key]).expect("已校验主题长度") }
     pub fn shadow(&self, key: &str) -> gpui::BoxShadow { parse_shadow(&self.style_tokens[key]).expect("已校验主题阴影") }
 }
@@ -66,7 +77,8 @@ impl ThemeCatalog {
 }
 
 pub(crate) fn init(cx: &mut App) {
-    let builtin: Vec<ColorTheme> = serde_json::from_str(include_str!("../resources/color-themes.json")).expect("内置主题定义");
+    let mut builtin: Vec<ColorTheme> = serde_json::from_str(include_str!("../resources/color-themes.json")).expect("内置主题定义");
+    builtin.extend(super::palettes::themes(&builtin[0]));
     let themes: Vec<_> = builtin.into_iter().map(Arc::new).collect();
     cx.set_global(ThemeCatalog { themes: themes.clone(), busy: true, message: Vec::new() });
     let task = cx.background_executor().spawn(async move { load_users(&themes) });
@@ -145,6 +157,7 @@ pub(crate) fn export(cx: &mut App) {
     if cx.global::<ThemeCatalog>().busy { return; }
     let mut theme = cx.global::<ThemeCatalog>().selected(cx.global::<Settings>()).clone();
     if theme.builtin() {
+        theme.base_theme_id = (theme.id != "nomo-default").then(|| theme.id.clone());
         theme.id = format!("user-{}-custom", theme.id.trim_start_matches("nomo-"));
         theme.author = "User".into();
         for (locale, name) in &mut theme.localized_names {
@@ -227,6 +240,8 @@ fn parse_user(source: &str, builtin: &[Arc<ColorTheme>]) -> Result<ColorTheme, U
     let base_id = raw.get("baseThemeId").map(|value| value.as_str().ok_or(UiMessage::new("theme.baseString"))).transpose()?.unwrap_or("nomo-default");
     let mut theme = builtin.iter().find(|theme| theme.builtin() && theme.id == base_id).ok_or(UiMessage::new("theme.baseBuiltin"))?.as_ref().clone();
     theme.id = id.into();
+    theme.base_theme_id = (base_id != "nomo-default").then(|| base_id.into());
+    for variant in theme.variants.values_mut() { variant.name = None; }
     theme.author = metadata(raw.get("author"), "User")?;
     theme.version = metadata(raw.get("version"), "1.0.0")?;
     theme.style_profile = metadata(raw.get("styleProfile"), &theme.style_profile)?;
@@ -247,7 +262,7 @@ fn parse_user(source: &str, builtin: &[Arc<ColorTheme>]) -> Result<ColorTheme, U
             merge_tokens(&mut variant.tokens, value.get("tokens"), false)?;
             merge_tokens(&mut variant.style_tokens, value.get("styleTokens"), true)?;
             variant.shiki_theme = metadata(value.get("shikiTheme"), &variant.shiki_theme)?;
-            if !matches!(variant.shiki_theme.as_str(), "github-light" | "github-dark" | "gruvbox-light-medium" | "gruvbox-dark-medium") { return Err(UiMessage::new("theme.highlight").into()); }
+            if !matches!(variant.shiki_theme.as_str(), "github-light" | "github-dark" | "gruvbox-light-medium" | "gruvbox-dark-medium" | "tokens") { return Err(UiMessage::new("theme.highlight").into()); }
             if let Some(mermaid) = value.get("mermaid") {
                 let mermaid = mermaid.as_object().ok_or(UiMessage::new("theme.mermaidObject"))?;
                 variant.mermaid.theme = metadata(mermaid.get("theme"), &variant.mermaid.theme)?;
@@ -322,5 +337,50 @@ fn parse_color(value: &str) -> Option<Hsla> {
             Some(gpui::hsla(hue.rem_euclid(360.0) / 360.0, saturation / 100.0, lightness / 100.0, alpha))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn builtins() -> Vec<Arc<ColorTheme>> {
+        let mut themes: Vec<ColorTheme> = serde_json::from_str(include_str!("../resources/color-themes.json")).unwrap();
+        themes.extend(super::super::palettes::themes(&themes[0]));
+        themes.into_iter().map(Arc::new).collect()
+    }
+
+    #[test]
+    fn builtin_palette_themes_expand_to_valid_tokens() {
+        let themes = builtins();
+        let mut ids = std::collections::HashSet::new();
+        for theme in &themes {
+            assert!(ids.insert(theme.id.clone()), "{}", theme.id);
+            assert!(!theme.variants.is_empty());
+            for dark in [false, true] {
+                let variant = theme.variant(dark);
+                for (key, value) in &variant.tokens { assert!(parse_color(value).is_some(), "{} {key} {value}", theme.id); }
+                assert_eq!(Theme::from_definition(theme, dark).dark, theme.resolve_dark(dark));
+            }
+        }
+        let dracula = themes.iter().find(|theme| theme.id == "nomo-dracula").unwrap();
+        assert!(dracula.supports(true) && !dracula.supports(false));
+    }
+
+    #[test]
+    fn exported_palette_theme_round_trips_through_import() {
+        let themes = builtins();
+        for base in ["nomo-dracula", "nomo-catppuccin"] {
+            let original = themes.iter().find(|theme| theme.id == base).unwrap();
+            let mut theme = original.as_ref().clone();
+            theme.base_theme_id = Some(base.into());
+            theme.id = "user-roundtrip".into();
+            let first = parse_user(&serde_json::to_string(&theme).unwrap(), &themes).map_err(|_| base).unwrap();
+            // 导入后会规范化落盘，重启时再次解析的结果应保持一致。
+            let second = parse_user(&serde_json::to_string(&first).unwrap(), &themes).map_err(|_| base).unwrap();
+            assert_eq!(second.variants.len(), original.variants.len());
+            assert_eq!(second.base_theme_id.as_deref(), Some(base));
+            assert!(second.variants.values().all(|variant| variant.name.is_none()));
+        }
     }
 }

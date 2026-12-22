@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::components::{TOOLTIP_FONT_SIZE, TOOLTIP_HORIZONTAL_PADDING, pane_divider, tooltip_body};
+use crate::ui::components::{TOOLTIP_FONT_SIZE, TOOLTIP_HORIZONTAL_PADDING, pane_divider, press_capture_layers, tooltip_body};
 use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -243,10 +243,9 @@ impl Workspace {
             .iter()
             .map(|entry| entry.path.as_path())
             .collect();
-        self.comparison
-            .items
-            .iter()
-            .map(|&item| {
+        self.visible_tab_items()
+            .into_iter()
+            .map(|item| {
                 let key = item.first();
                 let tab = indices.get(&key).copied();
                 let mut title = SharedString::default();
@@ -365,8 +364,17 @@ impl Workspace {
                 );
                 body = body.children(self.render_outline_panel(theme, mode, window, cx));
             }
+            let (press_listener, press_area) = press_capture_layers(cx.listener(move |w, _, win, cx| {
+                if w.tab().is_some_and(|tab| tab.key != key) {
+                    w.activate_key(key, win, cx);
+                    if w.tab().is_none_or(|tab| tab.key != key) {
+                        cx.stop_propagation();
+                    }
+                }
+            }));
             let pane = div()
                 .id(("comparison-pane", key))
+                .relative()
                 .track_focus(&handles[side])
                 .flex()
                 .flex_col()
@@ -375,20 +383,14 @@ impl Workspace {
                 .min_h_0()
                 .when(key == pair.left, |el| el.w(gpui::relative(pair.ratio)))
                 .when(key != pair.left, |el| el.flex_1())
-                .capture_any_mouse_down(cx.listener(move |w, _, win, cx| {
-                    if w.tab().is_some_and(|tab| tab.key != key) {
-                        w.activate_key(key, win, cx);
-                        if w.tab().is_none_or(|tab| tab.key != key) {
-                            cx.stop_propagation();
-                        }
-                    }
-                }))
-                .child(body);
+                .child(press_listener)
+                .child(body)
+                .child(press_area);
             panes.push(pane.into_any_element());
         }
         let bounds = self.comparison.bounds.clone();
         let divider = pane_divider(
-            "comparison-divider", &self.comparison.divider_focus, self.comparison.resizing, theme, window,
+            "comparison-divider", &self.comparison.divider_focus, self.comparison.resizing, false, theme, window,
         )
             .tab_index(0)
             .on_mouse_down(
@@ -527,7 +529,7 @@ impl Workspace {
                 if item.pair().is_some() {
                     choices.push((locale.text("tab_swap").into(), Swap, true));
                     choices.push((locale.text("tab_ungroup").into(), Split, true));
-                } else if self.markdown_tab(key, cx) {
+                } else if self.markdown_tab(key, cx) && self.groups.is_none() {
                     choices.push((
                         format!("{}  ›", locale.text("tab_combine")),
                         Page(MenuPage::Combine),
@@ -544,17 +546,16 @@ impl Workspace {
                     }
                 }
                 choices.push((locale.text("tab_close").into(), Close, true));
+                let items = self.visible_tab_items();
                 choices.push((
                     locale.text("tab_close_others").into(),
                     Others,
-                    self.comparison.items.len() > 1,
+                    items.len() > 1,
                 ));
                 choices.push((
                     locale.text("tab_close_right").into(),
                     Right,
-                    self.comparison
-                        .position(key)
-                        .is_some_and(|p| p + 1 < self.comparison.items.len()),
+                    items.iter().position(|item| item.contains(key)).is_some_and(|p| p + 1 < items.len()),
                 ));
                 choices.push((locale.text("tab_close_all").into(), All, true));
                 if item.pair().is_some() {
@@ -676,10 +677,9 @@ impl Workspace {
             }
             Choice::Close => self.close_item(item, window, cx),
             Choice::Others | Choice::Right | Choice::All => {
-                let pos = self.comparison.position(item.first()).unwrap_or(0);
-                self.comparison.batch = self
-                    .comparison
-                    .items
+                let items = self.visible_tab_items();
+                let pos = items.iter().position(|tab| tab.contains(item.first())).unwrap_or(0);
+                let keys = items
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| match action {
@@ -689,6 +689,9 @@ impl Workspace {
                     })
                     .map(|(_, item)| item.first())
                     .collect();
+                // 别的组还开着的文档只移出当前组，其余照常关闭。
+                let keys = self.take_shared_from_group(keys, window, cx);
+                self.comparison.batch = keys.into_iter().collect();
                 self.next_batch_close(window, cx);
             }
             Choice::Page(_) => {}
