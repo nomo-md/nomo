@@ -230,7 +230,7 @@ impl Workspace {
             let index = if target == tree.root { Some(0) }
                 else { rows.iter().position(|row| row.entry.path == target).map(|index| index + 1) };
             if let Some(index) = index {
-                let index = index + usize::from(self.tree_create_insertion(&rows).is_some_and(|insert| insert <= index));
+                let index = tree_list_index(index, self.tree_create_insertion(&rows));
                 self.tree_scroll.scroll_to_item(index, ScrollStrategy::Top);
                 self.explorer.folder_reveal = Some(FolderReveal::Located(target.clone()));
                 self.queue_tree_scan(target, false, cx);

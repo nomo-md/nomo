@@ -221,8 +221,9 @@ impl Workspace {
         });
         self.explorer.edit = Some(TreeEdit { kind, path: path.clone(), field, _subscription: subscription, _blur: blur });
         if let Some(tree) = &self.tree {
-            let row = tree.rows().iter().position(|row| row.entry.path == path).map_or(0, |i| i + 1);
-            self.tree_scroll.scroll_to_item(row + usize::from(!matches!(kind, EditKind::Rename)), ScrollStrategy::Bottom);
+            let row = tree.rows().iter().position(|row| row.entry.path == path)
+                .map_or(0, |i| i + usize::from(!matches!(kind, EditKind::Rename)));
+            self.tree_scroll.scroll_to_item(row, ScrollStrategy::Bottom);
         }
         window.focus(&focus, cx);
         cx.notify();

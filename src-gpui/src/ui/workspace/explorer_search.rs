@@ -74,7 +74,7 @@ impl Workspace {
         let Some(row) = self.explorer.search_matches.get(self.explorer.search_index).copied() else { return; };
         let Some(tree) = &self.tree else { return; };
         let rows = tree.rows();
-        let index = row + 1 + usize::from(self.tree_create_insertion(&rows).is_some_and(|insert| insert <= row + 1));
+        let index = tree_list_index(row + 1, self.tree_create_insertion(&rows));
         self.tree_scroll.scroll_to_item(index, ScrollStrategy::Top);
         self.explorer.search_focused = rows.get(row).map(|row| row.entry.path.clone());
     }
@@ -130,7 +130,7 @@ impl Workspace {
                 let index = if event.keystroke.key == "down" { (current + 1).min(rows.len()) } else { current.saturating_sub(1) };
                 self.explorer.search_focused = if index == 0 { Some(tree.root.clone()) } else { Some(rows[index - 1].entry.path.clone()) };
                 self.explorer.search_keyboard_nav = true;
-                let index = index + usize::from(self.tree_create_insertion(&rows).is_some_and(|insert| insert <= index));
+                let index = tree_list_index(index, self.tree_create_insertion(&rows));
                 self.tree_scroll.scroll_to_item(index, ScrollStrategy::Top);
                 cx.stop_propagation();
                 cx.notify();

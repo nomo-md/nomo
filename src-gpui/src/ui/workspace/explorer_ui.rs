@@ -1,9 +1,30 @@
-//! 虚拟目录列表及其滚动条；根目录与普通行共享同一滚动范围。
+//! 固定根目录，下方的虚拟列表独立滚动。
 use super::*;
 use super::explorer_label::TreeLabel;
 use crate::ui::toolbar_i18n::ToolbarLocale;
 use crate::ui::path_drag::{PathDrag, PathDragPreview};
 use crate::ui::tree_drag;
+
+fn tree_viewport(root: Option<AnyElement>, list: gpui::Div, scroll: ScrollHandle) -> gpui::Div {
+    // 搜索框临时占用根目录的位置，列表高度和滚动位置保持不变。
+    div().relative().flex().flex_col().overflow_hidden()
+        .child(div().w_full().h(px(TREE_LIST_TOP_PADDING + TREE_ROW_HEIGHT)).pt(px(TREE_LIST_TOP_PADDING))
+            .flex_none().flex().items_center().children(root)
+            .on_scroll(move |event, window, _| {
+                // 鼠标停在固定行时沿用列表的滚轮和触控板滚动方式。
+                let delta = event.delta.pixel_delta(window.line_height());
+                let dy = if delta.y == px(0.0) { delta.x } else { delta.y };
+                let y = (scroll.offset().y + dy).clamp(-scroll.max_offset().y, px(0.0));
+                scroll.set_offset(gpui::point(px(0.0), y));
+            }))
+        .child(list.relative().w_full().flex_1().min_h_0().overflow_hidden())
+}
+
+// 拖放模型仍包含根目录。列表内的坐标要还原滚动量，固定区始终命中根目录。
+fn tree_drag_y(y_from_list: f32, scroll: f32) -> f32 {
+    if y_from_list < 0.0 { TREE_ROW_HEIGHT * 0.5 }
+    else { y_from_list + TREE_ROW_HEIGHT - scroll }
+}
 
 impl Workspace {
     fn explorer_drag_rows(&self) -> Vec<tree_drag::Row> {
@@ -55,7 +76,7 @@ impl Workspace {
         }
         if self.explorer.drag.active() && !self.explorer.drag.committing && !cx.has_active_drag() { self.explorer.drag.release(self.explorer.reduce_motion); }
         let (root_name, root_path, root_loading, rows) = match &self.tree {
-            Some(tree) => (tree.root_name(), Some(tree.root.clone()), tree.loading(&tree.root), tree.rows()),
+            Some(tree) => (tree.root_name(), tree.root.clone(), tree.loading(&tree.root), tree.rows()),
             None => {
                 let locale = ToolbarLocale::current(cx);
                 if cx.global::<Settings>().compact_mode {
@@ -109,45 +130,48 @@ impl Workspace {
             .or_else(|| self.explorer.search_keyboard_nav.then(|| self.explorer.search_focused.clone()).flatten())
             .or_else(|| self.explorer.located_folder().map(Path::to_path_buf));
         let search_query = self.explorer.search_query.clone();
-        let count = drag_layout.len(rows.len() + 1) + usize::from(insert_index.is_some());
+        let search_visible = !self.explorer.drag.active() && (self.explorer.search_visible || !self.explorer.search_query.is_empty());
+        let count = drag_layout.len(rows.len() + 1) - 1 + usize::from(insert_index.is_some());
         let row_hover = gpui::rgba(TREE_ROW_HOVER);
+        let root = (!search_visible).then(|| {
+            let hover_path = root_path.clone();
+            let menu_path = root_path.clone();
+            let controls = (!self.explorer.drag.active() && hovered.as_ref() == Some(&root_path))
+                .then(|| tree_controls(&root_path, true, theme, cx));
+            let target = self.explorer.drag.is_target(&root_path);
+            tree_root_row().id("tree-root").relative().mx(px(TREE_ROW_PADDING))
+                .text_color(theme.fg).cursor_pointer()
+                .when(!self.explorer.drag.active(), |el| el.hover(|style| style.bg(row_hover)))
+                .when(highlighted_path.as_ref() == Some(&root_path), |el| el.bg(theme.sidebar_active))
+                .when(target, |el| el.child(drop_outline(0.0, theme)).child(tree_drag::receiving_icon(theme)))
+                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(TreeLabel::new(root_name)))
+                .children(root_loading.then(|| tree_spinner("tree-root-spinner", theme.accent, reduce_motion)))
+                .children(controls)
+                .on_hover(cx.listener(move |workspace, entered, _, cx| {
+                    if *entered { workspace.explorer.hovered = Some(hover_path.clone()); }
+                    else if workspace.explorer.hovered.as_ref() == Some(&hover_path) { workspace.explorer.hovered = None; }
+                    cx.notify();
+                }))
+                .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let focused = workspace.tree.as_ref().map(|tree| tree.root.clone());
+                    workspace.focus_tree_search(focused, window, cx);
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |workspace, event: &gpui::MouseDownEvent, _, cx| {
+                    workspace.open_tree_menu(menu_path.clone(), true, true, event.position, cx);
+                })).into_any_element()
+        });
         let theme = theme.clone();
         let list = uniform_list("file-tree", count, {
             let theme = theme.clone();
             cx.processor(move |workspace, range: std::ops::Range<usize>, window, cx| {
-                let items = range.map(|display_index| {
+                // uniform_list 即使滚远也会单独测量首行。只返回行高，避免屏外落位动画被反复保留。
+                if range == (0..1) && workspace.tree_scroll.0.borrow().base_handle.offset().y <= -px(TREE_ROW_HEIGHT) {
+                    return vec![div().w_full().h(px(TREE_ROW_HEIGHT)).into_any_element()];
+                }
+                let items = range.map(|list_index| {
+                    let display_index = list_index + 1;
                     let Some(index) = drag_layout.original(display_index).or(landing) else { return div().w_full().h(px(TREE_ROW_HEIGHT)).px(px(8.0)).child(workspace.explorer.drag.gap_row(&theme)).into_any_element(); };
-                    if index == 0 {
-                        let path = root_path.clone();
-                        let hover_path = path.clone();
-                        let controls = path.as_ref().filter(|path| !workspace.explorer.drag.active() && hovered.as_ref() == Some(*path))
-                            .map(|path| tree_controls(path, true, &theme, cx));
-                        let target = path.as_deref().is_some_and(|path| workspace.explorer.drag.is_target(path));
-                        let mut root = tree_root_row().id("tree-root").relative().mx(px(TREE_ROW_PADDING))
-                            .text_color(theme.fg).cursor_pointer()
-                            .when(!workspace.explorer.drag.active(), |el| el.hover(|style| style.bg(row_hover)))
-                            .when(highlighted_path.as_ref() == path.as_ref() && highlighted_path.is_some(), |el| el.bg(theme.sidebar_active))
-                            .when(target, |el| el.child(drop_outline(0.0, &theme)).child(tree_drag::receiving_icon(&theme)))
-                            .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(TreeLabel::new(root_name.clone())))
-                            .children(root_loading.then(|| tree_spinner("tree-root-spinner", theme.accent, reduce_motion)))
-                            .children(controls)
-                            .on_hover(cx.listener(move |workspace, entered, _, cx| {
-                                if *entered { workspace.explorer.hovered = hover_path.clone(); }
-                                else if workspace.explorer.hovered == hover_path { workspace.explorer.hovered = None; }
-                                cx.notify();
-                            }))
-                            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                let focused = workspace.tree.as_ref().map(|tree| tree.root.clone());
-                                workspace.focus_tree_search(focused, window, cx);
-                            }));
-                        if let Some(path) = path {
-                            root = root.on_mouse_down(MouseButton::Right, cx.listener(move |workspace, event: &gpui::MouseDownEvent, _, cx| {
-                                workspace.open_tree_menu(path.clone(), true, true, event.position, cx);
-                            }));
-                        }
-                        return div().relative().w_full().h(px(TREE_ROW_HEIGHT)).flex().items_center().child(root).into_any_element();
-                    }
                     if insert_index == Some(index) {
                         let (kind, parent, field) = edit.as_ref().expect("creation row has an editor");
                         let depth = rows.iter().find(|row| &row.entry.path == parent).map_or(0, |row| row.depth);
@@ -195,7 +219,7 @@ impl Workspace {
                     let target = workspace.explorer.drag.is_target(&path);
                     let file_icon = if target { tree_drag::receiving_icon(&theme) } else if row.entry.pending_download && !row.entry.is_dir { icon(IconName::Download, TREE_ROW_ICON_SIZE, theme.muted).into_any_element() } else if row.loading { tree_spinner(("tree-spinner", index), theme.muted, reduce_motion) }
                         else { icon(kind, TREE_ROW_ICON_SIZE, if active { theme.accent } else { theme.muted }).into_any_element() };
-                    let marker = active.then(|| tree_selection_marker(display_index, row.depth, selection_animation.as_ref(), theme.accent));
+                    let marker = active.then(|| tree_selection_marker(list_index, row.depth, selection_animation.as_ref(), theme.accent));
                     let controls = (is_dir && !workspace.explorer.drag.active() && hovered.as_ref() == Some(&path))
                         .then(|| tree_controls(&path, false, &theme, cx));
                     let editing = edit.as_ref().filter(|(kind, edit_path, _)| matches!(kind, super::explorer_actions::EditKind::Rename) && edit_path == &path)
@@ -208,7 +232,7 @@ impl Workspace {
                         div().flex_1().min_w(px(0.0)).overflow_hidden().when(preview, |el| el.italic().opacity(0.85))
                             .child(TreeLabel::new(row.entry.name.clone()).highlight_match(&search_query, theme.search_match)).into_any_element()
                     };
-                    let drag = PathDrag { path: path.clone(), root: root_path.clone().unwrap_or_default(), directory: is_dir, title: row.entry.name.clone().into(), visual: Default::default() };
+                    let drag = PathDrag { path: path.clone(), root: root_path.clone(), directory: is_dir, title: row.entry.name.clone().into(), visual: Default::default() };
                     let weak = cx.entity().downgrade();
                     let indent = TREE_ROW_INDENT * (row.depth + 1) as f32 + TREE_CHEVRON_SLOT + TREE_ROW_GAP;
                     let animated_path = path.clone();
@@ -275,15 +299,15 @@ impl Workspace {
                 if workspace.explorer.drag.running() { window.request_animation_frame(); }
                 items
             })
-        // GPUI 的 uniform_list 在内容尺寸和子项起点各计入一次 padding。
-        }).track_scroll(&self.tree_scroll).pt(px(TREE_LIST_TOP_PADDING)).pb(px(9.0)).min_h(px(0.0)).size_full();
+        }).track_scroll(&self.tree_scroll).pb(px(9.0)).min_h(px(0.0)).size_full();
 
         let handle = self.tree_scroll.0.borrow().base_handle.clone();
-        let backdrop = self.explorer.drag.backdrop(f32::from(handle.offset().y) + 8.0, 8.0, &theme);
-        let feedback = self.explorer.drag.feedback(f32::from(handle.offset().y) + 8.0, 8.0, &theme);
+        let drag_scroll = f32::from(handle.offset().y) - TREE_ROW_HEIGHT;
+        let backdrop = self.explorer.drag.backdrop(drag_scroll, TREE_ROW_PADDING, &theme);
+        let feedback = self.explorer.drag.feedback(drag_scroll, TREE_ROW_PADDING, &theme);
         let height = f32::from(handle.bounds().size.height).max(0.0);
-        let content = count as f32 * TREE_ROW_HEIGHT + 26.0;
-        let max_scroll = (content - height).max(0.0);
+        let max_scroll = f32::from(handle.max_offset().y);
+        let content = height + max_scroll;
         let thumb_height = if content > 0.0 { (height * height / content).clamp(20.0_f32.min(height), height) } else { height };
         let thumb_top = if max_scroll > 0.0 { (-f32::from(handle.offset().y) / max_scroll).clamp(0.0, 1.0) * (height - thumb_height) } else { 0.0 };
         let scroll_animation = self.explorer.scroll_animation.filter(|(started, _, _, _)| started.elapsed() < Duration::from_millis(120));
@@ -307,7 +331,6 @@ impl Workspace {
         });
         let menu = self.render_tree_menu(&theme, cx);
         let search_field = self.explorer.search_field.clone();
-        let search_visible = self.explorer.search_visible || !self.explorer.search_query.is_empty();
         let search_count = if self.explorer.search_query.is_empty() { String::new() } else {
             format!("{}/{}", if self.explorer.search_matches.is_empty() { 0 } else { self.explorer.search_index + 1 }, self.explorer.search_matches.len())
         };
@@ -351,16 +374,29 @@ impl Workspace {
                 });
             }).size_full())
         });
-        div().id("tree-viewport").relative().w(px(width)).h_full().min_h(px(0.0)).flex_none()
+        // 键盘定位在列表布局时才更新偏移，绘制时读取可以与列表同帧显示或收起阴影。
+        let shadow_color: gpui::Hsla = gpui::rgb(if theme.dark { 0x000000 } else { 0x19262d }).into();
+        let shadow_opacity = if theme.dark { 0.24 } else { 0.09 };
+        let shadow_scroll = handle.clone();
+        let shadow = gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let strength = (-f32::from(shadow_scroll.offset().y) / 6.0).clamp(0.0, 1.0);
+            if strength > 0.0 {
+                window.paint_quad(gpui::fill(bounds, gpui::linear_gradient(180.0,
+                    gpui::linear_color_stop(shadow_color.opacity(strength * shadow_opacity), 0.0),
+                    gpui::linear_color_stop(shadow_color.opacity(0.0), 1.0))));
+            }
+        }).absolute().top_0().w_full().h(px(4.0));
+        let body = div().child(backdrop).child(list).child(feedback).child(shadow).children(scrollbar);
+        tree_viewport(root, body, handle).id("tree-viewport").w(px(width)).h_full().min_h(px(0.0)).flex_none()
             .bg(theme.rail_bg).text_size(px(14.0))
             .on_drag_move(cx.listener(|workspace, event: &gpui::DragMoveEvent<PathDrag>, _, cx| {
                 if workspace.explorer.edit.is_some() || !workspace.explorer.mutating.is_empty() || workspace.explorer.drag.committing { return; }
                 let item = event.drag(cx).clone();
                 if event.bounds.contains(&event.event.position) {
                     workspace.begin_explorer_drag(&item);
-                    let scroll = workspace.tree_scroll.0.borrow().base_handle.offset().y;
-                    let y = f32::from(event.event.position.y - event.bounds.top() - scroll) - 8.0;
-                    let x = f32::from(event.event.position.x - event.bounds.left()) - 8.0;
+                    let handle = workspace.tree_scroll.0.borrow().base_handle.clone();
+                    let y = tree_drag_y(f32::from(event.event.position.y - handle.bounds().top()), f32::from(handle.offset().y));
+                    let x = f32::from(event.event.position.x - event.bounds.left()) - TREE_ROW_PADDING;
                     if workspace.explorer.drag.hover(x, y, workspace.explorer.reduce_motion) { cx.notify(); }
                 } else if workspace.explorer.drag.leave(workspace.explorer.reduce_motion) { cx.notify(); }
             }))
@@ -416,20 +452,15 @@ impl Workspace {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|workspace, _, _, cx| workspace.end_tree_scroll_drag(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|workspace, _, _, cx| workspace.end_tree_scroll_drag(cx)))
-            .child(backdrop).child(list).child(feedback).children(scrollbar).children(search).children(tracking).children(menu).into_any_element()
+            .children(search).children(tracking).children(menu).into_any_element()
     }
 
     fn move_tree_scrollbar(&mut self, y: f32, cx: &mut Context<Self>) {
         let handle = self.tree_scroll.0.borrow().base_handle.clone();
         let height = f32::from(handle.bounds().size.height).max(0.0);
-        let count = self.tree.as_ref().map_or(1, |tree| {
-            let rows = tree.rows();
-            rows.len() + 1 + usize::from(self.tree_create_insertion(&rows).is_some())
-        });
-        let content = count as f32 * TREE_ROW_HEIGHT + 26.0;
-        let max_scroll = (content - height).max(0.0);
+        let max_scroll = f32::from(handle.max_offset().y);
         if height <= 0.0 || max_scroll <= 0.0 { return; }
-        let thumb = (height * height / content).clamp(20.0_f32.min(height), height);
+        let thumb = (height * height / (height + max_scroll)).clamp(20.0_f32.min(height), height);
         let track = (height - thumb).max(1.0);
         let fraction = ((y - self.explorer.scroll_drag_anchor) / track).clamp(0.0, 1.0);
         handle.set_offset(gpui::point(px(0.0), px(-fraction * max_scroll)));
@@ -498,4 +529,92 @@ fn tree_controls(path: &Path, root: bool, theme: &Theme, cx: &mut Context<Worksp
             })));
     }
     controls.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_list_targets_skip_only_the_root_and_include_new_entries() {
+        assert_eq!(tree_list_index(0, None), 0);
+        assert_eq!(tree_list_index(1, None), 0);
+        assert_eq!(tree_list_index(100, None), 99);
+        assert_eq!(tree_list_index(1, Some(1)), 1);
+        assert_eq!(tree_list_index(4, Some(5)), 3);
+        assert_eq!(tree_list_index(5, Some(5)), 5);
+    }
+
+    #[test]
+    fn scrolled_tree_drop_distinguishes_root_from_first_visible_folder() {
+        let root = Path::new("root");
+        let rows = [("root", 0, true), ("root/a", 1, true), ("root/a/n.md", 2, false), ("root/b", 1, true)]
+            .into_iter().map(|(path, depth, folder)| tree_drag::Row {
+                path: Path::new(path).into(), root: root.into(), depth, folder,
+            }).collect();
+        let item = PathDrag { path: "root/a/n.md".into(), root: root.into(), directory: false, title: "n.md".into(), visual: Default::default() };
+        let mut drag = tree_drag::TreeDrag::default();
+        drag.begin_workspace(&item, rows, 1, true);
+        let scroll = -2.0 * TREE_ROW_HEIGHT;
+        drag.hover(50.0, tree_drag_y(-1.0, scroll), true);
+        assert!(drag.is_target(root));
+        assert_eq!(drag.placement().unwrap().parent, root);
+        assert_eq!(drag.layout().gap(), Some(1));
+        drag.hover(50.0, tree_drag_y(15.0, scroll), true);
+        assert!(drag.is_target(Path::new("root/b")));
+        assert_eq!(drag.placement().unwrap().parent, Path::new("root/b"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn pinned_tree_root_stays_above_a_scrolling_split_pane() {
+        use gpui::{ScrollDelta, ScrollEvent, canvas, point};
+        struct Pane {
+            scroll: UniformListScrollHandle,
+            root_top: Rc<Cell<gpui::Pixels>>,
+            searching: bool,
+        }
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let top = self.root_top.clone();
+                let root = (!self.searching).then(|| tree_root_row().child(canvas(
+                    move |bounds, _, _| top.set(bounds.top()), |_, _, _, _| (),
+                ).size_full()).into_any_element());
+                let list = uniform_list("file-tree", 1000, |range, _, _| {
+                    range.map(|_| div().w_full().h(px(TREE_ROW_HEIGHT))).collect()
+                }).track_scroll(&self.scroll).pb(px(9.0)).size_full();
+                let handle = self.scroll.0.borrow().base_handle.clone();
+                tree_viewport(root, div().child(list), handle).id("tree-viewport").w(px(240.0)).h(px(128.0))
+                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+            }
+        }
+        let mut app = gpui::TestAppContext::single();
+        let scroll = UniformListScrollHandle::new();
+        let handle = scroll.0.borrow().base_handle.clone();
+        let top = Rc::new(Cell::new(px(-1.0)));
+        let (view, cx) = app.add_window_view(|_, _| Pane { scroll: scroll.clone(), root_top: top.clone(), searching: false });
+        let viewport = handle.bounds();
+        assert_eq!(top.get(), px(5.0));
+        assert_eq!(viewport.top(), px(34.0));
+        assert_eq!(viewport.bottom(), px(128.0));
+        for y in [15.0, 65.0] {
+            top.set(px(-1.0));
+            let before = handle.offset().y;
+            cx.simulate_event(ScrollEvent {
+                position: point(px(60.0), px(y)), delta: ScrollDelta::Pixels(point(px(0.0), px(-300.0))), ..Default::default()
+            });
+            assert_eq!(handle.offset().y, before - px(300.0));
+            assert_eq!(top.get(), px(5.0));
+        }
+        scroll.scroll_to_item(tree_list_index(1000, None), ScrollStrategy::Top);
+        view.update(cx, |pane, cx| { pane.searching = true; cx.notify(); });
+        cx.run_until_parked();
+        assert_eq!(handle.bounds(), viewport);
+        assert_eq!(handle.offset().y, -handle.max_offset().y);
+        scroll.scroll_to_item(tree_list_index(1, None), ScrollStrategy::Top);
+        view.update(cx, |pane, cx| { pane.searching = false; cx.notify(); });
+        cx.run_until_parked();
+        assert_eq!(handle.offset().y, px(0.0));
+        assert_eq!(top.get(), px(5.0));
+    }
 }

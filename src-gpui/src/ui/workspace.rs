@@ -140,6 +140,12 @@ fn tree_root_row() -> gpui::Div {
     tree_row(TREE_ROW_INDENT).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD)
 }
 
+// 树行号包含固定的根目录和临时新建行，滚动列表从根目录的第一个子项开始。
+// 定位根目录时仍回到列表顶部。
+fn tree_list_index(tree_row: usize, insertion: Option<usize>) -> usize {
+    tree_row.saturating_sub(1) + usize::from(insertion.is_some_and(|at| at <= tree_row))
+}
+
 fn tree_chevron_slot() -> gpui::Div {
     div().w(px(TREE_CHEVRON_SLOT)).h_full().flex_none().flex().items_center()
 }
@@ -771,7 +777,7 @@ impl Workspace {
             rows.iter().enumerate()
                 .find(|(_, row)| !row.entry.is_dir && (row.entry.path == path || row.entry.resolved_path.as_ref() == Some(&path)))
                 .map(|(index, row)| {
-                    let index = index + 1 + usize::from(insertion.is_some_and(|insert| insert <= index + 1));
+                    let index = tree_list_index(index + 1, insertion);
                     TreeSelection { path, index, depth: row.depth }
                 })
         });
