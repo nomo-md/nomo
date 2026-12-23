@@ -336,14 +336,20 @@ impl NativeWindowPort {
 
     /// 拖放和撤销都优先保留原窗口起点。内容变长把活动端挤出窗口时，才从活动端重取。
     pub(super) fn load_edit_group(
-        &self, revision: u64, start: u64, head: u64, request: &WindowRequest,
+        &self, revision: u64, start: u64, head: u64, prefix_end: u64, request: &WindowRequest,
     ) -> Result<(LoadedWindow, Vec<super::viewport_model::Group>), ControlError> {
         let mut loaded = self.load_nearby_group(revision, start, request)?;
         if !(loaded.input.from_byte..=loaded.input.to_byte).contains(&head) {
             loaded = self.load_nearby_group(revision, head, request)?;
         }
         // 先准备分组几何，避免视口按单个片段的高度夹回顶部。
-        let groups = self.groups_through(&loaded, request)?;
+        let input = &loaded.input;
+        let groups = if prefix_end != 0 && prefix_end == input.from_byte {
+            self.groups_from_index(revision, loaded.index.clone(), prefix_end..input.to_byte, false,
+                &[(input.from_byte, input.to_byte)], request)?
+        } else {
+            self.groups_through(&loaded, request)?
+        };
         Ok((loaded, groups))
     }
 
@@ -720,7 +726,7 @@ mod tests {
             let (next, selection) = port.history(revision, redo).unwrap();
             assert_eq!(selection, Some(expected));
             revision = next;
-            let (loaded, groups) = port.load_edit_group(revision, 0, expected.head_byte, &request).unwrap();
+            let (loaded, groups) = port.load_edit_group(revision, 0, expected.head_byte, 0, &request).unwrap();
             assert_eq!(loaded.input.text.contains('Q'), redo);
             if !redo { assert_eq!(loaded.input.text, first.input.text); }
             assert_eq!(groups.first().unwrap().from, 0);
@@ -729,10 +735,15 @@ mod tests {
             let progress = port.manager.query_structure(&port.owner, loaded.index, StructureQuery::Progress).unwrap();
             assert!(progress.indexed_bytes < progress.total_bytes);
         }
-        let (loaded, groups) = port.load_edit_group(revision, 0, 100_000, &request).unwrap();
+        let (loaded, groups) = port.load_edit_group(revision, 0, 100_000, 0, &request).unwrap();
         assert!((loaded.input.from_byte..=loaded.input.to_byte).contains(&100_000));
         assert!(groups.windows(2).all(|pair| pair[0].to == pair[1].from));
         assert_eq!(groups.last().unwrap().from, loaded.input.from_byte);
+        let start = loaded.input.from_byte;
+        let (nearby, local) = port.load_edit_group(revision, start, 100_000, start, &request).unwrap();
+        assert_eq!(nearby.input.text, loaded.input.text);
+        assert_eq!(local.first().unwrap().from, start);
+        assert_eq!(local.last().unwrap().to, loaded.input.to_byte);
         port.close(true).unwrap();
         drop(port);
         let _ = std::fs::remove_dir_all(root);

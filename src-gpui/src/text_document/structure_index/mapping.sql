@@ -20,10 +20,6 @@ CREATE TABLE heading_slugs(generation INTEGER NOT NULL,byte INTEGER NOT NULL,slu
   PRIMARY KEY(generation,byte));
 CREATE UNIQUE INDEX heading_slugs_unique ON heading_slugs(generation,slug);
 ALTER TABLE heading_slugs ADD COLUMN level INTEGER NOT NULL DEFAULT 1;
-ALTER TABLE heading_slugs ADD COLUMN end_byte INTEGER;
-ALTER TABLE heading_slugs ADD COLUMN parent_byte INTEGER;
-CREATE INDEX heading_sections ON heading_slugs(generation,end_byte,level);
-CREATE INDEX heading_parents ON heading_slugs(generation,parent_byte);
 ALTER TABLE headings ADD COLUMN base TEXT NOT NULL DEFAULT '';
 CREATE INDEX headings_block ON headings(generation,block_id,heading_index);
 CREATE INDEX headings_byte ON headings(generation,byte,level);

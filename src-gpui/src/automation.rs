@@ -98,8 +98,16 @@ pub(crate) fn read_document(port: crate::nomo_mark::native_port::NativeWindowPor
     if let Some(revision) = params["revision"].as_u64() {
         if revision != status.revision { return Err("修订无效".into()); }
     }
-    if matches!(method.as_str(), "progress" | "outline") {
+    if matches!(method.as_str(), "progress" | "outline" | "indexPause") {
         let identity = port.manager.start_structure(&port.owner, &port.document_id, status.revision).map_err(|e| e.to_string())?;
+        if method == "indexPause" {
+            let through = match &params["throughByte"] {
+                Value::Null => None,
+                value => Some(value.as_u64().ok_or("暂停位置须为字节数")?),
+            };
+            port.manager.pause_structure_after(&port.owner, &identity, through).map_err(|e|e.to_string())?;
+            return Ok(json!({"throughByte":through}));
+        }
         let query = if method == "progress" { crate::text_document::StructureQuery::Progress }
         else { serde_json::from_value(json!({"kind":"outline", "cursor": params["cursor"]})).map_err(|e| e.to_string())? };
         let result = port.manager.query_structure(&port.owner, identity, query).map_err(|e| e.to_string())?;

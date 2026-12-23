@@ -120,7 +120,7 @@ pub(super) fn balance_session_cut(
     for at in [edit.from_byte, edit.to_byte] {
         if at == 0 || at >= total || at <= last_end { continue; }
         request.check()?;
-        let loaded = port.load_group(revision, at, None, request)?;
+        let loaded = port.load_nearby_group(revision, at, request)?;
         last_end = loaded.input.to_byte;
         let parsed = ParsedWindow::parse(loaded.input, "selection-edges", 0, loaded.context)?;
         balance_cut(&parsed, edit, after);

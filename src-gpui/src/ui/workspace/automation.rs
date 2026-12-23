@@ -12,7 +12,7 @@ impl Workspace {
             "environment":{"width":f32::from(bounds.width),"height":f32::from(bounds.height),"scaleFactor":window.scale_factor(),
             "theme":format!("{:?}",window.appearance()),"gpui":"0.3.0","version":env!("CARGO_PKG_VERSION")},
             "capabilities":["open","new","close","switch","mode","select","reveal","insert","command","undo","redo","save",
-                "readRange","digest","progress","outline","outlineNavigate","search","searchCancel","replaceAll","scroll","focus","telemetry","diagnostics","autosave","exit"]}});
+                "readRange","digest","progress","indexPause","outline","outlineNavigate","search","searchCancel","replaceAll","scroll","focus","telemetry","diagnostics","autosave","exit"]}});
         cx.spawn_in(window, async move |this,cx| {
             let writer = config.clone();
             if let Err(error) = cx.background_executor().spawn(async move {writer.write("ready.json",&ready)}).await {
@@ -100,7 +100,7 @@ impl Workspace {
             _=>{}
         }
         let document=self.document().ok_or("没有活动文档")?;
-        if matches!(method,"digest"|"read"|"readRange"|"progress"|"outline") {
+        if matches!(method,"digest"|"read"|"readRange"|"progress"|"indexPause"|"outline") {
             let port=document.read(cx).port();
             let method=method.to_string();let params=params.clone();
             return Ok(Reply::Background(cx.background_executor().spawn(async move {automation::read_document(port,method,params)})));

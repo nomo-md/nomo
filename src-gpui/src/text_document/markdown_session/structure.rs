@@ -11,6 +11,12 @@ impl MarkdownDocumentSessionManager {
         self.status(owner, document_id)?;
         self.structure.close_outline(document_id, view_id)
     }
+    #[cfg(feature = "automation")]
+    pub(crate) fn pause_structure_after(
+        &self, owner: &str, identity: &Identity, through: Option<u64>,
+    ) -> TextDocumentResult<()> {
+        self.structure.pause_after(owner, identity, through)
+    }
     pub(crate) fn structure_demand(
         &self,
         owner: &str,
@@ -306,6 +312,85 @@ mod tests {
         drop(manager);
         let _ = std::fs::remove_dir_all(root);
     }
+    fn pause_after(manager: &MarkdownDocumentSessionManager, identity: &Identity, through: u64) -> u64 {
+        let started = std::time::Instant::now();
+        loop {
+            let page = manager.query_structure("main", identity.clone(), Query::Progress).unwrap();
+            assert_eq!(page.state, "building", "{:?}", page.failure);
+            if page.indexed_bytes >= through {
+                manager.structure_demand("main", identity.clone(), false, 0).unwrap();
+                return page.indexed_bytes;
+            }
+            assert!(started.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn partial_prefix_survives_typing_and_undo_then_finishes_the_real_tail() {
+        let root = std::env::temp_dir().join(id("nomo-partial-prefix"));
+        let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
+        let body = format!("正文🙂 {}\r\n\r\n", "abcd".repeat(40));
+        let source = format!("# A\r\n\r\n{}# A\r\n\r\n{}## Tail\r\n\r\n[id]: /last\r\n", body.repeat(600), body.repeat(8000));
+        let status = manager.open("main", None, Some(source.clone())).unwrap();
+        let doc = &status.document_id;
+        let start = |revision| manager.start_structure("main", doc, revision).unwrap();
+        let first = start(0);
+        let through = pause_after(&manager, &first, 256 * 1024);
+        let block = |identity: &Identity, at| manager.query_structure("main", identity.clone(), Query::Blocks {
+            from_byte: at, to_byte: at + 1, cursor: None,
+        }).unwrap().items.remove(0);
+        let retained = block(&first, 180_000);
+        let insert = "# A\r\n\r\n";
+        let edit = |revision, at, text: &str| manager.apply("main", MarkdownTransaction {
+            template_update: None, derived: false, document_id: doc.clone(), base_revision: revision,
+            operation_id: format!("change-{revision}"), history_group_id: format!("change-{revision}"),
+            edits: vec![MarkdownEdit { from_byte: at, to_byte: at, inserted_text: text.into() }],
+            selection_before: None, selection_after: None,
+        }).unwrap();
+        edit(0, 0, insert);
+        assert!(manager.query_structure("main", first, Query::Progress).is_err());
+        let second = start(1);
+        pause_after(&manager, &second, through - 4096);
+        let shifted = block(&second, 180_000 + insert.len() as u64);
+        assert_eq!(shifted["id"], retained["id"]);
+        assert_eq!(shifted["fromLine"].as_u64().unwrap(), retained["fromLine"].as_u64().unwrap() + 2);
+        assert!(manager.structure.scanned_bytes(&second) < through / 2);
+        manager.history("main", doc, 1, false).unwrap();
+        let third = start(2);
+        let third_end = pause_after(&manager, &third, through - 8192);
+        assert_eq!(block(&third, 180_000)["id"], retained["id"]);
+        assert!(manager.structure.scanned_bytes(&third) < through / 2);
+
+        // 再改未扫描的文末，不可从头重读，也不可把已复用的前半截当作全文。
+        let suffix = "\r\n# A\r\n";
+        let status = edit(2, source.len() as u64, suffix);
+        let last = start(3);
+        ready(&manager, &last);
+        let scanned = manager.structure.scanned_bytes(&last);
+        eprintln!("partial-index bytes={} retained={} final_scan={scanned}", status.byte_length, third_end);
+        assert!(scanned + third_end <= status.byte_length + 4096);
+        let clean = manager.open("main", None, Some(format!("{source}{suffix}"))).unwrap();
+        let full = manager.start_structure("main", &clean.document_id, 0).unwrap();
+        ready(&manager, &full);
+        let outline = |identity: &Identity| {
+            let result = manager.query_structure("main", identity.clone(), Query::Outline { cursor: None }).unwrap();
+            assert_eq!(result.indexed_bytes, status.byte_length);
+            assert_eq!(result.items.len(), 4);
+            result.items.into_iter().map(|mut heading| {
+                heading.as_object_mut().unwrap().remove("blockId");
+                heading
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(outline(&last), outline(&full));
+        let target = manager.query_structure("main", last, Query::References { keys: vec!["id".into()] }).unwrap();
+        assert_eq!(target.items[0]["definition"]["href"], "/last");
+        manager.close("main", doc, true).unwrap();
+        manager.close("main", &clean.document_id, true).unwrap();
+        drop(manager);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn prefix_edit_converges_and_shares_unchanged_tail_identity_and_reference_facts() {
         let root = std::env::temp_dir().join(id("nomo-structure-incremental"));

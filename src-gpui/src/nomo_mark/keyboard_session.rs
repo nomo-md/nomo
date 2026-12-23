@@ -60,7 +60,7 @@ impl DocumentHost {
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let selection = port.complete_logical_line(revision, selection, before, after, include_ending, &worker_request)?;
-            let loaded = port.load_group(revision, selection.head_byte, None, &worker_request)?;
+            let loaded = port.load_nearby_group(revision, selection.head_byte, &worker_request)?;
             Ok::<_, ControlError>((loaded, selection))
         });
         cx.spawn(async move |this, cx| {
@@ -122,7 +122,7 @@ impl DocumentHost {
                 else { DocumentSelection { anchor_byte: if extend { before.anchor_byte } else { next }, head_byte: next } };
             let revision = if delete && next != before.head_byte {
                 let selection = DocumentSelection { anchor_byte: before.head_byte, head_byte: next };
-                let loaded = port.load_group(revision, selection.range().start, None, &request)?;
+                let loaded = port.load_nearby_group(revision, selection.range().start, &request)?;
                 let source_only = matches!(&loaded.context, WindowContext::Resolved(context) if context.source_only);
                 let (edits,template_update) = if semantic && !source_only {
                     let parsed = crate::nomo_mark::parse::ParsedWindow::parse(loaded.input, "keyboard-delete", 0, loaded.context)?;
@@ -137,7 +137,7 @@ impl DocumentHost {
                 port.submit(DocumentTransaction { base_revision: revision, operation_id: operation.clone(), history_group_id: operation,
                     edits, selection_before: before, selection_after: after, template_update })?
             } else { revision };
-            Ok::<_,ControlError>((port.load_group(revision,after.head_byte,None,&request)?,after))
+            Ok::<_,ControlError>((port.load_nearby_group(revision,after.head_byte,&request)?,after))
         });
         cx.spawn(async move |this,cx| {
             let result = task.await;

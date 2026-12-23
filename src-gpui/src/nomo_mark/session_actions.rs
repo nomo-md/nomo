@@ -184,7 +184,7 @@ impl DocumentHost {
             }
             let selection = tx.selection_after;
             let revision = port.submit(tx)?;
-            let loaded = port.load_group(revision, selection.head_byte, None, &request);
+            let loaded = port.load_nearby_group(revision, selection.head_byte, &request);
             Ok::<_, ControlError>((revision, selection, loaded))
         });
         cx.spawn(async move |this, cx| {
@@ -264,12 +264,7 @@ impl DocumentHost {
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             let revision = port.status()?.revision;
-            // Ctrl+Home 只需要已发布的首屏，无须阻塞输入直至文末的标题校准完成。
-            if byte == 0 {
-                port.load_initial_group(revision, &request)
-            } else {
-                port.load_group(revision, byte, None, &request)
-            }
+            port.load_nearby_group(revision, byte, &request)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -501,6 +496,9 @@ impl DocumentHost {
         let fallback=view.host.selection.head_byte;
         let retained=view.host.parsed.identity.from_byte..view.host.parsed.identity.to_byte;
         let includes_end = retained.end == self.total_bytes;
+        // 同一活动窗口内的历史切换先借用屏幕上方的实测高度，稍后再核对前缀结构。
+        let prefix_end = self.panes[self.active_pane].viewport.groups.iter()
+            .find(|group| group.to == retained.start && !group.is_pending()).map_or(0, |group| group.to);
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
@@ -517,7 +515,7 @@ impl DocumentHost {
             // 撤销仍落在当前窗口时先保留原结构起点；直接从光标加载会裁掉前面的可见内容。
             // 重做文末输入或撤销末尾删除时，恢复的光标可能已经超过旧文末。
             let at = if byte >= retained.start && (byte <= retained.end || includes_end) { retained.start } else { byte };
-            let (loaded, groups) = port.load_edit_group(revision, at, byte, &request)?;
+            let (loaded, groups) = port.load_edit_group(revision, at, byte, prefix_end, &request)?;
             Ok::<_, ControlError>((loaded, selection, Some(groups)))
         });
         cx.spawn(async move |this, cx| {
@@ -626,7 +624,7 @@ impl DocumentHost {
             }
             let after = tx.selection_after;
             let revision = port.submit(tx)?;
-            port.load_group(revision, after.head_byte, None, &request).map(|loaded| (loaded, after))
+            port.load_nearby_group(revision, after.head_byte, &request).map(|loaded| (loaded, after))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -667,7 +665,7 @@ impl DocumentHost {
                 port.delete_edge_heading(revision, heading.clone(), total)?
             } else { None };
             let edit = if let Some(edit) = edge_edit { edit } else {
-                let loaded = port.load_group(revision, if backward { at.saturating_sub(1) } else { at }, None, &request)?;
+                let loaded = port.load_nearby_group(revision, if backward { at.saturating_sub(1) } else { at }, &request)?;
                 let source_only = matches!(&loaded.context, WindowContext::Resolved(context) if context.source_only);
                 let parsed = crate::nomo_mark::parse::ParsedWindow::parse(loaded.input, "boundary-edit", 0, loaded.context)?;
                 let intent = if backward { EditIntent::Backspace } else { EditIntent::Delete };
@@ -681,7 +679,7 @@ impl DocumentHost {
                 edits: edit.edits, selection_before: selection, selection_after: edit.selection,
                 template_update: edit.template_update,
             })?;
-            Ok::<_, ControlError>((port.load_group(revision, edit.selection.head_byte, None, &request)?, edit.selection))
+            Ok::<_, ControlError>((port.load_nearby_group(revision, edit.selection.head_byte, &request)?, edit.selection))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;

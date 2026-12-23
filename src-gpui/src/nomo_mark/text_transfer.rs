@@ -45,7 +45,7 @@ impl DocumentHost {
             let start = retained_start(&tx, target_start);
             request.check()?;
             let revision = port.submit(tx)?;
-            let (loaded, groups) = port.load_edit_group(revision, start, after.head_byte, &request)?;
+            let (loaded, groups) = port.load_edit_group(revision, start, after.head_byte, 0, &request)?;
             // 保持落点的屏幕高度。插入内容跨越多组时，仍让活动端可见。
             let anchor = (loaded.input.from_byte <= after.anchor_byte)
                 .then(|| window_panes::ReadingAnchor::at_drop(after.anchor_byte, fraction, revision));
@@ -325,7 +325,7 @@ mod tests {
             let retained = retained_start(&tx, start);
             assert_eq!(retained, expected);
             let revision = port.submit(tx).unwrap();
-            let (loaded, groups) = port.load_edit_group(revision, retained, after.head_byte, &request).unwrap();
+            let (loaded, groups) = port.load_edit_group(revision, retained, after.head_byte, 0, &request).unwrap();
             assert_eq!(loaded.input.from_byte, expected);
             assert!(groups.iter().any(|g| g.from == expected && g.to == loaded.input.to_byte));
             assert!(loaded.input.to_byte >= after.head_byte);

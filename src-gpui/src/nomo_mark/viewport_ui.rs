@@ -206,7 +206,24 @@ impl DocumentHost {
         if pane == 0 { cost.layout += self.retained_resources.estimated_bytes(); }
         self.panes[pane].viewport.budget.update(self.panes[pane].viewport.mounts.iter().fold(cost,|cost,m| {let view=m.view.read(cx); Cost {views:cost.views+1,source:cost.source+view.host.parsed.source.len(),layout:cost.layout+view.estimated_bytes()}}));
     }
-    pub(super) fn replace_group_prefix(&mut self, pane:usize, groups:Vec<Group>, cx:&Context<Self>) {
+    pub(super) fn replace_group_prefix(&mut self, pane:usize, groups:Vec<Group>, cx:&mut Context<Self>) {
+        if let Some(start) = groups.first().map(|group| group.from).filter(|&start| start > 0) {
+            let viewport = &mut self.panes[pane].viewport;
+            // 保留上方的高度树只作临时占位。dirty 会禁止旧邻窗接收输入，并在后台重新核对。
+            if let Some(index) = viewport.groups.iter().position(|group| group.to == start && !group.is_pending()) {
+                while viewport.groups.len() > index + 1 {
+                    viewport.groups.pop();
+                    viewport.heights.pop();
+                }
+                viewport.line_lookup = None;
+                viewport.body_index = None;
+                viewport.dirty = true;
+                self.append_pane_groups(pane, groups, self.total_bytes, false, cx);
+            } else {
+                self.reset_pane(pane, cx);
+            }
+            return;
+        }
         let through = groups.last().map_or(0, |group| group.to);
         self.replace_pane_groups(pane, groups, cx);
         if through < self.total_bytes {

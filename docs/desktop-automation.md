@@ -10,9 +10,12 @@
 node scripts/automation/run.mjs build
 node scripts/automation/run.mjs --dataset original --config test-lab/suites/quick.json --no-build
 node scripts/automation/run.mjs --config test-lab/suites/release.json --no-build
+node scripts/automation/run.mjs --dataset original --suite indexing --no-build
 ```
 
 样本需先导入并通过原始清单的哈希校验。运行会占用隔离测试窗口的前台，真实键盘失焦会明确失败。具体接口、指标定义、可用场景及尚未覆盖的验收项以 test-lab 说明和每次 `coverage.json` 为准，构建或功能断言通过不能替代桌面与发布验收。
+
+`indexing` 在隔离目录生成 100 MiB、409600 段的固定样本，用测试版的 `indexPause` 把各次修订的结构索引停在约 30%。在 8 MiB 位置用真实键盘输入、删除、撤销、重做和保存，核对光标、滚动、全文摘要和磁盘字节，恢复任务后再检查所有标题位置。命令等待包含进程和协议开销，不作为逐帧时延数据。
 
 ## 验收范围
 

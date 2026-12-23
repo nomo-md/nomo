@@ -305,16 +305,12 @@ impl Store {
         Ok(())
     }
     pub fn block_at(&self, identity: &Identity, byte: u64) -> TextDocumentResult<Option<Block>> {
-        let row:Option<(String,i64,i64)>=self.db().query_row("SELECT payload,byte_delta,line_delta FROM projected_blocks WHERE generation=?1 AND start<=?2 ORDER BY start DESC LIMIT 1",params![identity.index_generation,byte],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sql)?;
-        row.map(|(payload, bytes, lines)| {
-            Ok(project(
-                serde_json::from_str(&payload).map_err(sql)?,
-                identity.revision,
-                bytes,
-                lines,
-            ))
-        })
-        .transpose()
+        let Some((source, start, _, bytes, lines)) = self.source_span(identity.index_generation, byte)? else {
+            return Ok(None);
+        };
+        let payload: String = self.db().prepare_cached("SELECT payload FROM blocks WHERE generation=?1 AND start=?2")
+            .map_err(sql)?.query_row(params![source, start], |row| row.get(0)).map_err(sql)?;
+        Ok(Some(project(serde_json::from_str(&payload).map_err(sql)?, identity.revision, bytes, lines)))
     }
     /// 展平映射到实际存储片段；私有页可共享，但不形成修订链或复制整个后缀。
     pub fn reuse_range(
@@ -326,8 +322,13 @@ impl Store {
         byte_delta: i64,
         line_delta: i64,
     ) -> TextDocumentResult<()> {
-        self.db().execute("INSERT OR IGNORE INTO reuse SELECT ?1,m.source_generation,MAX(m.source_from,?3-m.byte_delta),MIN(m.source_to,?4-m.byte_delta),m.byte_delta+?5,m.line_delta+?6 FROM mappings m WHERE m.generation=?2 AND m.source_from+m.byte_delta<?4 AND m.source_to+m.byte_delta>?3 AND EXISTS(SELECT 1 FROM blocks b WHERE b.generation=m.source_generation AND b.start>=MAX(m.source_from,?3-m.byte_delta) AND b.end<=MIN(m.source_to,?4-m.byte_delta))",params![identity.index_generation,previous.index_generation,from,to,byte_delta,line_delta]).map_err(sql)?;
-        self.db().execute("UPDATE generations SET semantic=semantic AND NOT EXISTS(SELECT 1 FROM projected_blocks WHERE generation=?1 AND json_extract(payload,'$.semanticComplete')=0) WHERE generation=?1",[identity.index_generation]).map_err(sql)?;
+        if from >= to { return Ok(()); }
+        self.db().execute("INSERT OR IGNORE INTO reuse SELECT ?1,m.source_generation,MAX(m.source_from,?3-m.byte_delta),MIN(m.source_to,?4-m.byte_delta),m.byte_delta+?5,m.line_delta+?6 FROM mappings m WHERE m.generation=?2 AND m.source_from+m.byte_delta<?4 AND m.source_to+m.byte_delta>?3 AND EXISTS(SELECT 1 FROM blocks b WHERE b.generation=m.source_generation AND b.start>=MAX(m.source_from,?3-m.byte_delta) AND b.start<MIN(m.source_to,?4-m.byte_delta) AND b.end<=MIN(m.source_to,?4-m.byte_delta))",params![identity.index_generation,previous.index_generation,from,to,byte_delta,line_delta]).map_err(sql)?;
+        // 来源全部语义完整时，任意子区间都完整，无需在编辑路径遍历共享块。
+        self.db().execute("UPDATE generations SET semantic=NOT EXISTS(
+            SELECT 1 FROM projected_blocks WHERE generation=?1 AND json_extract(payload,'$.semanticComplete')=0)
+            WHERE generation=?1 AND semantic=1 AND (SELECT semantic FROM generations WHERE generation=?2)=0",
+            params![identity.index_generation, previous.index_generation]).map_err(sql)?;
         Ok(())
     }
     /// 分批校准全局 slug；未完成校准前不会声明生成完成。
@@ -357,75 +358,49 @@ impl Store {
                 .map_err(sql)?;
         }
         let tx = db.unchecked_transaction().map_err(sql)?;
-        let mut statement=db.prepare("SELECT byte,title,level FROM projected_headings WHERE generation=?1 AND byte>=?2 ORDER BY byte LIMIT 256").map_err(sql)?;
-        let rows = statement
-            .query_map(params![generation, from], |r| {
-                Ok((
-                    r.get::<_, u64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, u8>(2)?,
-                ))
-            })
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
-        let mut ordinal: u64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM heading_slugs WHERE generation=?1",
-                [generation],
-                |r| r.get(0),
-            )
-            .map_err(sql)?;
-        for (byte, title, level) in &rows {
-            ordinal += 1;
-            let filtered: String = title
-                .to_lowercase()
-                .chars()
-                .filter(|ch| ch.is_alphanumeric() || ch.is_whitespace() || *ch == '-')
-                .collect();
-            let base = filtered.split_whitespace().collect::<Vec<_>>().join("-");
-            let base = if base.is_empty() {
-                format!("heading-{ordinal}")
-            } else {
-                base
-            };
-            let mut suffix: u64 = db
-                .query_row(
-                    "SELECT next FROM suffixes WHERE generation=?1 AND base=?2",
-                    params![generation, base],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql)?
-                .unwrap_or(2);
-            let mut slug = base.clone();
-            while db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM heading_slugs WHERE generation=?1 AND slug=?2)",
-                    params![generation, slug],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(sql)?
-            {
-                self.check_cancelled()?;
-                slug = format!("{base}-{suffix}");
-                suffix += 1;
+        // 未完成的前缀没有全局锚点。仅按原始标题的字节顺序重新去重，不能把正在生成的
+        // slug 表再联入查询。章节起止与父级一直由 heading_sections_current 在投影后计算。
+        let mut statement = db.prepare_cached(
+            "SELECT h.byte+m.byte_delta,h.base,h.level FROM mappings m JOIN headings h
+             ON h.generation=m.source_generation AND h.byte>=MAX(m.source_from,?2-m.byte_delta)
+             AND h.byte<m.source_to WHERE m.generation=?1 ORDER BY 1 LIMIT 256"
+        ).map_err(sql)?;
+        let rows = statement.query_map(params![generation, from], |r| {
+            Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?, r.get::<_, u8>(2)?))
+        }).map_err(sql)?.collect::<Result<Vec<_>, _>>().map_err(sql)?;
+        let before: u64 = if rows.iter().any(|(_, base, _)| base.is_empty()) {
+            db.query_row("SELECT COUNT(*) FROM heading_slugs WHERE generation=?1",
+                [generation], |r| r.get(0)).map_err(sql)?
+        } else { 0 };
+        let mut occupied = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM heading_slugs WHERE generation=?1 AND slug=?2)"
+        ).map_err(sql)?;
+        let mut insert = db.prepare_cached(
+            "INSERT INTO heading_slugs(generation,byte,slug,level) VALUES(?1,?2,?3,?4)"
+        ).map_err(sql)?;
+        for (index, (byte, base, level)) in rows.iter().enumerate() {
+            self.check_cancelled()?;
+            let mut slug = if base.is_empty() {
+                format!("heading-{}", before + index as u64 + 1)
+            } else { base.clone() };
+            if occupied.query_row(params![generation, slug], |r| r.get::<_, bool>(0)).map_err(sql)? {
+                let base = slug;
+                let mut suffix: u64 = db.prepare_cached(
+                    "SELECT next FROM suffixes WHERE generation=?1 AND base=?2"
+                ).map_err(sql)?.query_row(params![generation, base], |r| r.get(0))
+                    .optional().map_err(sql)?.unwrap_or(2);
+                loop {
+                    self.check_cancelled()?;
+                    slug = format!("{base}-{suffix}");
+                    suffix += 1;
+                    if !occupied.query_row(params![generation, slug], |r| r.get::<_, bool>(0)).map_err(sql)? {
+                        break;
+                    }
+                }
+                db.prepare_cached("INSERT OR REPLACE INTO suffixes VALUES(?1,?2,?3)")
+                    .map_err(sql)?.execute(params![generation, base, suffix]).map_err(sql)?;
             }
-            db.execute(
-                "INSERT OR REPLACE INTO suffixes VALUES(?1,?2,?3)",
-                params![generation, base, suffix],
-            )
-            .map_err(sql)?;
-            db.execute(
-                "UPDATE heading_slugs SET end_byte=?2 WHERE generation=?1 AND end_byte IS NULL AND level>=?3",
-                params![generation,byte,level],
-            )
-            .map_err(sql)?;
-            let parent:Option<u64>=db.query_row("SELECT byte FROM heading_slugs WHERE generation=?1 AND end_byte IS NULL AND level<?2 ORDER BY byte DESC LIMIT 1",params![generation,level],|r|r.get(0)).optional().map_err(sql)?;
-            db.execute("INSERT INTO heading_slugs(generation,byte,slug,level,parent_byte) VALUES(?1,?2,?3,?4,?5)",params![generation,byte,slug,level,parent]).map_err(sql)?;
-        }
-        if rows.len() < 256 {
-            db.execute("UPDATE heading_slugs SET end_byte=(SELECT total FROM generations WHERE generation=?1) WHERE generation=?1 AND end_byte IS NULL",[generation]).map_err(sql)?;
+            insert.execute(params![generation, byte, slug, level]).map_err(sql)?;
         }
         tx.commit().map_err(sql)?;
         Ok(if rows.len() == 256 {
@@ -623,12 +598,8 @@ impl Store {
         transaction.commit().map_err(sql)?;
         Ok(())
     }
-    /// 每页先用源坐标索引定位包含起点的块，再顺读这一段的物理页。
-    /// 遇到复用边界或本代的间隙就交回续读位置，下一页重新解析映射。
-    /// 这样不会在每个游标位置给所有投影后的块排序，也不持有完整文档的块列表。
-    fn viewport_page(&self, generation: u64, from: u64, to: u64) -> TextDocumentResult<Vec<super::parser::BlockSummary>> {
-        use super::parser::BlockSummary;
-        if from >= to { return Ok(Vec::new()); }
+    /// 命中的物理代数、起点、共享段上界、字节差和行差。游标落在未发布尾部时返回空。
+    fn source_span(&self, generation: u64, from: u64) -> TextDocumentResult<Option<(u64,u64,u64,i64,i64)>> {
         let db = self.db();
         let mut lookup = db.prepare_cached(
             "SELECT m.source_generation,b.start,m.source_to,m.byte_delta,m.line_delta
@@ -639,9 +610,19 @@ impl Store {
              WHERE m.generation=?1 AND ?2-m.byte_delta>=m.source_from AND ?2-m.byte_delta<m.source_to
                  AND b.end<=m.source_to AND b.end>?2-m.byte_delta LIMIT 1",
         ).map_err(sql)?;
-        let span: Option<(u64,u64,u64,i64,i64)> = lookup.query_row(params![generation, from], |row| {
+        lookup.query_row(params![generation, from], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-        }).optional().map_err(sql)?;
+        }).optional().map_err(sql)
+    }
+
+    /// 每页先用源坐标索引定位包含起点的块，再顺读这一段的物理页。
+    /// 遇到复用边界或本代的间隙就交回续读位置，下一页重新解析映射。
+    /// 这样不会在每个游标位置给所有投影后的块排序，也不持有完整文档的块列表。
+    fn viewport_page(&self, generation: u64, from: u64, to: u64) -> TextDocumentResult<Vec<super::parser::BlockSummary>> {
+        use super::parser::BlockSummary;
+        if from >= to { return Ok(Vec::new()); }
+        let db = self.db();
+        let span = self.source_span(generation, from)?;
         let Some((source, start, end, bytes, lines)) = span else { return Ok(Vec::new()); };
         let mut page = db.prepare_cached(
             "SELECT payload FROM blocks WHERE generation=?1 AND start>=?2 AND start<MIN(?3,?4-?5)
@@ -763,7 +744,18 @@ impl Store {
                     } => (from_byte, to_byte, false),
                     _ => (0, response.total_bytes, true),
                 };
-                let mut statement = db.prepare("SELECT start,payload,byte_delta,line_delta FROM projected_blocks WHERE generation=?1 AND start>=?2 AND end>?3 AND start<?4 AND (?5=0 OR json_extract(payload,'$.kind')='toc_block' OR json_extract(payload,'$.hasToc')=1) ORDER BY start LIMIT 257").map_err(sql)?;
+                // 将可见字节范围反投影到物理索引，避免对整份共享后缀排序。起点可能在块内。
+                let mut statement = db.prepare_cached(
+                    "SELECT b.start+m.byte_delta,b.payload,m.byte_delta,m.line_delta FROM mappings m
+                     JOIN blocks b ON b.generation=m.source_generation
+                       AND b.start>=MAX(m.source_from,?2-m.byte_delta,COALESCE((
+                           SELECT start FROM blocks p WHERE p.generation=m.source_generation
+                            AND p.start<=?3-m.byte_delta ORDER BY p.start DESC LIMIT 1),m.source_from))
+                       AND b.start<MIN(m.source_to,?4-m.byte_delta) AND b.end<=m.source_to AND b.end>?3-m.byte_delta
+                     WHERE m.generation=?1 AND (?5=0 OR json_extract(b.payload,'$.kind')='toc_block'
+                         OR json_extract(b.payload,'$.hasToc')=1)
+                     ORDER BY b.start+m.byte_delta LIMIT 257",
+                ).map_err(sql)?;
                 let rows = statement
                     .query_map(params![generation, ordinal, from_byte, to_byte, toc], |r| {
                         Ok((
@@ -835,7 +827,8 @@ impl Store {
                     && response.state == "building"
                     && response.indexed_bytes < to_byte
                 {
-                    let (last,raw): (u64,bool) = db.query_row("SELECT start,json_extract(payload,'$.mode')='raw' FROM projected_blocks WHERE generation=?1 ORDER BY start DESC LIMIT 1",[generation],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?.unwrap_or((0,false));
+                    let (last,raw) = self.block_at(identity, response.indexed_bytes.saturating_sub(1))?
+                        .map_or((0,false), |block| (block.from_byte, block.mode == "raw"));
                     response.next = Some(Cursor {
                         generation,
                         ordinal: if raw {
@@ -1167,6 +1160,34 @@ mod tests {
             eprintln!("derived-store sync={sync} bytes={} parse_ms={} publish_ms={} finalize_ms={} pages={pages} viewport_ms={} blocks={blocks}",
                 source.len(),parse.as_millis(),publish.as_millis(),finalize.as_millis(),started.elapsed().as_millis());
         }
+    }
+    #[test]
+    fn partial_headings_are_renumbered_across_pages_and_colliding_suffixes() {
+        let mut store = store();
+        let original = Identity::new("partial".into(), 0, 1);
+        let reused = Identity::new("partial".into(), 1, 2);
+        let clean = Identity::new("clean".into(), 1, 3);
+        let tail = "## A\n\n### !!!\n\n## A-2\n\n".repeat(180);
+        let prefix = "# A\n\n## A-3\n\n";
+        let text = format!("{prefix}{tail}");
+        let end = text.len() as u64;
+        store.create(&original, tail.len() as u64).unwrap();
+        store.publish(&original, &parse_fragment(&tail, 0, true).unwrap(), tail.len() as u64, false).unwrap();
+        store.create(&reused, end).unwrap();
+        store.publish(&reused, &parse_fragment(prefix, 1, true).unwrap(), prefix.len() as u64, false).unwrap();
+        store.reuse_range(&reused, &original, 0, tail.len() as u64, prefix.len() as i64, 4).unwrap();
+        store.create(&clean, end).unwrap();
+        store.publish(&clean, &parse_fragment(&text, 1, true).unwrap(), end, false).unwrap();
+        let slugs = |identity: &Identity| {
+            let mut at = 0;
+            while let Some(next) = store.calibrate(identity, at).unwrap() { at = next; }
+            store.db().prepare("SELECT byte,slug FROM heading_slugs WHERE generation=?1 ORDER BY byte").unwrap()
+                .query_map([identity.index_generation], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)))
+                .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let actual = slugs(&reused);
+        assert_eq!(actual.len(), 542);
+        assert_eq!(actual, slugs(&clean));
     }
     #[test]
     fn body_edits_reuse_shifted_duplicate_headings_without_empty_mappings() {

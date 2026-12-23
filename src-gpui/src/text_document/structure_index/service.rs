@@ -26,13 +26,23 @@ struct Scan {
     scanner: Scanner,
     read: u64,
     scanned_bytes: u64,
+    restart: bool,
     reuse: Option<Reuse>,
     calibration: Option<u64>,
     changes: Option<ChangeScan>,
     slugs: Option<SlugScan>,
 }
+// 只借用不可变片段树和已提交范围，不引用旧任务或其扫描器，连续输入不会形成任务链。
+#[derive(Clone)]
+struct Previous {
+    identity: Identity,
+    snapshot: DocumentSnapshot,
+    owner: String,
+    partial_end: Option<u64>,
+}
 struct Reuse {
-    previous: Arc<Job>,
+    previous: Previous,
+    resume: Option<Block>,
     invalidation: Invalidation,
     checkpoint: Block,
     anchors: Option<SourceAnchors>,
@@ -56,9 +66,18 @@ struct Job {
     cancel: Arc<AtomicBool>,
     active: AtomicBool,
     priority: AtomicU8,
+    // 仅在整批（包括共享映射）成功提交后推进，未提交的扫描游标不能用于复用。
+    committed: AtomicU64,
+    // 上一前缀中仍可复用的末端，折算到本修订。删除和未封口的末块不能算作进度倒退。
+    reuse_until: u64,
     scan: Mutex<Scan>,
     // 读取租约保证关闭期间快照依赖的会话临时文件仍然有效。
     _lease: Box<dyn Any + Send + Sync>,
+}
+impl Job {
+    fn previous(&self, partial_end: Option<u64>) -> Previous {
+        Previous { identity: self.identity.clone(), snapshot: self.snapshot.clone(), owner: self.owner.clone(), partial_end }
+    }
 }
 #[derive(Default)]
 struct State {
@@ -69,6 +88,9 @@ struct State {
     stopping: bool,
     worker: Option<std::thread::JoinHandle<()>>,
     published: HashMap<String, u64>,
+    prefixes: HashMap<String, Previous>,
+    #[cfg(feature = "automation")]
+    pauses: HashMap<String, u64>,
     building: HashMap<String, u64>,
     invalidations: HashMap<String, Option<Invalidation>>,
     // 每个活动会话仅保留一个修订号；关闭/移交时释放，旧快照不能倒退索引。
@@ -230,53 +252,43 @@ impl StructureService {
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         let identity = Identity::new(document_id.into(), snapshot.revision, generation);
         lock(&self.owner.inner.store)?.create(&identity, snapshot.len())?;
-        let previous = state
-            .published
-            .get(document_id)
+        let previous = state.published.get(document_id)
             .and_then(|generation| state.jobs.get(generation))
-            .filter(|job| job.owner == owner)
-            .cloned();
+            .map(|job| job.previous(None))
+            .or_else(|| state.prefixes.get(document_id).cloned())
+            .filter(|previous| previous.owner == owner);
         let invalidation = state.invalidations.get(document_id).copied().flatten();
         let reuse = if let (Some(previous), Some(invalidation)) = (previous, invalidation) {
             let store = lock(&self.owner.inner.store)?;
-            if let Some(checkpoint) =
-                store.block_at(&previous.identity, invalidation.from.saturating_sub(1))?
+            // 上一版可能只扫到一半。最后一块可能还在增长，保留它的起点和语法状态，从那里继续。
+            let resume = match previous.partial_end {
+                Some(end) => store.block_at(&previous.identity, end.saturating_sub(1))?,
+                None => None,
+            };
+            let at = invalidation.from.min(previous.partial_end.unwrap_or(previous.snapshot.len()));
+            if (previous.partial_end.is_none() || resume.is_some())
+                && let Some(checkpoint) = store.block_at(&previous.identity, at.saturating_sub(1))?
             {
                 store.reuse_range(&identity, &previous.identity, 0, checkpoint.from_byte, 0, 0)?;
                 store.publish(&identity, &[], checkpoint.from_byte, false)?;
                 Some(Reuse {
                     anchors: (invalidation.to > checkpoint.to_byte)
                         .then(|| SourceAnchors::new(&previous.snapshot.tree)).flatten(),
-                    previous,
-                    invalidation,
-                    checkpoint,
+                    previous, resume, invalidation, checkpoint,
                 })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let from = reuse
-            .as_ref()
-            .map(|reuse| reuse.checkpoint.from_byte)
-            .unwrap_or(0);
-        let line = reuse
-            .as_ref()
-            .map(|reuse| reuse.checkpoint.from_line)
-            .unwrap_or(1);
-        let mut scanner = Scanner::new(snapshot.revision, from, line);
-        scanner.list_start = reuse.as_ref().and_then(|state| state.checkpoint.list_start);
-        scanner.heading_level = reuse.as_ref().and_then(|state| parser::continued_heading_level(&state.checkpoint.kind));
-        if let Some(slice) = reuse.as_ref().and_then(|state| state.checkpoint.table_slice.as_ref())
-            && slice.preceding_bytes > 0
-        {
-            let header = snapshot.read_range(from - slice.preceding_bytes, slice.header_bytes)?;
-            scanner.resume_table(String::from_utf8(header).map_err(|e| TextDocumentError::new("structure-utf8", e.to_string()))?, slice);
-        }
-        if let Some(slice) = reuse.as_ref().and_then(|state| state.checkpoint.code_slice.as_ref()) {
-            scanner.resume_code(slice);
-        }
+            } else { None }
+        } else { None };
+        let checkpoint = reuse.as_ref().map(|reuse| &reuse.checkpoint);
+        let from = checkpoint.map_or(0, |block| block.from_byte);
+        let line = checkpoint.map_or(1, |block| block.from_line);
+        let scanner = scanner_at(&snapshot, checkpoint, from, line)?;
+        let reuse_until = reuse.as_ref().and_then(|reuse| {
+            let end = reuse.resume.as_ref()?.from_byte;
+            let change = reuse.invalidation;
+            Some(if end <= change.from { end }
+                else if end < change.to { change.from }
+                else { end.saturating_add_signed(change.delta) })
+        }).unwrap_or(0);
         let job = Arc::new(Job {
             owner: owner.into(),
             identity: identity.clone(),
@@ -284,6 +296,7 @@ impl StructureService {
                 scanner,
                 read: from,
                 scanned_bytes: 0,
+                restart: from != 0,
                 reuse,
                 calibration: None,
                 changes: None,
@@ -293,6 +306,8 @@ impl StructureService {
             cancel: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(true),
             priority: AtomicU8::new(1),
+            committed: AtomicU64::new(from),
+            reuse_until,
             _lease: lease,
         });
         state.jobs.insert(generation, job.clone());
@@ -300,6 +315,25 @@ impl StructureService {
         state.queue.push_back(job);
         start_worker(&self.owner.inner, &mut state)?;
         Ok(identity)
+    }
+    /// 测试窗口可将同一文档的连续修订停在指定进度，普通发行版没有该入口。
+    #[cfg(feature = "automation")]
+    pub fn pause_after(&self, owner: &str, identity: &Identity, through: Option<u64>) -> TextDocumentResult<()> {
+        let mut state = lock(&self.owner.inner.state)?;
+        let job = state.jobs.get(&identity.index_generation)
+            .filter(|job| job.owner == owner && job.identity == *identity).cloned()
+            .ok_or_else(|| TextDocumentError::new("structure-generation-expired", "结构需求版本已失效"))?;
+        if let Some(end) = through {
+            if end == 0 || end >= job.snapshot.len() {
+                return Err(TextDocumentError::new("structure-range", "暂停位置不在文档内"));
+            }
+            state.pauses.insert(identity.document_id.clone(), end);
+        } else {
+            state.pauses.remove(&identity.document_id);
+        }
+        let active = through.is_none_or(|limit| job.committed.load(Ordering::Acquire) < limit);
+        drop(state);
+        self.demand(owner, identity, active, 1)
     }
     pub fn demand(
         &self,
@@ -361,31 +395,46 @@ impl StructureService {
         let Ok(mut state) = self.owner.inner.state.lock() else {
             return;
         };
-        self.invalidate_locked(&mut state, document_id, release);
+        self.invalidate_locked(&mut state, document_id, release, &[]);
     }
-    fn invalidate_locked(&self, state: &mut State, document_id: &str, release: bool) {
+    fn invalidate_locked(&self, state: &mut State, document_id: &str, release: bool, edits: &[(u64, u64, u64)]) {
         let mut generations = vec![];
-        if release {
-            state.revisions.remove(document_id);
-            state.invalidations.remove(document_id);
-        } else {
-            state.invalidations.insert(document_id.into(), None);
+        let mut previous = state.invalidations.remove(document_id);
+        let can_resume = !edits.is_empty() && !release && !state.published.contains_key(document_id);
+        if !can_resume && let Some(old) = state.prefixes.remove(document_id) {
+            generations.push(old.identity.index_generation);
         }
         if let Some(generation) = state.building.remove(document_id) {
-            generations.push(generation);
-        }
-        if release {
-            if let Some(generation) = state.published.remove(document_id) {
-                generations.push(generation);
-            }
-        }
-        for &generation in &generations {
+            state.queue.retain(|job| job.identity.index_generation != generation);
             if let Some(job) = state.jobs.remove(&generation) {
                 job.cancel.store(true, Ordering::Release);
+                let end = job.committed.load(Ordering::Acquire);
+                // 连续按键可能在新任务追上旧进度前到达，仍以较长的可用前缀合并改动。
+                if can_resume && end > 0 && end >= job.reuse_until {
+                    if let Some(old) = state.prefixes.insert(document_id.into(), job.previous(Some(end))) {
+                        generations.push(old.identity.index_generation);
+                    }
+                    previous = None;
+                } else {
+                    generations.push(generation);
+                }
             }
-            state
-                .queue
-                .retain(|job| job.identity.index_generation != generation);
+        }
+        if release {
+            state.revisions.remove(document_id);
+            #[cfg(feature = "automation")]
+            state.pauses.remove(document_id);
+            if let Some(generation) = state.published.remove(document_id) {
+                if let Some(job) = state.jobs.remove(&generation) { job.cancel.store(true, Ordering::Release); }
+                generations.push(generation);
+            }
+        } else {
+            let merged = if edits.is_empty() || previous == Some(None) {
+                None
+            } else {
+                Invalidation::merge(previous.flatten(), edits)
+            };
+            state.invalidations.insert(document_id.into(), merged);
         }
         if release || !generations.is_empty() {
             let closing = release.then_some(document_id);
@@ -440,16 +489,9 @@ impl StructureService {
         self.cancel_executing(document_id, Some(revision));
         if let Ok(mut state) = self.owner.inner.state.lock() {
             if state.revisions.get(document_id).is_some_and(|current| *current > revision) { return; }
-            let previous = state.invalidations.get(document_id).copied();
             // 修订门禁、取消与变更区间在同一锁内发布，避免旧请求消费半更新状态。
             state.revisions.insert(document_id.into(), revision);
-            self.invalidate_locked(&mut state, document_id, false);
-            let merged = if edits.is_empty() || previous == Some(None) {
-                None
-            } else {
-                Invalidation::merge(previous.flatten(), edits)
-            };
-            state.invalidations.insert(document_id.into(), merged);
+            self.invalidate_locked(&mut state, document_id, false, edits);
         }
     }
     #[cfg(test)]
@@ -487,6 +529,22 @@ fn start_worker(inner: &Arc<Inner>, state: &mut State) -> TextDocumentResult<()>
         }
     }
 }
+fn scanner_at(snapshot: &DocumentSnapshot, checkpoint: Option<&Block>, from: u64, line: u64) -> TextDocumentResult<Scanner> {
+    let mut scanner = Scanner::new(snapshot.revision, from, line);
+    scanner.list_start = checkpoint.and_then(|block| block.list_start);
+    scanner.heading_level = checkpoint.and_then(|block| parser::continued_heading_level(&block.kind));
+    if let Some(slice) = checkpoint.and_then(|block| block.table_slice.as_ref())
+        && slice.preceding_bytes > 0
+    {
+        let header = snapshot.read_range(from - slice.preceding_bytes, slice.header_bytes)?;
+        scanner.resume_table(String::from_utf8(header).map_err(|e| TextDocumentError::new("structure-utf8", e.to_string()))?, slice);
+    }
+    if let Some(slice) = checkpoint.and_then(|block| block.code_slice.as_ref()) {
+        scanner.resume_code(slice);
+    }
+    Ok(scanner)
+}
+
 fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
     let mut scan = lock(&job.scan)?;
     if scan.changes.is_some() { return Ok(Work::Changes); }
@@ -494,7 +552,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
         return Ok(Work::Calibrate(cursor));
     }
     // 从编辑检查点恢复时同页带回前一个字节，识别超长正文的续行，不把它交给 UTF-8 解析器。
-    let previous = usize::from(scan.read > 0 && scan.scanned_bytes == 0);
+    let previous = usize::from(std::mem::take(&mut scan.restart));
     let from = scan.read - previous as u64;
     let page = job.snapshot.read_range(from, 16384.min((job.snapshot.len() - from) as usize))?;
     if previous > 0 { scan.scanner.starts_mid_line = !matches!(page[0], b'\r' | b'\n'); }
@@ -524,6 +582,9 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
         let changed = reuse.invalidation;
         let mut through = batch.blocks.len();
         for (index, block) in batch.blocks.iter_mut().enumerate() {
+            if reuse.resume.as_ref().is_some_and(|end| block.from_byte >= end.from_byte.saturating_add_signed(changed.delta)) {
+                break;
+            }
             if block.mode == "semantic" && block.from_byte < block.to_byte {
                 if let Some(anchors) = &reuse.anchors {
                     if let (Some(from), Some(last)) = (
@@ -608,7 +669,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
             tail = Some(Tail {
                 previous: reuse.previous.identity.clone(),
                 from: old.to_byte,
-                to: reuse.previous.snapshot.len(),
+                to: reuse.resume.as_ref().map_or(reuse.previous.snapshot.len(), |last| last.from_byte),
                 bytes: changed.delta,
                 lines: block.to_line as i64 - old.to_line as i64,
             });
@@ -617,9 +678,23 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
         }
         batch.blocks.truncate(through);
     }
-    if tail.is_some() {
-        batch.consumed_bytes = job.snapshot.len();
-        batch.complete = true;
+    if let Some(tail) = &tail {
+        batch.consumed_bytes = tail.to.saturating_add_signed(tail.bytes);
+        if let Some(resume) = scan.reuse.as_ref().and_then(|reuse| reuse.resume.as_ref()) {
+            let line = resume.from_line.saturating_add_signed(tail.lines);
+            scan.scanner = scanner_at(&job.snapshot, Some(resume), batch.consumed_bytes, line)?;
+            scan.read = batch.consumed_bytes;
+            scan.restart = scan.read != 0;
+            scan.reuse = None;
+            batch.complete = false;
+        } else {
+            batch.complete = true;
+        }
+    } else if scan.reuse.as_ref().is_some_and(|reuse| reuse.resume.as_ref().is_some_and(|end| {
+        batch.complete || batch.consumed_bytes >= end.from_byte.saturating_add_signed(reuse.invalidation.delta)
+    })) {
+        // 前缀用尽后按普通构建继续，不能复用尚未校准的标题锚点。
+        scan.reuse = None;
     }
     Ok(Work::Scan(batch, tail))
 }
@@ -715,6 +790,13 @@ fn worker(weak: std::sync::Weak<Inner>) {
                         tail.lines,
                     )?;
                 }
+                job.committed.store(batch.consumed_bytes, Ordering::Release);
+                #[cfg(feature = "automation")]
+                if !batch.complete && state.pauses.get(&job.identity.document_id)
+                    .is_some_and(|&limit| batch.consumed_bytes >= limit && limit < job.snapshot.len())
+                {
+                    job.active.store(false, Ordering::Release);
+                }
                 if batch.complete {
                     lock(&job.scan)?.calibration = Some(0);
                 }
@@ -750,10 +832,9 @@ fn worker(weak: std::sync::Weak<Inner>) {
                 state.queue.retain(|queued| queued.identity != job.identity);
                 state.building.remove(&job.identity.document_id);
                 state.invalidations.remove(&job.identity.document_id);
-                if let Some(old) = state.published.insert(
-                    job.identity.document_id.clone(),
-                    job.identity.index_generation,
-                ) {
+                let prefix = state.prefixes.remove(&job.identity.document_id);
+                let old = state.published.insert(job.identity.document_id.clone(), job.identity.index_generation);
+                if let Some(old) = old.or_else(|| prefix.map(|p| p.identity.index_generation)) {
                     state.jobs.remove(&old);
                     match store.retire(None, &[old]) {
                         Ok(pending) => state.reclaim_pending |= pending,
