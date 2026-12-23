@@ -462,6 +462,61 @@ mod tests {
     }
 
     #[test]
+    fn issue225_external_files_follow_the_active_target_without_switching_workspaces() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        app.update(|cx| Settings::set_with(cx, "openDefaultBehavior", "current-window".into(), false));
+        let files = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = files.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, name).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let a = file("A/111.md");
+        let b = file("B/222.md");
+        let child = file("B/sub/note.md");
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(vec![a.clone()]), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |w, _| assert_eq!(w.tree.as_ref().unwrap().root, a.parent().unwrap()));
+        cx.dispatch_action(NewFile);
+        cx.simulate_keystrokes("x");
+        let draft = view.update(cx, |w, _| w.document().unwrap());
+        let mut open = |path: &Path, root: &Path| {
+            cx.update(|win, cx| view.update(cx, |w, cx| w.open_paths(vec![path.to_owned()], win, cx)));
+            cx.run_until_parked();
+            view.update(cx, |w, cx| {
+                assert_eq!(w.document().unwrap().read(cx).path().as_deref(), Some(path));
+                let tree = w.tree.as_ref().unwrap();
+                assert_eq!(tree.root, root);
+                assert!(tree.inferred_from_file);
+            });
+        };
+        open(&b, b.parent().unwrap());
+        open(&child, b.parent().unwrap());
+        open(&a, a.parent().unwrap());
+        cx.update(|win, cx| view.update(cx, |w, cx| {
+            let index = w.tabs.iter().position(|t| t.document.read(cx).path().as_ref() == Some(&b)).unwrap();
+            w.activate(index, win, cx);
+            assert_eq!(w.tree.as_ref().unwrap().root, a.parent().unwrap());
+            w.open_paths(vec![a.parent().unwrap().to_owned()], win, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|win, cx| view.update(cx, |w, cx| w.open_paths(vec![b.clone()], win, cx)));
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            assert_eq!(w.document().unwrap().read(cx).path().as_ref(), Some(&b));
+            assert_eq!(w.tree.as_ref().unwrap().root, a.parent().unwrap());
+            assert!(!w.tree.as_ref().unwrap().inferred_from_file);
+            assert_eq!(w.comparison.items.len(), 4);
+            assert!(w.tabs.iter().any(|t| t.document == draft));
+            assert!(draft.read(cx).is_dirty(cx));
+            assert_eq!(draft.read(cx).status().byte_length, 1);
+        });
+    }
+
+    #[test]
     fn compact_start_without_restore_waits_for_the_first_paragraph() {
         let Some(mut app) = isolated_workspace_app() else { return; };
         app.update(|cx| {

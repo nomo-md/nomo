@@ -546,7 +546,9 @@ impl Workspace {
         workspace.start_application_dialogs(window, cx);
         if let WindowStart::Open(paths) = start {
             for path in paths {
-                workspace.enqueue_open(Some(path), false, None, false, cx);
+                workspace.enqueue_open_request(OpenRequest {
+                    path: Some(path), external: true, ..Default::default()
+                }, cx);
             }
             if startup == Startup::WaitingForLayout && (workspace.services.is_none() || !workspace.has_startup_layout(cx)) {
                 workspace.startup = Startup::Opening;
@@ -724,13 +726,12 @@ impl Workspace {
         let path = crate::webdav::document_path(&path);
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
         let anchor = request.anchor.take();
+        if request.external && generation == self.open_requests.generation {
+            self.open_requests.external_target = Some(path.clone());
+        }
         if let Some(key)=self.saved_path_key(&path) {
             if generation == self.open_requests.generation {
-                if self.mini.owns_open(generation) {
-                    self.open_saved_member_at(key, generation, anchor, request.search_jump.take(), window, cx);
-                } else {
-                    self.open_saved_member(key,anchor,request.search_jump.take(),window,cx);
-                }
+                self.open_saved_member_at(key, generation, anchor, request.search_jump.take(), window, cx);
             }
             return;
         }
@@ -1016,11 +1017,6 @@ impl Workspace {
                                 workspace.library.update(cx, |library, cx| library.change(LibraryChange::Opened(path, heading), cx));
                             }
                         }
-                        if workspace.tree.is_none()
-                            && let Some(parent) = document.read(cx).path().as_ref().or(requested.as_ref()).and_then(|p| p.parent()) {
-                            workspace.replace_tree(parent.to_path_buf(), cx);
-                            if let Some(tree) = &mut workspace.tree { tree.inferred_from_file = true; }
-                        }
                         let takes_placeholder = (replace_blank.is_some() && workspace.is_blank_page(cx))
                             || (layout_doc.is_none() && workspace.replace_unloaded_placeholder(cx));
                         let dirty=document.read(cx).is_dirty(cx);
@@ -1224,6 +1220,17 @@ impl Workspace {
         self.toolbar_popup=None;
         self.close_status(cx);
         self.active=index;
+        // 文件真正取得焦点后才推导目录。只换文件树，不切换工作区或移交草稿。
+        let external = self.open_requests.external_target.take();
+        if (self.tree.is_none() || external.is_some())
+            && let Some(path) = document.read(cx).path()
+            && self.tree.as_ref().is_none_or(|tree| tree.inferred_from_file
+                && external.as_ref() == Some(&path) && !path.starts_with(&tree.root))
+            && let Some(parent) = path.parent()
+        {
+            self.replace_tree(parent.to_owned(), cx);
+            if let Some(tree) = &mut self.tree { tree.inferred_from_file = true; }
+        }
         self.tab_menu_open=false;
         if let Some(position)=self.comparison.position(key) {self.tab_scroll.scroll_to_item(position);}
         self.record_layout(cx);

@@ -19,6 +19,8 @@ pub(super) struct OpenRequest {
     pub new_window: bool,
     /// 系统打开请求在确定目标后才唤醒窗口；应用内操作沿用已有焦点。
     pub reveal_target: bool,
+    /// 系统指定的文件可以更新自动推导的根目录。窗口选择和唤醒不会改变这个意图。
+    pub external: bool,
     /// 主页目录入口必须先遵循窗口偏好，不能被空窗口或已有工作区复用短路。
     pub home_folder: bool,
     pub home_file_root: Option<PathBuf>,
@@ -46,6 +48,8 @@ pub(super) struct OpenRequests {
     pub generation: u64,
     pub pending: VecDeque<OpenRequest>,
     pub fallback_tab: Option<u64>,
+    /// 仅当前打开意图的目标可以换根，组合标签的另一侧和失败后的回退项不能代替它。
+    pub external_target: Option<PathBuf>,
     pub awaiting_window: bool,
     pub checking_record: Option<Task<()>>,
 }
@@ -98,6 +102,7 @@ impl Workspace {
 
     pub(super) fn next_open_intent(&mut self) -> u64 {
         self.search_destination = None;
+        self.open_requests.external_target = None;
         self.explorer.clear_folder_reveal();
         self.open_requests.generation = self.open_requests.generation.wrapping_add(1);
         self.open_requests.generation
@@ -112,6 +117,7 @@ impl Workspace {
             path: Some(path),
             choose_window: true,
             reveal_target: true,
+            external: true,
             ..Default::default()
         });
         self.open_batch(requests, window, cx);
@@ -339,7 +345,10 @@ impl Workspace {
                 if !foreground {return true;}
                 let generation = target.next_open_intent();
                 if let Some(jump) = &request.search_jump { target.search_destination = Some((generation, jump.clone())); }
-                if let Some(key)=saved {target.open_saved_member(key,request.anchor.clone(),request.search_jump.clone(),target_window,cx);} else if let Some(index) = index {
+                if request.external { target.open_requests.external_target = Some(path.clone()); }
+                if let Some(key) = saved {
+                    target.open_saved_member_at(key, generation, request.anchor, request.search_jump, target_window, cx);
+                } else if let Some(index) = index {
                     if !request.preview { target.tabs[index].preview = false; }
                     target.activate_after_open(index, generation, AfterOpen { anchor: request.anchor, record_recent: true, ..Default::default() }, target_window, cx);
                 } else if let Some(opening) = target.opening.iter_mut().find(|opening| opening.path.as_ref() == Some(path) && opening.request.check().is_ok()) {

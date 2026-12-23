@@ -213,7 +213,9 @@ impl Workspace {
                 workspace.application_dialogs.busy=false;
                 if choice.index<current_index {
                     if let Some((handle,_))=directory_windows.get(choice.index) {let _=handle.update(cx,|target,window,cx|{
-                        target.enqueue_open(Some(path),false,None,false,cx);
+                        target.enqueue_open_request(OpenRequest {
+                            path: Some(path), external: request.external, ..Default::default()
+                        }, cx);
                         target.drain_open_requests(window,cx);target.reveal_window(window,cx);
                     });}
                 } else if choice.index==current_index {

@@ -12,11 +12,19 @@ fn matches_folder(saved: &Path, root: &Path) -> bool {
 }
 
 impl Store {
-    fn for_folder(&self, root: &Path) -> Option<&SavedLayout> {
-        // 只看该目录最新的记录；空记录或正在使用的记录不能回退到更早的布局。
-        self.book.windows.iter().rev()
+    fn preferred_folder_layout(&self, root: &Path) -> Option<&SavedLayout> {
+        self.folder_layouts()
             .find(|saved| saved.folder.as_deref().is_some_and(|folder| matches_folder(folder, root)))
-            .filter(|saved| !self.claims.get(&saved.id).is_some_and(|owner| owner.upgrade().is_some()))
+    }
+
+    pub(super) fn for_folder(&self, root: &Path) -> Option<&SavedLayout> {
+        self.preferred_folder_layout(root).filter(|saved| self.unclaimed(saved.id))
+    }
+
+    pub(super) fn can_promote_folder(&self, root: &Path, current: u64) -> bool {
+        // 临时树和目标同名时，也不能用本窗口的混合标签盖住另一个目录布局。
+        !self.importing && self.preferred_folder_layout(root)
+            .is_none_or(|saved| saved.inferred_folder || saved.id == current)
     }
 }
 
@@ -29,6 +37,13 @@ impl Workspace {
         self.comparison.layout.folder_open = None;
     }
 
+    fn can_reuse_folder_tree(&self, root: &Path, reveal: Option<&Path>, cx: &App) -> bool {
+        let Some(tree) = &self.tree else { return false; };
+        matches_folder(&tree.root, root) && reveal.is_none_or(|path| path.starts_with(&tree.root))
+            && (!tree.inferred_from_file || cx.try_global::<Store>()
+                .is_none_or(|store| store.can_promote_folder(root, self.layout_id())))
+    }
+
     pub(in crate::ui::workspace) fn reuse_open_folder(
         &mut self, root: &Path, reveal: Option<&Path>, foreground: bool,
         window: &mut Window, cx: &mut Context<Self>,
@@ -38,9 +53,7 @@ impl Workspace {
             if gpui::AnyWindowHandle::from(handle) == current { continue; }
             let reused = handle.update(cx, |target, target_window, cx| {
                 if target.folder_open_pending() || target.closing_window
-                    || !target.tree.as_ref().is_some_and(|tree| {
-                        matches_folder(&tree.root, root) && reveal.is_none_or(|path| path.starts_with(&tree.root))
-                    }) {
+                    || !target.can_reuse_folder_tree(root, reveal, cx) {
                     return false;
                 }
                 if foreground {
@@ -103,7 +116,7 @@ impl Workspace {
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if self.tab_interaction_busy(window) { return; }
-        if self.tree.as_ref().is_some_and(|tree| matches_folder(&tree.root, &root)) {
+        if self.can_reuse_folder_tree(&root, reveal.as_deref(), cx) {
             crate::webdav::offline::request(&root);
             self.library.update(cx, |library, cx| library.change(LibraryChange::AddFolder(root), cx));
             self.show_folder_workspace(window, cx);

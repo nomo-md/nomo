@@ -132,11 +132,18 @@ impl Store {
         !self.claims.get(&id).is_some_and(|owner| owner.upgrade().is_some())
     }
 
-    // 快速入口只读内存中的标签清单。和 for_folder 一样，最新记录即使为空或正被占用，也盖住旧记录。
+    // 打开目录优先使用该目录的最新显式布局。仅在从未显式打开时才用文件推导的记录。
+    // 先选记录再检查空布局和占用，避免回退到更旧的标签。
+    fn folder_layouts(&self) -> impl Iterator<Item = &SavedLayout> {
+        let newest = self.book.windows.iter().rev();
+        newest.clone().filter(|s| !s.inferred_folder).chain(newest.filter(|s| s.inferred_folder))
+    }
+
+    // 快速入口只读内存中的标签清单。
     fn quick_folder_tabs(&self) -> HashMap<PathBuf, usize> {
         let mut counts = HashMap::new();
         if self.importing || self.error.is_some() { return counts; }
-        for saved in self.book.windows.iter().rev() {
+        for saved in self.folder_layouts() {
             let Some(root) = &saved.folder else { continue; };
             let path = home::library::record_path(root).into_owned();
             counts.entry(path).or_insert_with(|| {
@@ -1058,6 +1065,46 @@ mod tests {
             book: LayoutBook { windows, legacy_imported: true, resume: None }, path: PathBuf::new(),
             claims: HashMap::new(), error: None, importing: false,
         }
+    }
+
+    #[test]
+    fn issue225_open_folder_prefers_its_latest_explicit_layout_but_startup_keeps_the_last_window() {
+        let first = layout(1, &[("old", Some("old.md"))]);
+        let mut explicit = layout(2, &[("one", Some("one.md")), ("two", Some("two.md"))]);
+        let mut inferred = layout(3, &[("a", Some("A/111.md")), ("b", Some("B/222.md")), ("draft", None)]);
+        explicit.folder = first.folder.clone();
+        inferred.folder = first.folder.clone();
+        inferred.inferred_folder = true;
+        let root = Path::new("folder-1");
+        let mut records = store(vec![first, explicit, inferred]);
+
+        assert_eq!(records.for_folder(root).unwrap().id, 2);
+        assert_eq!(records.quick_folder_tabs()[root], 2);
+        assert!(!records.can_promote_folder(root, 3));
+        assert_eq!(records.resume_windows()[0].0.id, 3);
+        assert_eq!(records.resume_windows()[0].0.documents[&2].session, "draft");
+
+        let explicit = &mut records.book.windows[1];
+        explicit.documents.clear();
+        explicit.items.clear();
+        explicit.active = None;
+        assert_eq!(records.for_folder(root).unwrap().id, 2);
+        assert!(records.quick_folder_tabs().is_empty());
+        assert!(!records.can_promote_folder(root, 3));
+    }
+
+    #[test]
+    fn issue225_folder_without_an_explicit_layout_keeps_the_latest_inferred_window() {
+        let mut first = layout(1, &[("old", Some("old.md"))]);
+        let mut latest = layout(2, &[("note", Some("note.md")), ("draft", None)]);
+        first.inferred_folder = true;
+        latest.inferred_folder = true;
+        latest.folder = first.folder.clone();
+        let root = Path::new("folder-1");
+        let records = store(vec![first, latest]);
+        assert_eq!(records.for_folder(root).unwrap().id, 2);
+        assert_eq!(records.quick_folder_tabs()[root], 2);
+        assert!(records.can_promote_folder(root, 2));
     }
 
     #[test]
