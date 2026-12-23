@@ -12,6 +12,12 @@ impl MarkdownDocumentSessionManager {
         self.structure.close_outline(document_id, view_id)
     }
     #[cfg(feature = "automation")]
+    pub(crate) fn structure_budget(
+        &self, owner: &str, identity: &Identity, pages: Option<u64>,
+    ) -> TextDocumentResult<serde_json::Value> {
+        self.structure.test_budget(owner, identity, pages)
+    }
+    #[cfg(feature = "automation")]
     pub(crate) fn pause_structure_after(
         &self, owner: &str, identity: &Identity, through: Option<u64>,
     ) -> TextDocumentResult<()> {
@@ -324,6 +330,216 @@ mod tests {
             assert!(started.elapsed().as_secs() < 10);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn exhausted_non_rebuildable_space_keeps_the_window_and_resumes_on_close() {
+        let root = std::env::temp_dir().join(id("nomo-structure-reserve"));
+        let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
+        // 全是标题，不能为了扩容丢掉大纲。总预算能容纳一篇和另一篇的开头。
+        let mut source = String::new();
+        for n in 0..5000 {
+            source += &format!("## Heading {n} {}\n\n", "text ".repeat(40));
+        }
+        let old = manager.open("main", None, Some(source.clone())).unwrap();
+        let full = manager.start_structure("main", &old.document_id, 0).unwrap();
+        ready(&manager, &full);
+        let budget = |id: &Identity, pages| manager.structure.test_budget("main", id, pages).unwrap();
+        let limit = budget(&full, None)["usedPages"].as_u64().unwrap() * 13 / 10;
+        assert_eq!(budget(&full, Some(limit))["maxPages"], limit);
+        let second = manager.open("main", None, Some(source.clone())).unwrap();
+        let doc = &second.document_id;
+        let first = manager.start_structure("main", doc, 0).unwrap();
+        let wait_for_pressure = |index: &Identity| {
+            let start = std::time::Instant::now();
+            while budget(index, None)["waitingForSpace"] != true {
+                let progress = manager.query_structure("main", index.clone(), Query::Progress).unwrap();
+                assert_eq!(progress.state, "building", "{:?}", progress.failure);
+                assert!(start.elapsed().as_secs() < 10, "{progress:?}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait_for_pressure(&first);
+        let check_window = |id: &Identity, text: &str| {
+            let page = manager.query_structure("main", id.clone(), Query::Blocks {
+                from_byte: 0, to_byte: 32 * 1024, cursor: None,
+            }).unwrap();
+            assert_eq!(page.state, "building", "{:?}", page.failure);
+            assert!(page.indexed_bytes >= 32 * 1024);
+            assert!(page.items[0]["headings"][0]["title"].as_str().unwrap().starts_with(text));
+        };
+        check_window(&first, "Heading 0");
+        manager.apply("main", MarkdownTransaction {
+            template_update: None, derived: false, document_id: doc.clone(), base_revision: 0,
+            operation_id: "reserved".into(), history_group_id: "reserved".into(),
+            edits: vec![MarkdownEdit { from_byte: 3, to_byte: 3, inserted_text: "X".into() }],
+            selection_before: None, selection_after: None,
+        }).unwrap();
+        let changed = manager.start_structure("main", doc, 1).unwrap();
+        pause_after(&manager, &changed, 32 * 1024);
+        check_window(&changed, "XHeading 0");
+        manager.history("main", doc, 1, false).unwrap();
+        let undo = manager.start_structure("main", doc, 2).unwrap();
+        wait_for_pressure(&undo);
+        check_window(&undo, "Heading 0");
+        manager.close("main", &old.document_id, true).unwrap();
+        ready(&manager, &undo);
+        let stats = budget(&undo, None);
+        eprintln!("reserved-index {stats}");
+        assert_eq!(stats["maxPages"], limit);
+        assert_eq!(stats["waitingForSpace"], false);
+        let mut cursor = None;
+        let mut n = 0;
+        loop {
+            let page = manager.query_structure("main", undo.clone(), Query::Outline { cursor }).unwrap();
+            for heading in page.items {
+                assert!(heading["title"].as_str().unwrap().starts_with(&format!("Heading {n} ")));
+                n += 1;
+            }
+            cursor = page.next;
+            if cursor.is_none() { break; }
+        }
+        assert_eq!(n, 5000);
+        manager.close("main", doc, true).unwrap();
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn small_budget_regenerates_cold_paragraphs_and_allows_editing_inside_a_page() {
+        let root = std::env::temp_dir().join(id("nomo-structure-budget"));
+        let manager = MarkdownDocumentSessionManager::new(root.join("limited")).unwrap();
+        let reference = MarkdownDocumentSessionManager::new(root.join("reference")).unwrap();
+        let mut source = String::from("# A\r\n\r\n");
+        let mut boundaries = vec![];
+        for n in 0..30_000 {
+            boundaries.push(source.len() as u64);
+            source += &format!("段落 {n} 🙂 {}\r\n\r\n", "ab".repeat(33 + n % 9));
+        }
+        let tail = source.len() as u64;
+        source += "## A\r\n\r\n|a|b|\r\n|---|---|\r\n|1|2|\r\n\r\n[visit][id]\r\n\r\n[id]: /tail\r\n";
+        let open = manager.open("main", None, Some(source.clone())).unwrap();
+        let doc = &open.document_id;
+        let first = manager.start_structure("main", doc, 0).unwrap();
+        let budget = |id: &Identity, pages| manager.structure.test_budget("main", id, pages).unwrap();
+        assert_eq!(budget(&first, Some(320))["maxPages"], 320);
+        ready(&manager, &first);
+        let stats = budget(&first, None);
+        eprintln!("limited-index {stats}");
+        assert!(stats["packedBlocks"].as_u64().unwrap() > 10_000);
+        assert!(stats["pages"].as_u64().unwrap() <= 320);
+        let cold = stats["sampleByte"].as_u64().unwrap();
+        let n = boundaries.binary_search(&cold).unwrap();
+        let position = boundaries[n + 1];
+        let query = |id: &Identity, byte| manager.query_structure("main", id.clone(), Query::Blocks {
+            from_byte: byte, to_byte: byte + 1, cursor: None,
+        }).unwrap().items.remove(0);
+        let stable = query(&first, boundaries[n + 3])["id"].clone();
+        let clean = reference.open("main", None, Some(source.clone())).unwrap();
+        let full = reference.start_structure("main", &clean.document_id, 0).unwrap();
+        ready(&reference, &full);
+        let compare = |id: &Identity, start, end| {
+            let pages = |service: &MarkdownDocumentSessionManager, index: &Identity, geometry: bool| {
+                let mut result = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let q = if geometry {
+                        Query::Geometry { from_byte: start, to_byte: end, group_size: 3, cursor }
+                    } else { Query::Blocks { from_byte: start, to_byte: end, cursor } };
+                    let page = service.query_structure("main", index.clone(), q).unwrap();
+                    assert!(page.items.len() <= 256);
+                    for mut block in page.items {
+                        if !geometry {
+                            for key in ["id", "version", "contentVersion"] { block.as_object_mut().unwrap().remove(key); }
+                        }
+                        result.push(block);
+                    }
+                    cursor = page.next;
+                    if cursor.is_none() { break; }
+                }
+                result
+            };
+            for geometry in [false, true] {
+                let expected = pages(&reference, &full, geometry);
+                let got = pages(&manager, id, geometry);
+                assert_eq!(got.len(), expected.len());
+                for (index, (a, b)) in got.iter().zip(&expected).enumerate() {
+                    assert_eq!(a, b, "item {index}");
+                }
+            }
+        };
+        compare(&first, position + 1, boundaries[n + 900] + 1);
+        let at = position + "段落 ".len() as u64;
+        manager.apply("main", MarkdownTransaction {
+            template_update: None, derived: false, document_id: doc.clone(), base_revision: 0,
+            operation_id: "inside".into(), history_group_id: "inside".into(),
+            edits: vec![MarkdownEdit { from_byte: at, to_byte: at, inserted_text: "中".into() }],
+            selection_before: None, selection_after: None,
+        }).unwrap();
+        let changed = manager.start_structure("main", doc, 1).unwrap();
+        ready(&manager, &changed);
+        assert_eq!(query(&changed, boundaries[n + 3] + 3)["id"], stable);
+        manager.history("main", doc, 1, false).unwrap();
+        let undone = manager.start_structure("main", doc, 2).unwrap();
+        ready(&manager, &undone);
+        assert_eq!(query(&undone, boundaries[n + 3])["id"], stable);
+        compare(&undone, cold, boundaries[n + 900]);
+        compare(&undone, tail - 100, source.len() as u64);
+        let refs = manager.query_structure("main", undone.clone(), Query::References { keys: vec!["id".into()] }).unwrap();
+        assert_eq!(refs.items[0]["definition"]["href"], "/tail");
+        assert_eq!(budget(&undone, None)["maxPages"], 320);
+        reference.close("main", &clean.document_id, true).unwrap();
+        manager.close("main", doc, true).unwrap();
+        drop((manager, reference));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_fence_cannot_reuse_stale_headings_and_links_from_a_partial_prefix() {
+        let root = std::env::temp_dir().join(id("nomo-partial-fence"));
+        let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
+        let line = format!("{}\n\n", "abc ".repeat(64));
+        let body = format!("{}## inside\n\n[id]: /inside\n\n{}```\n\n", line.repeat(400), line.repeat(1500));
+        let tail = "## outside\n\n|a|b|\n|---|---|\n|1|2|\n\n[visit][id]\n\n[id]: /outside\n";
+        let source = format!("{body}{tail}");
+        let fence = "```text\n";
+        let status = manager.open("main", None, Some(source.clone())).unwrap();
+        let doc = &status.document_id;
+        let first = manager.start_structure("main", doc, 0).unwrap();
+        pause_after(&manager, &first, 230_000);
+        manager.apply("main", MarkdownTransaction {
+            template_update: None, derived: false, document_id: doc.clone(), base_revision: 0,
+            operation_id: "fence".into(), history_group_id: "fence".into(),
+            edits: vec![MarkdownEdit { from_byte: 0, to_byte: 0, inserted_text: fence.into() }],
+            selection_before: None, selection_after: None,
+        }).unwrap();
+        let edited = manager.start_structure("main", doc, 1).unwrap();
+        ready(&manager, &edited);
+        let clean = manager.open("main", None, Some(format!("{fence}{source}"))).unwrap();
+        let fresh = manager.start_structure("main", &clean.document_id, 0).unwrap();
+        ready(&manager, &fresh);
+        let tail_start = (body.len() + fence.len()) as u64;
+        let blocks = |identity: &Identity, from_byte, to_byte| {
+            let page = manager.query_structure("main", identity.clone(), Query::Blocks { from_byte, to_byte, cursor: None }).unwrap();
+            assert!(page.next.is_none());
+            page.items.into_iter().map(|mut value| {
+                for field in ["id", "version", "contentVersion"] { value.as_object_mut().unwrap().remove(field); }
+                value
+            }).collect::<Vec<_>>()
+        };
+        let inside = (line.len() * 400 + fence.len()) as u64;
+        assert_eq!(blocks(&edited, inside, inside + 5), blocks(&fresh, inside, inside + 5));
+        assert_eq!(blocks(&edited, tail_start, clean.byte_length), blocks(&fresh, tail_start, clean.byte_length));
+        let headings = manager.query_structure("main", edited.clone(), Query::Outline { cursor: None }).unwrap().items;
+        assert_eq!(headings.len(), 1);
+        assert_eq!(headings[0]["title"], "outside");
+        assert_eq!(headings[0]["byte"], tail_start);
+        let refs = manager.query_structure("main", edited, Query::References { keys: vec!["id".into()] }).unwrap();
+        assert_eq!(refs.items[0]["definition"]["href"], "/outside");
+        manager.close("main", doc, true).unwrap();
+        manager.close("main", &clean.document_id, true).unwrap();
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

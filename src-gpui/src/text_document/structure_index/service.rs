@@ -3,7 +3,7 @@ use super::{
     parser::{self, Batch, Block},
     scanner::Scanner,
     source_anchors::SourceAnchors,
-    store::{ChangeScan, Identity, Query, Response, SlugScan, Store},
+    store::{ChangeScan, Identity, Query, Response, SlugScan, Space, Store},
 };
 use crate::text_document::{chunk_reader::DocumentSnapshot, TextDocumentError, TextDocumentResult};
 use std::{
@@ -68,6 +68,9 @@ struct Job {
     priority: AtomicU8,
     // 仅在整批（包括共享映射）成功提交后推进，未提交的扫描游标不能用于复用。
     committed: AtomicU64,
+    // 允许首屏和局部编辑使用预留的页。空间确实不足时，保留已发布范围并等待回收。
+    hot_through: u64,
+    waiting_space: AtomicBool,
     // 上一前缀中仍可复用的末端，折算到本修订。删除和未封口的末块不能算作进度倒退。
     reuse_until: u64,
     scan: Mutex<Scan>,
@@ -262,12 +265,12 @@ impl StructureService {
             let store = lock(&self.owner.inner.store)?;
             // 上一版可能只扫到一半。最后一块可能还在增长，保留它的起点和语法状态，从那里继续。
             let resume = match previous.partial_end {
-                Some(end) => store.block_at(&previous.identity, end.saturating_sub(1))?,
+                Some(end) => store.read_block(&previous.identity, end.saturating_sub(1), Some(&previous.snapshot))?,
                 None => None,
             };
             let at = invalidation.from.min(previous.partial_end.unwrap_or(previous.snapshot.len()));
             if (previous.partial_end.is_none() || resume.is_some())
-                && let Some(checkpoint) = store.block_at(&previous.identity, at.saturating_sub(1))?
+                && let Some(checkpoint) = store.read_block(&previous.identity, at.saturating_sub(1), Some(&previous.snapshot))?
             {
                 store.reuse_range(&identity, &previous.identity, 0, checkpoint.from_byte, 0, 0)?;
                 store.publish(&identity, &[], checkpoint.from_byte, false)?;
@@ -307,6 +310,8 @@ impl StructureService {
             active: AtomicBool::new(true),
             priority: AtomicU8::new(1),
             committed: AtomicU64::new(from),
+            hot_through: from.saturating_add(64 * 1024),
+            waiting_space: AtomicBool::new(false),
             reuse_until,
             _lease: lease,
         });
@@ -316,6 +321,19 @@ impl StructureService {
         start_worker(&self.owner.inner, &mut state)?;
         Ok(identity)
     }
+    #[cfg(any(feature = "automation", test))]
+    pub fn test_budget(
+        &self, owner: &str, identity: &Identity, pages: Option<u64>,
+    ) -> TextDocumentResult<serde_json::Value> {
+        let state = lock(&self.owner.inner.state)?;
+        let job = state.jobs.get(&identity.index_generation)
+            .filter(|job| job.owner == owner && job.identity == *identity)
+            .ok_or_else(|| TextDocumentError::new("structure-generation-expired", "结构需求版本已失效"))?;
+        let mut stats = lock(&self.owner.inner.store)?.test_budget(identity.index_generation, pages)?;
+        stats["waitingForSpace"] = job.waiting_space.load(Ordering::Acquire).into();
+        Ok(stats)
+    }
+
     /// 测试窗口可将同一文档的连续修订停在指定进度，普通发行版没有该入口。
     #[cfg(feature = "automation")]
     pub fn pause_after(&self, owner: &str, identity: &Identity, through: Option<u64>) -> TextDocumentResult<()> {
@@ -356,7 +374,9 @@ impl StructureService {
         job.active.store(active, Ordering::Release);
         job.priority.store(priority.min(2), Ordering::Release);
         state.queue.retain(|queued| queued.identity != *identity);
-        if active && state.building.get(&identity.document_id) == Some(&identity.index_generation) {
+        if active && !job.waiting_space.load(Ordering::Acquire)
+            && state.building.get(&identity.document_id) == Some(&identity.index_generation)
+        {
             state.queue.push_back(job);
             start_worker(&self.owner.inner, &mut state)?;
         }
@@ -387,7 +407,7 @@ impl StructureService {
                 "结构生成已取消",
             ));
         }
-        lock(&self.owner.inner.store)?.query(identity, query)
+        lock(&self.owner.inner.store)?.query_snapshot(identity, query, Some(&job.snapshot))
     }
     /// 编辑只取消构建；最后已发布版本仍可供界面保留。关闭/移交同时释放所有版本。
     pub fn invalidate(&self, document_id: &str, release: bool) {
@@ -591,7 +611,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
                         anchors.original_position(&job.snapshot.tree, block.from_byte),
                         anchors.original_position(&job.snapshot.tree, block.to_byte - 1),
                     ) {
-                        if let Some(old) = lock(&inner.store)?.block_at(&reuse.previous.identity, from)? {
+                        if let Some(old) = lock(&inner.store)?.read_block(&reuse.previous.identity, from, Some(&reuse.previous.snapshot))? {
                             // 首尾来源均保留，且没有拆分/合并，才能沿用编辑块身份。
                             // 多标题容器内部的身份不作顺序猜测。
                             if old.mode == "semantic" && old.kind == block.kind
@@ -608,7 +628,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
             // 安全检查点可以早于实际编辑块（目录更新常回扫前一个标题）。
             // 这些前缀块仍需重解析以检查边界，但不能因此丢失身份和折叠状态。
             if block.mode == "semantic" && block.to_byte <= changed.from {
-                if let Some(old) = lock(&inner.store)?.block_at(&reuse.previous.identity, block.from_byte)? {
+                if let Some(old) = lock(&inner.store)?.read_block(&reuse.previous.identity, block.from_byte, Some(&reuse.previous.snapshot))? {
                     if old.mode == "semantic" && old.kind == block.kind
                         && old.from_byte == block.from_byte && old.to_byte == block.to_byte
                         && old.source_hash == block.source_hash
@@ -622,7 +642,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
                 continue;
             }
             let old = if block.from_byte <= changed.from {
-                lock(&inner.store)?.block_at(&reuse.previous.identity, block.from_byte)?
+                lock(&inner.store)?.read_block(&reuse.previous.identity, block.from_byte, Some(&reuse.previous.snapshot))?
             } else { None };
             if block.mode == "semantic"
                 && old.as_ref().is_some_and(|old| old.mode == "semantic"
@@ -640,7 +660,7 @@ fn step(job: &Job, inner: &Inner) -> TextDocumentResult<Work> {
                 continue;
             }
             let old_byte = block.from_byte.saturating_add_signed(-changed.delta);
-            let Some(old) = lock(&inner.store)?.block_at(&reuse.previous.identity, old_byte)?
+            let Some(old) = lock(&inner.store)?.read_block(&reuse.previous.identity, old_byte, Some(&reuse.previous.snapshot))?
             else {
                 continue;
             };
@@ -732,7 +752,17 @@ fn worker(weak: std::sync::Weak<Inner>) {
             let result = lock(&inner.store).and_then(|store| store.reclaim_batch());
             match result {
                 Ok(true) => if let Ok(mut state) = inner.state.lock() { state.reclaim_pending = true; },
-                Ok(false) => {}
+                Ok(false) => if let Ok(mut state) = inner.state.lock() {
+                    // 队列不会反复重试同一满库。旧修订或其它标签释放完毕后才恢复。
+                    let State { jobs, queue, .. } = &mut *state;
+                    for job in jobs.values() {
+                        if job.waiting_space.swap(false, Ordering::AcqRel)
+                            && job.active.load(Ordering::Acquire) && !job.cancel.load(Ordering::Acquire)
+                        {
+                            queue.push_back(job.clone());
+                        }
+                    }
+                },
                 Err(error) => crate::app_logger::warn("StructureIndex", &error.message),
             }
             reclaim_turn = false;
@@ -750,6 +780,30 @@ fn worker(weak: std::sync::Weak<Inner>) {
             fn drop(&mut self) { if let Ok(mut job) = self.0.lock() { *job = None; } }
         }
         let _execution = Execution(&inner.executing);
+        // 清理不持有调度锁。先确保有空间，再推进不可倒退的 Markdown 扫描器。
+        if job.committed.load(Ordering::Acquire) >= job.hot_through {
+            let space = lock(&inner.store).and_then(|store| {
+                let _cancel = store.cancellable(job.cancel.clone())?;
+                store.trim_cold_pages()
+            });
+            match space {
+                Ok(Space::Ready) => {}
+                Ok(reason) => {
+                    let Ok(mut state) = inner.state.lock() else { return; };
+                    state.queue.retain(|queued| queued.identity != job.identity);
+                    if !job.cancel.load(Ordering::Acquire) && job.active.load(Ordering::Acquire) {
+                        if matches!(reason, Space::Wait) {
+                            job.waiting_space.store(true, Ordering::Release);
+                        } else {
+                            state.queue.push_back(job);
+                        }
+                    }
+                    continue;
+                }
+                Err(_) if job.cancel.load(Ordering::Acquire) => continue,
+                Err(error) => crate::app_logger::warn("StructureIndex", &error.message),
+            }
+        }
         let batch = step(&job, &inner);
         // state -> store 是统一锁顺序；取消与发布不能交错留下无主派生页。
         let Ok(mut state) = inner.state.lock() else {

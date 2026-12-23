@@ -3,7 +3,7 @@ CREATE TABLE reuse(generation INTEGER NOT NULL, source_generation INTEGER NOT NU
   source_from INTEGER NOT NULL, source_to INTEGER NOT NULL, byte_delta INTEGER NOT NULL,
   line_delta INTEGER NOT NULL,
   PRIMARY KEY(generation,source_generation,source_from,source_to,byte_delta,line_delta));
-CREATE INDEX reuse_source ON reuse(source_generation);
+CREATE INDEX reuse_source ON reuse(source_generation,source_from,source_to);
 CREATE TABLE toc_baselines(document TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE structure_changes(generation INTEGER PRIMARY KEY,payload TEXT NOT NULL);
 CREATE VIEW mappings AS
@@ -12,7 +12,7 @@ CREATE VIEW mappings AS
   UNION ALL SELECT * FROM reuse;
 CREATE VIEW projected_blocks AS
   SELECT m.generation,b.generation AS source_generation,b.id,b.source_hash,b.kind,b.semantic,
-    b.start+m.byte_delta AS start,b.end+m.byte_delta AS end,b.layout,b.enhancements,b.metrics,m.byte_delta,m.line_delta
+    b.start+m.byte_delta AS start,b.end+m.byte_delta AS end,b.layout,b.enhancements,b.metrics,b.packed,m.byte_delta,m.line_delta
   FROM mappings m JOIN blocks b ON b.generation=m.source_generation
     AND b.start>=m.source_from AND b.end<=m.source_to;
 ALTER TABLE definitions ADD COLUMN block_id NOT NULL DEFAULT '';
@@ -26,9 +26,12 @@ CREATE INDEX headings_byte ON headings(generation,byte,level);
 CREATE TABLE slug_reuse(generation INTEGER NOT NULL,source_generation INTEGER NOT NULL,
  source_from INTEGER NOT NULL,source_to INTEGER NOT NULL,byte_delta INTEGER NOT NULL,
  PRIMARY KEY(generation,source_generation,source_from,source_to));
-CREATE INDEX slug_reuse_source ON slug_reuse(source_generation);
+CREATE INDEX slug_reuse_source ON slug_reuse(source_generation,source_from,source_to);
 -- 去重的回收清单与派生页共用同一 SQLite 容量上限，不持有文档快照或视图。
-CREATE TABLE retired_sources(generation INTEGER PRIMARY KEY);
+CREATE TABLE retired_sources(generation INTEGER PRIMARY KEY,
+  blocks_from INTEGER DEFAULT 0, slugs_from INTEGER DEFAULT 0);
+CREATE INDEX definitions_byte ON definitions(generation,byte);
+CREATE INDEX dependencies_byte ON dependencies(generation,byte);
 CREATE TABLE retired_views(view_id TEXT PRIMARY KEY);
 CREATE TABLE slug_dirty(generation INTEGER NOT NULL,base TEXT NOT NULL,PRIMARY KEY(generation,base));
 CREATE VIEW slug_mappings AS

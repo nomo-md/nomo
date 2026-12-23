@@ -31,7 +31,7 @@ impl SlugScan {
     }
 }
 impl Store {
-    fn share_slugs(&self, generation:u64, old:u64, from:u64, to:u64, delta:i64) -> TextDocumentResult<()> {
+    pub(super) fn share_slugs(&self, generation:u64, old:u64, from:u64, to:u64, delta:i64) -> TextDocumentResult<()> {
         if from>=to { return Ok(()); }
         // 相邻的重算标题之间往往只有正文。空映射会让后续每次链接查询遍历大量无效区间。
         self.db().prepare_cached(

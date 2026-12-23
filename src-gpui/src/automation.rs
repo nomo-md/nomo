@@ -98,8 +98,15 @@ pub(crate) fn read_document(port: crate::nomo_mark::native_port::NativeWindowPor
     if let Some(revision) = params["revision"].as_u64() {
         if revision != status.revision { return Err("修订无效".into()); }
     }
-    if matches!(method.as_str(), "progress" | "outline" | "indexPause") {
+    if matches!(method.as_str(), "progress" | "outline" | "indexPause" | "indexBudget") {
         let identity = port.manager.start_structure(&port.owner, &port.document_id, status.revision).map_err(|e| e.to_string())?;
+        if method == "indexBudget" {
+            let pages = match &params["maxPages"] {
+                Value::Null => None,
+                value => Some(value.as_u64().ok_or("容量须为 SQLite 页数")?),
+            };
+            return port.manager.structure_budget(&port.owner, &identity, pages).map_err(|e| e.to_string());
+        }
         if method == "indexPause" {
             let through = match &params["throughByte"] {
                 Value::Null => None,

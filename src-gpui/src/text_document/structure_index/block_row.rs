@@ -14,7 +14,7 @@ pub(super) const SCHEMA: &str = "
         first_line INTEGER NOT NULL, last_line INTEGER NOT NULL, fixed INTEGER NOT NULL, soft INTEGER NOT NULL,
         kind NOT NULL, mode NOT NULL, semantic INTEGER NOT NULL, layout INTEGER NOT NULL, projection TEXT,
         content_version INTEGER NOT NULL, source_hash INTEGER, metrics INTEGER NOT NULL, has_toc INTEGER NOT NULL,
-        objects INTEGER NOT NULL, enhancements TEXT, details TEXT,
+        objects INTEGER NOT NULL, enhancements TEXT, details TEXT, packed BLOB,
         PRIMARY KEY(generation,start), UNIQUE(generation,id)
     ) WITHOUT ROWID;
     CREATE INDEX blocks_incomplete ON blocks(generation,start,end) WHERE semantic=0;
@@ -23,7 +23,7 @@ pub(super) const SCHEMA: &str = "
 pub(super) const SUMMARY: &str =
     "b.id,b.start,b.end,b.first_line,b.last_line,b.fixed,b.soft,b.kind,b.mode,b.semantic,b.layout,b.projection";
 pub(super) const DETAILS: &str =
-    "b.content_version,b.source_hash,b.metrics,b.has_toc,b.objects,b.enhancements,b.details,b.generation";
+    "b.content_version,b.source_hash,b.metrics,b.has_toc,b.objects,b.enhancements,b.details,b.generation,b.packed";
 
 pub(super) const INSERT: &str = "
     INSERT OR REPLACE INTO blocks (
@@ -43,6 +43,9 @@ fn encode(names: &[&str], name: &str) -> Value {
     names.iter().position(|&key| key == name)
         .map_or_else(|| Value::Text(name.to_owned()), |i| Value::Integer(i as i64))
 }
+
+pub(super) fn paragraph() -> Value { encode(KINDS, "paragraph_open") }
+pub(super) fn semantic() -> Value { encode(MODES, "semantic") }
 
 fn decode(names: &[&str], value: Value) -> TextDocumentResult<String> {
     match value {

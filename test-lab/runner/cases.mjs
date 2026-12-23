@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile, appendFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { hashJson, hashFile, hashOutsideToc, saveJson, pause } from './common.mjs';
-import { incompleteIndex } from './indexing.mjs';
+import { incompleteIndex, pendingToc } from './indexing.mjs';
 import { assertMarkdown, inlineResults, blockResults } from './oracles.mjs';
 
 export const supportedExpectations=['exact_bytes','headings_in_body'];
@@ -18,6 +18,10 @@ export function catalogue(dataset) {
     ['selftest.failure','故障隔离注入'],['selftest.after','故障后的独立用例'],['selftest.cleanup','清理故障注入'],['selftest.cleanup-after','清理故障哨兵']]
     .map(([id,title])=>({id,title,kind:id,samples:[small],suites:id.startsWith('selftest.')?[id.includes('cleanup')?'selftest-cleanup':'selftest']:[id.split('.')[0],'standard'],tags:[id.split('.')[0]]}));
   behavior.push({id:'indexing.partial',title:'索引停在 30% 时的编辑和保存',kind:'indexing.partial',
+    samples:[small],suites:['indexing'],tags:['indexing','history','persistence']});
+  behavior.push({id:'indexing.toc',title:'索引暂停时保护手写目录和更新标题',kind:'indexing.toc',
+    samples:[small],suites:['indexing'],tags:['indexing','toc','persistence']});
+  behavior.push({id:'indexing.capacity',title:'小容量索引中的撤销和按需恢复',kind:'indexing.capacity',
     samples:[small],suites:['indexing'],tags:['indexing','history','persistence']});
   const specs=[['blank',/真正空白/],['text',/05_.*05MiB/],['mixed',/06_.*01MiB/],['images',/图文瀑布流/],['diagrams',/七类Mermaid/],['code',/29种代码语言/]];
   const performance=specs.flatMap(([id,pattern])=>{const sample=select(pattern);return sample?[{id:`performance.${id}`,title:`性能：${sample.path}`,kind:'performance',samples:[sample],suites:['performance'],tags:['performance',id]}]:[];});
@@ -46,7 +50,9 @@ export async function executeCase(test,host,root,config,result) {
   const scratch=join(root,'scratch.md'),path=join(root,test.samples[0].path);
   const open=async path=>(await call('open',{path})).activeTabId;
   const reset=async text=>{await writeFile(scratch,text);return open(scratch);};
-  if(test.kind==='indexing.partial')return incompleteIndex(host,join(root,'incomplete-index.md'),check,truth,config.stressTimeoutMs);
+  if(test.kind==='indexing.toc')return pendingToc(host,join(root,'held-toc.md'),check,truth,config.stressTimeoutMs);
+  if(test.kind==='indexing.partial'||test.kind==='indexing.capacity')
+    return incompleteIndex(host,join(root,'incomplete-index.md'),check,truth,config.stressTimeoutMs,test.kind==='indexing.capacity');
   const initial=await wait('editable');await wait('indexed');
   const mark='nomo_test_marker_42';
   const replace=async(fromByte,toByte,text)=>{await call('select',{fromByte,toByte});await call('insert',{text});};

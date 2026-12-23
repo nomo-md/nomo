@@ -6,6 +6,10 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 #[path = "block_row.rs"]
 mod block_row;
+#[path = "cold.rs"]
+mod cold;
+pub(super) use cold::Space;
+use crate::text_document::chunk_reader::DocumentSnapshot;
 #[path = "outline.rs"]
 mod outline;
 #[path = "reclaim.rs"]
@@ -181,6 +185,7 @@ pub struct Response {
 /// 新旧版本和中间事务合计不超过 512 MiB。容量失败仍能回滚并保留已发布视图。
 pub struct Store {
     connection: Option<Connection>,
+    pressure: cold::Pressure,
     path: PathBuf,
     cancellation: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
@@ -223,6 +228,7 @@ impl Store {
             connection: None,
             path,
             cancellation: Default::default(),
+            pressure: Default::default(),
         }
     }
     pub fn open(path: PathBuf) -> TextDocumentResult<Self> {
@@ -252,6 +258,7 @@ impl Store {
             connection: Some(db),
             path,
             cancellation: Default::default(),
+            pressure: Default::default(),
         })
     }
     fn db(&self) -> &Connection {
@@ -301,7 +308,13 @@ impl Store {
             .map_err(sql)?;
         Ok(())
     }
-    pub fn block_at(&self, identity: &Identity, byte: u64) -> TextDocumentResult<Option<Block>> {
+    #[cfg(test)]
+    fn block_at(&self, identity: &Identity, byte: u64) -> TextDocumentResult<Option<Block>> {
+        self.read_block(identity, byte, None)
+    }
+    pub(super) fn read_block(
+        &self, identity: &Identity, byte: u64, snapshot: Option<&DocumentSnapshot>,
+    ) -> TextDocumentResult<Option<Block>> {
         let Some((source, start, _, bytes, lines)) = self.source_span(identity.index_generation, byte)? else {
             return Ok(None);
         };
@@ -311,7 +324,8 @@ impl Store {
         )).map_err(sql)?;
         let mut rows = statement.query(params![source, start]).map_err(sql)?;
         let Some(row) = rows.next().map_err(sql)? else { return Ok(None); };
-        Ok(Some(project(block_row::block(self.db(), row, identity.revision)?, identity.revision, bytes, lines)))
+        let mut blocks = cold::blocks(self.db(), row, identity.revision, bytes, lines, snapshot)?;
+        Ok(blocks.find(|block| block.from_byte <= byte && byte < block.to_byte))
     }
     /// 展平映射到实际存储片段；私有页可共享，但不形成修订链或复制整个后缀。
     pub fn reuse_range(
@@ -324,13 +338,16 @@ impl Store {
         line_delta: i64,
     ) -> TextDocumentResult<()> {
         if from >= to { return Ok(()); }
+        let tx = self.db().unchecked_transaction().map_err(sql)?;
+        if from > 0 { self.split_page(previous.index_generation, from, false)?; }
+        self.split_page(previous.index_generation, to, true)?;
         self.db().execute("INSERT OR IGNORE INTO reuse SELECT ?1,m.source_generation,MAX(m.source_from,?3-m.byte_delta),MIN(m.source_to,?4-m.byte_delta),m.byte_delta+?5,m.line_delta+?6 FROM mappings m WHERE m.generation=?2 AND m.source_from+m.byte_delta<?4 AND m.source_to+m.byte_delta>?3 AND EXISTS(SELECT 1 FROM blocks b WHERE b.generation=m.source_generation AND b.start>=MAX(m.source_from,?3-m.byte_delta) AND b.start<MIN(m.source_to,?4-m.byte_delta) AND b.end<=MIN(m.source_to,?4-m.byte_delta))",params![identity.index_generation,previous.index_generation,from,to,byte_delta,line_delta]).map_err(sql)?;
         // 来源全部语义完整时，任意子区间都完整，无需在编辑路径遍历共享块。
         self.db().execute("UPDATE generations SET semantic=NOT EXISTS(
             SELECT 1 FROM projected_blocks WHERE generation=?1 AND semantic=0)
             WHERE generation=?1 AND semantic=1 AND (SELECT semantic FROM generations WHERE generation=?2)=0",
             params![identity.index_generation, previous.index_generation]).map_err(sql)?;
-        Ok(())
+        tx.commit().map_err(sql)
     }
     /// 只有重名时才需要记录下一个编号。正常发布、前缀拼接与增量修订共用同一去重规则。
     fn next_slug(
@@ -525,35 +542,43 @@ impl Store {
         let span = self.source_span(generation, from)?;
         let Some((source, start, end, bytes, lines)) = span else { return Ok(Vec::new()); };
         let mut page = db.prepare_cached(&format!(
-            "SELECT {} FROM blocks b WHERE generation=?1 AND start>=?2 AND start<MIN(?3,?4-?5)
+            "SELECT {},b.packed FROM blocks b WHERE generation=?1 AND start>=?2 AND start<MIN(?3,?4-?5)
              AND end<=?3 ORDER BY start LIMIT ?6", block_row::SUMMARY,
         )).map_err(sql)?;
         let mut rows = page.query(params![source, start, end, to, bytes, PAGE_ITEMS]).map_err(sql)?;
         let mut result = Vec::with_capacity(PAGE_ITEMS);
         let mut expected = start;
         let mut used = 0;
-        while let Some(row) = rows.next().map_err(sql)? {
-            let mut block = block_row::summary(row)?;
-            if block.from_byte != expected { break; }
-            let size = std::mem::size_of::<BlockSummary>() + block.id.len() + block.kind.len()
-                + block.mode.len() + block.code_slice.as_ref().map_or(0, |code| code.language.len());
-            if used + size > PAGE_BYTES {
-                if result.is_empty() {
-                    return Err(TextDocumentError::new("structure-page-limit", "单项分组信息超过分页预算"));
+        'page: while let Some(row) = rows.next().map_err(sql)? {
+            for mut block in cold::summaries(row)? {
+                if block.from_byte != expected { break 'page; }
+                expected = block.to_byte;
+                if block.to_byte.saturating_add_signed(bytes) <= from { continue; }
+                if block.from_byte.saturating_add_signed(bytes) >= to || result.len() == PAGE_ITEMS { break 'page; }
+                let size = std::mem::size_of::<BlockSummary>() + block.id.len() + block.kind.len()
+                    + block.mode.len() + block.code_slice.as_ref().map_or(0, |code| code.language.len());
+                if used + size > PAGE_BYTES {
+                    if result.is_empty() {
+                        return Err(TextDocumentError::new("structure-page-limit", "单项分组信息超过分页预算"));
+                    }
+                    break 'page;
                 }
-                break;
+                used += size;
+                block.from_byte = block.from_byte.saturating_add_signed(bytes);
+                block.to_byte = block.to_byte.saturating_add_signed(bytes);
+                block.from_line = block.from_line.saturating_add_signed(lines);
+                block.to_line = block.to_line.saturating_add_signed(lines);
+                result.push(block);
             }
-            used += size;
-            expected = block.to_byte;
-            block.from_byte = block.from_byte.saturating_add_signed(bytes);
-            block.to_byte = block.to_byte.saturating_add_signed(bytes);
-            block.from_line = block.from_line.saturating_add_signed(lines);
-            block.to_line = block.to_line.saturating_add_signed(lines);
-            result.push(block);
         }
         Ok(result)
     }
     pub fn query(&self, identity: &Identity, query: Query) -> TextDocumentResult<Response> {
+        self.query_snapshot(identity, query, None)
+    }
+    pub(super) fn query_snapshot(
+        &self, identity: &Identity, query: Query, snapshot: Option<&DocumentSnapshot>,
+    ) -> TextDocumentResult<Response> {
         if self.connection.is_none() {
             return Err(TextDocumentError::new(
                 "structure-generation-expired",
@@ -648,72 +673,78 @@ impl Store {
                 let mut statement = db.prepare_cached(&format!(
                     "SELECT {},{},m.byte_delta,m.line_delta FROM mappings m
                      JOIN blocks b ON b.generation=m.source_generation
-                       AND b.start>=MAX(m.source_from,?2-m.byte_delta,COALESCE((
+                       AND b.start>=MAX(m.source_from,COALESCE((
                            SELECT start FROM blocks p WHERE p.generation=m.source_generation
-                            AND p.start<=?3-m.byte_delta ORDER BY p.start DESC LIMIT 1),m.source_from))
-                       AND b.start<MIN(m.source_to,?4-m.byte_delta) AND b.end<=m.source_to AND b.end>?3-m.byte_delta
+                            AND p.start<=MAX(?2,?3)-m.byte_delta ORDER BY p.start DESC LIMIT 1),m.source_from))
+                       AND b.start<MIN(m.source_to,?4-m.byte_delta) AND b.end<=m.source_to AND b.end>MAX(?2,?3)-m.byte_delta
                      WHERE m.generation=?1{filter}
-                     ORDER BY b.start+m.byte_delta LIMIT 257", block_row::SUMMARY, block_row::DETAILS,
+                     ORDER BY b.start+m.byte_delta LIMIT 258", block_row::SUMMARY, block_row::DETAILS,
                 )).map_err(sql)?;
                 let mut rows = statement.query(params![generation, ordinal, from_byte, to_byte]).map_err(sql)?;
                 let mut bytes = 2048;
-                while let Some(row) = rows.next().map_err(sql)? {
-                    let block = project(block_row::block(self.db(), row, identity.revision)?, identity.revision,
-                        row.get("byte_delta").map_err(sql)?, row.get("line_delta").map_err(sql)?);
-                    let index = block.from_byte;
-                    let payload = serde_json::to_string(&block).map_err(sql)?;
-                    if response.items.len() == PAGE_ITEMS
-                        || (!response.items.is_empty() && bytes + payload.len() > PAGE_BYTES - 2048)
-                    {
-                        response.next = Some(Cursor {
-                            generation,
-                            ordinal: index,
-                            offset: 0,
-                        });
-                        break;
+                'page: while let Some(row) = rows.next().map_err(sql)? {
+                    if !toc && response.items.is_empty() {
+                        self.keep_window(row.get("generation").map_err(sql)?, row.get("start").map_err(sql)?);
                     }
-                    if payload.len() > PAGE_BYTES - 4096 || offset > 0 {
-                        if !response.items.is_empty() {
+                    let blocks = cold::blocks(db, row, identity.revision,
+                        row.get("byte_delta").map_err(sql)?, row.get("line_delta").map_err(sql)?, snapshot)?;
+                    for block in blocks {
+                        if block.from_byte < ordinal || block.to_byte <= from_byte || block.from_byte >= to_byte { continue; }
+                        let index = block.from_byte;
+                        let payload = serde_json::to_string(&block).map_err(sql)?;
+                        if response.items.len() == PAGE_ITEMS
+                            || (!response.items.is_empty() && bytes + payload.len() > PAGE_BYTES - 2048)
+                        {
                             response.next = Some(Cursor {
                                 generation,
                                 ordinal: index,
                                 offset: 0,
                             });
-                            break;
+                            break 'page;
                         }
-                        if offset >= payload.len() || !payload.is_char_boundary(offset) {
-                            return Err(TextDocumentError::new(
-                                "structure-cursor-invalid",
-                                "结构续取偏移无效",
-                            ));
+                        if payload.len() > PAGE_BYTES - 4096 || offset > 0 {
+                            if !response.items.is_empty() {
+                                response.next = Some(Cursor {
+                                    generation,
+                                    ordinal: index,
+                                    offset: 0,
+                                });
+                                break 'page;
+                            }
+                            if offset >= payload.len() || !payload.is_char_boundary(offset) {
+                                return Err(TextDocumentError::new(
+                                    "structure-cursor-invalid",
+                                    "结构续取偏移无效",
+                                ));
+                            }
+                            // JSON string 转义最坏六倍，给响应身份与字段留足空间。
+                            let mut end = (offset + (PAGE_BYTES - 4096) / 6).min(payload.len());
+                            while !payload.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            response.fragment = Some(payload[offset..end].to_owned());
+                            response.next = Some(Cursor {
+                                generation,
+                                ordinal: if end == payload.len() {
+                                    index + 1
+                                } else {
+                                    index
+                                },
+                                offset: if end == payload.len() { 0 } else { end },
+                            });
+                            break 'page;
                         }
-                        // JSON string 转义最坏六倍，给响应身份与字段留足空间。
-                        let mut end = (offset + (PAGE_BYTES - 4096) / 6).min(payload.len());
-                        while !payload.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        response.fragment = Some(payload[offset..end].to_owned());
-                        response.next = Some(Cursor {
-                            generation,
-                            ordinal: if end == payload.len() {
-                                index + 1
-                            } else {
-                                index
-                            },
-                            offset: if end == payload.len() { 0 } else { end },
-                        });
-                        break;
+                        bytes += payload.len();
+                        response
+                            .items
+                            .push(serde_json::from_str(&payload).map_err(sql)?);
                     }
-                    bytes += payload.len();
-                    response
-                        .items
-                        .push(serde_json::from_str(&payload).map_err(sql)?);
                 }
                 if response.next.is_none()
                     && response.state == "building"
                     && response.indexed_bytes < to_byte
                 {
-                    let (last,raw) = self.block_at(identity, response.indexed_bytes.saturating_sub(1))?
+                    let (last,raw) = self.read_block(identity, response.indexed_bytes.saturating_sub(1), snapshot)?
                         .map_or((0,false), |block| (block.from_byte, block.mode == "raw"));
                     response.next = Some(Cursor {
                         generation,
@@ -778,48 +809,41 @@ impl Store {
                 ..
             } => {
                 let size = group_size.clamp(1, 1 << 30);
-                let mut statement=db.prepare("SELECT start,start,end,layout,enhancements,metrics FROM projected_blocks WHERE generation=?1 AND start>=?2 AND end>?3 AND start<?4 ORDER BY start LIMIT ?5").map_err(sql)?;
-                let rows = statement
-                    .query_map(
-                        params![
-                            generation,
-                            ordinal,
-                            from_byte,
-                            to_byte,
-                            (size * PAGE_ITEMS as u64).min(65536)
-                        ],
-                        |r| {
-                            Ok((
-                                r.get::<_, u64>(0)?,
-                                r.get::<_, u64>(1)?,
-                                r.get::<_, u64>(2)?,
-                                r.get::<_, u64>(3)?,
-                                r.get::<_, Option<String>>(4)?,
-                                r.get::<_, bool>(5)?,
-                            ))
-                        },
-                    )
-                    .map_err(sql)?;
+                let mut statement = db.prepare(
+                    "SELECT start,end,layout,enhancements,metrics,packed FROM projected_blocks
+                     WHERE generation=?1 AND end>MAX(?2,?3) AND start<?4 ORDER BY start LIMIT ?5"
+                ).map_err(sql)?;
+                let limit = (size * PAGE_ITEMS as u64).min(65536);
+                let mut rows = statement.query(params![generation, ordinal, from_byte, to_byte, limit + 1]).map_err(sql)?;
                 let mut group: Option<(u64, u64, u64, u64, u64, Enhancements, bool)> = None;
-                for row in rows {
-                    let (i, from, to, layout, enhancements, complete) = row.map_err(sql)?;
-                    let current =
-                        group.get_or_insert((i, from, to, 0, 0, Enhancements::default(), true));
-                    current.2 = to;
-                    current.3 += 1;
-                    current.4 += layout;
-                    if let Some(enhancements) = enhancements {
-                        current.5.add(&serde_json::from_str(&enhancements).map_err(sql)?);
-                    }
-                    current.6 &= complete;
-                    response.next = Some(Cursor {
-                        generation,
-                        ordinal: i + 1,
-                        offset: 0,
-                    });
-                    if current.3 == size {
-                        let g = group.take().unwrap();
-                        response.items.push(json!({"ordinal":g.0,"fromByte":g.1,"toByte":g.2,"blockCount":g.3,"layoutUnits":g.4,"enhancements":g.5,"metricsComplete":g.6}));
+                let mut count = 0;
+                'page: while let Some(row) = rows.next().map_err(sql)? {
+                    let layout: u64 = row.get(2).map_err(sql)?;
+                    let enhancements: Option<String> = row.get(3).map_err(sql)?;
+                    let complete: bool = row.get(4).map_err(sql)?;
+                    for (from, to) in cold::geometry(row, row.get(0).map_err(sql)?, row.get(1).map_err(sql)?)? {
+                        if from < ordinal || to <= from_byte || from >= to_byte { continue; }
+                        if count == limit { break 'page; }
+                        count += 1;
+                        let i = from;
+                        let current =
+                            group.get_or_insert((i, from, to, 0, 0, Enhancements::default(), true));
+                        current.2 = to;
+                        current.3 += 1;
+                        current.4 += layout;
+                        if let Some(enhancements) = &enhancements {
+                            current.5.add(&serde_json::from_str(enhancements).map_err(sql)?);
+                        }
+                        current.6 &= complete;
+                        response.next = Some(Cursor {
+                            generation,
+                            ordinal: i + 1,
+                            offset: 0,
+                        });
+                        if current.3 == size {
+                            let g = group.take().unwrap();
+                            response.items.push(json!({"ordinal":g.0,"fromByte":g.1,"toByte":g.2,"blockCount":g.3,"layoutUnits":g.4,"enhancements":g.5,"metricsComplete":g.6}));
+                        }
                     }
                 }
                 if let Some(g) = group {
@@ -1328,6 +1352,68 @@ mod tests {
         while store.reclaim_batch().unwrap() {}
         assert_eq!(rows("outline_views"), 0);
         assert!(store.toc_baseline("doc", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn retiring_most_of_a_source_keeps_only_union_of_shared_sections_and_folds() {
+        let mut store = store();
+        let old = Identity::new("doc".into(), 0, 1);
+        let left = Identity::new("doc".into(), 1, 2);
+        let right = Identity::new("doc".into(), 2, 3);
+        let mut source = String::new();
+        let mut starts = vec![];
+        for i in 0..300 {
+            starts.push(source.len() as u64);
+            source += &format!("# Head {i}\n\n[ref][r{i}]\n\n[r{i}]: /{i}\n\n");
+        }
+        let end = source.len() as u64;
+        starts.push(end);
+        let blocks = Scanner::new(0, 0, 1).push(&source, true).unwrap().blocks;
+        store.create(&old, end).unwrap();
+        store.publish(&old, &blocks, end, true).unwrap();
+        let mut at = 0;
+        while let Some(next) = store.calibrate(&old, at).unwrap() { at = next; }
+        let fold = blocks.iter().find(|b| b.from_byte == starts[298]).unwrap();
+        let open = store.query(&old, Query::OpenOutline { default_level: 6 }).unwrap();
+        let view_id = open.items[0]["viewId"].as_str().unwrap().to_owned();
+        store.query(&old, Query::SetOutlineFold {
+            view_id: view_id.clone(), heading_id: format!("{}:0", fold.id), collapsed: true,
+        }).unwrap();
+        for (id, lo, hi) in [(&left, 297, 299), (&right, 298, 300)] {
+            let length = starts[hi] - starts[lo];
+            store.create(id, length).unwrap();
+            let delta = -(starts[lo] as i64);
+            store.reuse_range(id, &old, starts[lo], starts[hi], delta, -(lo as i64 * 6)).unwrap();
+            store.share_slugs(id.index_generation, 1, starts[lo], starts[hi], delta).unwrap();
+            store.publish(id, &[], length, true).unwrap();
+        }
+        let rows = |table: &str| store.db().query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE generation=1"), [], |r| r.get::<_, usize>(0),
+        ).unwrap();
+        for table in ["headings", "definitions", "dependencies", "heading_slugs"] {
+            assert_eq!(rows(table), 300, "{table}");
+        }
+        for (generation, lo) in [(1, 297), (2, 298)] {
+            store.retire(None, &[generation]).unwrap();
+            while store.reclaim_batch().unwrap() {}
+            for table in ["headings", "definitions", "dependencies", "heading_slugs"] {
+                assert_eq!(rows(table), 300 - lo, "{table}");
+            }
+            assert_eq!(rows("blocks"), blocks.iter().filter(|b| b.from_byte >= starts[lo]).count());
+            let outline = store.query(&right, Query::Outline { cursor: None }).unwrap();
+            assert_eq!(outline.items.len(), 2);
+            assert_eq!(outline.items[0]["title"], "Head 298");
+            assert_eq!(outline.items[1]["id"], "head-299");
+            assert_eq!(store.block_at(&right, 0).unwrap().unwrap().id, fold.id);
+            assert!(store.db().query_row("SELECT collapsed FROM outline_folds WHERE view_id=?1",
+                [&view_id], |row| row.get::<_, bool>(0)).unwrap());
+        }
+        store.retire(Some("doc"), &[3]).unwrap();
+        while store.reclaim_batch().unwrap() {}
+        for table in ["blocks", "headings", "definitions", "dependencies", "heading_slugs"] {
+            assert_eq!(rows(table), 0);
+        }
+        assert_eq!(store.db().query_row("SELECT COUNT(*) FROM outline_folds", [], |r| r.get::<_, u64>(0)).unwrap(), 0);
     }
 
     #[test]
