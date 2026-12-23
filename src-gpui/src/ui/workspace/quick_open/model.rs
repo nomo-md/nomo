@@ -29,6 +29,7 @@ pub(super) struct Item {
     pub path: PathBuf,
     pub dirty: bool,
     pub current: bool,
+    pub restore_tabs: usize,
     pub favorite: bool,
     pub group: Option<String>,
     pub archived: bool,
@@ -42,7 +43,7 @@ impl Item {
     ) -> Self {
         Self {
             scope, label, detail, target, path, dirty: false, current: false,
-            favorite: false, group: None, archived: false, root: false, recent: false,
+            restore_tabs: 0, favorite: false, group: None, archived: false, root: false, recent: false,
         }
     }
 }

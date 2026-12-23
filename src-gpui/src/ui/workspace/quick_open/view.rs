@@ -126,15 +126,28 @@ impl Picker {
             item.detail = if item.detail.is_empty() { filename.to_string() }
                 else { format!("{} / {filename}", item.detail) };
         }
+        let folder_hint: Option<SharedString> = if folder && item.current {
+            Some(locale.app_text("quickOpen.current").into())
+        } else if item.restore_tabs > 1 {
+            Some(locale.app_format("quickOpen.restoreTabs", &[("count", &item.restore_tabs.to_string())]).into())
+        } else { None };
+        // 提示紧跟文件夹名，给右侧的悬停预览和路径留出空间。
+        let detail_width = if folder_hint.is_some() { 0.28 } else { 0.43 };
+        let name = div().min_w_0().truncate().text_size(px(14.)).child(item.label.clone());
+        let title = if let Some(hint) = folder_hint {
+            div().min_w_0().flex_1().flex().items_center().gap(px(7.)).child(name)
+                .child(div().flex_none().max_w(gpui::relative(0.65)).truncate()
+                    .text_size(px(11.)).text_color(theme.accent_strong).child(hint))
+        } else { name.flex_1() };
         let row = div().id(("quick-row", index)).group("quick-entry").size_full().rounded(px(7.))
             .flex().items_center().gap(px(9.)).pl(px(10.)).pr(px(12.)).cursor_pointer()
             .border_1().border_color(gpui::transparent_black())
             .when(selected, |el| el.bg(theme.surface).border_color(theme.border))
             .when(!selected, |el| el.hover(|s| s.bg(theme.hover)))
             .child(mark)
-            .child(div().min_w_0().flex_1().truncate().text_size(px(14.)).child(item.label.clone()))
+            .child(title)
             .when(item.dirty, |el| el.child(div().size(px(6.)).flex_none().rounded_full().bg(theme.accent)))
-            .when(item.current || (item.archived && self.scope != Scope::Archive), |el| el.child(div().flex_none().text_size(px(11.)).text_color(theme.accent_strong)
+            .when((!folder && item.current) || (item.archived && self.scope != Scope::Archive), |el| el.child(div().flex_none().text_size(px(11.)).text_color(theme.accent_strong)
                 .child(locale.app_text(if item.archived { "home.archived" } else { "quickOpen.current" }))))
             .when(!item.detail.is_empty() || item.group.is_some(), |el| {
                 let hint = match &item.group {
@@ -142,7 +155,7 @@ impl Picker {
                     Some(group) => group.clone(),
                     None => item.detail.clone(),
                 };
-                el.child(div().min_w_0().max_w(gpui::relative(0.43)).text_size(px(12.)).text_color(theme.muted)
+                el.child(div().min_w_0().max_w(gpui::relative(detail_width)).text_size(px(12.)).text_color(theme.muted)
                     .whitespace_nowrap().overflow_hidden().text_ellipsis_start().child(hint))
             })
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Choice::Select(target.clone()))))

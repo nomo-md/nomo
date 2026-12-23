@@ -12,7 +12,11 @@ pub(super) struct TabState {
     pub current: bool,
 }
 
-pub(super) fn collect(snapshot: &Snapshot, tabs: &HashMap<PathBuf, TabState>) -> Vec<Item> {
+pub(super) fn collect(
+    snapshot: &Snapshot, tabs: &HashMap<PathBuf, TabState>,
+    current_folder: Option<&Path>, folder_tabs: &HashMap<PathBuf, usize>,
+) -> Vec<Item> {
+    let current_folder = current_folder.map(record_path);
     let catalog = &snapshot.catalog;
     let favorites: HashSet<_> = snapshot.favorites.iter().map(|f| (f.path.as_path(), f.directory)).collect();
     let recent: HashSet<_> = snapshot.recent.iter().map(|entry| entry.path.as_path()).collect();
@@ -35,7 +39,14 @@ pub(super) fn collect(snapshot: &Snapshot, tabs: &HashMap<PathBuf, TabState>) ->
             (label, Target::File(path.clone()))
         };
         let mut item = Item::new(scope, label, String::new(), target, path.clone());
-        if !folder && let Some(tab) = tabs.get(record_path(path).as_ref()) {
+        let key = record_path(path);
+        if folder {
+            item.current = current_folder.as_deref() == Some(key.as_ref());
+            // 收藏的子目录可能只是定位到文件树，不能把所属目录的标签算在它名下。
+            if !item.current && matches!(item.target, Target::Folder(_)) {
+                item.restore_tabs = folder_tabs.get(key.as_ref()).copied().unwrap_or_default();
+            }
+        } else if let Some(tab) = tabs.get(key.as_ref()) {
             item.target = Target::Tab(tab.key);
             item.current = tab.current;
             item.dirty = tab.dirty;
@@ -90,6 +101,23 @@ mod tests {
     }
 
     #[test]
+    fn folder_hints_distinguish_current_root_saved_tabs_and_favorite_subfolders() {
+        let mut snapshot = Snapshot::default();
+        snapshot.folders = vec![entry("here"), entry("notes"), entry("empty")];
+        snapshot.catalog.roots.extend(snapshot.folders.iter().map(|e| e.path.clone()));
+        snapshot.favorites = vec![favorite("notes", true), favorite("notes/sub", true)];
+        let counts = HashMap::from([("here".into(), 6), ("notes".into(), 4), ("notes/sub".into(), 2)]);
+        let items = collect(&snapshot, &HashMap::new(), Some(Path::new("here")), &counts);
+        assert_eq!(items.len(), 5);
+        for item in &items {
+            assert_eq!(item.current, item.path == Path::new("here"));
+            assert_eq!(item.restore_tabs, if item.path == Path::new("notes") { 4 } else { 0 });
+        }
+        assert_eq!(filter(&items, Scope::All, "notes").len(), 2);
+        assert!(filter(&items, Scope::All, "4").is_empty());
+    }
+
+    #[test]
     fn favorite_keeps_its_category_but_activates_the_open_document() {
         let mut snapshot = Snapshot::default();
         let file = "notes/work/report.md";
@@ -104,7 +132,7 @@ mod tests {
             (record_path(Path::new(file)).into_owned(), TabState { key: 7, dirty: true, current: true }),
             ("only-tab.md".into(), TabState { key: 8, dirty: false, current: false }),
         ]);
-        let items = collect(&snapshot, &tabs);
+        let items = collect(&snapshot, &tabs, None, &HashMap::new());
         assert_eq!(items.len(), 4);
         assert_eq!(filter(&items, Scope::All, ""), [0, 1, 2]);
         assert!(filter(&items, Scope::All, "only-tab").is_empty());
@@ -132,7 +160,7 @@ mod tests {
         snapshot.favorites = vec![favorite("old", true), favorite("old/log.md", false)];
         snapshot.catalog.roots.extend(snapshot.folders.iter().map(|e| e.path.clone()));
         snapshot.catalog.archives.insert("old".into(), 3);
-        let items = collect(&snapshot, &HashMap::new());
+        let items = collect(&snapshot, &HashMap::new(), None, &HashMap::new());
         let archived = filter(&items, Scope::Archive, "");
         assert_eq!(archived.len(), 1);
         let root = &items[archived[0]];
@@ -152,7 +180,7 @@ mod tests {
     fn repeated_titles_get_only_the_distinguishing_directories() {
         let mut snapshot = Snapshot::default();
         snapshot.recent = vec![entry("base/a/notes/index.md"), entry("base/b/notes/index.md")];
-        let items = collect(&snapshot, &HashMap::new());
+        let items = collect(&snapshot, &HashMap::new(), None, &HashMap::new());
         assert_eq!(items[0].detail, "a / notes");
         assert_eq!(items[1].detail, "b / notes");
     }

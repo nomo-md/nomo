@@ -57,7 +57,8 @@ impl Workspace {
                 });
             }
         }
-        library::collect(&self.library.read(cx).snapshot, &tabs)
+        let current_folder = self.tree.as_ref().map(|tree| tree.root.as_path());
+        library::collect(&self.library.read(cx).snapshot, &tabs, current_folder, &Self::quick_folder_tabs(cx))
     }
 
     // 只响应已发布的记录变更，忽略队列忙闲通知。面板保持打开，保留搜索词和当前分类。

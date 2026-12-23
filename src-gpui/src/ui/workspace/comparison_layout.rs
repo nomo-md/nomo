@@ -131,6 +131,33 @@ impl Store {
     fn unclaimed(&self, id: u64) -> bool {
         !self.claims.get(&id).is_some_and(|owner| owner.upgrade().is_some())
     }
+
+    // 快速入口只读内存中的标签清单。和 for_folder 一样，最新记录即使为空或正被占用，也盖住旧记录。
+    fn quick_folder_tabs(&self) -> HashMap<PathBuf, usize> {
+        let mut counts = HashMap::new();
+        if self.importing || self.error.is_some() { return counts; }
+        for saved in self.book.windows.iter().rev() {
+            let Some(root) = &saved.folder else { continue; };
+            let path = home::library::record_path(root).into_owned();
+            counts.entry(path).or_insert_with(|| {
+                if !self.unclaimed(saved.id) { return 0; }
+                // 移走的草稿只留位置。自动补的空白页也不计入提示。
+                let documents = saved.documents.values().filter(|doc| !doc.is_placeholder()).count();
+                if !cfg!(windows) || documents < 2 { return documents; }
+                // 与 normalize 一致，旧记录中不能再组合的两个文档会分别打开。
+                let pairs = saved.items.iter().filter(|item| {
+                    let TabItem::Pair(pair) = item else { return false; };
+                    [pair.left, pair.right].iter().all(|key| saved.documents.get(key).is_some_and(|doc| {
+                        !doc.is_placeholder() && doc.path.as_deref().is_none_or(super::markdown_path)
+                    }))
+                }).count();
+                documents.saturating_sub(pairs)
+            });
+        }
+        counts.retain(|_, count| *count > 1);
+        counts
+    }
+
     fn available(&self) -> Option<&SavedLayout> {
         self.book.windows.iter().rev().find(|s| {
             (!s.items.is_empty() || s.folder.is_some()) && self.unclaimed(s.id)
@@ -357,6 +384,10 @@ impl Workspace {
     }
 
     pub(crate) fn layout_id(&self) -> u64 { self.comparison.layout.id }
+
+    pub(in crate::ui::workspace) fn quick_folder_tabs(cx: &App) -> HashMap<PathBuf, usize> {
+        cx.try_global::<Store>().map(Store::quick_folder_tabs).unwrap_or_default()
+    }
 
     pub(super) fn layout_snapshot(&self, cx: &App) -> SavedLayout {
         let mut documents = self.comparison.layout.pending.clone();
@@ -1027,6 +1058,42 @@ mod tests {
             book: LayoutBook { windows, legacy_imported: true, resume: None }, path: PathBuf::new(),
             claims: HashMap::new(), error: None, importing: false,
         }
+    }
+
+    #[test]
+    fn quick_open_only_offers_multiple_tabs_from_the_latest_folder_record() {
+        let old = layout(1, &[("a", Some("a.md")), ("b", Some("b.md"))]);
+        let mut recent = layout(2, &[("a", Some("a.md"))]);
+        recent.folder = old.folder.clone();
+        let mut records = store(vec![old, recent]);
+        assert!(records.quick_folder_tabs().is_empty());
+        records.book.windows[1].items.clear();
+        records.book.windows[1].documents.clear();
+        assert!(records.quick_folder_tabs().is_empty());
+        records.book.windows.pop();
+        assert_eq!(records.quick_folder_tabs()[Path::new("folder-1")], 2);
+        records.importing = true;
+        assert!(records.quick_folder_tabs().is_empty());
+    }
+
+    #[test]
+    fn quick_open_counts_visible_tabs_without_consuming_draft_slots() {
+        let mut saved = layout(1, &[("a", Some("a.md")), ("b", Some("b.md")), ("draft", None), ("blank", None)]);
+        saved.items = vec![
+            TabItem::Pair(Pair { left: 0, right: 1, focused: 1, ratio: 0.5 }),
+            TabItem::Single(2), TabItem::Single(3), TabItem::Single(4),
+        ];
+        saved.draft_slots.insert("moved".into(), 4);
+        let blank = saved.documents.get_mut(&3).unwrap();
+        blank.placeholder = true;
+        blank.kept_in = None;
+        blank.dirty = false;
+        blank.revision = 0;
+        let mut records = store(vec![saved.clone()]);
+        assert_eq!(records.quick_folder_tabs()[Path::new("folder-1")], if cfg!(windows) { 2 } else { 3 });
+        assert!(records.book.windows[0] == saved);
+        records.book.windows[0].documents.get_mut(&1).unwrap().path = Some("b.txt".into());
+        assert_eq!(records.quick_folder_tabs()[Path::new("folder-1")], 3);
     }
 
     #[test]
