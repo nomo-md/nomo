@@ -210,7 +210,9 @@ Linux x64 的应用内更新仅向由系统包数据库登记的 `/usr/bin/nomo`
 
 同仓库 PR 合并或未合并关闭后，`pr-merged.yml` 与预览构建使用同一并发组，先取消仍在运行的预览，再调用 `scripts/cleanup-pr-preview.sh` 清理自己的预览 Release、预览标签及预览工作流构建产物；其他 PR 的预览不受影响。发布前会再次检查 PR 状态，已关闭的 PR 不得在清理后重新发布。重复清理时，已经不存在的 Release、标签、运行或产物按已清理处理，其他 API 错误仍会失败。PR 合并不创建正式版本标签，也不触发正式发布。正式发布只能由用户推送匹配 Cargo 版本且发布说明齐全的 `v*.*.*` 标签启动。
 
-发布说明位于 `.github/release-notes/vVERSION.md`，GitHub Release 保留完整正文。应用的更新详情和更新成功弹窗优先显示 `<!-- nomo-update-summary:start -->` 与 `<!-- nomo-update-summary:end -->` 之间的简短 Markdown 总结，并附上该 Release 的完整发布日志链接；角落通知取总结中的首条列表项。没有摘要标记的旧版本仍显示安装包标题之前的内容。
+发布说明位于 `.github/release-notes/vVERSION.md`，GitHub Release 保留完整正文。应用的更新详情和更新成功弹窗优先显示 `<!-- nomo-update-summary:start -->` 与 `<!-- nomo-update-summary:end -->` 之间的简短 Markdown 总结，并附上该 Release 的完整发布日志链接。没有摘要标记的旧版本仍显示安装包标题之前的内容。
+
+启动时发现新版本，右下角提醒显示版本号和总结中首条列表的简短亮点。点击“查看更新”打开详情。点击 × 或在提醒内按 Esc 只收起本次提醒，只有“跳过此版本”会停止该版本的自动提醒。提醒在 12 秒后自动收起，鼠标悬停或键盘焦点在提醒内时暂停计时。
 
 上述资产名已对照 v0.6.2 正式 Release，RPM 包身份保持 `nomo`。预发布标签仍可使用：资产名保留完整 Cargo 版本，Linux 包内部以 `~` 表示预发布，macOS bundle 数字版本取主／次／补丁段。
 

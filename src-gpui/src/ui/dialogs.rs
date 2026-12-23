@@ -7,6 +7,7 @@ use gpui::{
     SharedString, Task, Window, div, point, prelude::*, px, relative, rgb,
 };
 use std::{future::Future, path::Path, time::{Duration, Instant}};
+pub(crate) mod compact;
 mod secondary;
 pub(crate) use secondary::{SecondaryDialog, SecondaryKind, SecondaryAction, Tone, choose};
 
