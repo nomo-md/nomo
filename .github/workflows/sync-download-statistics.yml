@@ -1,0 +1,25 @@
+name: Sync Download Statistics
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Refresh public channel download counts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: atomgit-release-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - name: Collect and publish public statistics
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+        run: python3 scripts/sync-download-statistics.py
