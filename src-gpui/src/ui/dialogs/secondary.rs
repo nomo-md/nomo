@@ -1,29 +1,49 @@
-//! 第二阶段应用弹窗：共享模态、焦点和离场生命周期，布局按旧版组件分别绘制。
+//! 文件、恢复和更新的模态布局。各页面保留业务层的响应下标。
 use super::*;
+mod update;
 use crate::ui::toolbar_i18n::UiMessage;
 use std::sync::Arc;
 
 pub(super) const REMEMBER: usize = 1 << 16;
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalKind { Clean, Conflict, Missing }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SecondaryKind {
-    External, Folder, Close, Recovery, Update, UpdateSuccess, UpdateFlow,
+    External(ExternalKind),
+    Folder,
+    Close,
+    RecoveryList,
+    Recovery { named: bool },
+    DiscardRecovery,
+    Update,
+    UpdateSuccess,
+    UpdateFlow,
     #[cfg(any(not(windows), test))]
     Export,
 }
+
+pub(super) struct Consequence {
+    title: &'static str,
+    body: &'static str,
+    accept: &'static str,
+}
+
 impl SecondaryKind {
     pub(super) fn is_update(self) -> bool { matches!(self, Self::Update | Self::UpdateSuccess | Self::UpdateFlow) }
 }
 #[derive(Clone, Copy)]
-pub(crate) enum Tone { Normal, Primary, Accent, TextAccent, Quiet, Warning, Danger, DangerSoft }
+pub(crate) enum Tone { Normal, Primary, Quiet, Danger }
 pub(crate) struct SecondaryAction {
     pub label: UiMessage,
     pub icon: IconName,
     pub tone: Tone,
+    pub detail: Option<UiMessage>,
     pub(super) mnemonic: Option<char>,
 }
 impl SecondaryAction {
     pub(crate) fn new(label: impl Into<UiMessage>, icon: IconName, tone: Tone) -> Self {
-        Self { label: label.into(), icon, tone, mnemonic: None }
+        Self { label: label.into(), icon, tone, detail: None, mnemonic: None }
     }
 
     pub(crate) fn with_mnemonic(mut self, key: char) -> Self {
@@ -31,8 +51,9 @@ impl SecondaryAction {
         self
     }
 
-    fn button_label(&self, locale: ToolbarLocale) -> SharedString {
-        mnemonic_label(self.label.render(locale), self.mnemonic)
+    pub(crate) fn with_detail(mut self, detail: UiMessage) -> Self {
+        self.detail = Some(detail);
+        self
     }
 }
 pub(crate) struct SecondaryDialog {
@@ -47,14 +68,60 @@ pub(crate) struct SecondaryDialog {
     pub leading: Vec<UiMessage>,
 }
 impl SecondaryDialog {
-    fn width(&self) -> f32 { match self.kind {
-        SecondaryKind::External => 560.0, SecondaryKind::Folder => 420.0,
-        #[cfg(any(not(windows), test))]
-        SecondaryKind::Export => 360.0,
-        SecondaryKind::Close | SecondaryKind::Recovery => 392.0, _ => 640.0,
-    } }
-    pub(super) fn backdrop(&self) -> f32 { if self.kind == SecondaryKind::Folder { 0.45 } else if self.kind.is_update() {0.32} else { 0.34 } }
+    // 对应业务响应下标，展示顺序与工作区处理结果解耦。
+    fn footer_order(&self) -> Vec<usize> {
+        match self.kind {
+            SecondaryKind::Folder => vec![self.leading.len() + 1, self.leading.len()],
+            SecondaryKind::Close => (0..self.actions.len()).rev().collect(),
+            SecondaryKind::External(ExternalKind::Conflict) => vec![3, 1],
+            SecondaryKind::External(_) => vec![3, 0],
+            SecondaryKind::RecoveryList => vec![self.cancel],
+            SecondaryKind::Recovery { .. } => vec![2, 0, 1],
+            SecondaryKind::DiscardRecovery => vec![0, 1],
+            #[cfg(any(not(windows), test))]
+            SecondaryKind::Export => vec![1, 0],
+            _ => (0..self.actions.len()).collect(),
+        }
+    }
+
+    fn extra_order(&self) -> &'static [usize] {
+        match self.kind {
+            SecondaryKind::External(ExternalKind::Conflict) => &[2, 0],
+            SecondaryKind::External(_) => &[1, 2],
+            _ => &[],
+        }
+    }
+
+    fn has_close_button(&self) -> bool {
+        matches!(self.kind, SecondaryKind::Folder | SecondaryKind::Close | SecondaryKind::Recovery { .. })
+    }
+
+    pub(super) fn default_control(&self) -> usize {
+        match self.kind {
+            SecondaryKind::External(ExternalKind::Conflict) | SecondaryKind::Recovery { .. } => 1,
+            SecondaryKind::Folder => self.leading.len(),
+            SecondaryKind::RecoveryList => 0,
+            kind if kind.is_update() => self.actions.len(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn consequence(&self, index: usize) -> Option<Consequence> {
+        let (title, body, accept) = match (self.kind, index) {
+            (SecondaryKind::External(ExternalKind::Conflict), 0) =>
+                ("compact.reloadTitle", "compact.reloadBody", "compact.reload"),
+            (SecondaryKind::External(ExternalKind::Clean | ExternalKind::Conflict), 2) =>
+                ("compact.overwriteTitle", "compact.overwriteBody", "compact.overwrite"),
+            (SecondaryKind::External(ExternalKind::Missing), 2) =>
+                ("compact.closeLost", "compact.lostBody", "compact.dropClose"),
+            (SecondaryKind::Recovery { named: true }, 2) =>
+                ("compact.useDiskTitle", "compact.useDiskBody", "compact.useDiskGo"),
+            _ => return None,
+        };
+        Some(Consequence { title, body, accept })
+    }
 }
+
 #[derive(Clone, Copy)]
 pub(crate) struct Selection { pub index: usize, pub remember: bool }
 
@@ -71,132 +138,249 @@ pub(crate) fn choose(dialog: SecondaryDialog, window: &mut Window, cx: &mut App)
 }
 
 impl Confirmation {
-    pub(super) fn reveal_secondary_focus(&self){
-        let Some(link)=self.keyboard_choice.and_then(|index|index.checked_sub(self.actions.len()+1)) else{return;};
-        let mut offset=0;for(index,block)in self.release_notes.iter().enumerate(){if link<offset+block.link_count(){self.release_scroll.scroll_to_item(index);return;}offset+=block.link_count();}
-    }
-    pub(super) fn secondary_controls(&self,dialog:&SecondaryDialog)->Vec<usize> {
-        let mut order=Vec::new();
+    pub(super) fn reveal_secondary_focus(&self) {
+        let DialogKind::Secondary(dialog) = &self.kind else { return; };
         if dialog.kind.is_update() {
-            order.push(self.actions.len());
-            let links=self.release_notes.iter().map(NoteBlock::link_count).sum::<usize>();
-            order.extend(self.actions.len()+1..self.actions.len()+1+links);
+            self.reveal_update_focus();
+        } else if let Some(index) = self.keyboard_choice.filter(|index| *index < dialog.leading.len()) {
+            self.list_scroll.scroll_to_item(index);
         }
-        order.extend(0..self.actions.len());
-        if dialog.remember.is_some(){order.push(self.actions.len());}
+    }
+
+    pub(super) fn secondary_controls(&self, dialog: &SecondaryDialog) -> Vec<usize> {
+        if dialog.kind.is_update() { return self.update_controls(); }
+        let mut order = Vec::new();
+        if dialog.has_close_button() { order.push(self.actions.len()); }
+        order.extend(0..dialog.leading.len());
+        if dialog.remember.is_some() { order.push(REMEMBER_CONTROL); }
+        if !dialog.extra_order().is_empty() { order.push(MORE); }
+        order.extend(dialog.footer_order());
+        if self.expanded { order.extend(dialog.extra_order()); }
         order
     }
-    pub(super) fn activate_secondary_control(&mut self,index:usize,window:&mut Window,cx:&mut Context<Self>)->bool {
-        let DialogKind::Secondary(dialog)=&self.kind else{return false;};
-        if index==self.actions.len() && dialog.remember.is_some(){self.remember=!self.remember;cx.notify();window.refresh();return true;}
-        if dialog.kind.is_update() && index>=self.actions.len(){
-            if index==self.actions.len(){let cancel=dialog.cancel;self.respond(cancel,cx);}
-            else if let Some(link)=self.release_notes.iter().flat_map(|block|block.spans.iter().filter_map(|span|span.4.as_deref())).nth(index-self.actions.len()-1){cx.open_url(link);}
+
+    pub(super) fn activate_secondary_control(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let DialogKind::Secondary(dialog) = &self.kind else { return false; };
+        if dialog.kind.is_update() {
+            return self.activate_update_control(index, window, cx);
+        }
+        if index == REMEMBER_CONTROL && dialog.remember.is_some() {
+            self.remember = !self.remember;
+            cx.notify();
+            window.refresh();
+            return true;
+        }
+        if index == self.actions.len() && dialog.has_close_button() {
+            self.respond(dialog.cancel, cx);
             return true;
         }
         false
     }
-    pub(super) fn secondary_action(&self, dialog: &SecondaryDialog, index: usize, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let action = &dialog.actions[index];
-        let color = match action.tone { Tone::Warning => theme.warning, Tone::Danger | Tone::DangerSoft => theme.danger, _ => theme.accent };
-        let solid = matches!(action.tone, Tone::Primary | Tone::Warning | Tone::Danger);
-        let accent = matches!(action.tone, Tone::Accent | Tone::DangerSoft);
-        let foreground = if solid { rgb(0xffffff).into() } else if matches!(action.tone,Tone::DangerSoft){theme.danger} else if accent || matches!(action.tone,Tone::TextAccent) { theme.accent_strong } else { theme.fg };
-        let background = if solid { color } else if accent { motion::color(theme.surface, color, 0.1) } else if matches!(action.tone,Tone::Quiet){gpui::transparent_black()} else { theme.surface };
-        let border=if solid{color}else if accent{motion::color(theme.border,color,0.42)}else{theme.border};
-        let hover = self.hover[index].value();
-        let update = dialog.kind.is_update();
-        let mut button = div().id(("confirmation-action", index)).relative().min_w_0().min_h(px(if update { 32.0 } else { 36.0 })).py(px(6.0))
-            .px(px(if update { 13.0 } else { 10.0 })).flex().items_center().justify_center().gap(px(6.0))
-            .rounded(px(if update { 7.0 } else { 4.0 })).border_1().border_color(if solid{border}else{motion::color(border,if accent{color}else{motion::color(theme.border,theme.fg,0.18)},hover)})
-            .bg(if solid { background } else { motion::color(background, if accent{motion::color(theme.surface,color,0.16)}else{theme.hover}, hover) })
-            .text_color(foreground).text_size(px(if update {12.0}else if dialog.kind==SecondaryKind::Folder{13.0}else{12.5})).cursor_pointer()
-            .opacity(if solid { 1.0 - 0.1 * hover } else { 1.0 })
-            .on_hover(cx.listener(move |dialog, hovered, window, cx| {
-                if let Some(hover) = dialog.hover.get_mut(index) { hover.set(*hovered, reduced_motion(cx), Duration::from_millis(140)); cx.notify(); window.refresh(); }
+
+    fn close_button(&self, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div().id("application-dialog-close").relative().flex_none().size(dialog_px(28.))
+            .mr(dialog_px(-7.)).my(dialog_px(-3.)).cursor_pointer().flex().items_center().justify_center()
+            .rounded(dialog_px(5.)).hover(|s| s.bg(theme.hover)).tooltip(tooltip("Esc"))
+            .when(self.focus_visible(self.actions.len()), |el| el.child(focus_ring(theme)))
+            .child(icon(IconName::Close, scaled(15.), theme.muted))
+            .on_click(cx.listener(|dialog, _, _, cx| {
+                if let Some(cancel) = dialog.cancel_index() { dialog.respond(cancel, cx); }
+                cx.stop_propagation();
             }))
-            .when(dialog.kind!=SecondaryKind::Folder,|el|el.child(icon(action.icon,15.0,foreground))).child(div().min_w_0().line_height(relative(1.35)).child(action.button_label(ToolbarLocale::current(cx))))
-            .on_click(cx.listener(move |dialog, _, window, cx| { dialog.select(index, window, cx); cx.stop_propagation(); }));
-        if self.keyboard_choice == Some(index) { button = button.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(6.0)).border_2().border_color(theme.accent)); }
-        button
+    }
+
+    fn secondary_action(&self, dialog: &SecondaryDialog, index: usize, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let action = &dialog.actions[index];
+        let role = match action.tone {
+            Tone::Primary => Role::Primary,
+            Tone::Danger => Role::Danger,
+            Tone::Normal | Tone::Quiet => Role::Normal,
+        };
+        self.action_button(index, action.label.render(ToolbarLocale::current(cx)).into(), role, theme, cx)
+    }
+
+    fn remember_choice(&self, label: &UiMessage, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div().id("dialog-remember").relative().min_h(dialog_px(28.)).px(dialog_px(7.)).flex().items_center()
+            .gap(dialog_px(6.)).text_size(dialog_px(12.)).text_color(theme.muted).cursor_pointer()
+            .when(self.focus_visible(REMEMBER_CONTROL), |el| el.child(focus_ring(theme)))
+            .child(div().size(dialog_px(13.)).flex_none().flex().items_center().justify_center()
+                .rounded(dialog_px(3.)).border_1().border_color(if self.remember { theme.accent_fill } else { theme.muted })
+                .when(self.remember, |el| el.bg(theme.accent_fill).child(icon(IconName::Check, scaled(11.), theme.on_accent))))
+            .child(label.render(ToolbarLocale::current(cx)))
+            .on_click(cx.listener(|dialog, _, window, cx| {
+                dialog.activate(REMEMBER_CONTROL, window, cx);
+                cx.stop_propagation();
+            }))
+    }
+
+    fn leading_row(&self, dialog: &SecondaryDialog, index: usize, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let action = &dialog.actions[index];
+        let locale = ToolbarLocale::current(cx);
+        let name = action.label.render(locale);
+        let path = dialog.leading[index].render(locale);
+        let detail = action.detail.as_ref().map(|text| text.render(locale));
+        let hint = if path.is_empty() { name.clone() } else { path.clone() };
+        div().id(("confirmation-action", index)).relative().flex().items_center().flex_none().gap(dialog_px(9.))
+            .px(dialog_px(7.)).py(dialog_px(7.)).min_h(dialog_px(33.)).rounded(dialog_px(5.)).cursor_pointer()
+            .hover(|s| s.bg(theme.hover)).text_color(theme.fg).tooltip(tooltip(hint))
+            .when(self.focus_visible(index), |el| el.child(focus_ring(theme)))
+            .child(icon(action.icon, scaled(15.), theme.muted))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().truncate().child(name))
+                .when(!path.is_empty() && detail.is_none(), |el| el.child(div().truncate().text_size(dialog_px(12.)).text_color(theme.muted).child(path))))
+            .when_some(detail, |el, text| el.child(div().max_w(relative(0.48)).truncate().text_size(dialog_px(12.)).text_color(theme.muted).child(text)))
+            .child(icon(IconName::ChevronRight, scaled(13.), theme.muted))
+            .on_click(cx.listener(move |dialog, _, window, cx| {
+                dialog.select(index, window, cx);
+                cx.stop_propagation();
+            }))
     }
 
     pub(super) fn secondary_panel(&self, dialog: &SecondaryDialog, theme: &Theme, viewport: gpui::Size<gpui::Pixels>, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        if dialog.kind.is_update() { return self.update_panel(dialog, theme, viewport, cx); }
         let locale = ToolbarLocale::current(cx);
-        let update = dialog.kind.is_update();
-        let folder = dialog.kind == SecondaryKind::Folder;
-        let recovery = dialog.kind == SecondaryKind::Recovery;
-        let accent = if dialog.kind == SecondaryKind::External || recovery { theme.warning } else { theme.accent };
-        let mut panel = div().id("confirmation-panel").w(px(dialog.width())).flex().flex_col().overflow_y_scroll()
-            .rounded(px(if update { 14.0 } else { 8.0 })).border_1().border_color(theme.border).bg(if update { theme.surface } else { theme.app_bg })
-            .shadow(vec![BoxShadow { color: gpui::black().opacity(if theme.dark { 0.42 } else { 0.22 }), offset: point(px(0.0), px(20.0)), blur_radius: px(60.0), spread_radius: px(0.0), inset: false }])
-            .on_click(|_, _, cx| cx.stop_propagation());
-        let title = div().text_size(px(if update { 19.0 } else { 15.0 })).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.heading).child(dialog.title.render(locale));
-        if folder {
-            panel = panel.p(px(24.0)).child(title)
-                .child(div().mt(px(8.0)).mb(px(20.0)).text_size(px(12.0)).text_color(theme.muted)
-                    .font_family(crate::theme::font_for(crate::theme::Family::Mono, false, false).family).child(dialog.message.render(locale)));
-        } else {
-            let padding = if update { 22.0 } else { 18.0 };
-            let badge=div().size(px(if update {48.0}else{34.0})).flex_none().flex().items_center().justify_center()
-                .rounded(px(if update {11.0}else{4.0})).bg(accent.opacity(0.12))
-                .when(update,|el|el.child(gpui::img(crate::ui::updates::app_mark(theme.dark)).size(px(48.0))))
-                .when(!update,|el|el.child(icon(if dialog.kind==SecondaryKind::External||recovery {IconName::AlertTriangle}else{IconName::Info},18.0,accent)));
-            let copy=div().flex_1().min_w_0().child(title).child(div().mt(px(4.0)).text_size(px(if update {11.0}else{12.5})).line_height(relative(1.5)).text_color(theme.muted).child(dialog.message.render(locale)));
-            let header=div().flex().flex_none().items_start().gap(px(if update {14.0}else{12.0})).p(px(padding)).when(update,|el|el.pt(px(20.0)).pb(px(18.0)))
-                .when(update,|el|el.border_b_1().border_color(theme.border)).child(badge).child(copy)
-                .when(update,|el|el.child(div().id("application-dialog-close").size(px(30.0)).cursor_pointer().flex_none().flex().items_center().justify_center().rounded(px(7.0)).hover(|style|style.bg(theme.hover)).when(self.keyboard_choice==Some(self.actions.len()),|el|el.border_2().border_color(theme.accent)).child(icon(IconName::Close,16.0,theme.muted))
-                    .on_click(cx.listener(|dialog,_,_,cx|{if let Some(cancel)=dialog.cancel_index(){dialog.respond(cancel,cx);}cx.stop_propagation();}))));
-            panel=panel.child(header);
+        let width = if dialog.leading.is_empty() { 344. } else { 378. };
+        let mut panel = compact::panel(theme, width).id("confirmation-panel")
+            .overflow_y_scroll().on_click(|_, _, cx| cx.stop_propagation());
+        if let Some(index) = self.confirming && let Some(step) = dialog.consequence(index) {
+            let back = compact::action("dialog-back", locale.app_text("compact.back"), Role::Normal, theme)
+                .when(self.focus_visible(BACK), |el| el.child(focus_ring(theme)))
+                .on_click(cx.listener(|dialog, _, window, cx| {
+                    dialog.activate(BACK, window, cx);
+                    cx.stop_propagation();
+                }));
+            return panel.child(compact::heading(locale.app_text(step.title), theme).flex_none())
+                .child(compact::body(locale.app_text(step.body), theme).mt(dialog_px(4.)))
+                .child(compact::footer().child(back)
+                    .child(self.action_button(index, locale.app_text(step.accept).into(), Role::Danger, theme, cx)));
         }
-        if !update {if let Some(detail) = &dialog.detail { panel = panel.child(div().mx(px(18.0)).mb(px(12.0)).p(px(10.0)).rounded(px(4.0)).bg(theme.surface).text_size(px(12.0)).text_color(theme.muted).child(detail.render(locale))); }}
-        if dialog.notes.is_some() {
-            // 发布说明有 64 KiB 输入上限；这里不创建文档会话或正文渲染镜像。
-            let mut links=0usize;
-            let focused=self.keyboard_choice.and_then(|index|index.checked_sub(self.actions.len()+1));
-            let paragraphs=self.release_notes.iter().enumerate().map(|(index,block)|{let within=focused.and_then(|index|index.checked_sub(links)).filter(|index|*index<block.link_count());links+=block.link_count();block.render(index,theme,within)}).collect::<Vec<_>>();
-            panel = panel.child(div().id("release-notes-scroll").min_h_0().max_h((viewport.height - px(300.0)).max(px(80.0))).overflow_y_scroll().track_scroll(&self.release_scroll).p(px(22.0)).children(paragraphs)
-                .when(self.release_notes.is_empty(), |el| el.child(div().text_size(px(13.0)).text_color(theme.muted).child(locale.text("softwareUpdateReleaseFallback")))));
+        let message = dialog.message.render(locale);
+        let is_list = dialog.kind == SecondaryKind::RecoveryList;
+        let heading = compact::heading(dialog.title.render(locale), theme).flex_1()
+            .id("dialog-title")
+            .when(dialog.kind == SecondaryKind::Folder, |el| el.tooltip(tooltip(message.clone())));
+        panel = panel.child(div().flex_none().flex().items_center().gap(dialog_px(8.))
+            .child(heading)
+            .when(is_list, |el| el.child(div().text_size(dialog_px(12.)).text_color(theme.muted).child(message.clone())))
+            .when(dialog.has_close_button(), |el| el.child(self.close_button(theme, cx))));
+        if !message.is_empty() && !is_list && dialog.kind != SecondaryKind::Folder {
+            panel = panel.child(compact::body(message, theme).mt(dialog_px(4.)));
         }
-        let columns = if dialog.kind == SecondaryKind::External { if viewport.width <= px(400.0) {1} else if viewport.width <= px(650.0) {2} else {4} }
-            else if dialog.kind == SecondaryKind::Close && viewport.width <= px(460.0) {1} else {dialog.actions.len().max(1)};
-        let available = f32::from(viewport.width).min(dialog.width()) - 72.0;
-        let widest = dialog.actions.iter().skip(dialog.leading.len()).map(|action| action.button_label(locale).chars()
-            .map(|ch| if ch.is_ascii() { 6.5 } else { 12.5 }).sum::<f32>() + 46.0).fold(1.0_f32, f32::max);
-        let columns = columns.min(((available / widest).floor() as usize).max(1));
-        let mut actions = div().flex().flex_col().flex_none().gap(px(10.0));
-        for (index,path) in dialog.leading.iter().enumerate() {
-            panel=panel.child(self.secondary_action(dialog,index,theme,cx).h_auto().min_h(px(36.0)).mb(px(10.0)).py(px(8.0)).flex_col().items_start()
-                .child(div().text_size(px(12.0)).text_color(theme.muted).child(path.render(locale))));
+        if let Some(detail) = &dialog.detail {
+            panel = panel.child(compact::body(detail.render(locale), theme).mt(dialog_px(4.)));
         }
-        for indexes in (dialog.leading.len()..dialog.actions.len()).collect::<Vec<_>>().chunks(columns) {
-            actions = actions.child(div().flex().gap(px(10.0)).children(indexes.iter().map(|&index| self.secondary_action(dialog,index,theme,cx).flex_1())));
+        if !dialog.leading.is_empty() {
+            panel = panel.child(div().id("choice-list").flex().flex_col().flex_none()
+                .mt(dialog_px(9.)).mx(dialog_px(-7.)).max_h((viewport.height - dialog_px(158.)).clamp(dialog_px(65.), dialog_px(350.)))
+                .overflow_y_scroll().track_scroll(&self.list_scroll)
+                .children((0..dialog.leading.len()).map(|i| self.leading_row(dialog, i, theme, cx))));
         }
-        let mut footer = div().flex_none().when(!folder, |el| el.p(px(if update { 22.0 } else { 18.0 })).pt(px(if update {14.0} else {0.0})))
-            .when(update, |el| el.border_t_1().border_color(theme.border).pt(px(14.0))).child(actions);
-        if update {
-            let detail = div().flex_1().min_w_0().flex().flex_col().gap(px(6.0)).text_size(px(11.0)).line_height(relative(1.5)).text_color(theme.muted)
-                .when(viewport.width<=px(520.0), |el|el.w_full())
-                .children(dialog.detail.as_ref().map(|detail| detail.render(locale)));
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            let detail = detail.when_some(match self.update_phase { Some(crate::ui::updates::PanelPhase::Downloading(percent)) => Some(percent), _ => None },|el,percent| {
-                el.child(div().id("update-download-progress").w_full().h(px(4.0)).rounded_full().bg(theme.rail_bg).overflow_hidden()
-                    .child(div().h_full().w(relative(f32::from(percent) / 100.0)).rounded_full().bg(theme.accent_fill)))
-            });
-            footer=div().flex_none().px(px(22.0)).py(px(14.0)).border_t_1().border_color(theme.border).flex().items_center().gap(px(16.0))
-                .when(viewport.width<=px(520.0),|el|el.flex_col().items_start())
-                .child(detail)
-                .child(div().flex().flex_wrap().min_w_0().justify_end().gap(px(8.0)).children((0..dialog.actions.len()).map(|index|self.secondary_action(dialog,index,theme,cx))));
+        let mut footer = compact::footer();
+        if let Some(remember) = &dialog.remember {
+            footer = footer.child(self.remember_choice(remember, theme, cx)).child(div().flex_1());
         }
-        if let Some(label) = &dialog.remember {
-            footer = footer.child(div().id("dialog-remember").relative().mt(px(16.0)).flex().items_center().gap(px(8.0)).text_size(px(12.0)).text_color(theme.muted).cursor_pointer()
-                .child(div().relative().size(px(16.0)).flex_none().flex().items_center().justify_center().rounded(px(4.0)).border_1().border_color(if self.remember {theme.accent} else {theme.border}).bg(if self.remember {theme.accent} else {theme.app_bg})
-                    .when(self.remember, |el| el.child(icon(IconName::Check,12.0,rgb(0xffffff).into())))
-                    .when(self.keyboard_choice==Some(self.actions.len()),|el|el.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0)).rounded(px(6.0)).border_2().border_color(theme.accent))))
-                .child(label.render(locale))
-                .on_click(cx.listener(|dialog,_,window,cx| { dialog.remember=!dialog.remember; cx.notify(); window.refresh(); cx.stop_propagation(); })));
+        if !dialog.extra_order().is_empty() {
+            let key = if dialog.kind == SecondaryKind::External(ExternalKind::Conflict) { "compact.onlyOne" } else { "compact.more" };
+            footer = footer.child(self.more_button(locale.app_text(key).into(), theme, cx)).child(div().flex_1());
         }
-        panel.child(footer)
+        for index in dialog.footer_order() {
+            footer = footer.child(self.secondary_action(dialog, index, theme, cx));
+            if index == 2 && matches!(dialog.kind, SecondaryKind::Recovery { .. }) {
+                footer = footer.child(div().flex_1());
+            }
+        }
+        panel = if dialog.leading.is_empty() { panel.child(footer) } else {
+            panel.child(div().flex_none().mt(dialog_px(8.)).border_t_1().border_color(theme.border).child(footer.mt(dialog_px(7.))))
+        };
+        if self.expanded && !dialog.extra_order().is_empty() {
+            let mut more = div().flex_none().flex().flex_col().mt(dialog_px(7.)).pt(dialog_px(6.)).border_t_1().border_color(theme.border);
+            for &index in dialog.extra_order() {
+                let action = self.secondary_action(dialog, index, theme, cx)
+                    .mx(dialog_px(-7.)).justify_between().min_h(dialog_px(31.)).text_color(theme.fg)
+                    .when(dialog.consequence(index).is_some(), |el| el.child(icon(IconName::ChevronRight, scaled(13.), theme.muted)));
+                more = more.child(action);
+            }
+            panel = panel.child(more);
+        }
+        panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(kind: SecondaryKind, actions: usize, leading: usize) -> SecondaryDialog {
+        SecondaryDialog {
+            kind, title: UiMessage::raw("draft.md"), message: UiMessage::raw("test"),
+            detail: None, notes: None, cancel: actions - 1, remember: None,
+            actions: (0..actions).map(|_| SecondaryAction::new("action", IconName::FileText, Tone::Normal)).collect(),
+            leading: vec![UiMessage::raw("path"); leading],
+        }
+    }
+
+    #[test]
+    fn dialog_order_keeps_response_indexes_and_protects_overwrites() {
+        for (kind, primary, guarded) in [
+            (ExternalKind::Clean, 0, vec![2]),
+            (ExternalKind::Conflict, 1, vec![0, 2]),
+            (ExternalKind::Missing, 0, vec![2]),
+        ] {
+            let spec = sample(SecondaryKind::External(kind), 4, 0);
+            assert_eq!(spec.footer_order(), [3, primary]);
+            assert_eq!(spec.default_control(), primary);
+            assert_eq!((0..4).filter(|&i| spec.consequence(i).is_some()).collect::<Vec<_>>(), guarded);
+            let mut visible = spec.footer_order();
+            visible.extend_from_slice(spec.extra_order());
+            visible.sort_unstable();
+            assert_eq!(visible, [0, 1, 2, 3]);
+        }
+        for count in [0, 1, 3] {
+            let open = sample(SecondaryKind::Folder, count + 3, count);
+            assert_eq!(open.default_control(), count);
+            assert_eq!(open.footer_order(), [count + 1, count]);
+        }
+        assert!(sample(SecondaryKind::Recovery { named: true }, 4, 0).consequence(2).is_some());
+        assert!(sample(SecondaryKind::Recovery { named: false }, 4, 0).consequence(2).is_none());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn dialog_conflict_shortcut_and_click_require_explicit_confirmation() {
+        let mut app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(Theme::light());
+            cx.set_global(Settings::default());
+        });
+        let (dialog, cx) = app.add_window_view(|_, cx| {
+            let mut spec = sample(SecondaryKind::External(ExternalKind::Conflict), 4, 0);
+            spec.actions[2].mnemonic = Some('o');
+            let buttons = [PromptButton::new("reload"), PromptButton::new("save"),
+                PromptButton::new("overwrite"), PromptButton::cancel("ignore")];
+            Confirmation::new(DialogKind::Secondary(spec), PromptLevel::Info, "file", None, &buttons, cx)
+        });
+        cx.simulate_keystrokes("o");
+        cx.update(|_, cx| {
+            let dialog = dialog.read(cx);
+            assert_eq!(dialog.confirming, Some(2));
+            assert_eq!(dialog.keyboard_choice, Some(BACK));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|_, cx| {
+            assert!(dialog.read(cx).confirming.is_none());
+            assert_eq!(dialog.read(cx).keyboard_choice, Some(MORE));
+        });
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| {
+            dialog.activate(MORE, window, cx);
+            dialog.select(0, window, cx);
+            assert_eq!(dialog.controls(), [BACK, 0]);
+            assert!(dialog.closing.is_none());
+        }));
+        cx.simulate_keystrokes("escape escape");
+        cx.update(|_, cx| {
+            let dialog = dialog.read(cx);
+            assert!(!dialog.expanded && dialog.confirming.is_none() && dialog.closing.is_none());
+        });
     }
 }
 
@@ -212,9 +396,9 @@ impl NoteBlock {
             (range.clone(),gpui::HighlightStyle {font_weight:bold.then_some(gpui::FontWeight::SEMIBOLD),font_style:italic.then_some(gpui::FontStyle::Italic),background_color:if focus{Some(theme.accent.opacity(0.18))}else{code.then_some(theme.rail_bg)},color:link.as_ref().map(|_|theme.accent),..Default::default()})
         }).collect::<Vec<_>>();
         let text=gpui::InteractiveText::new(("release-note",index),gpui::StyledText::new(self.text.clone()).with_highlights(highlights)).on_click(ranges,move |index,_,cx|{if let Some(link)=links.get(index){cx.open_url(link);}});
-        div().mb(px(10.0)).text_size(px(if self.heading{16.0}else{13.0})).line_height(relative(1.65)).text_color(theme.fg)
+        div().mb(dialog_px(10.0)).text_size(dialog_px(if self.heading{14.0}else{13.0})).line_height(relative(1.65)).text_color(theme.fg)
             .font_weight(if self.heading{gpui::FontWeight::SEMIBOLD}else{gpui::FontWeight::NORMAL})
-            .when(self.code,|el|el.p(px(10.0)).rounded(px(4.0)).bg(theme.rail_bg).font_family(crate::theme::font_for(crate::theme::Family::Mono,false,false).family))
+            .when(self.code,|el|el.p(dialog_px(10.0)).rounded(dialog_px(4.0)).bg(theme.rail_bg).font_family(crate::theme::font_for(crate::theme::Family::Mono,false,false).family))
             .child(text).into_any_element()
     }
 }

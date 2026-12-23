@@ -1,15 +1,20 @@
-//! 旧版保存与删除确认框；只持有提示文字，通过 GPUI PromptHandle 返回选择并恢复焦点。
-use super::{components::{IconName, icon}, motion, popup::reduced_motion, toolbar_i18n::{ToolbarLocale, UiMessage}};
+//! 原生确认框；只持有提示文字，通过 GPUI PromptHandle 返回选择并恢复焦点。
+use super::{components::{IconName, icon, tooltip}, motion, popup::reduced_motion, toolbar_i18n::{ToolbarLocale, UiMessage}};
 use crate::{settings::Settings, theme::Theme};
 use gpui::{
-    App, AppContext, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, Global,
+    App, AppContext, Context, EventEmitter, FocusHandle, Focusable, Global,
     IntoElement, KeyDownEvent, MouseButton, PromptButton, PromptLevel, PromptResponse, Render,
-    SharedString, Task, Window, div, point, prelude::*, px, relative, rgb,
+    SharedString, Task, Window, div, prelude::*, px, relative,
 };
 use std::{future::Future, path::Path, time::{Duration, Instant}};
 pub(crate) mod compact;
 mod secondary;
-pub(crate) use secondary::{SecondaryDialog, SecondaryKind, SecondaryAction, Tone, choose};
+use compact::{Role, dialog_px, scaled};
+// 真实响应沿用原下标。仅在弹窗内部使用的控件不传给 PromptHandle。
+const MORE: usize = usize::MAX;
+const BACK: usize = usize::MAX - 1;
+const REMEMBER_CONTROL: usize = usize::MAX - 2;
+pub(crate) use secondary::{ExternalKind, SecondaryDialog, SecondaryKind, SecondaryAction, Tone, choose};
 
 #[derive(Clone, Copy)]
 pub(crate) enum SaveChoice { Save, Discard, Cancel }
@@ -19,8 +24,8 @@ pub(crate) enum DeleteChoice { Delete, SaveCopies, Cancel }
 
 enum DialogKind {
     Unsaved(UiMessage),
-    Delete { path: SharedString, dirty: Vec<String> },
-    Message(Vec<char>),
+    Delete { path: SharedString, directory: bool, dirty: Vec<String> },
+    Message { keys: Vec<char>, destructive: bool },
     Secondary(SecondaryDialog),
 }
 
@@ -30,7 +35,7 @@ impl DialogKind {
             Self::Unsaved(_) => ['s', 'd', 'c'].get(index).copied(),
             Self::Delete { dirty, .. } if dirty.is_empty() => ['d', 'c'].get(index).copied(),
             Self::Delete { .. } => ['d', 's', 'c'].get(index).copied(),
-            Self::Message(keys) => keys.get(index).copied(),
+            Self::Message { keys, .. } => keys.get(index).copied(),
             Self::Secondary(dialog) => dialog.actions.get(index)?.mnemonic,
         }
     }
@@ -61,7 +66,7 @@ pub(crate) fn init(cx: &mut App) {
     cx.set_global(NextPrompt::default());
     cx.set_prompt_builder(|level, title, message, actions, handle, window, cx| {
         // 元数据只在同步构造提示框时存在，不按文案或按钮数量猜测业务类型。
-        let kind = cx.global_mut::<NextPrompt>().0.take().unwrap_or_else(|| DialogKind::Message(Vec::new()));
+        let kind = cx.global_mut::<NextPrompt>().0.take().unwrap_or_else(|| DialogKind::Message { keys: Vec::new(), destructive: false });
         let view = cx.new(|cx| Confirmation::new(kind, level, title, message, actions, cx));
         handle.with_view(view, window, cx)
     });
@@ -78,14 +83,14 @@ pub(super) fn message<const N: usize>(
         None
     } else {
         let (buttons, keys): (Vec<_>, Vec<_>) = actions.into_iter().unzip();
-        cx.global_mut::<NextPrompt>().0 = Some(DialogKind::Message(keys));
+        cx.global_mut::<NextPrompt>().0 = Some(DialogKind::Message { keys, destructive: true });
         Some(window.prompt(PromptLevel::Warning, title, Some(detail), &buttons, cx))
     };
     async move { response?.await.ok() }
 }
 
 fn unsaved_title(document: &UiMessage, locale: ToolbarLocale) -> String {
-    locale.text("dialog_unsaved_title").replace("{name}", &document.render(locale))
+    locale.app_format("compact.saveTitle", &[("name", &document.render(locale))])
 }
 
 pub(crate) fn confirm_save(title: UiMessage, window: &mut Window, cx: &mut App)
@@ -97,7 +102,7 @@ pub(crate) fn confirm_save(title: UiMessage, window: &mut Window, cx: &mut App)
         cx.global_mut::<NextPrompt>().0 = Some(DialogKind::Unsaved(title));
         Some(window.prompt(PromptLevel::Warning, &rendered_title, None, &[
             PromptButton::ok(locale.text("dialog_save")),
-            PromptButton::new(locale.text("dialog_discard")),
+            PromptButton::new(locale.app_text("compact.noSave")),
             PromptButton::cancel(locale.text("cancel")),
         ], cx))
     };
@@ -114,9 +119,9 @@ pub(crate) fn confirm_document_close(title: UiMessage, failed: bool, window: &mu
     let normal = (!failed).then(|| confirm_save(title.clone(), window, cx));
     let response = failed.then(|| {
         let locale = ToolbarLocale::current(cx);
-        message(&title.render(locale), locale.app_text("host.failedCloseMessage"), [
-            (PromptButton::cancel(locale.text("cancel")), 'c'),
-            (PromptButton::new(locale.app_text("host.discardAndClose")), 'd'),
+        message(&locale.app_format("compact.failedTitle", &[("name", &title.render(locale))]), locale.app_text("compact.failedBody"), [
+            (PromptButton::cancel(locale.app_text("compact.continueEditing")), 'c'),
+            (PromptButton::new(locale.app_text("compact.dropClose")), 'd'),
         ], window, cx)
     });
     async move {
@@ -128,22 +133,22 @@ pub(crate) fn confirm_document_close(title: UiMessage, failed: bool, window: &mu
     }
 }
 
-pub(crate) fn confirm_delete(path: &Path, dirty: Vec<String>, window: &mut Window, cx: &mut App)
+pub(crate) fn confirm_delete(path: &Path, directory: bool, dirty: Vec<String>, window: &mut Window, cx: &mut App)
     -> impl Future<Output = DeleteChoice> + use<>
 {
     let has_dirty = !dirty.is_empty();
     let response = if window.has_active_prompt() { None } else {
         let locale = ToolbarLocale::current(cx);
-        let message = delete_message(path, &dirty, locale);
-        let mut actions = vec![PromptButton::ok(locale.text(if has_dirty {
-            "dialog_delete_discard"
-        } else { "dialog_delete" }))];
-        if has_dirty { actions.push(PromptButton::new(locale.text("dialog_delete_save_copies"))); }
+        let message = delete_message(directory, has_dirty, locale);
+        let mut actions = vec![PromptButton::ok(if has_dirty {
+            locale.text("dialog_delete_discard")
+        } else { locale.app_text("compact.deleteNow") })];
+        if has_dirty { actions.push(PromptButton::new(locale.app_text("compact.saveDelete"))); }
         actions.push(PromptButton::cancel(locale.text("cancel")));
         cx.global_mut::<NextPrompt>().0 = Some(DialogKind::Delete {
-            path: path.display().to_string().into(), dirty,
+            path: path.display().to_string().into(), directory, dirty,
         });
-        Some(window.prompt(PromptLevel::Warning, locale.text("dialog_delete_title"), Some(&message), &actions, cx))
+        Some(window.prompt(PromptLevel::Warning, locale.text("dialog_delete_title"), Some(message), &actions, cx))
     };
     async move {
         match response {
@@ -157,25 +162,8 @@ pub(crate) fn confirm_delete(path: &Path, dirty: Vec<String>, window: &mut Windo
     }
 }
 
-fn delete_message(path: &Path, dirty: &[String], locale: ToolbarLocale) -> String {
-    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-    let mut message = locale.text("dialog_delete_message").replace("{name}", &name);
-    if !dirty.is_empty() {
-        const VISIBLE_NAMES: usize = 6;
-        let count = dirty.len().to_string();
-        message.push_str("\n\n");
-        message.push_str(&locale.text("dialog_delete_dirty").replace("{count}", &count));
-        for name in dirty.iter().take(VISIBLE_NAMES) {
-            message.push_str("\n");
-            message.push_str(name);
-        }
-        if dirty.len() > VISIBLE_NAMES {
-            let remaining = (dirty.len() - VISIBLE_NAMES).to_string();
-            message.push_str("\n");
-            message.push_str(&locale.text("dialog_delete_more").replace("{count}", &remaining));
-        }
-    }
-    message
+fn delete_message(directory: bool, dirty: bool, locale: ToolbarLocale) -> &'static str {
+    locale.app_text(if directory { "compact.deleteTree" } else if dirty { "compact.deleteDirty" } else { "compact.deleteBody" })
 }
 
 struct Confirmation {
@@ -186,7 +174,11 @@ struct Confirmation {
     actions: Vec<PromptButton>,
     focus: FocusHandle,
     keyboard_choice: Option<usize>,
-    hover: Vec<motion::ScalarMotion>,
+    show_focus: bool,
+    expanded: bool,
+    confirming: Option<usize>,
+    release_expanded: bool,
+    list_scroll: gpui::ScrollHandle,
     opened: Instant,
     closing: Option<Instant>,
     completion: Option<Task<()>>,
@@ -200,15 +192,15 @@ struct Confirmation {
 impl Confirmation {
     fn new(kind: DialogKind, level: PromptLevel, title: &str, message: Option<&str>, actions: &[PromptButton], cx: &mut Context<Self>) -> Self {
         let release_notes=match &kind {DialogKind::Secondary(dialog)=>dialog.notes.as_deref().map(secondary::parse_notes).unwrap_or_default(),_=>Vec::new()};
-        let keyboard_choice = match &kind {
-            DialogKind::Unsaved(_) => Some(0),
-            DialogKind::Secondary(dialog) if dialog.kind.is_update() => Some(actions.len()),
-            DialogKind::Delete { dirty, .. } if !dirty.is_empty() => actions.iter().position(PromptButton::is_cancel),
-            _ => None,
-        };
+        let keyboard_choice = Some(match &kind {
+            DialogKind::Secondary(dialog) => dialog.default_control(),
+            DialogKind::Delete { .. } => actions.iter().position(PromptButton::is_cancel).unwrap_or(0),
+            _ => 0,
+        });
         Self { kind, level, title: title.to_owned().into(), message: message.map(|text| text.to_owned().into()),
             actions: actions.to_vec(), focus: cx.focus_handle(), keyboard_choice,
-            hover: vec![motion::ScalarMotion::default(); actions.len()],
+            show_focus: false, expanded: false, confirming: None,
+            release_expanded: false, list_scroll: gpui::ScrollHandle::new(),
             opened: Instant::now(), closing: None, completion: None, remember: false, release_notes, release_scroll: gpui::ScrollHandle::new(),
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             update_phase: None }
@@ -235,6 +227,15 @@ impl Confirmation {
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing.is_some() || index >= self.actions.len() { return; }
+        if let DialogKind::Secondary(dialog) = &self.kind
+            && dialog.consequence(index).is_some() && self.confirming != Some(index)
+        {
+            self.confirming = Some(index);
+            self.keyboard_choice = Some(BACK);
+            window.refresh();
+            cx.notify();
+            return;
+        }
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if let Some(phase) = self.update_phase {
             if super::updates::panel_action(phase, index, window, cx) {
@@ -258,7 +259,7 @@ impl Confirmation {
                 if index == dialog.cancel { PromptButton::cancel(action.label.render(locale)) }
                 else { PromptButton::new(action.label.render(locale)) }
             }).collect();
-            self.hover = vec![motion::ScalarMotion::default(); actions.len()];
+            self.show_focus = false;
             self.keyboard_choice = Some(actions.len());
         }
         dialog.title = title;
@@ -267,19 +268,71 @@ impl Confirmation {
         self.update_phase = Some(phase);
     }
 
+    fn has_details(&self) -> bool {
+        matches!(&self.kind, DialogKind::Delete { dirty, directory, .. } if !dirty.is_empty() && (*directory || dirty.len() > 1))
+    }
+
+    fn controls(&self) -> Vec<usize> {
+        if let Some(index) = self.confirming { return vec![BACK, index]; }
+        match &self.kind {
+            DialogKind::Unsaved(_) => vec![1, 2, 0],
+            DialogKind::Delete { .. } => {
+                let mut order = Vec::new();
+                if self.has_details() { order.push(MORE); }
+                order.extend((0..self.actions.len()).rev());
+                order
+            }
+            DialogKind::Secondary(dialog) => self.secondary_controls(dialog),
+            DialogKind::Message { .. } => (0..self.actions.len()).collect(),
+        }
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming.is_some() {
+            self.activate(BACK, window, cx);
+        } else if self.expanded {
+            self.activate(MORE, window, cx);
+        } else if let Some(index) = self.cancel_index() {
+            self.respond(index, cx);
+        }
+    }
+
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing.is_some() { return; }
+        match index {
+            BACK => {
+                // 助记键也能直接进入确认页，返回时原操作可能仍折叠在菜单中。
+                let previous = self.confirming.take();
+                self.keyboard_choice = previous.map(|index| {
+                    if self.controls().contains(&index) { index } else { MORE }
+                });
+            }
+            MORE => {
+                self.expanded = !self.expanded;
+                self.keyboard_choice = Some(MORE);
+            }
+            _ => {
+                if !self.activate_secondary_control(index, window, cx) {
+                    self.select(index, window, cx);
+                }
+                return;
+            }
+        }
+        window.refresh();
+        cx.notify();
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !event.is_held && self.closing.is_none() {
             match event.keystroke.key.as_str() {
-                "escape" => { if let Some(index) = self.cancel_index() { self.respond(index, cx); } }
+                "escape" => self.dismiss(window, cx),
                 "enter" | "space" => {
-                    let index = self.keyboard_choice.unwrap_or(0);
-                    if self.activate_secondary_control(index,window,cx) {}
-                    else { self.select(index, window, cx); }
+                    if let Some(index) = self.keyboard_choice {
+                        self.activate(index, window, cx);
+                    }
                 }
                 "tab" | "left" | "right" | "up" | "down" => {
-                    let mut order: Vec<_> = (0..self.actions.len()).collect();
-                    if let DialogKind::Secondary(dialog)=&self.kind {order=self.secondary_controls(dialog);}
-                    if matches!(self.kind, DialogKind::Delete { .. }) { order.reverse(); }
+                    let order = self.controls();
                     if !order.is_empty() {
                         let backwards = event.keystroke.modifiers.shift || matches!(event.keystroke.key.as_str(), "left" | "up");
                         let current = self.keyboard_choice.and_then(|choice| order.iter().position(|&index| index == choice));
@@ -289,6 +342,7 @@ impl Confirmation {
                             None if backwards => order.len() - 1,
                             None => 0,
                         };
+                        self.show_focus = true;
                         self.keyboard_choice = Some(order[next]);
                         self.reveal_secondary_focus();
                         cx.notify();
@@ -297,7 +351,7 @@ impl Confirmation {
                     }
                 }
                 _ => {
-                    if let Some(key) = mnemonic_key(event)
+                    if self.confirming.is_none() && let Some(key) = mnemonic_key(event)
                         && let Some(index) = (0..self.actions.len()).find(|&index| self.kind.mnemonic(index) == Some(key))
                     {
                         self.select(index, window, cx);
@@ -310,64 +364,99 @@ impl Confirmation {
         cx.stop_propagation();
     }
 
-    fn action(&self, index: usize, vertical: bool, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
-        if let DialogKind::Secondary(dialog) = &self.kind { return self.secondary_action(dialog, index, theme, cx); }
+    fn basic_panel(&self, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let locale = ToolbarLocale::current(cx);
-        let label: SharedString = match (&self.kind, index) {
-            (DialogKind::Unsaved(_), 0) => locale.text("dialog_save").into(),
-            (DialogKind::Unsaved(_), 1) => locale.text("dialog_discard").into(),
-            (DialogKind::Unsaved(_), _) => locale.text("cancel").into(),
-            (DialogKind::Delete { dirty, .. }, 0) => locale.text(if dirty.is_empty() { "dialog_delete" } else { "dialog_delete_discard" }).into(),
-            (DialogKind::Delete { dirty, .. }, 1) if !dirty.is_empty() => locale.text("dialog_delete_save_copies").into(),
-            (DialogKind::Delete { .. }, _) => locale.text("cancel").into(),
-            _ => self.actions[index].label().clone(),
-        };
-        let label = mnemonic_label(label, self.kind.mnemonic(index));
-        let cancel = self.actions[index].is_cancel();
-        let unsaved = matches!(self.kind, DialogKind::Unsaved(_));
-        let delete = matches!(self.kind, DialogKind::Delete { .. });
-        let destructive = !cancel && ((delete && index == 0) || matches!(self.level, PromptLevel::Critical));
-        let primary = unsaved && index == 0;
-        let save_copies = delete && index == 1 && !cancel;
-        let (foreground, background, border) = if primary {
-            (theme.on_accent, theme.accent_fill, theme.accent_fill)
-        } else if destructive {
-            (rgb(0xffffff).into(), theme.danger, theme.danger)
-        } else if save_copies {
-            (theme.accent_strong, motion::color(theme.surface, theme.accent, 0.1), motion::color(theme.border, theme.accent, 0.42))
-        } else {
-            let background = if cancel && !unsaved { gpui::transparent_black() } else { theme.surface };
-            (theme.fg, background, theme.border)
-        };
-        let hover_background = if save_copies { motion::color(theme.surface, theme.accent, 0.16) } else { motion::color(background, theme.fg, 0.06) };
-        let hover_border = if save_copies { theme.accent } else { motion::color(border, theme.fg, 0.2) };
-        let hover = self.hover[index].value();
-        let leading = if cancel { IconName::Close } else if primary || save_copies { IconName::Save }
-            else if delete { IconName::Trash2 } else if unsaved || destructive { IconName::AlertTriangle } else { IconName::Check };
-        let mut button = div().id(("confirmation-action", index)).relative().min_h(px(if unsaved { 36.0 } else { 32.0 }))
-            .min_w(px(0.0)).py(px(6.0)).px(px(if unsaved { 12.0 } else { 14.0 })).flex().items_center().justify_center()
-            .gap(px(if unsaved { 7.0 } else { 6.0 })).rounded(px(4.0)).border_1().border_color(border)
-            .bg(if destructive { background } else { motion::color(background, hover_background, hover) })
-            .border_color(if destructive { border } else { motion::color(border, hover_border, hover) })
-            .opacity(if destructive { 1.0 - 0.12 * hover } else { 1.0 })
-            .text_color(foreground).text_size(px(12.5)).cursor_pointer()
-            .when(unsaved && !vertical, |el| el.flex_1()).when(vertical, |el| el.w_full())
-            .on_hover(cx.listener(move |dialog, hovered, window, cx| {
-                if dialog.closing.is_some() { return; }
-                dialog.hover[index].set(*hovered, reduced_motion(cx), Duration::from_millis(if unsaved { 140 } else { 150 }));
-                cx.notify();
-                window.refresh();
-            }))
-            .child(icon(leading, if unsaved { 15.0 } else { 14.0 }, foreground))
-            .child(div().min_w_0().child(label))
-            .on_click(cx.listener(move |dialog, _, _, cx| { dialog.respond(index, cx); cx.stop_propagation(); }));
-        if self.keyboard_choice == Some(index) {
-            // 焦点外框不能用实心阴影，透明的取消按钮会透出阴影色。
-            button = button.child(div().absolute().top(px(-4.0)).bottom(px(-4.0)).left(px(-4.0)).right(px(-4.0))
-                .rounded(px(6.0)).border_2().border_color(theme.accent));
+        let mut panel = compact::panel(theme, 344.).id("confirmation-panel")
+            .overflow_y_scroll().on_click(|_, _, cx| cx.stop_propagation());
+        let mut footer = compact::footer();
+        match &self.kind {
+            DialogKind::Unsaved(document) => {
+                panel = panel.child(compact::heading(unsaved_title(document, locale), theme).flex_none());
+                footer = footer.child(self.basic_action(1, Role::Normal, theme, cx))
+                    .child(div().flex_1())
+                    .child(self.basic_action(2, Role::Normal, theme, cx))
+                    .child(self.basic_action(0, Role::Primary, theme, cx));
+            }
+            DialogKind::Delete { path, directory, dirty } => {
+                let name = Path::new(path.as_ref()).file_name().unwrap_or_default().to_string_lossy();
+                let title = locale.app_format(if *directory { "compact.deleteFolder" } else { "compact.deleteTitle" }, &[("name", &name)]);
+                panel = panel.child(compact::heading(title, theme).flex_none().id("delete-title").tooltip(tooltip(path.clone())))
+                    .child(compact::body(delete_message(*directory, !dirty.is_empty(), locale), theme).mt(dialog_px(4.)));
+                if self.has_details() {
+                    let count = dirty.len().to_string();
+                    panel = panel.child(div().flex_none().flex().mt(dialog_px(4.)).ml(dialog_px(-7.))
+                        .child(self.more_button(locale.app_format("compact.dirtyCount", &[("count", &count)]), theme, cx)));
+                    if self.expanded {
+                        // 只展开受影响文档的前几项，避免大目录撑满对话框。
+                        const VISIBLE: usize = 6;
+                        let mut list = div().flex_none().flex().flex_col().text_color(theme.muted).text_size(dialog_px(12.));
+                        for (index, entry) in dirty.iter().take(VISIBLE).enumerate() {
+                            list = list.child(div().id(("dirty-name", index)).truncate()
+                                .tooltip(tooltip(entry.clone())).child(entry.clone()));
+                        }
+                        if dirty.len() > VISIBLE {
+                            list = list.child(locale.text("dialog_delete_more").replace("{count}", &(dirty.len() - VISIBLE).to_string()));
+                        }
+                        panel = panel.child(list);
+                    }
+                }
+                footer = footer.child(self.basic_action(self.actions.len() - 1, Role::Normal, theme, cx));
+                if !dirty.is_empty() {
+                    footer = footer.child(div().flex_1()).child(self.basic_action(1, Role::Normal, theme, cx));
+                }
+                footer = footer.child(self.basic_action(0, Role::Danger, theme, cx));
+            }
+            DialogKind::Message { destructive, .. } => {
+                panel = panel.child(compact::heading(self.title.clone(), theme).flex_none());
+                if let Some(message) = &self.message {
+                    panel = panel.child(compact::body(message.clone(), theme).mt(dialog_px(4.)));
+                }
+                for (index, action) in self.actions.iter().enumerate() {
+                    let role = if self.actions.len() == 1 { Role::Primary }
+                        else if !action.is_cancel() && (*destructive || matches!(self.level, PromptLevel::Critical)) { Role::Danger }
+                        else { Role::Normal };
+                    footer = footer.child(self.basic_action(index, role, theme, cx));
+                }
+            }
+            DialogKind::Secondary(_) => unreachable!(),
         }
-        button
+        panel.child(footer)
     }
+
+    fn basic_action(&self, index: usize, role: Role, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        self.action_button(index, self.actions[index].label().clone(), role, theme, cx)
+    }
+
+    fn action_button(&self, index: usize, label: SharedString, role: Role, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let hint = mnemonic_label(label.clone(), self.kind.mnemonic(index));
+        compact::action(("confirmation-action", index), label, role, theme)
+            .tooltip(tooltip(hint))
+            .when(self.focus_visible(index), |el| el.child(focus_ring(theme)))
+            .on_click(cx.listener(move |dialog, event: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                // 二次确认可能出现在刚点过的位置，不能让同一次双击直接通过。
+                if dialog.confirming.is_some() && event.click_count() > 1 { return; }
+                dialog.select(index, window, cx);
+            }))
+    }
+
+    fn focus_visible(&self, index: usize) -> bool {
+        self.show_focus && self.keyboard_choice == Some(index)
+    }
+
+    fn more_button(&self, label: String, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        compact::action("dialog-more", label, Role::Normal, theme).text_size(dialog_px(12.))
+            .child(icon(if self.expanded { IconName::ChevronUp } else { IconName::ChevronDown }, scaled(14.), theme.muted))
+            .when(self.focus_visible(MORE), |el| el.child(focus_ring(theme)))
+            .on_click(cx.listener(|dialog, _, window, cx| {
+                dialog.activate(MORE, window, cx);
+                cx.stop_propagation();
+            }))
+    }
+}
+
+pub(super) fn focus_ring(theme: &Theme) -> gpui::Div {
+    div().absolute().inset(px(-1.)).rounded(dialog_px(6.)).border_2().border_color(theme.accent)
 }
 
 impl EventEmitter<PromptResponse> for Confirmation {}
@@ -380,15 +469,11 @@ impl Render for Confirmation {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.refresh_update_panel(cx);
         if !self.focus.is_focused(window) { window.focus(&self.focus, cx); }
-        let locale = ToolbarLocale::current(cx);
         let theme = Theme::ui(cx);
         let reduced = reduced_motion(cx);
-        let unsaved = matches!(self.kind, DialogKind::Unsaved(_));
-        let delete = matches!(self.kind, DialogKind::Delete { .. });
         let viewport = window.viewport_size();
         let inset = window.client_inset().unwrap_or(px(0.0));
         let available_width = (viewport.width - inset * 2.0 - px(32.0)).max(px(0.0));
-        let vertical = unsaved && (viewport.width <= px(460.0) || !locale.is_chinese());
         let duration = if reduced { 90.0 } else { 160.0 };
         let (panel_alpha, backdrop_alpha, animating) = if let Some(closing) = self.closing {
             let progress = (closing.elapsed().as_secs_f32() * 1000.0 / if reduced { 90.0 } else { 120.0 }).min(1.0);
@@ -398,73 +483,24 @@ impl Render for Confirmation {
             let elapsed = self.opened.elapsed().as_secs_f32() * 1000.0;
             (motion::ease((elapsed / duration).min(1.0)), motion::ease((elapsed / if reduced { 90.0 } else { 120.0 }).min(1.0)), elapsed < duration)
         };
-        if animating || self.hover.iter().any(motion::ScalarMotion::running) || Theme::ui_transition_active(cx) { window.request_animation_frame(); }
+        if animating || Theme::ui_transition_active(cx) { window.request_animation_frame(); }
         let ui_font = cx.global::<Settings>().string("uiFontFamily");
         let ui_font = if ui_font.trim().is_empty() { crate::theme::ui_font_family().to_owned() } else { ui_font };
-        let accent = if delete || matches!(self.level, PromptLevel::Critical) { theme.danger }
-            else if matches!(self.level, PromptLevel::Info) { theme.accent } else { theme.warning };
-        let badge_size = if unsaved { 34.0 } else { 32.0 };
-        let badge = div().size(px(badge_size)).flex_none().flex().items_center().justify_center().rounded(px(4.0))
-            .bg(accent.opacity(if unsaved { 0.12 } else { 0.1 }))
-            .child(icon(if matches!(self.level, PromptLevel::Info) { IconName::Info } else { IconName::AlertTriangle },
-                if unsaved { 18.0 } else { 20.0 }, accent));
-        let title_text: SharedString = match &self.kind {
-            DialogKind::Unsaved(document) => unsaved_title(document, locale).into(),
-            DialogKind::Delete { .. } => locale.text("dialog_delete_title").into(),
-            _ => self.title.clone(),
-        };
-        let message: Option<SharedString> = match &self.kind {
-            DialogKind::Delete { path, dirty } => Some(delete_message(Path::new(path.as_ref()), dirty, locale).into()),
-            _ => self.message.clone(),
-        };
-        let title = div().text_color(theme.heading).text_size(px(if unsaved { 15.0 } else { 14.5 }))
-            .font_weight(if unsaved { gpui::FontWeight::BOLD } else { gpui::FontWeight::SEMIBOLD })
-            .line_height(relative(1.35)).child(title_text);
-        let description = message.map(|message| div().text_size(px(13.0))
-            .text_color(theme.fg).line_height(relative(1.6)).child(message));
-        let mut order: Vec<_> = (0..self.actions.len()).collect();
-        if delete { order.reverse(); }
-        let buttons = order.into_iter().map(|index| self.action(index, vertical, &theme, cx)).collect::<Vec<_>>();
-        let mut panel = div().id("confirmation-panel").w(px(if unsaved { 424.0 } else { 380.0 })).max_w(available_width)
-            .max_h((viewport.height - inset * 2.0 - px(32.0)).max(px(0.0))).overflow_y_scroll()
-            .flex().flex_col().rounded(px(8.0)).border_1().border_color(theme.border).bg(theme.app_bg)
-            .text_color(theme.fg).shadow(vec![BoxShadow { color: gpui::black().opacity(if theme.dark { 0.42 } else { 0.22 }),
-                offset: point(px(0.0), px(20.0)), blur_radius: px(60.0), spread_radius: px(0.0), inset: false }])
-            .opacity(panel_alpha).on_click(|_, _, cx| cx.stop_propagation());
-        if let DialogKind::Secondary(dialog) = &self.kind {
-            panel = self.secondary_panel(dialog, &theme, viewport, cx).max_w(available_width)
-                .max_h((viewport.height - inset * 2.0 - px(32.0)).max(px(0.0))).opacity(panel_alpha);
-        } else if unsaved {
-            panel = panel.p(px(18.0))
-                .child(div().flex().flex_none().gap(px(12.0)).items_center().child(badge)
-                    .child(div().flex_1().min_w(px(0.0)).child(title)))
-                .child(div().mt(px(18.0)).flex().flex_none().gap(px(10.0)).when(vertical, |el| el.flex_col()).children(buttons));
-        } else {
-            panel = panel.child(div().flex().flex_none().items_center().gap(px(10.0)).px(px(20.0)).pt(px(16.0)).pb(px(12.0))
-                    .border_b_1().border_color(if delete { motion::color(theme.border, theme.danger, 0.25) } else { theme.border })
-                    .child(badge).child(div().min_w(px(0.0)).flex_1().child(title)))
-                .child(div().flex_none().px(px(20.0)).py(px(16.0)).children(description)
-                    .when_some(match &self.kind { DialogKind::Delete { path, .. } => Some(path.clone()), _ => None }, |el, path| {
-                        el.child(div().mt(px(8.0)).px(px(10.0)).py(px(8.0)).rounded(px(4.0)).bg(theme.surface)
-                            .border_1().border_color(theme.border).text_color(theme.muted).text_size(px(12.0))
-                            .font_family(crate::theme::font_for(crate::theme::Family::Mono, false, false).family).child(path))
-                    }))
-                .child(div().flex_none().px(px(20.0)).pt(px(12.0)).pb(px(16.0)).border_t_1().border_color(theme.border)
-                    .flex().justify_end().gap(px(10.0)).flex_wrap().children(buttons));
-        }
-        let cancel = self.cancel_index();
-        let backdrop = match &self.kind { DialogKind::Secondary(dialog) => dialog.backdrop(), _ if delete => 0.4, _ => 0.34 };
-        let shade:gpui::Hsla=if matches!(&self.kind,DialogKind::Secondary(dialog) if dialog.kind.is_update()){rgb(0x111827).into()}else{gpui::black()};
+        let panel = match &self.kind {
+            DialogKind::Secondary(dialog) => self.secondary_panel(dialog, &theme, viewport, cx),
+            _ => self.basic_panel(&theme, cx),
+        }.max_w(available_width)
+            .max_h((viewport.height - inset * 2.0 - px(32.0)).max(px(0.0))).opacity(panel_alpha);
         div().id("confirmation-backdrop").key_context("ConfirmationDialog").track_focus(&self.focus)
             .size_full().absolute().top_0().left_0().p(inset + px(16.0)).flex().items_center().justify_center()
-            .font_family(ui_font).bg(shade.opacity(backdrop * backdrop_alpha)).occlude()
+            .font_family(ui_font).bg(gpui::black().opacity(0.20 * backdrop_alpha)).occlude()
             .capture_key_down(cx.listener(Self::on_key))
             .capture_action(|_: &super::workspace::Quit, _, cx| cx.stop_propagation())
             .capture_action(|_: &super::workspace::OpenSettings, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |dialog, _, _, cx| { if let Some(index) = cancel { dialog.respond(index, cx); } cx.stop_propagation(); }))
+            .on_click(cx.listener(|dialog, _, window, cx| { dialog.dismiss(window, cx); cx.stop_propagation(); }))
             .child(panel)
     }
 }
@@ -504,11 +540,45 @@ mod tests {
         let save = DialogKind::Unsaved(UiMessage::raw("draft.md"));
         assert_eq!([0, 1, 2].map(|index| save.mnemonic(index)), [Some('s'), Some('d'), Some('c')]);
 
-        let delete = DialogKind::Delete { path: "draft.md".into(), dirty: Vec::new() };
+        let delete = DialogKind::Delete { path: "draft.md".into(), directory: false, dirty: Vec::new() };
         assert_eq!([0, 1, 2].map(|index| delete.mnemonic(index)), [Some('d'), Some('c'), None]);
 
-        let delete_dirty = DialogKind::Delete { path: "draft.md".into(), dirty: vec!["draft.md".into()] };
+        let delete_dirty = DialogKind::Delete { path: "draft.md".into(), directory: false, dirty: vec!["draft.md".into()] };
         assert_eq!([0, 1, 2].map(|index| delete_dirty.mnemonic(index)), [Some('d'), Some('s'), Some('c')]);
         assert_eq!(mnemonic_label("放弃修改", save.mnemonic(1)).as_ref(), "放弃修改 (D)");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn dialog_delete_starts_on_cancel_and_discloses_affected_files() {
+        let mut app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(Theme::light());
+            cx.set_global(Settings::default());
+        });
+        for (directory, dirty) in [(false, vec![]), (false, vec!["a.md".into()]), (true, vec!["a.md".into(), "b.md".into()])] {
+            let mut buttons = vec![PromptButton::ok("delete")];
+            if !dirty.is_empty() { buttons.push(PromptButton::new("save copies")); }
+            let cancel = buttons.len();
+            buttons.push(PromptButton::cancel("cancel"));
+            let (dialog, cx) = app.add_window_view(|_, cx| {
+                let kind = DialogKind::Delete { path: "sample".into(), directory, dirty };
+                Confirmation::new(kind, PromptLevel::Warning, "delete", None, &buttons, cx)
+            });
+            cx.update(|_, cx| {
+                let d = dialog.read(cx);
+                assert_eq!(d.keyboard_choice, Some(cancel));
+                assert_eq!(d.controls().contains(&MORE), directory);
+            });
+            if directory {
+                cx.simulate_keystrokes("shift-tab enter");
+                cx.update(|_, cx| assert!(dialog.read(cx).expanded));
+                cx.simulate_keystrokes("escape");
+                cx.update(|_, cx| {
+                    let d = dialog.read(cx);
+                    assert!(!d.expanded && d.closing.is_none());
+                });
+            }
+        }
     }
 }

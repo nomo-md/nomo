@@ -50,7 +50,7 @@
 | 自定义快捷键 | `src-gpui/src/ui/shortcuts.rs`、`ui/settings_shortcuts.rs`、`ui/mod.rs` | 76 项命令、轻量分组列表、固定搜索筛选与按需编辑浮层，每命令最多 3 个键位及作用域冲突校验；保留旧配置，平台覆盖独立保存；提交后替换有限键表，菜单、右键与工具栏共用实际提示 |
 | 全局搜索 | `src-gpui/src/ui/workspace/global_search.rs`、`global_search/{scan,render}.rs`、`text_document/workspace_search.rs` | 独立搜索窗口、分组虚拟列表、目录递归或打开标签范围；后台分块搜索编辑快照与磁盘文件，有界片段和总数分离，打开后按上下文校验原文位置，与文档内查找共用按可见性定位和命中行高亮 |
 | UI 原件与图标 | `src-gpui/src/ui/components.rs`、`popup.rs`、`icon_assets.rs`、`text_field.rs` | 静态 SVG 内嵌、按钮、菜单、输入框；弹层按触发边界测量、翻转、限高和入场动画 |
-| 确认框与短提示 | `src-gpui/src/ui/dialogs.rs`、`dialogs/secondary.rs`、`toast.rs` | 保存、删除、外部变更、恢复、打开位置与关闭选择的旧版布局；焦点与短动效、单条有界 Toast，不接管系统文件选择器 |
+| 确认框与短提示 | `src-gpui/src/ui/dialogs.rs`、`dialogs/{compact,secondary}.rs`、`dialogs/secondary/update.rs`、`toast.rs` | 文件、草稿、窗口选择和软件更新的紧凑弹窗与键盘焦点，主页和 WebDAV 复用样式，单条有界 Toast，系统文件选择器保持原生 |
 | 应用弹窗业务与更新 | `src-gpui/src/ui/workspace/application_dialogs.rs`、`open_requests.rs`、`recovery_ui.rs`、`ui/tray.rs`、`ui/tray/windows.rs`、`ui/updates.rs`、`ui/updates/{notice,installer,install_ui}.rs`、`ui/updates/installer/{windows,macos,linux}.rs` | 有界打开队列、跨窗口归属和恢复列表；Windows 应用级托盘、macOS／X11 关闭到托盘（原生 Wayland 暂不支持）、官方优先且 gh-proxy 回退的 Release 元数据、MSIX Store 入口；共享安装包延迟竞速、SHA-256、进度和取消，Windows NSIS 与 macOS 退出后同卷替换分别适配；Linux 核对官方摘要与 DEB/RPM 包归属，PackageKit 授权安装后可经正常关闭流程重启 |
 | 快捷插入 | `src-gpui/src/nomo_mark/quick_insert.rs`、`quick_insert_view.rs`、`quick_insert_host.rs`、`src-gpui/src/ui/quick_insert.rs` | 语义区真实输入触发；14 类／41 种样式，宿主浮层、原子局部事务和过期选择器保护；不持有全文 |
 | 图片导入与上传 | `src-gpui/src/image_import.rs`、`image_upload.rs`、`src-gpui/src/nomo_mark/image_properties.rs` | 文件选择、粘贴及拖放共用本地复制策略（含自定义路径）／内嵌 Base64／PicGo Server／Core；有界串行预检、SHA-256 短名及完整内容核对、无覆盖发布、临时文件清理、取消、超时及过期落点保护；沿用共享解码与缓存预算 |

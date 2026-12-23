@@ -164,7 +164,7 @@ fn controls(install: &InstallState, phase: PanelPhase) -> (Option<UiMessage>, Ve
             let status = if percent == 0 { UiMessage::new("updates.connecting") }
                 else if percent == 100 { UiMessage::new("updates.verifying") }
                 else { UiMessage::new("updates.downloadProgress").arg("percent", percent) };
-            (Some(status), vec![close, A::new(UiMessage::toolbar("nativeUpdateCancel"), IconName::Close, Tone::Warning).with_mnemonic('d')])
+            (Some(status), vec![close, A::new(UiMessage::toolbar("nativeUpdateCancel"), IconName::Close, Tone::Normal).with_mnemonic('d')])
         }
         PanelPhase::Cancelling => (Some(UiMessage::new("updates.cancelling")), vec![close]),
         PanelPhase::Failed => (install.failure.clone().map(|error|error.context("updates.downloadFailedDetail")), vec![close, A::new(UiMessage::new("updates.retryDownload"), IconName::RefreshCw, Tone::Primary).with_mnemonic('r')]),

@@ -52,11 +52,13 @@ impl RecoveryCandidate {
             modified: std::time::SystemTime::now(), change: None, _lease: None, legacy: None }
     }
     pub(crate) fn is_legacy(&self) -> bool {self.legacy.is_some()}
-    pub(crate) fn label(&self) -> String {
-        let name=self.legacy.as_ref().map(|draft|format!("旧版 · {}",draft.title)).unwrap_or_else(||self.path.as_ref().and_then(|path|path.file_name()).map(|name|name.to_string_lossy().into_owned()).unwrap_or_else(||"未命名".into()));
-        let minutes=self.modified.elapsed().unwrap_or_default().as_secs()/60;
-        let age=if minutes<1 {"刚刚".into()}else if minutes<60 {format!("约 {minutes} 分钟前")}else if minutes<1440 {format!("约 {} 小时前",minutes/60)}else{format!("约 {} 天前",minutes/1440)};
-        format!("{name} · {age}")
+    pub(crate) fn display_name(&self) -> Option<String> {
+        self.legacy.as_ref().map(|draft| draft.title.clone()).or_else(|| {
+            self.path.as_ref()?.file_name().map(|name| name.to_string_lossy().into_owned())
+        })
+    }
+    pub(crate) fn modified_minutes(&self) -> u64 {
+        self.modified.elapsed().unwrap_or_default().as_secs() / 60
     }
     pub(crate) fn dismiss(&self)->Result<(),String> {
         if let Some(draft)=&self.legacy {

@@ -1,7 +1,7 @@
 //! 外部变更、恢复、打开位置及关闭选择；只保存身份和弱生命周期任务，不保存正文。
 use super::*;
 use crate::text_document::markdown_session::{ExternalChange, RecoveryCandidate};
-use crate::ui::{dialogs::{SecondaryDialog, SecondaryKind, SecondaryAction as A, Tone}, toolbar_i18n::{ToolbarLocale, UiMessage}};
+use crate::ui::{dialogs::{ExternalKind, SecondaryDialog, SecondaryKind, SecondaryAction as A, Tone}, toolbar_i18n::{ToolbarLocale, UiMessage}};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -192,15 +192,18 @@ impl Workspace {
             request.reveal_target = false;
         }
         let name=path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        let mut actions=directory_windows.iter().map(|_|A::new(UiMessage::toolbar("openInDirectoryWindow"),IconName::FolderOpen,Tone::Normal)).collect::<Vec<_>>();
+        let mut actions = directory_windows.iter().map(|(_, root)| {
+            let label = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
+            A::new(UiMessage::raw(label), IconName::FolderOpen, Tone::Normal)
+        }).collect::<Vec<_>>();
         let current_index=actions.len();
         actions.extend([
-            A::new(UiMessage::toolbar("openInCurrentWindow"), IconName::FileText, Tone::Normal).with_mnemonic('o'),
-            A::new(UiMessage::toolbar("openInNewWindow"), IconName::ExternalLink, Tone::Primary).with_mnemonic('n'),
+            A::new(UiMessage::toolbar("openInCurrentWindow"), IconName::FileText, Tone::Primary).with_mnemonic('o'),
+            A::new(UiMessage::new("compact.newWindow"), IconName::ExternalLink, Tone::Normal).with_mnemonic('n'),
             A::new(UiMessage::toolbar("cancel"), IconName::Close, Tone::Normal).with_mnemonic('c'),
         ]);
-        let mut dialog=spec(SecondaryKind::Folder,UiMessage::toolbar("folderOpenQuestion").arg("folderName", &name),UiMessage::raw(display(&path)),actions,current_index+2);
-        dialog.remember=Some(UiMessage::toolbar("rememberDefaultWindowChoice"));
+        let mut dialog=spec(SecondaryKind::Folder,UiMessage::new("compact.openTitle").arg("name", &name),UiMessage::raw(display(&path)),actions,current_index+2);
+        dialog.remember=Some(UiMessage::new("compact.remember"));
         dialog.leading=directory_windows.iter().map(|(_,root)|UiMessage::raw(display(root))).collect();
         self.application_dialogs.busy=true;
         let response=dialogs::choose(dialog,window,cx);
@@ -316,26 +319,31 @@ impl Workspace {
         if !self.leave_mini(window,cx) {return;}
         self.cancel_close(cx);
         let deleted=change.deleted;
-        let choices = if deleted {
-            [
-                ("saveAs", IconName::Save, Tone::TextAccent, 's'),
-                ("recreateOriginalFile", IconName::Upload, Tone::Danger, 'r'),
-                ("closeAndDiscard", IconName::Trash2, Tone::DangerSoft, 'd'),
-                ("keepTemporarily", IconName::Clock3, Tone::Quiet, 'k'),
-            ]
+        let name = change.path.file_name().unwrap_or(change.path.as_os_str()).to_string_lossy();
+        let dirty = document.read(cx).is_dirty(cx);
+        let (kind, title, message, actions) = if deleted {
+            (ExternalKind::Missing, "compact.missingTitle", "compact.missingBody", vec![
+                A::new(UiMessage::toolbar("saveAs"), IconName::Save, Tone::Primary).with_mnemonic('s'),
+                A::new(UiMessage::new("compact.recreate"), IconName::Upload, Tone::Normal).with_mnemonic('r'),
+                A::new(UiMessage::new("compact.dropClose"), IconName::Trash2, Tone::Normal).with_mnemonic('d'),
+                A::new(UiMessage::toolbar("keepTemporarily"), IconName::Clock3, Tone::Quiet).with_mnemonic('k'),
+            ])
         } else {
-            [
-                ("reloadExternalShort", IconName::Download, Tone::Accent, 'r'),
-                ("saveAs", IconName::Save, Tone::TextAccent, 's'),
-                ("overwriteExternalShort", IconName::Upload, Tone::Danger, 'o'),
-                ("ignoreExternalChange", IconName::Close, Tone::Quiet, 'i'),
-            ]
+            let (kind, message, reload, copy, overwrite, ignore) = if dirty {
+                (ExternalKind::Conflict, "compact.externalDirty", UiMessage::new("compact.keepDisk"),
+                 UiMessage::new("compact.copy"), UiMessage::new("compact.keepCurrent"), UiMessage::new("compact.later"))
+            } else {
+                (ExternalKind::Clean, "compact.externalClean", UiMessage::toolbar("reloadExternalShort"),
+                 UiMessage::toolbar("saveAs"), UiMessage::new("compact.overwrite"), UiMessage::toolbar("ignoreExternalChange"))
+            };
+            (kind, "compact.externalTitle", message, vec![
+                A::new(reload, IconName::Download, if dirty { Tone::Normal } else { Tone::Primary }).with_mnemonic('r'),
+                A::new(copy, IconName::Save, if dirty { Tone::Primary } else { Tone::Normal }).with_mnemonic('s'),
+                A::new(overwrite, IconName::Upload, Tone::Normal).with_mnemonic('o'),
+                A::new(ignore, IconName::Close, Tone::Quiet).with_mnemonic('i'),
+            ])
         };
-        let actions = choices.into_iter().map(|(label, icon, tone, key)| {
-            A::new(UiMessage::toolbar(label), icon, tone).with_mnemonic(key)
-        }).collect();
-        let message=UiMessage::toolbar(if deleted {"externalFileDeleted"}else if document.read(cx).is_dirty(cx){"externalFileModifiedDirty"}else{"externalFileModifiedClean"});
-        let dialog=spec(SecondaryKind::External,UiMessage::toolbar("externalFileChanged"),message,actions,3);
+        let dialog = spec(SecondaryKind::External(kind), UiMessage::new(title).arg("name", name), UiMessage::new(message), actions, 3);
         self.application_dialogs.busy=true;
         self.pending_saves.retain(|pending|pending.document!=document);
         if let Some(tab)=self.tabs.iter_mut().find(|tab|tab.document==document){tab.autosave=None;}
@@ -383,15 +391,24 @@ impl Workspace {
         let preference=cx.global::<Settings>().string("closeWindowBehavior");
         if preference=="close-window" {self.application_dialogs.close_approved=true;if self.request_close_window(window,cx){window.remove_window();}return;}
         if preference=="close-to-tray" && crate::ui::tray::supported(window) {self.begin_hide_to_tray(false,window,cx);return;}
-        let mut actions=vec![A::new(UiMessage::toolbar("closeWindow"),IconName::Close,Tone::Normal).with_mnemonic('w')];
-        if crate::ui::tray::supported(window) {actions.push(A::new(UiMessage::toolbar("closeToTray"),IconName::Minus,Tone::Primary).with_mnemonic('t'));}
-        let cancel=actions.len();
-        let mut dialog=spec(SecondaryKind::Close,UiMessage::toolbar("closeWindowChoiceTitle"),UiMessage::toolbar("closeWindowChoiceMessage"),actions,cancel);
+        let current = window.window_handle();
+        let multiple = cx.windows().iter().any(|other| *other != current && other.downcast::<Workspace>().is_some());
+        let (title, message, close) = if multiple {
+            ("compact.closeTitle", UiMessage::new("compact.otherWindows"), UiMessage::toolbar("closeWindow"))
+        } else {
+            ("compact.quitTitle", UiMessage::raw(""), UiMessage::new("compact.quit"))
+        };
+        let mut actions = vec![A::new(close, IconName::Close, Tone::Primary).with_mnemonic('w')];
+        if crate::ui::tray::supported(window) {
+            actions.push(A::new(UiMessage::new("compact.tray"), IconName::Minus, Tone::Normal).with_mnemonic('t'));
+        }
+        let cancel = actions.len();
+        let mut dialog = spec(SecondaryKind::Close, UiMessage::new(title), message, actions, cancel);
         if preference=="close-to-tray" && let Some(reason)=crate::ui::tray::unavailable_reason_key(window) {
             // 旧配置可能来自 X11；说明限制后仍可选择正常关闭，不让关闭按钮失效。
             dialog.detail=Some(UiMessage::new(reason));
         }
-        dialog.remember=Some(UiMessage::toolbar("rememberCloseWindowChoice"));
+        dialog.remember=Some(UiMessage::new("compact.remember"));
         let response=dialogs::choose(dialog,window,cx);
         cx.spawn_in(window,async move |this,cx| {let choice=response.await;let _=this.update_in(cx,|workspace,window,cx| {
             if choice.index==0 {if choice.remember{Settings::set(cx,"closeWindowBehavior",serde_json::json!("close-window"));}workspace.application_dialogs.close_approved=true;if workspace.request_close_window(window,cx){window.remove_window();}}

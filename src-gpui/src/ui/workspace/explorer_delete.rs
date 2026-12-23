@@ -180,7 +180,7 @@ impl DeleteRequest {
         }).collect();
         let response = self.origin.update(cx, |workspace, window, cx| {
             self.check_current(workspace)?;
-            Ok::<_, UiMessage>(dialogs::confirm_delete(Path::new(&display_tree_path(&target)), names, window, cx))
+            Ok::<_, UiMessage>(dialogs::confirm_delete(Path::new(&display_tree_path(&target)), directory, names, window, cx))
         }).map_err(UiMessage::raw)??;
         let mut copies = HashMap::new();
         match response.await {
