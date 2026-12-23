@@ -25,25 +25,10 @@ impl ImageForm {
 
 impl NomoMark {
     pub(super) fn context_image_properties(&self, range: &Range<usize>) -> Option<ImageProperties> {
-        ImageProperties::read(self.host.parsed.source.get(range.clone())?)
-            .or_else(|| crate::nomo_mark::table_inline::image_properties(&self.host.parsed, range))
-            .or_else(|| {
-                // 引用式图片的 URL 已由共享引用上下文解析；不重新读取整篇文档。
-                let events = &self.host.parsed.events;
-                let index = events.iter().position(|(event, span)| span.start == range.start
-                    && matches!(event, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. })))?;
-                let (pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { dest_url, title, .. }), span) = &events[index] else { return None; };
-                let alt = events[index + 1..].iter().take_while(|(event, _)| !matches!(event, pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Image)))
-                    .filter_map(|(event, _)| match event { pulldown_cmark::Event::Text(text) | pulldown_cmark::Event::Code(text) => Some(text.as_ref()), _ => None }).collect();
-                let mut properties = ImageProperties { src: dest_url.to_string(), alt, title: title.to_string(), width: String::new(), align: String::new() };
-                if let Some(attrs) = self.host.parsed.source.get(span.end..range.end)?.strip_prefix('{').and_then(|attrs| attrs.strip_suffix('}')) {
-                    for attribute in attrs.split_whitespace() {
-                        let (key, value) = attribute.split_once('=')?;
-                        match key { "width" => properties.width = value.into(), "align" => properties.align = value.into(), _ => return None }
-                    }
-                }
-                Some(properties)
-            })
+        // 和选图、删除使用同一段 Markdown 属性，引用地址也由当前窗口解析。
+        let parsed = &self.host.parsed;
+        crate::nomo_mark::table_inline::image_properties(parsed, range)
+            .or_else(|| ImageProperties::read(parsed.source.get(range.clone())?))
     }
     fn context_write_image(&mut self, range: Range<usize>, properties: ImageProperties, cx: &mut Context<Self>) {
         let raw = &self.host.parsed.source[range.clone()];

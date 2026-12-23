@@ -368,10 +368,10 @@ impl NomoMark {
             self.error(error, cx);
             return;
         }
-        if kind == ObjectKind::Image && self.host.parsed.source[range.end..].starts_with('{') {
-            if let Some(end) = self.host.parsed.source[range.end..].find('}') {
-                range.end += end + 1;
-            }
+        if kind == ObjectKind::Image && self.host.parsed.source[range.end..].starts_with(['{', ' ', '\t'])
+            && let Some(image) = self.image_range_at(range.start)
+        {
+            range = image;
         }
         let mut draft = match ObjectDraft::begin(&self.host.parsed, range, kind) {
             Ok(draft) => draft,
@@ -1264,18 +1264,7 @@ impl NomoMark {
         }).absolute().inset_0()).with_priority(10).into_any_element())
     }
     pub(super) fn image_range_at(&self, at: usize) -> Option<Range<usize>> {
-        if let Some(run) = super::super::table_inline::atom_at(&self.host.parsed, at) {
-            if matches!(run.atom, Some(super::super::html_table::InlineAtom::Image { .. })) { return Some(run.source); }
-        }
-        self.host.parsed.events.iter().find_map(|(event, range)| {
-            if !range.contains(&at) { return None; }
-            let image = match event {
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => true,
-                pulldown_cmark::Event::Html(html) | pulldown_cmark::Event::InlineHtml(html) => html.contains("<img"),
-                _ => false,
-            };
-            image.then(|| range.clone())
-        })
+        crate::nomo_mark::image_properties::image_range_at(&self.host.parsed, at)
     }
     fn embed_editor_panel(&self, rect: (f32, f32, f32, f32), window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         use crate::embeds::EmbedState;

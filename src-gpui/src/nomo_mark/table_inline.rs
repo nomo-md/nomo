@@ -162,7 +162,6 @@ pub(crate) fn atom_at(parsed: &ParsedWindow, at: usize) -> Option<InlineRun> {
 }
 
 pub(crate) fn image_properties(parsed: &ParsedWindow, range: &Range<usize>) -> Option<ImageProperties> {
-    if !markdown_cell(parsed, range) { return None; }
     let (index, (_, source)) = parsed.events.iter().enumerate().find(|(_, (event, source))| source.start == range.start && matches!(event, Event::Start(Tag::Image { .. })))?;
     let Event::Start(Tag::Image { dest_url, title, .. }) = &parsed.events[index].0 else { return None; };
     let (image, source) = image(&parsed.source, &mut parsed.events[index + 1..].iter().cloned(), dest_url, title, source.clone());

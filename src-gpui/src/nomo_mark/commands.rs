@@ -50,9 +50,21 @@ pub fn apply_semantic(
     let repair = !cut.is_empty() && matches!(intent, EditIntent::Replace(_) | EditIntent::Backspace | EditIntent::Delete
         | EditIntent::ParagraphBreak | EditIntent::SoftBreak);
     let mut result = apply_with_styles(parsed, selection, intent)?;
-    if repair && result.template_update.is_none() && let [edit] = result.edits.as_mut_slice()
-        && edit.from_byte == cut.start && edit.to_byte == cut.end {
-        super::semantic_selection::balance_cut(parsed, edit, &mut result.selection);
+    if result.template_update.is_none() && let [edit] = result.edits.as_mut_slice() {
+        if repair && edit.from_byte == cut.start && edit.to_byte == cut.end {
+            super::semantic_selection::balance_cut(parsed, edit, &mut result.selection);
+        }
+        // 选区、剪切和紧邻图片的按键共用实际删除范围，不参与空行退格的动作判断。
+        let base = parsed.identity.from_byte;
+        if !parsed.html_fragments.is_empty() && edit.inserted_text.is_empty() && edit.from_byte < edit.to_byte
+            && let Some(wrapper) = super::image_properties::alignment_wrapper(
+                parsed, &local_range(&parsed.source, base, edit.from_byte..edit.to_byte)?,
+            )
+        {
+            edit.from_byte = base + wrapper.start as u64;
+            edit.to_byte = base + wrapper.end as u64;
+            result.selection = DocumentSelection::caret(edit.from_byte);
+        }
     }
     Ok(result)
 }
@@ -1407,6 +1419,138 @@ mod tests {
         }
         source.insert(at, '|');
         source
+    }
+
+    #[test]
+    fn aligned_image_deletion_restores_plain_typing_for_each_default_alignment() {
+        use super::super::{image_properties::{ImageProperties, image_range_at}, quick_insert};
+        use EditIntent::{Backspace, Delete, Replace};
+        for align in ["left", "center", "right"] {
+            for eol in ["\n", "\r\n"] {
+                let image = ImageProperties { src: "https://example.org/image.png".into(), alt: "示例".into(),
+                    title: String::new(), width: "60%".into(), align: align.into() };
+                let block = image.write("", false, eol).unwrap();
+                let prefix = format!("上文{eol}{eol}");
+                let before = fixture(&prefix);
+                let caret = DocumentSelection::caret(before.identity.to_byte);
+                let mut insert = apply_semantic(&before, caret, Replace(block.clone())).unwrap();
+                quick_insert::continue_after_block(&before, &mut insert).unwrap();
+                let source = edited(&before, &insert.edits);
+                assert_eq!(source, format!("{prefix}{block}{eol}{eol}"));
+                let parsed = fixture(&source);
+                let hit = image_range_at(&parsed, source.find("<img").unwrap()).unwrap();
+                assert_eq!(&source[hit.clone()], image.html(false));
+                let start = parsed.identity.from_byte + hit.start as u64;
+                let end = parsed.identity.from_byte + hit.end as u64;
+                let selected = DocumentSelection { anchor_byte: start, head_byte: end };
+                for (selection, intent) in [
+                    (DocumentSelection::caret(start), Delete),
+                    (DocumentSelection::caret(end), Backspace),
+                    (selected, Delete),
+                    (DocumentSelection { anchor_byte: end, head_byte: start }, Backspace),
+                    (selected, Replace(String::new())),
+                ] {
+                    let result = apply_semantic(&parsed, selection, intent).unwrap();
+                    assert_eq!(result.edits.len(), 1);
+                    assert_eq!(result.selection, caret);
+                    let text = edited(&parsed, &result.edits);
+                    assert_eq!(text, format!("{prefix}{eol}{eol}"));
+                    let plain = fixture(&text);
+                    assert!(plain.html_fragments.is_empty());
+                    let typed = apply_semantic(&plain, result.selection, Replace("正文".into())).unwrap();
+                    assert_eq!(edited(&plain, &typed.edits), format!("{prefix}正文{eol}{eol}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_image_deletion_includes_only_recognized_markdown_attributes() {
+        use super::super::image_properties::{ImageProperties, image_range_at};
+        let original = "![示例](https://example.org/image.png)";
+        let mut image = ImageProperties::read(original).unwrap();
+        image.align = "center".into();
+        let manual = image.write(original, true, "\n").unwrap();
+        assert!(manual.ends_with("{align=center}"));
+        for (markup, width, align) in [
+            (manual.as_str(), "", "center"),
+            ("![图](a.png) {width=320 align=\"right\"}", "320", "right"),
+            ("![图][ref]{align=left}", "", "left"),
+            (original, "", ""),
+        ] {
+            let source = format!("前{markup}{{保留}}\n\n[ref]: a.png");
+            let parsed = fixture(&source);
+            let hit = image_range_at(&parsed, "前".len()).unwrap();
+            assert_eq!(&source[hit.clone()], markup);
+            let properties = super::super::table_inline::image_properties(&parsed, &hit).unwrap();
+            assert_eq!((properties.width.as_str(), properties.align.as_str()), (width, align));
+            let start = parsed.identity.from_byte + hit.start as u64;
+            let end = parsed.identity.from_byte + hit.end as u64;
+            let selected = DocumentSelection { anchor_byte: start, head_byte: end };
+            for selection in [selected, DocumentSelection::caret(end)] {
+                let result = apply_semantic(&parsed, selection, EditIntent::Backspace).unwrap();
+                assert_eq!(edited(&parsed, &result.edits), "前{保留}\n\n[ref]: a.png");
+                assert_eq!(result.selection, DocumentSelection::caret(start));
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_image_deletion_preserves_other_html_and_source_mode() {
+        let img = "<img src='photo.png'>";
+        for (html, expected) in [
+            ("<P ALIGN='CENTER'> \t@ </P>", ""),
+            ("<div align='right'>@</div>", ""),
+            ("<p align=right>@</p>\n<p>下文</p>", "\n<p>下文</p>"),
+            ("<p>@</p>", "<p></p>"),
+            ("<p align='unknown'>@</p>", "<p align='unknown'></p>"),
+            ("<p align=left id='a'>@</p>", "<p align=left id='a'></p>"),
+            ("<p class='figure' align=left>@</p>", "<p class='figure' align=left></p>"),
+            ("<p align=left style='color:red'>@</p>", "<p align=left style='color:red'></p>"),
+            ("<p align=left data-x='1'>@</p>", "<p align=left data-x='1'></p>"),
+            ("<p align=center>图注@{正文}</p>", "<p align=center>图注{正文}</p>"),
+            ("<p align=center>@<img src='b'></p>", "<p align=center><img src='b'></p>"),
+            ("<p align=center>@&nbsp;</p>", "<p align=center>&nbsp;</p>"),
+            ("<p align=center><a href='doc'>@</a></p>", "<p align=center><a href='doc'></a></p>"),
+            ("<p align=center>@<span></span></p>", "<p align=center><span></span></p>"),
+            ("<p align=center>@<!-- note --></p>", "<p align=center><!-- note --></p>"),
+            ("<div align=center><p>@</p></div>", "<div align=center><p></p></div>"),
+        ] {
+            let source = html.replace('@', img);
+            let parsed = fixture(&source);
+            let hit = super::super::image_properties::image_range_at(&parsed, html.find('@').unwrap()).unwrap();
+            assert_eq!(&source[hit], img);
+            let start = parsed.identity.from_byte + html.find('@').unwrap() as u64;
+            let selection = DocumentSelection { anchor_byte: start, head_byte: start + img.len() as u64 };
+            let raw = apply(&parsed, selection, EditIntent::Delete).unwrap();
+            assert_eq!(edited(&parsed, &raw.edits), html.replace('@', ""));
+            let deleted = apply_semantic(&parsed, selection, EditIntent::Delete).unwrap();
+            assert_eq!(edited(&parsed, &deleted.edits), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn aligned_image_deletion_undo_redo_restores_source_and_selection() {
+        use super::super::native_port::NativeWindowPort;
+        let dir = tempfile::tempdir().unwrap();
+        let source = "<p align=\"right\">\r\n  <img src=\"https://example.org/a.png\">\r\n</p>\r\n\r\n尾段";
+        let port = NativeWindowPort::open(dir.path().into(), "image".into(), None, Some(source.into())).unwrap();
+        let parsed = ParsedWindow::parse(port.read_window(0, 0..source.len() as u64).unwrap(),
+            "image", 0, WindowContext::Complete).unwrap();
+        let image = &parsed.html_fragments[0].cells[0].runs[0].source;
+        let before = DocumentSelection { anchor_byte: image.start as u64, head_byte: image.end as u64 };
+        let change = apply_semantic(&parsed, before, EditIntent::Backspace).unwrap();
+        let revision = port.submit(DocumentTransaction {
+            base_revision: 0, operation_id: "delete".into(), history_group_id: "delete".into(),
+            edits: change.edits, selection_before: before, selection_after: change.selection, template_update: change.template_update,
+        }).unwrap();
+        let (undo, selection) = port.history(revision, false).unwrap();
+        assert_eq!(selection, Some(before));
+        assert_eq!(port.copy_range(undo, 0..port.status().unwrap().byte_length).unwrap(), source);
+        let (redo, selection) = port.history(undo, true).unwrap();
+        assert_eq!(selection, Some(DocumentSelection::caret(0)));
+        assert_eq!(port.copy_range(redo, 0..port.status().unwrap().byte_length).unwrap(), "\r\n\r\n尾段");
+        port.close(true).unwrap();
     }
 
     #[test]
