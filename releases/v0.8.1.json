@@ -1,0 +1,56 @@
+{
+  "tag_name": "v0.8.1",
+  "prerelease": false,
+  "release_status": "latest",
+  "assets": [
+    {
+      "type": "attach",
+      "name": "Nomo-0.8.1-1.x86_64.rpm",
+      "size": 44669111,
+      "digest": "sha256:629a12a9febd36fde0e4bd5e5798d58d315c7ad578dac53080c87b256fca7d35",
+      "browser_download_url": "https://atomgit.com/nomo-md/nomo/releases/download/v0.8.1/Nomo-0.8.1-1.x86_64.rpm"
+    },
+    {
+      "type": "attach",
+      "name": "Nomo_0.8.1_aarch64.dmg",
+      "size": 54242954,
+      "digest": "sha256:9ab20b4985147bed5a92a8aebb7dd6e3211eef16ef576da04853ced4bfc1fcfb",
+      "browser_download_url": "https://atomgit.com/nomo-md/nomo/releases/download/v0.8.1/Nomo_0.8.1_aarch64.dmg"
+    },
+    {
+      "type": "attach",
+      "name": "Nomo_0.8.1_amd64.deb",
+      "size": 33810386,
+      "digest": "sha256:92a6ba39ff8ff30e88df1ae859f872c0d53ab25889a5792d840f03ccc82a43ef",
+      "browser_download_url": "https://atomgit.com/nomo-md/nomo/releases/download/v0.8.1/Nomo_0.8.1_amd64.deb"
+    },
+    {
+      "type": "attach",
+      "name": "Nomo_0.8.1_x64-setup.exe",
+      "size": 24399484,
+      "digest": "sha256:98bfdd704734f2436bccccb7075b288e1c3a89f72adaec81203b3f748215be63",
+      "browser_download_url": "https://atomgit.com/nomo-md/nomo/releases/download/v0.8.1/Nomo_0.8.1_x64-setup.exe"
+    },
+    {
+      "type": "attach",
+      "name": "Nomo_0.8.1_x64.zip",
+      "size": 35215564,
+      "digest": "sha256:d5bb53ab589b249eccca2565b6a7455361bd84bf62a442cd083558ab17d27a4c",
+      "browser_download_url": "https://atomgit.com/nomo-md/nomo/releases/download/v0.8.1/Nomo_0.8.1_x64.zip"
+    },
+    {
+      "type": "attach",
+      "name": "Nomo_aarch64.app.tar.gz",
+      "size": 48869043,
+      "digest": "sha256:5e926184c0d1140d5abf9eaed3fd109ab9347e06fdaaf27f96eec74545ceec5d",
+      "browser_download_url": "https://atomgit.com/nomo-md/nomo/releases/download/v0.8.1/Nomo_aarch64.app.tar.gz"
+    },
+    {
+      "type": "attach",
+      "name": "checksums.md5",
+      "size": 340,
+      "digest": "sha256:d175dd8ddf6f2e79ad161fe366884a4666c8fa36ee29ca8a769d057c793f3170",
+      "browser_download_url": "https://atomgit.com/nomo-md/nomo/releases/download/v0.8.1/checksums.md5"
+    }
+  ]
+}
