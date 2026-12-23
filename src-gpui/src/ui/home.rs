@@ -11,6 +11,7 @@ mod views;
 mod layout;
 mod history;
 mod menus;
+pub(super) use menus::{group_form, group_name_error};
 use views::{Page, Views};
 pub(super) use views::{duplicate_path_hints, Filter as GroupFilter};
 pub(crate) mod folder_card;

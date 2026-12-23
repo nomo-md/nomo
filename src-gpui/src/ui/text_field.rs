@@ -1,5 +1,6 @@
 //! 搜索、重命名、设置和批注共用的纯文本控件。坐标仅在系统输入法边界转为 UTF-16。
 use super::caret::{self, CaretBlink};
+use super::dialogs::compact::scaled;
 use crate::{
     text_boundary as boundary,
     theme::{Family, Theme},
@@ -83,6 +84,7 @@ pub struct TextField {
     multiline: Option<Box<multiline::Rows>>,
     popover_style: bool,
     settings_style: bool,
+    dialog_style: bool,
     settings_mono: bool,
     search_style: Option<SearchStyle>,
     code_language_style: bool,
@@ -124,6 +126,7 @@ impl TextField {
             multiline: None,
             popover_style: false,
             settings_style: false,
+            dialog_style: false,
             settings_mono: false,
             search_style: None,
             code_language_style: false,
@@ -178,6 +181,13 @@ impl TextField {
         self.popover_style = true;
         self.settings_style = true;
         self.set_tab_stop();
+    }
+    pub(super) fn set_dialog_style(&mut self) {
+        self.set_settings_style();
+        self.dialog_style = true;
+    }
+    fn single_line_height(&self) -> f32 {
+        if self.dialog_style { scaled(20.) } else { 20. }
     }
     pub fn set_settings_monospace(&mut self) {
         self.settings_mono = true;
@@ -609,6 +619,8 @@ impl Render for TextField {
                 field
                     .h(px(if self.code_language_style {
                         30.0
+                    } else if self.dialog_style {
+                        scaled(34.)
                     } else if self.popover_style {
                         34.0
                     } else {
@@ -616,6 +628,8 @@ impl Render for TextField {
                     }))
                     .px(px(if self.search_style.is_some() {
                         0.0
+                    } else if self.dialog_style {
+                        scaled(10.)
                     } else if self.popover_style || self.code_language_style {
                         10.0
                     } else {
@@ -711,7 +725,7 @@ impl Element for FieldElement {
         if self.field.read(cx).multiline.is_some() {
             return (multiline::request_layout(self.field.clone(), style, window), ());
         }
-        style.size.height = px(20.0).into();
+        style.size.height = px(self.field.read(cx).single_line_height()).into();
         (window.request_layout(style, [], cx), ())
     }
 

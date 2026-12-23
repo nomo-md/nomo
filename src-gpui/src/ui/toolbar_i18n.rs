@@ -116,6 +116,7 @@ pub(crate) struct UiMessage {
 }
 
 impl UiMessage {
+    pub(super) fn key(&self) -> &'static str { self.key }
     pub fn new(key: &'static str) -> Self { Self { key, toolbar: false, arguments: Vec::new(), text_arguments: Vec::new(), source: None } }
     pub fn toolbar(key: &'static str) -> Self { Self { toolbar: true, ..Self::new(key) } }
     pub fn arg(mut self, name: &'static str, value: impl ToString) -> Self {

@@ -248,7 +248,7 @@ impl Workspace {
                         Err(message) => {
                             workspace.open_requests.pending.pop_front();
                             if workspace.home_visible && !crate::webdav::is_remote(&path) {
-                                workspace.home.update(cx, |home, cx| home.missing(message, kind == home::EntryKind::Folder, window, cx));
+                                workspace.home.update(cx, |home, cx| home.missing(message, path, kind == home::EntryKind::Folder, window, cx));
                             } else {
                                 workspace.failure_notice = Some(message.render(ToolbarLocale::current(cx)).into());
                             }

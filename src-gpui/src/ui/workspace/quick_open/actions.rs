@@ -1,6 +1,6 @@
 //! 行菜单只操作主页的本机记录。保存目标本身，避免后台筛选换行后操作错文件。
 use super::*;
-use crate::ui::{home::library::Organize, popup::reduced_motion};
+use crate::ui::{dialogs::compact, home::library::Organize, popup::reduced_motion};
 use gpui::{Pixels, Point};
 
 pub(super) struct Menu {
@@ -43,12 +43,7 @@ fn folder(item: &Item) -> bool {
 }
 
 fn valid_name(name: &str, groups: &[(i64, String)]) -> bool {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
-        return false;
-    }
-    let key = name.to_lowercase();
-    !groups.iter().any(|(_, old)| old.to_lowercase() == key)
+    home::group_name_error(name, None, groups).is_none()
 }
 
 #[test]
@@ -59,6 +54,8 @@ fn new_group_validates_trimmed_names_and_unicode_length() {
     }
     assert!(valid_name(&"文".repeat(48), &groups));
     assert!(!valid_name(&"文".repeat(49), &groups));
+    assert_eq!(home::group_name_error(" notes ", None, &groups), Some("compact.home.duplicateGroup"));
+    assert_eq!(home::group_name_error(" notes ", Some(1), &groups), None);
 }
 
 impl Menu {
@@ -182,7 +179,7 @@ impl Picker {
             let locale = ToolbarLocale::current(cx);
             let name = cx.new(|cx| {
                 let mut field = TextField::new(locale.app_text("home.groupName"), cx);
-                field.set_settings_style();
+                field.set_dialog_style();
                 field
             });
             let input = cx.subscribe_in(&name, window, |picker, field, event, window, cx| {
@@ -278,30 +275,24 @@ impl Picker {
                 cx.stop_propagation();
                 picker.dismiss_menu(window, cx);
             }));
+        if let Page::Create { name, .. } = &menu.page {
+            let (form, role) = home::group_form(name, None, groups, theme, window, cx);
+            let cancel = locale.app_text("shortcuts.cancel");
+            let create = locale.app_text("home.new");
+            let dialog = form.child(compact::footer()
+                .child(compact::action("quick-group-cancel", cancel, compact::Role::Normal, theme)
+                    .tooltip(tooltip(format!("{cancel}  Esc")))
+                    .on_click(cx.listener(|picker, _, window, cx| picker.dismiss_menu(window, cx))))
+                .child(compact::action("quick-group-save", create, role, theme)
+                    .tooltip(tooltip(format!("{create}  Enter")))
+                    .on_click(cx.listener(|picker, _, window, cx| picker.save_group(window, cx)))));
+            return Some(layer.flex().items_center().justify_center().child(dialog).into_any_element());
+        }
         let panel = div().id("quick-menu-panel").occlude().flex().flex_col().rounded(px(9.))
             .bg(theme.dropdown_bg).border_1().border_color(theme.dropdown_border)
             .shadow(vec![theme.floating_shadow.clone()]).text_size(px(13.)).text_color(theme.fg)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        if let Page::Create { name, .. } = &menu.page {
-            let field = name.read(cx);
-            let valid = !field.is_composing() && valid_name(&field.content, groups);
-            let kind = if valid { ButtonKind::Primary } else { ButtonKind::Disabled };
-            let size = window.viewport_size();
-            let dialog = panel.w(px(336.)).max_w(size.width - px(24.)).max_h(size.height - px(24.))
-                .overflow_y_scroll().p(px(16.)).gap(px(12.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(locale.app_text("home.addGroup")))
-                .child(name.clone())
-                .when(!valid && !field.is_composing() && !field.content.is_empty(), |el| {
-                    el.child(div().text_color(theme.muted).child(locale.app_text("home.invalidGroup")))
-                })
-                .child(div().flex().justify_end().gap(px(8.))
-                    .child(button("quick-group-cancel", locale.app_text("shortcuts.cancel"), None, ButtonKind::Ghost, theme)
-                        .on_click(cx.listener(|picker, _, window, cx| picker.dismiss_menu(window, cx))))
-                    .child(button("quick-group-save", locale.app_text("shortcuts.save"), None, kind, theme)
-                        .on_click(cx.listener(|picker, _, window, cx| picker.save_group(window, cx)))));
-            return Some(layer.flex().items_center().justify_center().child(dialog).into_any_element());
-        }
         let rows = menu.rows(locale, groups);
         let launch = matches!(menu.page, Page::Launch);
         let panel = panel.w(px(if launch { 216. } else { 248. })).p(px(5.)).track_scroll(&menu.scroll)

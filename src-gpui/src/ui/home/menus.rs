@@ -1,7 +1,9 @@
 //! 主页菜单复用现有弹层定位。清理入口和删除分组都不操作磁盘文件。
 use super::views::{Filter, display_path};
 use super::*;
+use crate::ui::dialogs::{compact::{self, Role, dialog_px, scaled}, focus_ring};
 use crate::ui::popup::{PopupAnchor, PopupPlacement, popup};
+use crate::ui::text_field::TextField;
 use gpui::{Pixels, Point};
 use library::Organize;
 
@@ -20,7 +22,7 @@ pub(super) enum Overlay {
     Group(Option<i64>, Option<PathBuf>),
     Delete(i64),
     Clear(bool),
-    Missing(UiMessage, bool),
+    Missing { message: UiMessage, path: PathBuf, folder: bool, expanded: bool },
 }
 
 #[derive(Clone)]
@@ -43,6 +45,44 @@ struct Choice {
     label: String,
     command: Command,
     checked: bool,
+}
+
+// 主页和精简模式使用同一份分组规则，重命名时允许沿用当前组名。
+pub(in crate::ui) fn group_name_error(name: &str, id: Option<i64>, groups: &[(i64, String)]) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
+        return Some("home.invalidGroup");
+    }
+    let key = name.to_lowercase();
+    groups.iter().any(|(other, old)| Some(*other) != id && old.to_lowercase() == key)
+        .then_some("compact.home.duplicateGroup")
+}
+
+fn library_panel(theme: &Theme, window: &Window) -> gpui::Stateful<gpui::Div> {
+    let size = window.viewport_size();
+    compact::panel(theme, 344.).id("home-panel").occlude()
+        .max_w((size.width - px(24.)).max(px(0.))).max_h((size.height - px(24.)).max(px(0.)))
+        .overflow_y_scroll()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
+pub(in crate::ui) fn group_form(
+    name: &Entity<TextField>, id: Option<i64>, groups: &[(i64, String)], theme: &Theme, window: &Window, cx: &App,
+) -> (gpui::Stateful<gpui::Div>, Role) {
+    let field = name.read(cx);
+    let locale = ToolbarLocale::current(cx);
+    let error = group_name_error(&field.content, id, groups);
+    let role = if field.is_composing() || error.is_some() { Role::Disabled } else { Role::Primary };
+    let title = locale.app_text(if id.is_some() { "home.renameGroup" } else { "home.addGroup" });
+    let panel = library_panel(theme, window)
+        .child(compact::heading(title, theme))
+        .child(div().mt(dialog_px(10.)).flex_none().flex().child(name.clone()))
+        .when_some(error.filter(|_| !field.is_composing() && !field.content.trim().is_empty()), |el, key| {
+            el.child(div().mt(dialog_px(4.)).text_size(dialog_px(12.)).line_height(dialog_px(18.))
+                .text_color(theme.danger).child(locale.app_text(key)))
+        });
+    (panel, role)
 }
 
 impl Home {
@@ -74,8 +114,8 @@ impl Home {
         self.show_menu(Menu::Item(path, folder), position, window, cx);
     }
 
-    pub(crate) fn missing(&mut self, message: UiMessage, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.views.overlay = Some(Overlay::Missing(message, folder));
+    pub(crate) fn missing(&mut self, message: UiMessage, path: PathBuf, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.views.overlay = Some(Overlay::Missing { message, path, folder, expanded: false });
         self.focus.focus(window, cx);
         cx.notify()
     }
@@ -210,6 +250,7 @@ impl Home {
                 self.library.update(cx, |library, cx| library.change(Change::Remove { path, folder }, cx))
             }
             Command::Dialog(dialog) => {
+                self.views.removal_focus = None;
                 if let Overlay::Group(id, _) = dialog {
                     let name =
                         self.snapshot.catalog.groups.iter().find(|g| Some(g.0) == id).map_or("", |g| g.1.as_str());
@@ -222,33 +263,21 @@ impl Home {
         cx.notify();
     }
 
-    fn valid_name(&self, id: Option<i64>, cx: &App) -> bool {
-        let name = self.views.name.read(cx).content.trim();
-        !name.is_empty()
-            && name.chars().count() <= 48
-            && !name.chars().any(char::is_control)
-            && !self
-                .snapshot
-                .catalog
-                .groups
-                .iter()
-                .any(|(key, old)| Some(*key) != id && old.to_lowercase() == name.to_lowercase())
-    }
-
     pub(super) fn accept_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.views.overlay.clone() {
             Some(Overlay::Group(id, assign)) => {
-                if !self.valid_name(id, cx) {
+                let field = self.views.name.read(cx);
+                if field.is_composing() || group_name_error(&field.content, id, &self.snapshot.catalog.groups).is_some() {
                     return;
                 }
-                let name = self.views.name.read(cx).content.trim().to_owned();
+                let name = field.content.trim().to_owned();
                 self.organize(Organize::Group { id, name, assign }, cx)
             }
             Some(Overlay::Delete(id)) => self.organize(Organize::DeleteGroup(id), cx),
             Some(Overlay::Clear(folder)) => self.library.update(cx, |library, cx| {
                 library.change(if folder { Change::ClearFolders } else { Change::ClearRecent }, cx)
             }),
-            Some(Overlay::Missing(_, folder)) => {
+            Some(Overlay::Missing { folder, .. }) => {
                 cx.emit(if folder { HomeEvent::OpenFolder } else { HomeEvent::OpenFile })
             }
             _ => return,
@@ -256,7 +285,7 @@ impl Home {
         self.escape(window, cx)
     }
 
-    pub(super) fn overlay(&self, _window: &Window, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub(super) fn overlay(&self, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let locale = ToolbarLocale::current(cx);
         let overlay = self.views.overlay.as_ref()?;
         let layer = div()
@@ -278,24 +307,20 @@ impl Home {
                     home.escape(window, cx)
                 }),
             );
-        let panel = div()
-            .id("home-panel")
-            .occlude()
-            .flex()
-            .flex_col()
-            .rounded(px(10.))
-            .bg(theme.dropdown_bg)
-            .shadow(vec![theme.floating_shadow.clone()])
-            .border_1()
-            .border_color(theme.dropdown_border)
-            .text_size(px(13.))
-            .text_color(theme.fg)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        let (title, body, ok) = match overlay {
+        let mut footer = compact::footer();
+        let mut location = None;
+        let confirm = |title: String, message: String| library_panel(theme, window)
+            .child(compact::heading(title, theme))
+            .child(compact::body(message, theme).mt(dialog_px(4.)));
+        let (panel, ok, role) = match overlay {
             Overlay::Menu(menu, pos) => {
                 let position = *pos;
                 let choices = self.choices(menu, locale);
+                let panel = div().id("home-panel").occlude().flex().flex_col().rounded(px(10.))
+                    .bg(theme.dropdown_bg).shadow(vec![theme.floating_shadow.clone()])
+                    .border_1().border_color(theme.dropdown_border).text_size(px(13.)).text_color(theme.fg)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
                 let panel = panel.w(px(if matches!(menu, Menu::Open) { 166. } else { 246. })).p(px(5.)).children(
                     choices.into_iter().enumerate().map(|(i, choice)| {
                         div()
@@ -327,57 +352,59 @@ impl Home {
                 );
             }
             Overlay::Group(id, _) => {
-                let invalid = !self.views.name.read(cx).content.is_empty() && !self.valid_name(*id, cx);
-                (
-                    if id.is_some() { "home.renameGroup" } else { "home.addGroup" },
-                    if invalid { locale.app_text("home.invalidGroup").to_owned() } else { String::new() },
-                    "shortcuts.save",
-                )
+                let (form, role) = group_form(&self.views.name, *id, &self.snapshot.catalog.groups, theme, window, cx);
+                (form, if id.is_some() { "shortcuts.save" } else { "home.new" }, role)
             }
             Overlay::Delete(id) => {
                 let name = self.snapshot.catalog.groups.iter().find(|g| g.0 == *id).map_or("", |g| g.1.as_str());
-                ("home.deleteGroup", locale.app_format("home.deleteGroupHint", &[("name", name)]), "home.deleteGroup")
+                let title = locale.app_format("compact.home.deleteGroup", &[("name", name)]);
+                (confirm(title, locale.app_text("compact.home.deleteGroupHint").into()), "home.deleteGroup", Role::Danger)
             }
-            Overlay::Clear(folder) => (
-                if *folder { "home.clearFolders" } else { "chrome.clearRecentFiles" },
-                locale.app_text(if *folder { "home.clearFolderHint" } else { "home.clearRecentHint" }).to_owned(),
-                "home.clear",
-            ),
-            Overlay::Missing(message, folder) => (
-                "home.unavailable",
-                message.render(locale),
-                if *folder { "home.locateFolder" } else { "home.locateFile" },
-            ),
+            Overlay::Clear(folder) => {
+                let (title, hint) = if *folder {
+                    ("compact.home.clearFolders", "compact.home.clearFoldersHint")
+                } else {
+                    ("compact.home.clearRecent", "compact.home.clearRecentHint")
+                };
+                (confirm(locale.app_text(title).into(), locale.app_text(hint).into()), "compact.home.clear", Role::Danger)
+            }
+            Overlay::Missing { message, path, folder, expanded } => {
+                let (title, hint) = if matches!(message.key(), "home.fileMissing" | "home.folderMissing") {
+                    let title = locale.app_format("compact.missingTitle", &[("name", &entry_name(path))]);
+                    let hint = if *folder { "compact.home.folderMissing" } else { "compact.home.fileMissing" };
+                    (title, locale.app_text(hint).into())
+                } else {
+                    (locale.app_text("home.unavailable").into(), message.render(locale))
+                };
+                let arrow = if *expanded { IconName::ChevronUp } else { IconName::ChevronDown };
+                footer = footer.child(compact::action("home-location", locale.app_text("compact.home.location"), Role::Normal, theme)
+                    .mr_auto().text_size(dialog_px(12.)).gap(dialog_px(4.)).child(icon(arrow, scaled(14.), theme.muted))
+                    .on_click(cx.listener(|home, _, _, cx| {
+                        if let Some(Overlay::Missing { expanded, .. }) = &mut home.views.overlay {
+                            *expanded = !*expanded;
+                            cx.notify();
+                        }
+                    })));
+                if *expanded { location = Some(display_path(path)); }
+                (confirm(title, hint), "compact.home.choose", Role::Primary)
+            }
         };
-        let disabled = matches!(overlay,Overlay::Group(id,_) if !self.valid_name(*id,cx));
+        let cancel = locale.app_text("shortcuts.cancel");
+        let accept = locale.app_text(ok);
+        let focus = self.views.removal_focus.filter(|_| role == Role::Danger);
+        let cancel_default = role == Role::Danger && focus != Some(true);
+        let cancel_hint = if cancel_default { format!("{cancel}  Esc / Enter") } else { format!("{cancel}  Esc") };
         let panel = panel
-            .w(px(380.))
-            .p(px(20.))
-            .gap(px(15.))
-            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(locale.app_text(title)))
-            .when(matches!(overlay, Overlay::Group(..)), |el| el.child(self.views.name.clone()))
-            .when(!body.is_empty(), |el| el.child(div().text_color(theme.muted).child(body)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        button("home-dismiss", locale.app_text("shortcuts.cancel"), None, ButtonKind::Ghost, theme)
-                            .on_click(cx.listener(|home, _, window, cx| home.escape(window, cx))),
-                    )
-                    .child(
-                        button(
-                            "home-accept",
-                            locale.app_text(ok),
-                            None,
-                            if disabled { ButtonKind::Disabled } else { ButtonKind::Primary },
-                            theme,
-                        )
-                        .on_click(cx.listener(|home, _, window, cx| home.accept_dialog(window, cx))),
-                    ),
-            );
+            .child(footer
+                .child(compact::action("home-dismiss", cancel, Role::Normal, theme).tooltip(tooltip(cancel_hint))
+                    .when(focus == Some(false), |el| el.child(focus_ring(theme)))
+                    .on_click(cx.listener(|home, _, window, cx| home.escape(window, cx))))
+                .child(compact::action("home-accept", accept, role, theme)
+                    .when(!cancel_default && role != Role::Disabled, |el| el.tooltip(tooltip(format!("{accept}  Enter"))))
+                    .when(focus == Some(true), |el| el.child(focus_ring(theme)))
+                    .on_click(cx.listener(|home, _, window, cx| home.accept_dialog(window, cx)))))
+            .when_some(location, |el, path| el.child(compact::body(path, theme)
+                .mt(dialog_px(4.)).text_size(dialog_px(12.)).line_height(dialog_px(20.))));
         Some(layer.flex().items_center().justify_center().bg(gpui::rgba(0x00000033)).child(panel).into_any_element())
     }
 }

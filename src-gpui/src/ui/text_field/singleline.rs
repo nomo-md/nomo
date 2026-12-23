@@ -49,6 +49,8 @@ impl Line {
             15.
         } else if field.code_language_style {
             12.
+        } else if field.dialog_style {
+            scaled(14.)
         } else if field.popover_style {
             14.
         } else {
@@ -78,7 +80,7 @@ impl Line {
             ..Default::default()
         };
         let face = if field.settings_mono { Family::Mono } else { Family::Text };
-        let mut spec = ParaSpec::plain(text, style, face, size, 20., Wrap::None);
+        let mut spec = ParaSpec::plain(text, style, face, size, field.single_line_height(), Wrap::None);
         if !empty && let Some(r) = &field.marked {
             spec.spans.push((
                 field.display_offset(r.start)..field.display_offset(r.end),

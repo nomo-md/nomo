@@ -237,6 +237,7 @@ pub(super) struct Views {
     pub cards: bool,
     pub selected: Option<PathBuf>,
     pub overlay: Option<Overlay>,
+    pub removal_focus: Option<bool>,
     pub history: history::History,
     pub shortcuts: Vec<library::FavoriteEntry>,
     pub shortcut_hints: HashMap<PathBuf, String>,
@@ -257,7 +258,7 @@ impl Views {
         });
         let name = cx.new(|cx| {
             let mut input = TextField::new(locale.app_text("home.groupName"), cx);
-            input.set_settings_style();
+            input.set_dialog_style();
             input
         });
         let events = [
@@ -280,6 +281,7 @@ impl Views {
             projection: Default::default(),
             selected: None,
             overlay: None,
+            removal_focus: None,
             previous: Default::default(),
             pending_top: None,
             anchor: None,
@@ -472,6 +474,23 @@ impl Home {
             } else {
                 self.escape(window, cx)
             }
+        } else if matches!(self.views.overlay, Some(Overlay::Delete(_) | Overlay::Clear(_))) {
+            // 清空记录和删除分组默认取消，键盘明确选中后才执行。
+            match key {
+                "tab" | "left" | "right" | "up" | "down" => {
+                    self.views.removal_focus = Some(!self.views.removal_focus.unwrap_or(false));
+                    cx.notify();
+                }
+                "enter" | "space" if !event.is_held => {
+                    if self.views.removal_focus == Some(true) {
+                        self.accept_dialog(window, cx);
+                    } else {
+                        self.escape(window, cx);
+                    }
+                }
+                _ => {}
+            }
+            window.prevent_default();
         } else if self.views.overlay.is_some() {
             if key == "enter" {
                 self.accept_dialog(window, cx);
