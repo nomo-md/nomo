@@ -846,11 +846,8 @@ impl DocumentHost {
         let revision=self.status().revision;
         let selected=selection.unwrap_or(self.control.read(cx).host.selection);
         let task=cx.background_executor().spawn(async move {
-            let loaded=port.load_group(revision,byte,None,&request)?;
-            // 阅读导航先准备完整占位坐标，再发布目标片段；不把片段边界临时当作文档边界。
-            let groups=if restore_reading {
-                Some(port.window_groups(revision,&[(loaded.input.from_byte,loaded.input.to_byte)],&request)?)
-            } else {None};
+            let loaded=port.load_nearby_group(revision,byte,&request)?;
+            let groups=if restore_reading { Some(port.groups_through(&loaded,&request)?) } else {None};
             Ok::<_,ControlError>((loaded,groups))
         });
         cx.spawn(async move |this,cx| {
@@ -877,10 +874,10 @@ impl DocumentHost {
                 match result {
                     Ok(groups)=>{
                         host.panes[pane].stale=false;host.reset_pane(pane,cx);
-                        if let Some(groups)=groups { host.replace_pane_groups(pane,groups,cx); }
+                        if let Some(groups)=groups { host.replace_group_prefix(pane,groups,cx); }
                         if resolving_references && pane==host.active_pane {host.schedule_metadata(cx);}
                     }
-                    Err(ControlError::Stale)=>{
+                    Err(ControlError::Stale | ControlError::IndexPending)=>{
                         host.panes[pane].stale=true;
                         host.schedule_pane(pane,crate::nomo_mark::session_window::policy().quiet_ms,cx);
                     }

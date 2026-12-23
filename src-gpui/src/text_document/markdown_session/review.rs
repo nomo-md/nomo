@@ -185,7 +185,7 @@ impl MarkdownDocumentSessionManager {
             selection_before: Some(selection.clone()), selection_after: Some(selection),
         };
         let tree = session.current.tree.clone();
-        let status = session.publish(record, tree, HistoryPointer::This, HistoryPointer::Existing(None), Arc::new(book))?;
+        let status = session.publish(record, tree, HistoryPointer::This, HistoryPointer::Existing(None), Arc::new(book), None)?;
         session.active_group = None;
         drop(session);
         self.structure.edited(document, status.revision, &[]);

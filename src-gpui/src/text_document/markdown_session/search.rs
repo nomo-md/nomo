@@ -548,6 +548,7 @@ impl MarkdownDocumentSessionManager {
                 manifest.selection = prepared.selection.clone();
                 manifest.inline_templates = prepared.inline_templates.clone();
                 session.persist(&manifest)?;
+                session.toc_markers = None;
                 session.current.tree = prepared.tree.clone();
                 session.current.revision = manifest.revision;
                 session.manifest = manifest;

@@ -92,6 +92,7 @@ impl ToolbarLocale {
         match error {
             ControlError::InvalidRange => self.text("error_range").into(),
             ControlError::InvalidUtf8Boundary => self.text("error_utf8").into(),
+            ControlError::IndexPending => self.text("error_context").into(),
             ControlError::Stale => self.text("error_stale").into(),
             ControlError::ReadOnly => self.text("error_readonly").into(),
             ControlError::Busy => self.text("error_busy").into(),

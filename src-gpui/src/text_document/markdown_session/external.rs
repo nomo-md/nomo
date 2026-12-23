@@ -47,7 +47,7 @@ fn saved_digest(handle: &Mutex<Session>) -> TextDocumentResult<[u8; 32]> {
             source_map: session.manifest.source_map.clone(),
         }
     };
-    let mut hash = DigestWriter(Sha256::new());
+    let mut hash = DigestWriter(Sha256::new(), std::io::sink());
     write_snapshot(&saved, &mut hash)?;
     Ok(hash.0.finalize().into())
 }
@@ -57,7 +57,7 @@ fn matches_saved(handle: &Mutex<Session>, path: &Path, current: &BaselineIdentit
     let disk = if crate::webdav::is_remote(path) { crate::webdav::offline::local_path(path)? } else { path.to_owned() };
     let mut source = File::open(disk)?;
     if BaselineIdentity::read_file(path, &source)? != *current { return Ok(false); }
-    let mut hash = DigestWriter(Sha256::new());
+    let mut hash = DigestWriter(Sha256::new(), std::io::sink());
     let length = std::io::copy(&mut source, &mut hash)?;
     Ok(length == current.physical_len
         && <[u8; 32]>::from(hash.0.finalize()) == expected

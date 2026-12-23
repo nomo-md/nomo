@@ -1483,7 +1483,7 @@ impl Workspace {
             }
             return;
         }
-        let (port, captured)=match document.update(cx,|host,cx|host.begin_save(cx)) {Ok(value)=>value,Err(e)=>{self.failure_notice=Some(e.to_string().into());self.cancel_close(cx);cx.notify();return;}};
+        let (port, captured)=match document.update(cx,|host,cx|host.begin_workspace_save(follow_current && !close_after, cx)) {Ok(value)=>value,Err(e)=>{self.failure_notice=Some(e.to_string().into());self.cancel_close(cx);cx.notify();return;}};
         let snapshot=cx.global::<Settings>().snapshot_before_save;
         let task=cx.background_executor().spawn(async move {
             port.save_captured(captured, if follow_current { None } else { Some(path) }, snapshot)

@@ -24,6 +24,48 @@ pub(crate) struct MarkdownSourceMap {
     pub(crate) bom_len: u64,
     pub(crate) utf8_len: u64,
     pub(crate) checkpoints: Vec<SourceCheckpoint>,
+    // 只在首次打开时使用，恢复时随当前正文的 UTF-8 校验重新统计。
+    #[serde(skip)]
+    pub(crate) toc_markers: u64,
+}
+
+/// 只排除确定没有起始标记的正文。命中后仍由 Markdown 解析器判断代码、HTML 和目录。
+/// 标记中只有首字符是 '<'，跨块只需保留已经匹配的长度。
+#[derive(Default)]
+pub(super) struct TocMarkers {
+    pub count: u64,
+    matched: usize,
+}
+pub(super) const TOC_OPEN: &str = "<!-- toc -->";
+
+impl TocMarkers {
+    pub fn feed(&mut self, mut bytes: &[u8]) {
+        let marker = TOC_OPEN.as_bytes();
+        while !bytes.is_empty() {
+            if self.matched == 0 {
+                let Some(start) = bytes.iter().position(|&b| b == marker[0]) else { return; };
+                bytes = &bytes[start + 1..];
+                self.matched = 1;
+            }
+            while self.matched < marker.len() && bytes.first() == Some(&marker[self.matched]) {
+                self.matched += 1;
+                bytes = &bytes[1..];
+            }
+            if self.matched == marker.len() {
+                self.count += 1;
+            } else if bytes.is_empty() {
+                return;
+            }
+            self.matched = 0;
+        }
+    }
+}
+impl Write for TocMarkers {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.feed(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 fn invalid() -> TextDocumentError {
@@ -130,10 +172,12 @@ pub(crate) fn convert(
     let mut source = File::open(raw)?;
     source.seek(SeekFrom::Start(bom_len))?;
     let mut reader = BufReader::new(source);
+    let mut markers = TocMarkers::default();
     if matches!(encoding, MarkdownEncoding::Utf8 | MarkdownEncoding::Utf8Bom) {
         // 完整校验后直接共享不可变 raw，UTF-8 无需再写一份同内容的 working 文件。
-        write_encoded(&mut reader, &mut std::io::sink(), encoding)?;
+        write_encoded(&mut reader, &mut markers, encoding)?;
         return Ok(MarkdownSourceMap {
+            toc_markers: markers.count,
             encoding,
             bom_len,
             utf8_len: std::fs::metadata(raw)?.len() - bom_len,
@@ -145,6 +189,7 @@ pub(crate) fn convert(
     }
     let mut writer = BufWriter::new(File::create(output)?);
     let mut map = MarkdownSourceMap {
+        toc_markers: 0,
         encoding,
         bom_len,
         utf8_len: 0,
@@ -156,7 +201,9 @@ pub(crate) fn convert(
     let mut raw_offset = bom_len;
     while let Some((character, count)) = read_character(&mut reader, encoding)? {
         let mut bytes = [0u8; 4];
-        writer.write_all(character.encode_utf8(&mut bytes).as_bytes())?;
+        let text = character.encode_utf8(&mut bytes).as_bytes();
+        markers.feed(text);
+        writer.write_all(text)?;
         raw_offset += count;
         map.utf8_len += character.len_utf8() as u64;
         if map.utf8_len - map.checkpoints.last().unwrap().utf8 >= CHECKPOINT_BYTES {
@@ -168,6 +215,7 @@ pub(crate) fn convert(
     }
     writer.flush()?;
     writer.get_ref().sync_all()?;
+    map.toc_markers = markers.count;
     Ok(map)
 }
 
@@ -306,6 +354,16 @@ pub(crate) fn write_encoded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn toc_markers_survive_every_block_boundary_and_false_starts() {
+        let data = "中<<!-- to<!-- toc --><!-- toc -->\n<!-- /toc -->\n<!-- toc --".as_bytes();
+        for size in 1..=data.len() {
+            let mut probe = TocMarkers::default();
+            for chunk in data.chunks(size) { probe.feed(chunk); }
+            assert_eq!(probe.count, 2, "chunk {size}");
+        }
+    }
+
     #[test]
     fn streams_encodings_without_normalizing_source() {
         let root = std::env::temp_dir().join(format!(

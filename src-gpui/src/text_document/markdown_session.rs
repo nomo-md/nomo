@@ -182,6 +182,8 @@ struct Session {
     owner: String,
     manifest: Manifest,
     current: DocumentSnapshot,
+    // 与 current 同一修订。超大改动暂记未知，由可取消的目录任务补查。
+    toc_markers: Option<u64>,
     saved: DocumentSnapshot,
     // 复用保存意图已计算的原始字节摘要。初次打开和旧会话仅在需要复核时读取保存点。
     saved_digest: Option<[u8; 32]>,
@@ -292,6 +294,7 @@ impl Session {
         undo: HistoryPointer,
         redo: HistoryPointer,
         reviews: Arc<Book>,
+        change: Option<super::structure_index::Invalidation>,
     ) -> TextDocumentResult<MarkdownStatus> {
         let mut candidate = self.current.clone();
         candidate.tree = tree.clone();
@@ -310,6 +313,7 @@ impl Session {
         if let Some(templates) = record.templates_after { manifest.inline_templates = templates; }
         // 游标持久化成功才确认事务。任何失败均保留旧树、旧历史以及可重试输入。
         self.persist(&manifest)?;
+        self.toc_markers = self.toc_markers_after(&candidate, change);
         self.reviews = reviews;
         self.current.tree = tree;
         self.current.revision = manifest.revision;
@@ -474,6 +478,8 @@ impl MarkdownDocumentSessionManager {
             },
             root,
             owner: owner.into(),
+            toc_markers: (manifest.source_map.toc_markers == 0 || content.len() == manifest.source_map.utf8_len)
+                .then_some(manifest.source_map.toc_markers),
             manifest,
             current: content.clone(),
             saved: content,
@@ -602,11 +608,8 @@ impl MarkdownDocumentSessionManager {
             original,
             added,
         };
-        markdown_codec::write_encoded(
-            current.reader(),
-            &mut std::io::sink(),
-            MarkdownEncoding::Utf8,
-        )?;
+        let mut markers = markdown_codec::TocMarkers::default();
+        markdown_codec::write_encoded(current.reader(), &mut markers, MarkdownEncoding::Utf8)?;
         File::open(root.join("raw"))?;
         let reviews = review::load(&current, &manifest.review_index.current)?;
         let saved_reviews = review::load(&saved, &manifest.review_index.saved)?;
@@ -626,6 +629,7 @@ impl MarkdownDocumentSessionManager {
             owner: owner.into(),
             manifest,
             current,
+            toc_markers: Some(markers.count),
             saved,
             saved_digest: None,
             history,
@@ -843,6 +847,7 @@ impl MarkdownDocumentSessionManager {
             selection_before: transaction.selection_before,
             selection_after: transaction.selection_after,
         };
+        let changes: Vec<_> = edits.iter().map(|edit| (edit.from_byte, edit.to_byte, edit.inserted_text.len() as u64)).collect();
         let result = if record.edits.is_empty() && !template_change {
             session.manifest.selection = record.selection_after;
             session.status()
@@ -861,6 +866,7 @@ impl MarkdownDocumentSessionManager {
                 },
                 HistoryPointer::Existing(if transaction.derived { redo } else { None }),
                 reviews,
+                super::structure_index::Invalidation::merge(None, &changes),
             );
             if result.is_err() {
                 session.manifest.derived = previous_derived;
@@ -877,7 +883,7 @@ impl MarkdownDocumentSessionManager {
         );
         if result.revision != transaction.base_revision {
             self.writing_stats.invalidate(&transaction.document_id, false);
-            self.structure.edited(&transaction.document_id, result.revision, &edits.iter().map(|edit| (edit.from_byte, edit.to_byte, edit.inserted_text.len() as u64)).collect::<Vec<_>>());
+            self.structure.edited(&transaction.document_id, result.revision, &changes);
             self.search.invalidate(&transaction.document_id, None);
         }
         session.ack_order.push_back(transaction.operation_id);
@@ -997,7 +1003,7 @@ impl MarkdownDocumentSessionManager {
             edits: vec![], inverse: vec![], group_entries: entries,
             selection_before: session.manifest.selection.clone(), selection_after: selection,
         };
-        let result = session.publish(record, tree, HistoryPointer::Existing(undo), next_redo, reviews)?;
+        let result = session.publish(record, tree, HistoryPointer::Existing(undo), next_redo, reviews, structure_invalidation)?;
         self.writing_stats.invalidate(document_id, false);
         if let Some(change) = structure_invalidation {
             self.structure.edited(document_id, result.revision, &[(change.from, change.to, (change.to - change.from).saturating_add_signed(change.delta))]);
@@ -1215,21 +1221,20 @@ impl MarkdownDocumentSessionManager {
             serde_json::to_vec(&pieces).map_err(|e| error("save-baseline", e.to_string()))?;
         crate::file_system::write_file_atomically(&snapshot.root.join(&saved_tree), &bytes)
             .map_err(|e| error("save-baseline", e))?;
-        let mut digest = DigestWriter(Sha256::new());
-        write_snapshot(&snapshot, &mut digest)?;
-        let pending = PendingSave {
+        let mut pending = PendingSave {
             reviews: snapshot.review_refs.clone(),
-            path: target.clone(), saved_tree: saved_tree.clone(), digest: digest.0.finalize().into(),
+            path: target.clone(), saved_tree: saved_tree.clone(), digest: [0; 32],
         };
-        let pending_bytes = serde_json::to_vec(&pending).map_err(|e| error("save-intent", e.to_string()))?;
-        crate::file_system::write_file_atomically(&snapshot.root.join("pending-save.json"), &pending_bytes)
-            .map_err(|e| error("save-intent", e))?;
-        let write = |output: &mut File| write_snapshot(&snapshot, output).map_err(|e| e.to_string());
-        let mut failure_code = "save-failed";
-        let mut before_replace = || verify(true).map_err(|cause| {
-            failure_code = cause.code;
+        // 临时文件只编码一遍。摘要取自实际写出的字节，保存意图仍先于原子替换落盘。
+        let failure_code = std::cell::Cell::new("save-failed");
+        let record_failure = |cause: TextDocumentError| {
+            failure_code.set(cause.code);
             cause.message
-        });
+        };
+        let mut write = |output: &mut File| {
+            prepare_snapshot_output(&snapshot, &mut pending, output).map_err(record_failure)
+        };
+        let mut before_replace = || verify(true).map_err(record_failure);
         if remote {
             crate::webdav::offline::publish(&disk_path, create, |file| {
                 write(file).map_err(std::io::Error::other)?;
@@ -1239,7 +1244,7 @@ impl MarkdownDocumentSessionManager {
             write_new_file_atomically_with(&disk_path, write)
         } else {
             write_file_atomically_checked(&disk_path, write, before_replace)
-        }.map_err(|e| error(failure_code, e))?;
+        }.map_err(|e| error(failure_code.get(), e))?;
         let sync_warning = mirror.as_ref().and_then(|mirror| crate::webdav::offline::changed(&mirror.root, &target));
         let identity = Some(BaselineIdentity::read(&target)?);
         let mut session = lock(&handle)?;
@@ -2031,6 +2036,29 @@ mod tests {
     }
 
     #[test]
+    fn undo_while_saving_keeps_the_saved_snapshot_and_new_dirty_flag_separate() {
+        let (root, manager) = fixture();
+        let path = root.join("save-and-undo.md");
+        let original = "中文\r\n".repeat(50_000);
+        fs::write(&path, &original).unwrap();
+        let opened = manager.open("main", Some(path.clone()), None).unwrap();
+        let changed = edit(&manager, &opened, "1", "1", 0, 0, "X");
+        let snapshot = manager.capture_for_save("main", &changed.document_id).unwrap();
+        let undone = manager.history("main", &changed.document_id, changed.revision, false).unwrap();
+        assert!(!undone.dirty);
+        let saved = manager.save_current("main", &snapshot.snapshot_id, false).unwrap();
+        assert!(saved.dirty && saved.can_redo);
+        assert_eq!(saved.revision, undone.revision);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("X{original}"));
+        manager.release("main", &snapshot.snapshot_id).unwrap();
+        let redone = manager.history("main", &changed.document_id, saved.revision, true).unwrap();
+        assert!(!redone.dirty);
+        manager.close("main", &changed.document_id, false).unwrap();
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn snapshot_save_preserves_tail_and_later_input_and_recovers_after_restart() {
         let (root, manager) = fixture();
         let path = root.join("document.md");
@@ -2448,15 +2476,28 @@ fn snapshots_equal_cancelled(a: &DocumentSnapshot, b: &DocumentSnapshot, cancel:
 fn valid_saved_tree_name(name: &str) -> bool {
     name.starts_with("saved-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-struct DigestWriter(Sha256);
-impl Write for DigestWriter {
+struct DigestWriter<W>(Sha256, W);
+impl<W: Write> Write for DigestWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
+        let written = self.1.write(bytes)?;
+        self.0.update(&bytes[..written]);
+        Ok(written)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    fn flush(&mut self) -> std::io::Result<()> { self.1.flush() }
+}
+
+fn prepare_snapshot_output(
+    snapshot: &CapturedSnapshot, pending: &mut PendingSave, output: &mut File,
+) -> TextDocumentResult<()> {
+    let mut writer = DigestWriter(Sha256::new(), output);
+    let mut buffer = std::io::BufWriter::with_capacity(128 * 1024, &mut writer);
+    write_snapshot(snapshot, &mut buffer)?;
+    buffer.flush()?;
+    drop(buffer);
+    pending.digest = writer.0.finalize().into();
+    let bytes = serde_json::to_vec(pending).map_err(|e| error("save-intent", e.to_string()))?;
+    crate::file_system::write_file_atomically(&snapshot.root.join("pending-save.json"), &bytes)
+        .map_err(|e| error("save-intent", e))
 }
 fn save_offline_copy(snapshot: &CapturedSnapshot, path: &std::path::Path, new: bool) -> TextDocumentResult<()> {
     let mut file = tempfile::tempfile_in(&snapshot.root)?;
@@ -2469,7 +2510,7 @@ fn save_offline_copy(snapshot: &CapturedSnapshot, path: &std::path::Path, new: b
 fn digest_file(path: &std::path::Path) -> TextDocumentResult<[u8; 32]> {
     let disk = if crate::webdav::is_remote(path) { crate::webdav::offline::local_path(path)? } else { path.to_owned() };
     let mut source = File::open(disk)?;
-    let mut output = DigestWriter(Sha256::new());
+    let mut output = DigestWriter(Sha256::new(), std::io::sink());
     std::io::copy(&mut source, &mut output)?;
     Ok(output.0.finalize().into())
 }

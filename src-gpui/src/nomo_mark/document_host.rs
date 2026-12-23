@@ -83,6 +83,7 @@ pub struct DocumentHost {
     deletion_pending: bool,
     production: bool,
     navigating: bool,
+    history_requests: session_actions::HistoryRequests,
     attachment_open: Option<gpui::Task<()>>,
     request: super::session_window::WindowRequest,
     total_bytes: u64,
@@ -162,6 +163,7 @@ impl DocumentHost {
             deletion_pending: false,
             production,
             navigating: false,
+            history_requests: Default::default(),
             attachment_open: None,
             request: Default::default(),
             total_bytes: status.byte_length,
@@ -264,7 +266,7 @@ impl DocumentHost {
                                 }
                                 if source.read(cx).host.pending_count() == 0 {
                                     host.sync_selection_projections(cx);
-                                    if host.rewindow_if_needed(cx) { cx.notify(); return; }
+                                    if host.resume_history(cx) || host.rewindow_if_needed(cx) { cx.notify(); return; }
                                     let identity = &source.read(cx).host.parsed.identity;
                                     match host
                                         .port
@@ -290,6 +292,7 @@ impl DocumentHost {
                             }
                             Err(error) => {
                                 let message = error.to_string();
+                                host.history_requests.pending.clear();
                                 source.update(cx, |v, cx| v.fail(message.clone(), cx));
                                 if derived { host.finish_toc_check(host.status().revision, Some(message), cx); }
                             },

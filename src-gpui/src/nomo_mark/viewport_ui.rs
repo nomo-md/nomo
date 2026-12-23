@@ -206,6 +206,13 @@ impl DocumentHost {
         if pane == 0 { cost.layout += self.retained_resources.estimated_bytes(); }
         self.panes[pane].viewport.budget.update(self.panes[pane].viewport.mounts.iter().fold(cost,|cost,m| {let view=m.view.read(cx); Cost {views:cost.views+1,source:cost.source+view.host.parsed.source.len(),layout:cost.layout+view.estimated_bytes()}}));
     }
+    pub(super) fn replace_group_prefix(&mut self, pane:usize, groups:Vec<Group>, cx:&Context<Self>) {
+        let through = groups.last().map_or(0, |group| group.to);
+        self.replace_pane_groups(pane, groups, cx);
+        if through < self.total_bytes {
+            self.append_pane_groups(pane, Vec::new(), self.total_bytes, false, cx);
+        }
+    }
     pub(super) fn replace_pane_groups(&mut self, pane:usize, groups:Vec<Group>, cx:&Context<Self>) {
         let viewport=&mut self.panes[pane].viewport;
         viewport.line_lookup = None;

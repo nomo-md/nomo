@@ -61,7 +61,7 @@ fn ranges(snapshot: &DocumentSnapshot, block: &Block, limit: usize) -> TextDocum
         let line = &text[offset..end];
         let content = line.trim_end_matches(['\r', '\n']);
         match content.trim() {
-            "<!-- toc -->" => start = Some(offset),
+            markdown_codec::TOC_OPEN => start = Some(offset),
             "<!-- /toc -->" => {
                 if let Some(from) = start.take() {
                     let to = offset + content.len();
@@ -120,7 +120,66 @@ fn map_position(position: u64, edits: &[MarkdownEdit], right: bool) -> u64 {
     }
     position.saturating_add_signed(delta)
 }
+impl Session {
+    /// 旧、新正文的变化范围各向外扩展标记长度减一，恰好涵盖跨接缝的所有匹配。
+    /// 不在提交路径扫描大段正文，也不让探测失败阻止用户保存。
+    pub(super) fn toc_markers_after(
+        &self, next: &DocumentSnapshot, change: Option<crate::text_document::structure_index::Invalidation>,
+    ) -> Option<u64> {
+        use markdown_codec::{TOC_OPEN, TocMarkers};
+        let Some(change) = change else { return self.toc_markers; };
+        let overlap = TOC_OPEN.len() as u64 - 1;
+        let start = change.from.saturating_sub(overlap);
+        let count = |snapshot: &DocumentSnapshot, end: u64| {
+            let len = end.saturating_add(overlap).min(snapshot.len()).checked_sub(start)?;
+            if len > 64 * 1024 { return None; }
+            let mut markers = TocMarkers::default();
+            markers.feed(&snapshot.read_range(start, len as usize).ok()?);
+            Some(markers.count)
+        };
+        let end = change.to.checked_add_signed(change.delta)?;
+        if next.len() != self.current.len().checked_add_signed(change.delta)? { return None; }
+        if start == 0 && end >= next.len().saturating_sub(overlap) { return count(next, end); }
+        let old = self.toc_markers?;
+        let kept = if old == 0 { 0 } else { old.checked_sub(count(&self.current, change.to)?)? };
+        kept.checked_add(count(next, end)?)
+    }
+}
+
 impl MarkdownDocumentSessionManager {
+    pub(crate) fn may_have_toc(
+        &self, owner: &str, document: &str, revision: u64, cancelled: impl Fn() -> bool,
+    ) -> TextDocumentResult<bool> {
+        let handle = self.session(document)?;
+        let check = |session: &Session| {
+            session.owner(owner)?;
+            if session.current.revision != revision {
+                return Err(TextDocumentError::revision_conflict(revision, session.current.revision));
+            }
+            Ok(())
+        };
+        let snapshot = {
+            let session = lock(&handle)?;
+            check(&session)?;
+            if let Some(count) = session.toc_markers { return Ok(count != 0); }
+            session.current.clone()
+        };
+        // 批量替换等大改动仅在后台补查，读取期间不占用会话锁。
+        let mut markers = markdown_codec::TocMarkers::default();
+        let mut reader = snapshot.reader();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if cancelled() { return Err(error("cancelled", "目录检查已取消")); }
+            let len = reader.read(&mut buffer)?;
+            if len == 0 { break; }
+            markers.feed(&buffer[..len]);
+        }
+        let mut session = lock(&handle)?;
+        check(&session)?;
+        session.toc_markers = Some(markers.count);
+        Ok(markers.count != 0)
+    }
+
     /// 只从快照和分页索引生成补丁。调用方必须在提交前再次核对修订和输入队列。
     pub(crate) fn prepare_structure_toc(
         &self,
@@ -456,6 +515,41 @@ mod tests {
         drop(manager);
         let _ = fs::remove_dir_all(root);
         result
+    }
+
+    #[test]
+    fn toc_preflight_tracks_seams_history_and_large_edits_without_index() {
+        let root = std::env::temp_dir().join(id("nomo-toc-marker"));
+        let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
+        let prefix = "中\r\n".repeat(20_000);
+        let at = prefix.len() as u64 + 6;
+        let initial = manager.open("main", None, Some(format!("{prefix}<!-- tXoc -->\nold\n<!-- /toc -->\n"))).unwrap();
+        let doc = &initial.document_id;
+        let probe = |rev| manager.may_have_toc("main", doc, rev, || panic!("unexpected full scan")).unwrap();
+        let edit = |rev, from_byte, to_byte, text: &str| manager.apply("main", MarkdownTransaction {
+            template_update: None, derived: false, document_id: doc.clone(), base_revision: rev,
+            operation_id: format!("change-{rev}"), history_group_id: format!("edit-{rev}"),
+            edits: vec![MarkdownEdit { from_byte, to_byte, inserted_text: text.into() }],
+            selection_before: None, selection_after: None,
+        }).unwrap();
+        assert!(!probe(0));
+        edit(0, at, at + 1, "");
+        assert!(probe(1));
+        manager.history("main", doc, 1, false).unwrap();
+        assert!(!probe(2));
+        manager.history("main", doc, 2, true).unwrap();
+        assert!(probe(3));
+        edit(3, at, at, "x");
+        assert!(!probe(4));
+        edit(4, 0, 0, &format!("{prefix}<!-- toc -->"));
+        assert_eq!(manager.may_have_toc("main", doc, 5, || true).unwrap_err().code, "cancelled");
+        assert!(manager.may_have_toc("main", doc, 5, || false).unwrap());
+        assert!(probe(5));
+        assert!(manager.may_have_toc("main", doc, 4, || false).is_err());
+        assert!(lock(&manager.session(doc).unwrap()).unwrap().index_owner.is_none());
+        manager.close("main", doc, true).unwrap();
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

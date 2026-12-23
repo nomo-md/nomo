@@ -7,21 +7,6 @@ use crate::nomo_mark::session_window::{LoadedWindow, WindowRequest};
 use crate::nomo_mark::viewport_model::Group;
 use std::path::PathBuf;
 
-impl NativeWindowPort {
-    /// 拖放和撤销都优先保留原窗口起点。内容变长把活动端挤出窗口时，才从活动端重取。
-    pub(super) fn load_edit_group(
-        &self, revision: u64, start: u64, head: u64, request: &WindowRequest,
-    ) -> Result<(LoadedWindow, Vec<Group>), ControlError> {
-        let mut loaded = self.load_group(revision, start, None, request)?;
-        if !(loaded.input.from_byte..=loaded.input.to_byte).contains(&head) {
-            loaded = self.load_group(revision, head, None, request)?;
-        }
-        // 先准备分组几何，避免视口按单个片段的高度夹回顶部。
-        let groups = self.window_groups(revision, &[(loaded.input.from_byte, loaded.input.to_byte)], request)?;
-        Ok((loaded, groups))
-    }
-}
-
 pub(super) fn outline_heading_caret(mode: ViewMode, parsed: &ParsedWindow, byte: u64, total: u64) -> Option<DocumentSelection> {
     use pulldown_cmark::{Event, Tag, TagEnd};
     let base = parsed.identity.from_byte;
@@ -41,6 +26,14 @@ pub(super) fn outline_heading_caret(mode: ViewMode, parsed: &ParsedWindow, byte:
     }
     let line_end = tail.find(['\r', '\n']).or_else(|| (parsed.identity.to_byte == total).then_some(tail.len()))?;
     Some(DocumentSelection::caret(byte + line_end as u64))
+}
+
+#[derive(Default)]
+pub(super) struct HistoryRequests {
+    running: bool,
+    pub(super) during_save: bool,
+    // 只存还没执行的快捷键，不复制正文、选区或历史记录。
+    pub(super) pending: std::collections::VecDeque<bool>,
 }
 
 impl Drop for DocumentHost {
@@ -139,7 +132,7 @@ impl DocumentHost {
             v.host.set_readonly(stale)
         });
         self.document_changed(cx);
-        if error == ControlError::Stale && self.production {
+        if self.production && (error == ControlError::Stale || stale && error == ControlError::IndexPending) {
             if let Some(status) = status {
                 self.total_bytes = status.byte_length;
                 self.panes[self.active_pane].load_error = None;
@@ -464,7 +457,7 @@ impl DocumentHost {
         // 邻窗在当前修订排版就绪前继续只读显示，旧修订不能被提升为输入控件。
         viewport.mounts = previous_mounts;
         installed?;
-        self.replace_pane_groups(pane, groups, cx);
+        self.replace_group_prefix(pane, groups, cx);
         self.sync_selection_projections(cx);
         self.update_pane_cost(pane, cx);
         if let Some(anchor) = anchor {
@@ -475,10 +468,36 @@ impl DocumentHost {
     }
 
     pub(super) fn session_history(&mut self, redo: bool, cx: &mut Context<Self>) {
-        if self.editing_locked() || !self.ready_for_session_action(cx) {
-            return;
+        if self.hidden || self.closed || self.close_prompt || self.deletion_pending || self.editing_locked()
+            || self.saving && !self.history_requests.during_save || self.navigating && !self.history_requests.running
+            || self.has_failed_input(cx) { return; }
+        self.history_requests.pending.push_back(redo);
+        self.resume_history(cx);
+    }
+
+    pub(super) fn resume_history(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.history_requests.running { return true; }
+        if self.history_requests.pending.is_empty() { return false; }
+        if self.hidden || self.closed || self.close_prompt || self.deletion_pending || self.editing_locked()
+            || self.navigating || self.saving && !self.history_requests.during_save || self.has_failed_input(cx)
+            || self.panes[self.active_pane].stale
+        {
+            self.history_requests.pending.clear();
+            return false;
         }
-        let view=self.control.read(cx);
+        let view = self.control.read(cx);
+        if view.host.pending_count() > 0 && !view.host.interaction.protected() { return false; }
+        if let Err(error) = view.prepare_unmount() {
+            self.history_requests.pending.clear();
+            self.message = error.to_string();
+            cx.notify();
+            return false;
+        }
+        let redo = loop {
+            let Some(redo) = self.history_requests.pending.pop_front() else { return false; };
+            if (redo && self.status().can_redo) || (!redo && self.status().can_undo) { break redo; }
+        };
+        self.history_requests.running = true;
         let fallback=view.host.selection.head_byte;
         let retained=view.host.parsed.identity.from_byte..view.host.parsed.identity.to_byte;
         let includes_end = retained.end == self.total_bytes;
@@ -505,6 +524,7 @@ impl DocumentHost {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
+                host.history_requests.running = false;
                 let result=result.and_then(|(loaded, selection, groups)| {
                     let Some(groups) = groups else {
                         host.install(loaded, selection, cx)?;
@@ -514,11 +534,17 @@ impl DocumentHost {
                     let anchor=host.history_reading_anchor(&loaded,selection,cx);
                     host.install_edit_group(loaded, selection, groups, anchor, cx)
                 });
-                if let Err(error)=result {host.action_failed(error,cx);}
+                if let Err(error) = result {
+                    host.history_requests.pending.clear();
+                    host.action_failed(error, cx);
+                } else {
+                    host.resume_history(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+        true
     }
     pub(super) fn global_edit(
         &mut self,

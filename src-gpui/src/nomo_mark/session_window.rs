@@ -320,21 +320,48 @@ impl NativeWindowPort {
                 _ => {}
             }
             if started.elapsed() > Duration::from_secs(30) {
-                return Err(ControlError::NeedsContext(
-                    "原版结构索引仍在准备，可重试当前定位".into(),
-                ));
+                return Err(ControlError::IndexPending);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    /// 编辑、历史和后台换窗只需要目标附近的结构。等待范围不限制实际窗口，
+    /// 否则会把持续增长的原文块误当成一个固定区间。
+    pub(super) fn load_nearby_group(
+        &self, revision: u64, byte: u64, request: &WindowRequest,
+    ) -> Result<LoadedWindow, ControlError> {
+        let index = self.wait_index(revision, Some(byte.saturating_add(policy().group_bytes)), request)?;
+        self.group_from_index(revision, byte, None, request, index)
+    }
+
+    /// 拖放和撤销都优先保留原窗口起点。内容变长把活动端挤出窗口时，才从活动端重取。
+    pub(super) fn load_edit_group(
+        &self, revision: u64, start: u64, head: u64, request: &WindowRequest,
+    ) -> Result<(LoadedWindow, Vec<super::viewport_model::Group>), ControlError> {
+        let mut loaded = self.load_nearby_group(revision, start, request)?;
+        if !(loaded.input.from_byte..=loaded.input.to_byte).contains(&head) {
+            loaded = self.load_nearby_group(revision, head, request)?;
+        }
+        // 先准备分组几何，避免视口按单个片段的高度夹回顶部。
+        let groups = self.groups_through(&loaded, request)?;
+        Ok((loaded, groups))
+    }
+
+    pub(super) fn groups_through(
+        &self, loaded: &LoadedWindow, request: &WindowRequest,
+    ) -> Result<Vec<super::viewport_model::Group>, ControlError> {
+        let input = &loaded.input;
+        self.groups_from_index(input.revision, loaded.index.clone(), 0..input.to_byte, false,
+            &[(input.from_byte, input.to_byte)], request)
+    }
+
     /// 首屏只等待首个有界范围发布；全局索引仍由原会话继续构建。
     pub(crate) fn load_initial_group(
         &self,
         revision: u64,
         request: &WindowRequest,
     ) -> Result<LoadedWindow, ControlError> {
-        let index = self.wait_index(revision, Some(policy().group_bytes), request)?;
-        self.group_from_index(revision, 0, None, request, index)
+        self.load_nearby_group(revision, 0, request)
     }
 
     pub(crate) fn load_first_line_end(&self, revision: u64, request: &WindowRequest) -> Result<(LoadedWindow, u64), ControlError> {
@@ -356,8 +383,7 @@ impl NativeWindowPort {
     }
     pub(crate) fn load_reading_position(&self, revision: u64, byte: u64, request: &WindowRequest) -> Result<(LoadedWindow, u64), ControlError> {
         let byte = self.source_boundary(revision, byte)?;
-        let index = self.wait_index(revision, Some(byte.saturating_add(policy().group_bytes)), request)?;
-        Ok((self.group_from_index(revision, byte, None, request, index)?, byte))
+        Ok((self.load_nearby_group(revision, byte, request)?, byte))
     }
     /// byte/limit 属于宿主需求。按索引装载完整节点、带上下文的续页或旧索引的原文窗口。
     pub fn load_group(
@@ -676,6 +702,42 @@ impl NativeWindowPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_window_is_editable_before_the_tail_is_published() {
+        let text = "正文 abc\r\n\r\n".repeat(60_000);
+        let root = std::env::temp_dir().join(format!("nomo-history-prefix-{}", std::process::id()));
+        let port = NativeWindowPort::open(root.clone(), "history-prefix".into(), None, Some(text.clone())).unwrap();
+        let request = WindowRequest::default();
+        let first = port.load_initial_group(0, &request).unwrap();
+        let before = DocumentSelection::caret(6);
+        let after = DocumentSelection::caret(7);
+        let mut revision = port.submit(DocumentTransaction {
+            base_revision: 0, operation_id: "insert".into(), history_group_id: "insert".into(),
+            edits: vec![SourceEdit { from_byte: 6, to_byte: 6, inserted_text: "Q".into() }],
+            selection_before: before, selection_after: after, template_update: None,
+        }).unwrap();
+        for (redo, expected) in [(false, before), (true, after), (false, before)] {
+            let (next, selection) = port.history(revision, redo).unwrap();
+            assert_eq!(selection, Some(expected));
+            revision = next;
+            let (loaded, groups) = port.load_edit_group(revision, 0, expected.head_byte, &request).unwrap();
+            assert_eq!(loaded.input.text.contains('Q'), redo);
+            if !redo { assert_eq!(loaded.input.text, first.input.text); }
+            assert_eq!(groups.first().unwrap().from, 0);
+            assert_eq!(groups.last().unwrap().to, loaded.input.to_byte);
+            assert!(loaded.input.to_byte < loaded.total_bytes);
+            let progress = port.manager.query_structure(&port.owner, loaded.index, StructureQuery::Progress).unwrap();
+            assert!(progress.indexed_bytes < progress.total_bytes);
+        }
+        let (loaded, groups) = port.load_edit_group(revision, 0, 100_000, &request).unwrap();
+        assert!((loaded.input.from_byte..=loaded.input.to_byte).contains(&100_000));
+        assert!(groups.windows(2).all(|pair| pair[0].to == pair[1].from));
+        assert_eq!(groups.last().unwrap().from, loaded.input.from_byte);
+        port.close(true).unwrap();
+        drop(port);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn toc_anchor_targets_headings_after_large_images_but_not_footnotes() {
         let data = "R0lG".repeat(200_000);

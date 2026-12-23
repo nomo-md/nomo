@@ -208,6 +208,7 @@ impl DocumentHost {
             deletion_pending: false,
             production: true,
             navigating: false,
+            history_requests: Default::default(),
             attachment_open: None,
             request: Default::default(),
             panes: vec![window_panes::Pane::new(control.clone(), subscription, mode)],
@@ -456,6 +457,14 @@ impl DocumentHost {
         }
         Ok(())
     }
+    pub(crate) fn begin_workspace_save(
+        &mut self, in_place: bool, cx: &mut Context<Self>,
+    ) -> Result<(NativeWindowPort, crate::text_document::markdown_session::SnapshotHandle), ControlError> {
+        let captured = self.begin_save(cx)?;
+        // 普通保存写的是这一刻的不可变快照。关闭、冲突处理和另存为仍保持原有门禁。
+        self.history_requests.during_save = in_place;
+        Ok(captured)
+    }
     pub(crate) fn begin_save(
         &mut self,
         cx: &mut Context<Self>,
@@ -537,6 +546,7 @@ impl DocumentHost {
         cx: &mut Context<Self>,
     ) -> bool {
         self.saving = false;
+        self.history_requests.during_save = false;
         let success = result.is_ok();
         if success {
             self.metadata.webdav_save_error = None;
@@ -547,7 +557,8 @@ impl DocumentHost {
         if let Err(error) = result {
             self.report(error, cx);
         }
-        self.refresh_status(cx);
+        // 撤销或输入的提交可能先于其 UI 回调到达，仍须通知另一栏、目录和搜索。
+        self.document_changed(cx);
         let base_dir = self.path().and_then(|p| p.parent().map(PathBuf::from));
         for mount in self.panes.iter().flat_map(|pane|&pane.viewport.mounts) {
             mount.view.update(cx, |view, cx| {

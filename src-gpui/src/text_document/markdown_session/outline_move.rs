@@ -244,11 +244,13 @@ impl MarkdownDocumentSessionManager {
         let record = HistoryRecord { reviews: None, previous_event: session.manifest.event, group: group.clone(), parent_undo: session.manifest.undo,
             previous_redo: session.manifest.redo, edits: forward, inverse, group_entries: vec![], selection_before: request.selection,
             selection_after: selection.clone(), templates_before: Some(session.manifest.inline_templates.clone()), templates_after: Some(templates) };
-        let status = session.publish(record, tree, HistoryPointer::This, HistoryPointer::Existing(None), reviews)?;
+        let change = [(changed_from, changed_to, changed_inserted)];
+        let status = session.publish(record, tree, HistoryPointer::This, HistoryPointer::Existing(None), reviews,
+            crate::text_document::structure_index::Invalidation::merge(None, &change))?;
         session.active_group = Some((group.clone(), group));
         session.ack.insert(request.operation.clone(), (fingerprint, status.clone())); session.ack_order.push_back(request.operation);
         if session.ack_order.len() > 128 { if let Some(old) = session.ack_order.pop_front() { session.ack.remove(&old); } }
-        self.structure.edited(&status.document_id, status.revision, &[(changed_from, changed_to, changed_inserted)]);
+        self.structure.edited(&status.document_id, status.revision, &change);
         drop(session);
         self.writing_stats.invalidate(&status.document_id, false); self.search.invalidate(&status.document_id, None);
         Ok(OutlineMoveResult { byte: selection.map_or(insertion, |s| s.head_byte), status })
