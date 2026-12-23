@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/nomo-md/nomo/releases"><img src="https://img.shields.io/github/v/release/nomo-md/nomo?style=flat-square&amp;label=release&amp;color=ea7233" alt="Published release"></a>
+  <a href="https://rust-lang.org/"><img src="https://img.shields.io/badge/Rust-24292f?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-68707a?style=flat-square" alt="Windows, macOS, and Linux">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-2f7d6f?style=flat-square" alt="AGPL-3.0-or-later license"></a>
   <a href="https://nomo-md.pages.dev/en/community/#discord"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat-square" alt="Join Discord"></a>
