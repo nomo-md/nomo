@@ -676,7 +676,16 @@ impl Workspace {
         let source_handle = window.window_handle().downcast::<Workspace>().unwrap();
         let result = target
             .update(cx, |dest, win, cx| -> Result<bool, String> {
-                if dest.tab_interaction_busy(win)
+                // 只有归还给原工作区时，才允许展开它的原地小窗。
+                let restore_origin = destination == Destination::Origin
+                    && dest.mini.active()
+                    && dest.mini.origin().is_none();
+                let busy = if restore_origin {
+                    dest.workspace_transition_busy(win)
+                } else {
+                    dest.tab_interaction_busy(win)
+                };
+                if busy
                     || !dest.opening.is_empty()
                     || dest.comparison.layout.loading.is_some()
                 {
@@ -751,6 +760,10 @@ impl Workspace {
                         });
                     });
                 }) {
+                    return Ok(false);
+                }
+                // 先收尾目标文档的输入，再展开原窗。恢复失败时，独立小窗仍持有文档。
+                if restore_origin && !dest.leave_mini(win, cx) {
                     return Ok(false);
                 }
                 let dest_item = insert_item(&mut dest_layout.items, moving, placement, ToolbarLocale::current(cx))?;
