@@ -3,7 +3,7 @@ use super::{dialogs::{self, SecondaryDialog, SecondaryKind, SecondaryAction as A
 use crate::settings::Settings;
 use gpui::{App, AppContext, AnyWindowHandle, Entity, Global, Task, Window, IntoElement};
 use serde::Deserialize;
-use std::{sync::{Arc, OnceLock}, time::Duration};
+use std::time::Duration;
 mod notice;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod installer;
@@ -124,17 +124,42 @@ pub(crate) fn defer_pending(window:&Window,cx:&mut App) {
         window.defer(cx,|window,cx|{present_pending(window,cx);});
     }
 }
+// 保留原有的响应顺序（0 关闭，1 下载或打开），仅在发现新版本时追加跳过操作。
+const SKIP_VERSION: usize = 2;
+
+fn skip_action() -> A {
+    A::new(UiMessage::toolbar("softwareUpdateDismissVersion"), IconName::Close, Tone::Quiet).with_mnemonic('k')
+}
+
+fn skip_version(tag: &str, cx: &mut App) {
+    Settings::set(cx, "softwareUpdateDismissedVersion", serde_json::json!(tag.trim_start_matches('v')));
+}
+
 fn show_release(release:Release,success:bool,window:&mut Window,cx:&mut App) {
     let newer=version(&release.tag_name)>version(env!("CARGO_PKG_VERSION"));
     let installed=newer && installed_app(&release);
     let in_app=installed && newer && !success;
     let download=if newer && !installed {portable_download(&release)}else{None};
     let primary=download.clone().unwrap_or_else(||release.html_url.clone());
-    let title=UiMessage::toolbar(if success {"softwareUpdateInstalledTitle"}else{"softwareUpdateReleaseTitle"}).arg("version",release.tag_name.trim_start_matches('v'));
-    let message=format!("{}  ·  {}",release.tag_name,release.published_at.as_deref().unwrap_or("").split('T').next().unwrap_or(""));
-    let dismiss = if success {"softwareUpdateStartUsing"} else if newer {"softwareUpdateLater"} else {"close"};
+    let tag = release.tag_name.trim_start_matches('v');
+    let title = if success {
+        UiMessage::toolbar("softwareUpdateInstalledTitle").arg("version", tag)
+    } else if newer {
+        UiMessage::new("compact.update.release").arg("version", tag)
+    } else {
+        UiMessage::new("compact.update.current")
+    };
+    let body = release.body.as_deref().unwrap_or_default();
+    let message = if success || newer {
+        let highlight = notice::notice_summary(body);
+        if highlight.is_empty() { UiMessage::toolbar("softwareUpdateReleaseFallback") }
+        else { UiMessage::raw(highlight) }
+    } else {
+        UiMessage::raw(format!("Nomo v{}", env!("CARGO_PKG_VERSION")))
+    };
+    let dismiss = if success || !newer { "compact.update.done" } else { "compact.update.later" };
     let dismiss_key = if success { 's' } else if newer { 'l' } else { 'c' };
-    let mut actions=vec![A::new(UiMessage::toolbar(dismiss),if success{IconName::Check}else{IconName::Close},if success || !newer{Tone::Primary}else{Tone::Normal}).with_mnemonic(dismiss_key)];
+    let mut actions=vec![A::new(UiMessage::new(dismiss),if success{IconName::Check}else{IconName::Close},if success || !newer{Tone::Primary}else{Tone::Normal}).with_mnemonic(dismiss_key)];
     if newer && !success {
         let (label, key) = if in_app { ("nativeUpdateDownload", 'd') } else if download.is_some() {
             ("softwareUpdateDownloadPortable", 'd')
@@ -142,17 +167,27 @@ fn show_release(release:Release,success:bool,window:&mut Window,cx:&mut App) {
             ("nativeViewRelease", 'v')
         };
         actions.push(A::new(UiMessage::toolbar(label), if in_app { IconName::Download } else { IconName::ExternalLink }, Tone::Primary).with_mnemonic(key));
+        actions.push(skip_action());
     }
-    let summary=update_summary(release.body.as_deref().unwrap_or(""));
-    let locale=ToolbarLocale::current(cx);
-    let notes=format!("{}\n\n[{}]({})",if summary.is_empty(){locale.text("softwareUpdateReleaseFallback")}else{summary},locale.text("softwareUpdateFullReleaseNotes"),release.html_url);
-    let detail=if success{Some(UiMessage::toolbar("softwareUpdateInstalledHint"))}else if in_app && cfg!(target_os="linux") {Some(UiMessage::new("updates.linuxDownloadHint"))}else if in_app {Some(UiMessage::toolbar("nativeUpdateDownloadHint"))}else if !newer {Some(UiMessage::toolbar("nativeUpdateCurrent"))}else if download.is_some(){Some(UiMessage::new(if cfg!(target_os="macos"){"updates.macosManualHint"}else{"updates.portableHint"}))}else{None};
-    let dialog=SecondaryDialog {kind:if success {SecondaryKind::UpdateSuccess}else{SecondaryKind::Update},title,message:UiMessage::raw(message),detail,notes:Some(notes),actions,cancel:0,remember:None,leading:Vec::new()};
+    let date = release.published_at.as_deref().and_then(|date| date.split('T').next()).unwrap_or_default();
+    let summary = update_summary(body);
+    let locale = ToolbarLocale::current(cx);
+    let notes = format!("{}\n\n{}  {}  [{}]({})",
+        if summary.is_empty() { locale.text("softwareUpdateReleaseFallback") } else { summary },
+        release.tag_name, date, locale.text("softwareUpdateFullReleaseNotes"), release.html_url);
+    // 安装版的操作提示由实时阶段提供，手动替换包必须标出平台步骤。
+    let detail = download.as_ref().map(|_| UiMessage::new(if cfg!(target_os="macos") {
+        "updates.macosManualHint"
+    } else {
+        "updates.portableHint"
+    }));
+    let dialog=SecondaryDialog {kind:if success {SecondaryKind::UpdateSuccess}else{SecondaryKind::Update},title,message,detail,notes:Some(notes),actions,cancel:0,remember:None,leading:Vec::new()};
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if in_app { install_ui::show(release,dialog,window,cx); return; }
     let response=dialogs::choose(dialog,window,cx);
     window.to_async(cx).spawn(async move |context| {let choice=response.await;let _=context.update(|_,cx| {
         if success {Settings::set(cx,"nativeReleaseNotesVersion",serde_json::json!(env!("CARGO_PKG_VERSION")));}
+        if choice.index == SKIP_VERSION { skip_version(&release.tag_name, cx); }
         if choice.index==1 {
             cx.open_url(&primary);
         }
@@ -161,7 +196,7 @@ fn show_release(release:Release,success:bool,window:&mut Window,cx:&mut App) {
 pub(crate) fn show_error(error:impl Into<UiMessage>,window:&mut Window,cx:&mut App) {
     let dialog=SecondaryDialog {kind:SecondaryKind::Update,title:UiMessage::toolbar("nativeUpdateFailed"),message:error.into(),detail:None,notes:None,actions:vec![
         A::new(UiMessage::toolbar("close"), IconName::Close, Tone::Normal).with_mnemonic('c'),
-        A::new(UiMessage::toolbar("softwareUpdateCheckAgain"), IconName::RefreshCw, Tone::Primary).with_mnemonic('r'),
+        A::new(UiMessage::new("compact.update.retry"), IconName::RefreshCw, Tone::Primary).with_mnemonic('r'),
     ],cancel:0,remember:None,leading:Vec::new()};
     let response=dialogs::choose(dialog,window,cx);
     window.to_async(cx).spawn(async move |context| {let choice=response.await;if choice.index==1 {let _=context.update(|window,cx|action(window,cx));}}).detach();
@@ -253,20 +288,6 @@ fn fetch(endpoint:&str)->Result<Release,UiMessage> {
             Err(error)=>Err(error.message),
         }
     })
-}
-
-pub(crate) fn app_mark(dark:bool)->Arc<gpui::RenderImage> {
-    static LIGHT:OnceLock<Arc<gpui::RenderImage>>=OnceLock::new();
-    static DARK:OnceLock<Arc<gpui::RenderImage>>=OnceLock::new();
-    (if dark{&DARK}else{&LIGHT}).get_or_init(|| {
-        let source=if dark{include_bytes!("../../assets/nomo-app-dark.svg").as_slice()}else{include_bytes!("../../assets/nomo-app-light.svg").as_slice()};
-        let tree=resvg::usvg::Tree::from_data(source,&resvg::usvg::Options::default()).expect("bundled application logo");
-        let mut pixels=resvg::tiny_skia::Pixmap::new(96,96).expect("fixed logo size");
-        resvg::render(&tree,resvg::tiny_skia::Transform::from_scale(96.0/256.0,96.0/256.0),&mut pixels.as_mut());
-        let mut image=image::RgbaImage::from_raw(96,96,pixels.take()).expect("logo pixels");
-        for pixel in image.pixels_mut(){pixel.0.swap(0,2);}
-        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image)]))
-    }).clone()
 }
 
 #[cfg(test)]

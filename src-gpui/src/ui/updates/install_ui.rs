@@ -1,6 +1,7 @@
 use super::*;
 use super::installer::{Candidate, DownloadCancel, Verified};
 use crate::ui::chrome::ChromeUpdateState;
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -122,11 +123,16 @@ pub(super) fn show(release: Release, mut dialog: SecondaryDialog, window: &mut W
         let choice = reply.await;
         cx.update(|cx| {
             let state = &mut cx.global_mut::<Updates>().install;
+            let mut skipped = None;
             if state.panel_owner == Some(owner) {
                 state.panel_owner = None;
                 state.panel_closing = false;
-                if state.phase() == PanelPhase::Available { state.release = None; }
+                if state.phase() == PanelPhase::Available {
+                    let release = state.release.take();
+                    if choice.index == SKIP_VERSION { skipped = release; }
+                }
             }
+            if let Some(release) = skipped { skip_version(&release.tag_name, cx); }
             if choice.index == 1 { cx.defer(crate::quit_to_install); }
             cx.refresh_windows();
         });
@@ -141,14 +147,20 @@ pub(super) fn handle_action(window: &mut Window, cx: &mut App) -> bool {
 
 pub(crate) fn panel_controls(phase: PanelPhase, cx: &App) -> (UiMessage, Option<UiMessage>, Vec<A>) {
     let install = &cx.global::<Updates>().install;
+    let version = install.release.as_ref().map(|release| release.tag_name.trim_start_matches('v')).unwrap_or_default();
     let title = match phase {
+        PanelPhase::Available => UiMessage::new("compact.update.release").arg("version", version),
+        PanelPhase::Downloading(_) => UiMessage::new("compact.update.download").arg("version", version),
+        PanelPhase::Cancelling => UiMessage::new("updates.cancelling"),
+        PanelPhase::Failed => UiMessage::new("updates.downloadFailedNotice"),
         PanelPhase::Ready => UiMessage::toolbar("nativeUpdateReady").arg("version", install.ready.as_ref().map(|ready|ready.version.as_str()).unwrap_or_default()),
+        #[cfg(target_os = "linux")]
+        PanelPhase::Installing => UiMessage::new("updates.linuxInstalling"),
         #[cfg(target_os = "linux")]
         PanelPhase::Restart => match &install.linux {
             linux::State::Installed(version) => UiMessage::toolbar("softwareUpdateInstalledTitle").arg("version", version),
             _ => unreachable!("restart phase requires installed package"),
         },
-        _ => UiMessage::toolbar("softwareUpdateReleaseTitle").arg("version", install.release.as_ref().map(|release|release.tag_name.trim_start_matches('v')).unwrap_or_default()),
     };
     let (detail,actions) = controls(install, phase);
     (title,detail,actions)
@@ -156,18 +168,19 @@ pub(crate) fn panel_controls(phase: PanelPhase, cx: &App) -> (UiMessage, Option<
 
 fn controls(install: &InstallState, phase: PanelPhase) -> (Option<UiMessage>, Vec<A>) {
     let close = A::new(UiMessage::toolbar("close"), IconName::Close, Tone::Normal).with_mnemonic('c');
-    let later = A::new(UiMessage::toolbar("softwareUpdateLater"), IconName::Close, Tone::Normal).with_mnemonic('l');
+    let later = A::new(UiMessage::new("compact.update.later"), IconName::Close, Tone::Normal).with_mnemonic('l');
     let download = A::new(UiMessage::toolbar("nativeUpdateDownload"), IconName::Download, Tone::Primary).with_mnemonic('d');
     match phase {
-        PanelPhase::Available => (Some(if cfg!(target_os = "linux") { UiMessage::new("updates.linuxDownloadHint") } else { UiMessage::toolbar("nativeUpdateDownloadHint") }), vec![later, download]),
+        PanelPhase::Available => (Some(if cfg!(target_os = "linux") { UiMessage::new("updates.linuxDownloadHint") } else { UiMessage::toolbar("nativeUpdateDownloadHint") }), vec![later, download, skip_action()]),
         PanelPhase::Downloading(percent) => {
             let status = if percent == 0 { UiMessage::new("updates.connecting") }
                 else if percent == 100 { UiMessage::new("updates.verifying") }
                 else { UiMessage::new("updates.downloadProgress").arg("percent", percent) };
-            (Some(status), vec![close, A::new(UiMessage::toolbar("nativeUpdateCancel"), IconName::Close, Tone::Normal).with_mnemonic('d')])
+            let background = A::new(UiMessage::new("compact.update.background"), IconName::Close, Tone::Quiet).with_mnemonic('c');
+            (Some(status), vec![background, A::new(UiMessage::toolbar("nativeUpdateCancel"), IconName::Close, Tone::Normal).with_mnemonic('d')])
         }
-        PanelPhase::Cancelling => (Some(UiMessage::new("updates.cancelling")), vec![close]),
-        PanelPhase::Failed => (install.failure.clone().map(|error|error.context("updates.downloadFailedDetail")), vec![close, A::new(UiMessage::new("updates.retryDownload"), IconName::RefreshCw, Tone::Primary).with_mnemonic('r')]),
+        PanelPhase::Cancelling => (None, vec![close]),
+        PanelPhase::Failed => (install.failure.clone(), vec![close, A::new(UiMessage::new("updates.retryDownload"), IconName::RefreshCw, Tone::Primary).with_mnemonic('r')]),
         PanelPhase::Ready => {
             #[cfg(target_os = "linux")]
             return linux::ready_controls(install, later);
@@ -175,7 +188,7 @@ fn controls(install: &InstallState, phase: PanelPhase) -> (Option<UiMessage>, Ve
             (Some(UiMessage::toolbar("nativeUpdateRestartHint")), vec![later, A::new(UiMessage::toolbar("nativeUpdateInstall"), IconName::RefreshCw, Tone::Primary).with_mnemonic('i')])
         }
         #[cfg(target_os = "linux")]
-        PanelPhase::Installing => (Some(UiMessage::new("updates.linuxInstalling")), vec![close]),
+        PanelPhase::Installing => (None, vec![close]),
         #[cfg(target_os = "linux")]
         PanelPhase::Restart => (Some(UiMessage::new("updates.linuxRestartHint")), vec![later, A::new(UiMessage::new("updates.linuxRestart"), IconName::RefreshCw, Tone::Primary).with_mnemonic('r')]),
     }
@@ -186,6 +199,7 @@ pub(crate) fn panel_action(phase: PanelPhase, index: usize, window: &mut Window,
     if index == 0 { return false; }
     if !phase.same_controls(panel_phase(cx)) { return true; }
     match phase {
+        PanelPhase::Available if index == SKIP_VERSION => return false,
         PanelPhase::Available | PanelPhase::Failed => start(window, cx),
         PanelPhase::Downloading(_) => {
             if let Some(transfer) = &cx.global::<Updates>().install.transfer { transfer.cancel.cancel(); }
@@ -273,8 +287,10 @@ mod tests {
         let locale = ToolbarLocale::fallback();
         let (_, available) = controls(&install, PanelPhase::Available);
         assert_eq!(available[1].label.render(locale), locale.text("nativeUpdateDownload"));
+        assert_eq!(available[SKIP_VERSION].label.render(locale), locale.text("softwareUpdateDismissVersion"));
         let (progress, downloading) = controls(&install, PanelPhase::Downloading(42));
         assert!(progress.unwrap().render(locale).contains("42%"));
+        assert_eq!(downloading[0].label.render(locale), locale.app_text("compact.update.background"));
         assert_eq!(downloading[1].label.render(locale), locale.text("nativeUpdateCancel"));
         let (verification, _) = controls(&install, PanelPhase::Downloading(100));
         assert_eq!(verification.unwrap().render(locale), locale.app_text("updates.verifying"));
