@@ -47,16 +47,22 @@ impl OutlineRowStyle {
         top < margin || top + self.height > list_height - margin
     }
 
-    fn trailing_rows(self, count: usize, list_height: f32) -> usize {
-        if count as f32 * self.height + self.list_top_padding() <= list_height { return 0; }
-        // 与正文搜索的尾部留白相同，使最后一个标题也能定位在可视区域中部。
-        (list_height * 0.5 / self.height).ceil() as usize
+    fn scroll_count(self, count: usize, complete: bool, list_height: f32) -> usize {
+        // 只有固定左栏需要为末项居中留空。浮层的滚动范围截止到最后一个标题。
+        if !self.docked || !complete || count as f32 * self.height + self.list_top_padding() <= list_height {
+            return count;
+        }
+        count.saturating_add((list_height * 0.5 / self.height).ceil() as usize)
+    }
+
+    fn clamp_offset(self, offset: f32, count: usize, list_height: f32) -> f32 {
+        let viewport = (list_height - self.list_top_padding()).max(0.0);
+        offset.clamp(-(count as f32 * self.height - viewport).max(0.0), 0.0)
     }
 
     fn center_offset(self, row: usize, count: usize, list_height: f32) -> f32 {
         let viewport = (list_height - self.list_top_padding()).max(0.0);
-        let max = (count as f32 * self.height - viewport).max(0.0);
-        -((row as f32 + 0.5) * self.height - viewport * 0.5).clamp(0.0, max)
+        self.clamp_offset(viewport * 0.5 - (row as f32 + 0.5) * self.height, count, list_height)
     }
 
     fn follow_start_offset(self, current: f32, target: f32, list_height: f32) -> f32 {
@@ -119,9 +125,22 @@ mod tests {
             assert!(!style.follow_needs_center(25, scroll_y, height));
             assert!(style.follow_needs_center(29, scroll_y, height));
             assert!(style.follow_needs_center(40, scroll_y, height));
-            assert_eq!(style.trailing_rows(2, height), 0);
-            assert_eq!(style.trailing_rows(50, height), 5);
+            assert_eq!(style.scroll_count(2, true, height), 2);
+            assert_eq!(style.scroll_count(50, false, height), 50);
+            assert_eq!(style.scroll_count(50, true, height), if docked { 55 } else { 50 });
         }
+    }
+
+    #[test]
+    fn floating_outline_stops_at_the_last_heading() {
+        let style = OutlineRowStyle::new(false);
+        let height = style.height * 10.5;
+        let count = style.scroll_count(23, true, height);
+        let end = height - 23.0 * style.height;
+        assert_eq!(style.center_offset(22, count, height), end);
+        assert_eq!(style.clamp_offset(-900.0, count, height), end);
+        assert_eq!(style.clamp_offset(-96.0, count, height), -96.0);
+        assert_eq!(style.clamp_offset(-96.0, 3, height), 0.0);
     }
 
     #[test]
@@ -681,9 +700,14 @@ impl Workspace {
             (animation.before.list_height + (target_list_height - animation.before.list_height) * progress).clamp(min_list_height, max_list_height))
         };
         self.outline_ui.list_height = list_height;
-        let trailing_rows = if snapshot.complete { row_style.trailing_rows(count, list_height) } else { 0 };
-        let scroll_count = count.saturating_add(trailing_rows);
+        let scroll_count = row_style.scroll_count(count, snapshot.complete, list_height);
         if visible {
+            if !docked && animation.is_some() {
+                // 收起尾部子树后，先按最终高度限制旧滚动位置，行过渡和列表预绘制使用同一个偏移。
+                let offset = scroll.offset();
+                let y = px(row_style.clamp_offset(f32::from(offset.y), count, target_list_height));
+                if y != offset.y { scroll.set_offset(gpui::point(offset.x, y)); }
+            }
             let (restore, follow) = document.update(cx, |host, _| (host.take_outline_scroll(), host.take_outline_follow_scroll()));
             let can_animate = !reduced && window.is_window_active() && !self.mini.active() && animation.is_none()
                 && self.outline_ui.panel_drag.is_none() && self.outline_ui.section_drag.is_none();

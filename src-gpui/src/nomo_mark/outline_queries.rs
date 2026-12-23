@@ -99,6 +99,7 @@ pub(super) struct OutlineState {
     active_position: Option<usize>,
     active_range: std::ops::Range<u64>,
     anchor: Option<u64>,
+    fold_anchor: Option<u64>,
     reading_pane: Option<u64>,
     active_request: super::super::session_window::WindowRequest,
     active_task: Option<gpui::Task<()>>,
@@ -109,7 +110,7 @@ pub(super) struct OutlineState {
     refresh_task: Option<gpui::Task<()>>,
     requested_revision: Option<u64>,
     dirty_since: Option<Instant>,
-    visible_from: usize,
+    visible_rows: std::ops::Range<usize>,
     restore_scroll: Option<usize>,
     follow_scroll: Option<usize>,
     navigation_request: super::super::session_window::WindowRequest,
@@ -120,11 +121,42 @@ impl OutlineState {
         self.active_request.cancel();
         self.active_task = None;
         self.anchor = None;
+        self.fold_anchor = None;
     }
     fn reset_follow(&mut self) {
         self.cancel_active_lookup();
         self.follow_scroll = None;
         self.active_range = 0..0;
+    }
+    fn begin_fold(&mut self) {
+        let anchor = self.anchor;
+        self.reset_follow();
+        if !self.docked {
+            // 折叠只改变标题的可见性。记住正文位置，异步查回父标题时只更新高亮。
+            self.fold_anchor = anchor;
+            self.restore_scroll = None;
+        }
+    }
+    fn apply_active_heading(&mut self, heading: ActiveHeading, current: Option<u64>) {
+        self.count = self.count.max(heading.visible_count);
+        self.complete |= heading.projection_complete;
+        let range = heading.byte.unwrap_or(0)..heading.until_byte;
+        let Some(byte) = current.filter(|at| range.contains(at)) else {
+            self.anchor = None;
+            return;
+        };
+        self.anchor = Some(byte);
+        self.active_range = range;
+        self.active_byte = heading.byte;
+        let keep_scroll = self.fold_anchor.take() == Some(byte);
+        if self.active_position != heading.position {
+            self.active_position = heading.position;
+            if !keep_scroll {
+                self.follow_scroll = heading.position.or_else(|| {
+                    (self.reading_pane.is_some() && heading.visible_count > 0).then_some(0)
+                });
+            }
+        }
     }
     fn clear_pages(&mut self) { self.pages.clear(); self.bytes = 0; self.count = 0; self.complete = false; self.has_collapsed = false; self.has_expandable = false; }
     fn insert(&mut self, page: Page) -> Result<(), ControlError> {
@@ -180,13 +212,28 @@ fn read_page(port: &NativeWindowPort, identity: &StructureIdentity, view: &str, 
     Ok((serde_json::from_value(page).map_err(query_error)?, incomplete))
 }
 
-fn read_refresh_page(port: &NativeWindowPort, identity: &StructureIdentity, view: &str, from: usize,
-    anchor: Option<(String, u64)>, request: &super::super::session_window::WindowRequest) -> Result<(Page, bool), ControlError> {
+enum OutlinePageTarget {
+    Refresh { from: usize, anchor: Option<(String, u64)> },
+    Fold(std::ops::Range<usize>),
+}
+
+fn read_refresh_page(port: &NativeWindowPort, identity: &StructureIdentity, view: &str,
+    target: OutlinePageTarget, request: &super::super::session_window::WindowRequest) -> Result<(Page, bool), ControlError> {
     let (page, incomplete) = read_page(port, identity, view, 0, None)?;
-    if from == 0 || page.visible_count == 0 { return Ok((page, incomplete)); }
+    let (mut target, anchor, required_end) = match target {
+        OutlinePageTarget::Refresh { from, anchor } => (from, anchor, 0),
+        // 单个标题收展不改变它及之前的行号。先覆盖原视口再换页，避免列表按首页高度跳回去。
+        OutlinePageTarget::Fold(rows) => {
+            if page.rows.len() >= rows.end || (page.projection_complete && page.rows.len() == page.visible_count) {
+                return Ok((page, incomplete));
+            }
+            (rows.start, None, rows.end)
+        }
+    };
+    if target == 0 || page.visible_count == 0 { return Ok((page, incomplete)); }
+    let required_rows = required_end.saturating_sub(target);
     let flags = (page.has_collapsed, page.has_expandable);
     drop(page);
-    let mut target = from;
     let started = Instant::now();
     loop {
         request.check()?;
@@ -200,11 +247,13 @@ fn read_refresh_page(port: &NativeWindowPort, identity: &StructureIdentity, view
             } else if !located.items.first().is_some_and(|item| item["complete"] == true) { continue; }
         }
         let (mut page, incomplete) = read_page(port, identity, view, target, None)?;
-        if target >= page.visible_count && page.visible_count > 0 && page.projection_complete {
-            target = page.visible_count - 1;
+        // 收起末尾子树会使视口上移，换页时一并取回补到顶部的标题。
+        let last_start = page.visible_count.saturating_sub(required_rows.max(1));
+        if page.projection_complete && target > last_start {
+            target = last_start;
             continue;
         }
-        if page.rows.is_empty() && !page.projection_complete { continue; }
+        if !page.projection_complete && (page.rows.is_empty() || page.visible_count < required_end) { continue; }
         page.has_collapsed = flags.0; page.has_expandable = flags.1;
         return Ok((page, incomplete));
     }
@@ -290,7 +339,7 @@ impl DocumentHost {
         let state = &mut self.queries.outline_state;
         state.request.cancel(); state.serial += 1; state.reset_follow();
         state.navigation_request.cancel(); state.refresh_task = None; state.requested_revision = None;
-        state.dirty_since = None; state.visible_from = 0; state.restore_scroll = None;
+        state.dirty_since = None; state.visible_rows = 0..0; state.restore_scroll = None;
         state.pending = false; state.identity = None; state.error = None; state.active_byte = None; state.active_position = None; state.reset_level = false;
         state.clear_pages();
         if let Some(view) = state.view_id.take() {
@@ -339,7 +388,7 @@ impl DocumentHost {
         let old_view = state.view_id.clone(); let level = state.default_level;
         let docked = state.docked;
         let apply_fold_policy = state.fold_policy_dirty || (docked && old_view.is_none());
-        let from = state.visible_from;
+        let from = state.visible_rows.start;
         let anchor = state.pages.iter().find_map(|page| from.checked_sub(page.from).and_then(|i| page.rows.get(i)))
             .map(|row| (row.key(), row.byte));
         let active = state.active_byte;
@@ -363,7 +412,8 @@ impl DocumentHost {
                         }).map_err(structure_error)?;
                         request.check()?;
                     }
-                    let (page, incomplete) = read_refresh_page(&worker_port, &identity, &view, from, anchor, &request)?;
+                    let target = OutlinePageTarget::Refresh { from, anchor };
+                    let (page, incomplete) = read_refresh_page(&worker_port, &identity, &view, target, &request)?;
                     request.check()?;
                     Ok::<_, ControlError>((identity, page, incomplete))
                 })();
@@ -374,7 +424,7 @@ impl DocumentHost {
             let cleanup = result.as_ref().ok().filter(|(_, created)| *created).map(|((_, page, _), _)| page.view_id.clone());
             let accepted = this.update(cx, |host, cx| {
                 if host.hidden || host.closed || !host.queries.outline_state.enabled || host.queries.outline_state.serial != serial || host.status().revision != revision { return false; }
-                if host.queries.outline_state.visible_from != from {
+                if host.queries.outline_state.visible_rows.start != from {
                     host.queries.outline_state.requested_revision = None;
                     host.refresh_outline(cx);
                     return false;
@@ -409,9 +459,9 @@ impl DocumentHost {
     pub(crate) fn request_outline_page(&mut self, from: usize, visible_rows: usize, cx: &mut Context<Self>) {
         let revision = self.status().revision;
         let s = &mut self.queries.outline_state;
-        s.visible_from = from;
+        s.visible_rows = from..from.saturating_add(visible_rows);
         if s.pending || !s.enabled || s.error.is_some() || self.hidden || self.mini_layout { return; }
-        let end = from.saturating_add(visible_rows).min(s.count);
+        let end = s.visible_rows.end.min(s.count);
         let missing = (from..end).find(|index| !s.pages.iter().any(|p| *index >= p.from && *index < p.from + p.rows.len()));
         let from = match missing {
             Some(index) => index,
@@ -524,14 +574,18 @@ impl DocumentHost {
         let (Some(identity), Some(view)) = (s.identity.clone(), s.view_id.clone()) else { return; };
         if identity.revision != revision { return; }
         // 折叠查询期间继续显示旧投影，成功后再一次性交换，避免整张大纲闪为空状态。
-        s.reset_follow();
+        s.begin_fold();
+        let rows = if !s.docked && matches!(query, StructureQuery::SetOutlineFold { .. }) {
+            // 与过渡动画比较新旧标题时的前后一行缓冲对齐。
+            s.visible_rows.start.saturating_sub(1)..s.visible_rows.end.saturating_add(1)
+        } else { 0..0 };
         s.serial += 1; let serial = s.serial; let request = s.request.clone(); let revision = identity.revision; s.pending = true; s.error = None;
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             request.check()?;
             port.manager.query_structure(&port.owner, identity.clone(), query).map_err(structure_error)?;
             request.check()?;
-            let result = read_page(&port, &identity, &view, 0, None)?;
+            let result = read_refresh_page(&port, &identity, &view, OutlinePageTarget::Fold(rows), &request)?;
             request.check()?;
             Ok::<_, ControlError>(result)
         });
@@ -619,22 +673,7 @@ impl DocumentHost {
                     || s.view_generation != view_generation { return; }
                 s.active_task = None;
                 if let Ok(Some(heading)) = result {
-                    s.count = s.count.max(heading.visible_count);
-                    s.complete |= heading.projection_complete;
-                    let range = heading.byte.unwrap_or(0)..heading.until_byte;
-                    if current.is_some_and(|at| range.contains(&at)) {
-                        s.anchor = current;
-                        s.active_range = range;
-                        s.active_byte = heading.byte;
-                        if s.active_position != heading.position {
-                            s.active_position = heading.position;
-                            s.follow_scroll = heading.position.or_else(|| {
-                                (s.reading_pane.is_some() && heading.visible_count > 0).then_some(0)
-                            });
-                        }
-                    } else {
-                        s.anchor = None;
-                    }
+                    s.apply_active_heading(heading, current);
                 } else if current != Some(byte) {
                     s.anchor = None;
                 }
@@ -655,6 +694,61 @@ impl DocumentHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_outline_fold_updates_highlight_without_scrolling_until_the_document_moves() {
+        let mut state = OutlineState::default();
+        state.anchor = Some(45);
+        state.active_position = Some(4);
+        state.active_byte = Some(40);
+        state.follow_scroll = Some(4);
+        let heading = |position, byte, until_byte, visible_count| ActiveHeading {
+            position: Some(position), byte: Some(byte), until_byte, visible_count, projection_complete: true,
+        };
+        for (position, byte, until, count) in [(2, 20, 80, 3), (4, 40, 50, 8)] {
+            state.begin_fold();
+            assert_eq!(state.follow_scroll, None);
+            state.apply_active_heading(heading(position, byte, until, count), Some(45));
+            assert_eq!(state.active_position, Some(position));
+            assert_eq!(state.active_byte, Some(byte));
+            assert_eq!(state.follow_scroll, None);
+        }
+        // 查询还在进行时正文已滚到别的标题，仍应跟随新的阅读位置。
+        state.begin_fold();
+        state.apply_active_heading(heading(4, 40, 50, 8), Some(75));
+        assert_eq!(state.anchor, None);
+        state.apply_active_heading(heading(7, 70, 80, 8), Some(75));
+        assert_eq!(state.follow_scroll, Some(7));
+    }
+
+    #[test]
+    fn floating_outline_fold_keeps_the_visible_rows_across_page_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let mut source = String::new();
+        for index in 0..550 {
+            source.push_str(&format!("# Heading {index}\n\n"));
+            if index == 515 { source.push_str("## Child\n\n"); }
+        }
+        let port = NativeWindowPort::open(root.path().to_owned(), "outline-fold".into(), None, Some(source)).unwrap();
+        let request = Default::default();
+        let identity = port.ready_index(port.status().unwrap().revision, &request).unwrap();
+        let query = |query| port.manager.query_structure(&port.owner, identity.clone(), query).unwrap();
+        let view = query(StructureQuery::OpenOutline { default_level: 6 }).items[0]["viewId"].as_str().unwrap().to_owned();
+        let read = || read_refresh_page(&port, &identity, &view, OutlinePageTarget::Fold(505..525), &request).unwrap().0;
+        let before = read();
+        assert_eq!(before.from_index, 505);
+        assert_eq!(before.rows[10].text, "Heading 515");
+        assert_eq!(before.rows[11].text, "Child");
+        query(StructureQuery::SetOutlineFold {
+            view_id: view.clone(), heading_id: before.rows[10].key(), collapsed: true,
+        });
+        let after = read();
+        assert_eq!(after.from_index, 505);
+        assert_eq!(after.rows[10].key(), before.rows[10].key());
+        assert_eq!(after.rows[11].text, "Heading 516");
+        assert_eq!(after.has_collapsed, Some(true));
+        port.close(true).unwrap();
+    }
 
     #[test]
     fn outline_heading_caret_uses_title_content_in_semantic_mode() {
