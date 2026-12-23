@@ -84,7 +84,10 @@ try {
     countersUnavailable=$(if($fresh){$slow.error}else{'低频私有工作集计数尚未就绪或已过期'})}
   $writer.WriteLine(($row | ConvertTo-Json -Depth 7 -Compress))
   if(!$ready -and $known.ContainsKey($RootProcessId)){
-    [IO.File]::WriteAllText("$OutputPath.ready",(@{pid=$RootProcessId;at=$row.timestamp}|ConvertTo-Json -Compress));$ready=$true
+    # 先写完再发布，避免启动器读到刚创建的空文件。
+    [IO.File]::WriteAllText("$OutputPath.ready.tmp",(@{pid=$RootProcessId;at=$row.timestamp}|ConvertTo-Json -Compress))
+    [IO.File]::Move("$OutputPath.ready.tmp","$OutputPath.ready",$true)
+    $ready=$true
   }
   if(!$known.ContainsKey($RootProcessId)){break}
   Start-Sleep -Milliseconds ([int][Math]::Max(1,$IntervalMs-($clock.Elapsed.TotalMilliseconds-$started)))
