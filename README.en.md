@@ -40,14 +40,14 @@
 
 - **Editing modes** — WYSIWYG, source and split views share one document and one undo history.
 - **Markdown extensions** — Tables, task lists, syntax highlighting, LaTeX equations, Mermaid diagrams and footnotes. Type `/` to open the insert menu.
-- **Local workspace** — Open files or folders without an account. Use tabs, a document outline and full-text search across files, including unsaved changes.
+- **Local files** — Open files or folders without an account. Use tabs, a document outline and full-text search across files, including unsaved changes.
 - **Typography and themes** — Custom fonts, light and dark themes, Knuth–Plass line breaking, English hyphenation and hanging punctuation.
 - **Print and export** — Print documents or export to PDF, HTML and Word. Text and tables remain editable in Word.
 
 <details>
 <summary>WebDAV sync (Beta)</summary>
 
-Configure WebDAV in Settings → Cloud. Nomo downloads the entire selected folder, including images and attachments. Downloaded files are available offline. Changes are saved locally first. When you reconnect, new files, edits and deletions sync in both directions. If both sides changed a file, Nomo keeps a conflict copy.
+Add a WebDAV folder in Settings → Cloud. Nomo downloads the entire selected folder, including images and attachments. Downloaded files are available offline. Changes are saved locally first. When you reconnect, new files, edits and deletions sync in both directions. If both sides changed a file, Nomo keeps a conflict copy.
 
 </details>
 
