@@ -158,7 +158,7 @@ pub(super) fn plain(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
     Ok(Some(meta))
 }
-pub(super) fn segment(name: &str) -> io::Result<()> {
+pub(crate) fn segment(name: &str) -> io::Result<()> {
     if !super::valid_segment(name)
         || name.eq_ignore_ascii_case(MARKER)
         || name.to_ascii_lowercase().starts_with(TEMP_PREFIX)
