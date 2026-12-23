@@ -110,7 +110,38 @@ fn materialize(inputs: Vec<ImageInput>, cancel: &ImportCancellation) -> Result<I
     Ok(files)
 }
 
-pub(crate) fn import_inputs(inputs: Vec<ImageInput>, document: &Path, settings: &ImageSettings, cancel: &ImportCancellation) -> Result<ImportBatch, String> {
+// Windows 剪贴板 DIB 由读取端封装为 BMP。后台统一转码，避免持有剪贴板时压缩。
+// 用户明确选择的文件（包括 .bmp 文件）保留原始内容。
+fn normalize_clipboard_bitmap(input: &mut ImageInput) -> Result<(), String> {
+    use image::{ImageFormat, ImageReader};
+    use std::io::Cursor;
+
+    let ImageInput::Bytes { name, bytes } = input else { return Ok(()) };
+    if name != "pasted-image.bmp" { return Ok(()); }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes.as_ref()), ImageFormat::Bmp);
+    reader.limits(crate::images::raster_limits(32_768));
+    let decoder = reader.into_decoder().map_err(|e| format!("剪贴板位图无效：{e}"))?;
+    if !crate::images::fits_raster_budget(&decoder, Some(ImageFormat::Bmp)) {
+        return Err("剪贴板位图超过解码预算".into());
+    }
+    let bitmap = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("剪贴板位图解码失败：{e}"))?;
+    let mut png = Vec::new();
+    bitmap.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .map_err(|e| format!("剪贴板位图转 PNG 失败：{e}"))?;
+    if png.len() as u64 > crate::images::MAX_INPUT_BYTES {
+        return Err("转换后的 PNG 超过 32 MiB 输入预算".into());
+    }
+    *name = "pasted-image.png".into();
+    *bytes = png.into();
+    Ok(())
+}
+
+pub(crate) fn import_inputs(mut inputs: Vec<ImageInput>, document: &Path, settings: &ImageSettings, cancel: &ImportCancellation) -> Result<ImportBatch, String> {
+    validate_inputs(&inputs)?;
+    for input in &mut inputs {
+        cancel.check()?;
+        normalize_clipboard_bitmap(input)?;
+    }
     if settings.strategy == crate::embedded_images::STRATEGY {
         validate_inputs(&inputs)?;
         let mut images = Vec::with_capacity(inputs.len());
@@ -419,6 +450,33 @@ fn import(paths:&[(PathBuf, String)],document:&Path,settings:&ImageSettings,canc
         }
     }
     Ok(result)
+}
+
+#[test]
+fn clipboard_bitmap_png_roundtrip() {
+    use image::{DynamicImage, ImageFormat};
+    let root = tempfile::tempdir().unwrap();
+    let doc = root.path().join("doc.md");
+    let pixels = image::RgbImage::from_fn(101, 64, |x, y| image::Rgb([x as u8, y as u8, 190]));
+    let mut bmp = Vec::new();
+    DynamicImage::ImageRgb8(pixels.clone()).write_to(&mut std::io::Cursor::new(&mut bmp), ImageFormat::Bmp).unwrap();
+    let clipboard = ImageInput::Bytes { name: "pasted-image.bmp".into(), bytes: bmp.clone().into() };
+    let original = root.path().join("original.bmp");
+    fs::write(&original, &bmp).unwrap();
+    let mut settings = ImageSettings::read(&defaults());
+    let cancel = ImportCancellation::default();
+    let batch = import_inputs(vec![clipboard.clone(), ImageInput::File(original)], &doc, &settings, &cancel).unwrap();
+    assert_eq!(batch.images[0].alt, "pasted-image.png");
+    assert!(batch.images[0].src.ends_with(".png"));
+    let png = fs::read(root.path().join(&batch.images[0].src)).unwrap();
+    assert_eq!(image::guess_format(&png).unwrap(), ImageFormat::Png);
+    assert_eq!(image::load_from_memory(&png).unwrap().to_rgb8(), pixels);
+    assert_eq!(fs::read(root.path().join(&batch.images[1].src)).unwrap(), bmp);
+    settings.strategy = crate::embedded_images::STRATEGY.into();
+    let embedded = import_inputs(vec![clipboard], &doc, &settings, &cancel).unwrap();
+    assert!(embedded.images[0].src.starts_with("data:image/png;base64,"));
+    let bad = ImageInput::Bytes { name: "pasted-image.bmp".into(), bytes: vec![0u8; 10].into() };
+    assert!(import_inputs(vec![bad], &doc, &settings, &cancel).is_err());
 }
 
 #[test]
