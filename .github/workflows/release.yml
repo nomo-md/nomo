@@ -112,6 +112,8 @@ jobs:
   sync-atomgit:
     name: Sync AtomGit Release
     needs: publish
+    permissions:
+      contents: write
     uses: ./.github/workflows/sync-atomgit-release.yml
     with:
       tag: ${{ github.ref_name }}

@@ -37,6 +37,8 @@ jobs:
   sync:
     name: Sync verified packages to AtomGit
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 70
     concurrency:
       group: atomgit-release-${{ github.repository }}

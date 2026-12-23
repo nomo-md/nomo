@@ -1,6 +1,7 @@
 """将已发布的 GitHub 发行资产按原始字节同步至 AtomGit。"""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, urlopen
 REPOSITORY = 'nomo-md/nomo'
 GITHUB_API = f'https://api.github.com/repos/{REPOSITORY}'
 ATOMGIT_API = f'https://api.atomgit.com/api/v5/repos/{REPOSITORY}'
+INDEX_BRANCH = 'atomgit-release-index'
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -31,6 +33,9 @@ class ApiError(Exception):
 
 def api_json(url, token, *, method='GET', data=None, operation):
     headers = {'Accept': 'application/json', 'User-Agent': 'nomo-release-sync'}
+    if url.startswith(GITHUB_API):
+        headers['Accept'] = 'application/vnd.github+json'
+        headers['X-GitHub-Api-Version'] = '2022-11-28'
     if token:
         headers['Authorization'] = f'Bearer {token}'
     if data is not None:
@@ -202,6 +207,84 @@ def wait_for_attachments(tag, token, expected, *, timeout=120):
         time.sleep(5)
 
 
+def release_receipt(tag, release, expected):
+    actual = attachments(release)
+    if (release.get('tag_name') != tag or release.get('prerelease') is not False
+            or release.get('release_status') not in {'latest', 'lasted'}
+            or actual.keys() != expected.keys()):
+        raise RuntimeError(f'AtomGit Release {tag} 尚未满足正式分发条件')
+    assets = []
+    for name in sorted(expected):
+        asset = actual[name]
+        url = f'https://atomgit.com/{REPOSITORY}/releases/download/{quote(tag, safe="")}/{quote(name, safe="")}'
+        if asset.get('browser_download_url') != url:
+            raise RuntimeError(f'AtomGit 附件地址与发布路径不一致: {name}')
+        # wait_for_attachments 已核对七个附件的大小及 SHA-256，包括缺少摘要时读取文件验证。
+        assets.append({'type': 'attach', 'name': name, 'size': expected[name]['size'],
+                       'digest': expected[name]['digest'].lower(), 'browser_download_url': url})
+    return {'tag_name': tag, 'prerelease': False, 'release_status': 'latest', 'assets': assets}
+
+
+def publish_receipt(tag, release, expected, github_token):
+    receipt = release_receipt(tag, release, expected)
+    contents = json.dumps(receipt, ensure_ascii=False, indent=2) + '\n'
+    path = f'releases/{tag}.json'
+    message = f'记录 AtomGit {tag} 已校验发行附件'
+    ref_url = f'{GITHUB_API}/git/ref/heads/{INDEX_BRANCH}'
+    try:
+        api_json(ref_url, github_token, operation='读取 AtomGit 发行索引分支')
+    except ApiError as error:
+        if error.status != 404:
+            raise
+        # 首次仅创建含发行索引的独立根提交，不把应用源码复制到数据分支。
+        tree = api_json(f'{GITHUB_API}/git/trees', github_token, method='POST',
+                        operation='初始化 AtomGit 发行索引目录',
+                        data={'tree': [{'path': path, 'mode': '100644', 'type': 'blob', 'content': contents}]})
+        commit = api_json(f'{GITHUB_API}/git/commits', github_token, method='POST',
+                          operation='初始化 AtomGit 发行索引提交',
+                          data={'message': message, 'tree': tree['sha'], 'parents': []})
+        try:
+            api_json(f'{GITHUB_API}/git/refs', github_token, method='POST', operation='创建 AtomGit 发行索引分支',
+                     data={'ref': f'refs/heads/{INDEX_BRANCH}', 'sha': commit['sha']})
+            print(f'已创建 AtomGit 发行索引 {INDEX_BRANCH}/{path}', flush=True)
+            return
+        except ApiError as creation_error:
+            if creation_error.status != 422:
+                raise
+            # 分支可能已被另一次初始化创建，继续按现有分支更新单个记录。
+            api_json(ref_url, github_token, operation='确认 AtomGit 发行索引分支已创建')
+
+    file_url = f'{GITHUB_API}/contents/{path}'
+    for attempt in range(3):
+        data = {'branch': INDEX_BRANCH, 'message': message,
+                'content': base64.b64encode(contents.encode('utf-8')).decode('ascii')}
+        try:
+            previous = api_json(f'{file_url}?ref={INDEX_BRANCH}', github_token, operation='读取版本发行索引')
+        except ApiError as error:
+            if error.status != 404:
+                raise
+        else:
+            if previous.get('type') != 'file' or previous.get('encoding') != 'base64':
+                raise RuntimeError(f'发行索引路径不是普通 JSON 文件: {path}')
+            try:
+                previous_receipt = json.loads(base64.b64decode(previous['content']))
+            except ValueError:
+                previous_receipt = None
+            if previous_receipt == receipt:
+                print(f'AtomGit 发行索引已一致: {INDEX_BRANCH}/{path}', flush=True)
+                return
+            data['sha'] = previous['sha']
+        try:
+            api_json(file_url, github_token, method='PUT', data=data, operation='写入版本发行索引')
+            print(f'已写入 AtomGit 发行索引 {INDEX_BRANCH}/{path}', flush=True)
+            return
+        except ApiError as error:
+            if error.status != 409 or attempt == 2:
+                raise
+            # Contents API 并行提交冲突时重新读取当前文件，以便保留其他版本索引。
+            time.sleep(2)
+
+
 def sync_release(tag, directory, token, github_token, wait_seconds):
     if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', tag):
         raise RuntimeError('无效的发行版本 tag')
@@ -233,11 +316,11 @@ def sync_release(tag, directory, token, github_token, wait_seconds):
     latest = api_json(f'{GITHUB_API}/releases/latest', github_token, operation='确认 GitHub 最新稳定版本')
     is_latest = latest.get('tag_name') == tag and not source.get('prerelease')
     if is_latest:
-        api_json(f'{ATOMGIT_API}/releases/{quote(tag, safe="")}', token, method='PATCH',
-                 operation='发布 AtomGit 最新稳定版本', data={**description, 'release_status': 'latest'})
-        release = wait_for_attachments(tag, token, expected)
         if release.get('prerelease') or release.get('release_status') not in {'latest', 'lasted'}:
-            raise RuntimeError(f'AtomGit Release {tag} 尚未成为正式版本')
+            api_json(f'{ATOMGIT_API}/releases/{quote(tag, safe="")}', token, method='PATCH',
+                     operation='发布 AtomGit 最新稳定版本', data={**description, 'release_status': 'latest'})
+            release = wait_for_attachments(tag, token, expected)
+        publish_receipt(tag, release, expected, github_token)
     elif source.get('prerelease'):
         api_json(f'{ATOMGIT_API}/releases/{quote(tag, safe="")}', token, method='PATCH',
                  operation='更新 AtomGit 预发布信息', data={**description, 'release_status': 'pre'})
@@ -255,8 +338,11 @@ def main():
     token = os.environ.get('ATOMGIT_TOKEN')
     if not token:
         raise SystemExit('缺少 ATOMGIT_TOKEN')
+    github_token = os.environ.get('GH_TOKEN')
+    if not github_token:
+        raise SystemExit('缺少 GH_TOKEN，无法记录发行索引')
     try:
-        latest = sync_release(args.tag, args.directory, token, os.environ.get('GH_TOKEN'), args.wait_seconds)
+        latest = sync_release(args.tag, args.directory, token, github_token, args.wait_seconds)
     except (RuntimeError, ApiError, subprocess.SubprocessError, OSError, KeyError, ValueError) as error:
         raise SystemExit(f'AtomGit 同步失败: {error}') from None
     if output := os.environ.get('GITHUB_OUTPUT'):
