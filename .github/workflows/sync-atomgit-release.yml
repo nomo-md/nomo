@@ -1,0 +1,92 @@
+name: Sync AtomGit Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub release tag (e.g. v0.8.1)
+        required: true
+        type: string
+      refresh_sites:
+        description: Refresh download sites after synchronizing the latest stable release
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      reuse_build_artifacts:
+        default: false
+        type: boolean
+      refresh_sites:
+        default: false
+        type: boolean
+    secrets:
+      ATOMGIT_TOKEN:
+        required: true
+      CLOUDFLARE_PAGES_DEPLOY_HOOK:
+        required: false
+      WEBSITE_ACTIONS_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync verified packages to AtomGit
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    concurrency:
+      group: atomgit-release-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      latest_stable: ${{ steps.sync.outputs.latest_stable }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validate requested tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.reuse_build_artifacts }}
+        with:
+          pattern: '*-x64'
+          path: release-assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.reuse_build_artifacts }}
+        with:
+          name: macos-arm64
+          path: release-assets
+      - name: Verify packages and regenerate identical checksum file
+        if: ${{ inputs.reuse_build_artifacts }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python3 scripts/verify-release.py release-assets --tag "$RELEASE_TAG"
+      - name: Download already-published release assets
+        if: ${{ !inputs.reuse_build_artifacts }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: gh release download "$RELEASE_TAG" --repo nomo-md/nomo --dir release-assets
+      - name: Verify and synchronize complete release
+        id: sync
+        env:
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python3 scripts/sync-atomgit-release.py release-assets --tag "$RELEASE_TAG"
+
+  refresh-sites:
+    name: Refresh site downloads after manual synchronization
+    needs: sync
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_sites && needs.sync.outputs.latest_stable == 'true' }}
+    uses: ./.github/workflows/sync-download-sites.yml
+    with:
+      tag: ${{ inputs.tag }}
+    secrets:
+      CLOUDFLARE_PAGES_DEPLOY_HOOK: ${{ secrets.CLOUDFLARE_PAGES_DEPLOY_HOOK }}
+      WEBSITE_ACTIONS_TOKEN: ${{ secrets.WEBSITE_ACTIONS_TOKEN }}
