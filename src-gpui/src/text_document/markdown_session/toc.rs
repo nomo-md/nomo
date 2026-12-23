@@ -120,6 +120,36 @@ fn map_position(position: u64, edits: &[MarkdownEdit], right: bool) -> u64 {
     }
     position.saturating_add_signed(delta)
 }
+// 目录和改动常在文件开头。只比较到两份快照进入同一段未改动正文的地方。
+// 必须是扫描器已经封口的普通段，围栏、列表、Setext 标题等不能仅凭换行符判断。
+// 读不到这个边界时放弃快速判断，仍走全局标题校验。
+fn toc_prefix(snapshot: &DocumentSnapshot, tail: u64, count: u64, cancelled: &impl Fn() -> bool)
+    -> Option<(u64, Vec<u8>)>
+{
+    const BUDGET: u64 = 64 * 1024;
+    if tail > BUDGET { return None; }
+    let mut scanner = Scanner::new(snapshot.revision, 0, 1);
+    let mut pos = 0;
+    let mut hash = Sha256::new();
+    let mut found = 0;
+    while pos < snapshot.len().min(BUDGET) && !cancelled() {
+        let bytes = snapshot.read_range(pos, (snapshot.len().min(BUDGET) - pos).min(16384) as usize).ok()?;
+        let len = std::str::from_utf8(&bytes).map(|s| s.len()).unwrap_or_else(|e| e.valid_up_to());
+        if len == 0 { break; }
+        pos += len as u64;
+        let batch = scanner.push(std::str::from_utf8(&bytes[..len]).ok()?, pos == snapshot.len()).ok()?;
+        for block in batch.blocks {
+            if !block.semantic_complete || block.mode != "semantic" { return None; }
+            for heading in &block.headings { signature(&mut hash, heading.level, &heading.title); }
+            if toc_candidate(&block) { found += ranges(snapshot, &block, BUDGET as usize).ok()?.len() as u64; }
+            if block.from_byte >= tail && block.kind == "paragraph_open" && found == count {
+                return Some((block.to_byte - tail, hash.finalize().to_vec()));
+            }
+        }
+    }
+    None
+}
+
 impl Session {
     /// 旧、新正文的变化范围各向外扩展标记长度减一，恰好涵盖跨接缝的所有匹配。
     /// 不在提交路径扫描大段正文，也不让探测失败阻止用户保存。
@@ -178,6 +208,32 @@ impl MarkdownDocumentSessionManager {
         check(&session)?;
         session.toc_markers = Some(markers.count);
         Ok(markers.count != 0)
+    }
+
+    pub(crate) fn needs_toc_index(
+        &self, owner: &str, document: &str, revision: u64, cancelled: impl Fn() -> bool,
+    ) -> TextDocumentResult<bool> {
+        if !self.may_have_toc(owner, document, revision, &cancelled)? { return Ok(false); }
+        let handle = self.session(document)?;
+        let (current, original_len, count) = {
+            let session = lock(&handle)?;
+            session.owner(owner)?;
+            if session.current.revision != revision {
+                return Err(TextDocumentError::revision_conflict(revision, session.current.revision));
+            }
+            // 曾经自动更新过的目录，在撤销标题时可能要还原手写文本。
+            if session.manifest.derived { return Ok(true); }
+            let Some(count) = session.toc_markers else { return Ok(true); };
+            (session.current.clone(), session.manifest.body_length(), count)
+        };
+        let Some((piece, _)) = current.tree.piece_at(current.len().saturating_sub(1)) else { return Ok(true); };
+        let PieceSource::Original { offset, length } = piece.source else { return Ok(true); };
+        if offset + length != original_len { return Ok(true); }
+        let mut original = current.clone();
+        original.tree = PieceTree::from_original(original_len);
+        original.revision = 0;
+        let Some(before) = toc_prefix(&original, offset, count, &cancelled) else { return Ok(true); };
+        Ok(toc_prefix(&current, current.len() - length, count, &cancelled) != Some(before))
     }
 
     /// 只从快照和分页索引生成补丁。调用方必须在提交前再次核对修订和输入队列。
@@ -515,6 +571,33 @@ mod tests {
         drop(manager);
         let _ = fs::remove_dir_all(root);
         result
+    }
+
+    #[test]
+    fn handwritten_toc_can_skip_index_only_after_boundaries_and_headings_match() {
+        let root = std::env::temp_dir().join(id("nomo-toc-prefix"));
+        let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
+        let start = "# Intro\r\n\r\n<!-- toc -->\r\nHandwritten\r\n<!-- /toc -->\r\n\r\n";
+        let source = format!("{start}one\r\n\r\ntwo\r\n\r\n{}# Last\n", "body\n\n".repeat(20_000));
+        for (i, (at, text, expected)) in [
+            (start.len() + 1, "中", false), (2, "renamed", true),
+            (start.len(), "~~~\n", true), (start.len() + 3, "\n=====", true),
+            (start.len(), "<!-- toc -->\n<!-- /toc -->\n\n", true),
+            (start.len() + 90_000, "Q", true),
+        ].into_iter().enumerate() {
+            let initial = manager.open("main", None, Some(source.clone())).unwrap();
+            let doc = &initial.document_id;
+            manager.apply("main", MarkdownTransaction {
+                template_update: None, derived: false, document_id: doc.clone(), base_revision: 0,
+                operation_id: format!("edit-{i}"), history_group_id: "edit".into(),
+                edits: vec![MarkdownEdit { from_byte: at as u64, to_byte: at as u64, inserted_text: text.into() }],
+                selection_before: None, selection_after: None,
+            }).unwrap();
+            assert_eq!(manager.needs_toc_index("main", doc, 1, || false).unwrap(), expected, "{i}");
+            manager.close("main", doc, true).unwrap();
+        }
+        drop(manager);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

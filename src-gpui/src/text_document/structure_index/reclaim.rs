@@ -9,8 +9,9 @@ fn reclaim_rows(
     value: &dyn rusqlite::ToSql,
     started: Instant,
 ) -> TextDocumentResult<bool> {
+    let index = if table == "blocks" { "start" } else { "rowid" };
     let mut delete = db.prepare(&format!(
-        "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {key}=?1 LIMIT 128)"
+        "DELETE FROM {table} WHERE {key}=?1 AND {index} IN (SELECT {index} FROM {table} WHERE {key}=?1 LIMIT 128)"
     )).map_err(sql)?;
     let mut total = 0;
     loop {
@@ -78,7 +79,7 @@ impl Store {
                 for (table, keep) in [
                     ("suffixes", false), ("slug_dirty", false), ("heading_slugs", shared_slugs),
                     ("blocks", shared_blocks), ("headings", shared_blocks),
-                    ("definitions", shared_blocks), ("dependencies", shared_blocks), ("geometry", shared_blocks),
+                    ("definitions", shared_blocks), ("dependencies", shared_blocks),
                 ] {
                     if keep {
                         continue;

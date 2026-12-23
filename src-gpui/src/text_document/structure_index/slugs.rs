@@ -103,16 +103,10 @@ impl Store {
             let ordinal:u64=db.query_row("SELECT COUNT(*) FROM raw_headings WHERE generation=?1 AND byte<=?2",params![generation,byte],|r|r.get(0)).map_err(sql)?;
             format!("heading-{ordinal}")
         } else {base.to_owned()};
-        let mut suffix:u64=db.prepare_cached("SELECT next FROM suffixes WHERE generation=?1 AND base=?2").map_err(sql)?.query_row(params![generation,base],|r|r.get(0)).optional().map_err(sql)?.unwrap_or(2);
-        let mut slug=base.clone();
         let mut occupied = db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM projected_slugs WHERE generation=?1 AND slug=?2)"
+            "SELECT 1 FROM projected_slugs WHERE generation=?1 AND slug=?2 LIMIT 1"
         ).map_err(sql)?;
-        while occupied.query_row(params![generation,slug],|r|r.get::<_,bool>(0)).map_err(sql)? {
-            self.check_cancelled()?;
-            slug=format!("{base}-{suffix}"); suffix+=1;
-        }
-        db.prepare_cached("INSERT OR REPLACE INTO suffixes VALUES(?1,?2,?3)").map_err(sql)?.execute(params![generation,base,suffix]).map_err(sql)?;
+        let slug = self.next_slug(generation, &base, &mut occupied)?;
         db.prepare_cached("INSERT INTO heading_slugs(generation,byte,slug,level) VALUES(?1,?2,?3,?4)").map_err(sql)?.execute(params![generation,byte,slug,level]).map_err(sql)?;
         Ok(slug)
     }
@@ -142,9 +136,9 @@ impl Store {
         match scan.phase {
             0 | 1 => {
                 let (source,end)=if scan.phase==0 {(old,scan.old_end)} else {(generation,scan.new_end)};
-                let mut statement=db.prepare("SELECT h.byte,h.base,h.slug FROM raw_headings h WHERE h.generation=?1 AND h.byte>=?2 AND h.byte<?3 ORDER BY h.byte LIMIT 64").map_err(sql)?;
-                let rows=statement.query_map(params![source,scan.cursor,end],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)?;
-                for (byte,base,_) in &rows {
+                let mut statement=db.prepare("SELECT h.byte,h.base FROM raw_headings h WHERE h.generation=?1 AND h.byte>=?2 AND h.byte<?3 ORDER BY h.byte LIMIT 64").map_err(sql)?;
+                let rows=statement.query_map(params![source,scan.cursor,end],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?))).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)?;
+                for (byte,base) in &rows {
                     self.dirty_slug(generation,old,base)?;
                     if scan.phase==0 {
                         let slug:String=db.query_row("SELECT slug FROM projected_slugs WHERE generation=?1 AND byte=?2",params![old,byte],|r|r.get(0)).map_err(sql)?;

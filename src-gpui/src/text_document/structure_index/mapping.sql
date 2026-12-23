@@ -11,11 +11,11 @@ CREATE VIEW mappings AS
     0 AS byte_delta,0 AS line_delta FROM generations
   UNION ALL SELECT * FROM reuse;
 CREATE VIEW projected_blocks AS
-  SELECT m.generation,b.ordinal AS source_ordinal,b.generation AS source_generation,b.id,
-    b.start+m.byte_delta AS start,b.end+m.byte_delta AS end,b.payload,m.byte_delta,m.line_delta
+  SELECT m.generation,b.generation AS source_generation,b.id,b.source_hash,b.kind,b.semantic,
+    b.start+m.byte_delta AS start,b.end+m.byte_delta AS end,b.layout,b.enhancements,b.metrics,m.byte_delta,m.line_delta
   FROM mappings m JOIN blocks b ON b.generation=m.source_generation
     AND b.start>=m.source_from AND b.end<=m.source_to;
-ALTER TABLE definitions ADD COLUMN block_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE definitions ADD COLUMN block_id NOT NULL DEFAULT '';
 CREATE TABLE heading_slugs(generation INTEGER NOT NULL,byte INTEGER NOT NULL,slug TEXT NOT NULL,
   PRIMARY KEY(generation,byte));
 CREATE UNIQUE INDEX heading_slugs_unique ON heading_slugs(generation,slug);
@@ -23,7 +23,6 @@ ALTER TABLE heading_slugs ADD COLUMN level INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE headings ADD COLUMN base TEXT NOT NULL DEFAULT '';
 CREATE INDEX headings_block ON headings(generation,block_id,heading_index);
 CREATE INDEX headings_byte ON headings(generation,byte,level);
-CREATE INDEX headings_base ON headings(generation,base,byte);
 CREATE TABLE slug_reuse(generation INTEGER NOT NULL,source_generation INTEGER NOT NULL,
  source_from INTEGER NOT NULL,source_to INTEGER NOT NULL,byte_delta INTEGER NOT NULL,
  PRIMARY KEY(generation,source_generation,source_from,source_to));
@@ -49,13 +48,19 @@ CREATE TABLE outline_rows(view_id TEXT NOT NULL,position INTEGER NOT NULL,byte I
 CREATE INDEX outline_row_bytes ON outline_rows(view_id,byte);
 CREATE VIEW raw_headings AS
   SELECT m.generation,h.ordinal AS source_ordinal,h.block_id,h.heading_index,h.level,h.title,
-    h.slug,h.byte+m.byte_delta AS byte,h.line+m.line_delta AS line,h.base
+    h.byte+m.byte_delta AS byte,h.line+m.line_delta AS line,h.base
   FROM mappings m JOIN headings h ON h.generation=m.source_generation
     AND h.byte>=m.source_from AND h.byte<m.source_to;
+-- 按坐标只查当前标题。LEFT JOIN 整个投影视图会把其它标签页的所有锚点也放入临时表。
 CREATE VIEW projected_headings AS
  SELECT h.generation,h.source_ordinal,h.block_id,h.heading_index,h.level,h.title,
- COALESCE(s.slug,h.slug) AS slug,h.byte,h.line FROM raw_headings h
- LEFT JOIN projected_slugs s ON s.generation=h.generation AND s.byte=h.byte;
+   COALESCE(
+     (SELECT s.slug FROM heading_slugs s WHERE s.generation=h.generation AND s.byte=h.byte),
+     (SELECT s.slug FROM slug_reuse m JOIN heading_slugs s
+        ON s.generation=m.source_generation AND s.byte=h.byte-m.byte_delta
+        WHERE m.generation=h.generation AND s.byte>=m.source_from AND s.byte<m.source_to LIMIT 1),
+     h.base
+   ) AS slug,h.byte,h.line FROM raw_headings h;
 -- 层级关系按当前映射解析，不复制旧字节位置；标题重命名/增删可独立复用 slug 页。
 CREATE VIEW heading_sections_current AS
  SELECT h.generation,h.byte,s.slug,h.level,
@@ -66,6 +71,3 @@ CREATE VIEW heading_sections_current AS
 CREATE VIEW projected_definitions AS
   SELECT b.generation,d.namespace,d.key,d.byte+b.byte_delta AS byte,d.end+b.byte_delta AS end,d.payload
   FROM projected_blocks b JOIN definitions d ON d.generation=b.source_generation AND d.block_id=b.id;
-CREATE VIEW projected_geometry AS
-  SELECT b.generation,b.start,b.end,g.layout,g.enhancements,g.complete
-  FROM projected_blocks b JOIN geometry g ON g.generation=b.source_generation AND g.ordinal=b.source_ordinal;

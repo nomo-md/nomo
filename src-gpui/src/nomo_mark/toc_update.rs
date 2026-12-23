@@ -78,7 +78,7 @@ impl DocumentHost {
             let request_for_work = request.clone();
             let result = cx.background_executor().spawn(async move {
                 request_for_work.check()?;
-                if revision == 0 || !port.manager.may_have_toc(&port.owner, &port.document_id, revision,
+                if revision == 0 || !port.manager.needs_toc_index(&port.owner, &port.document_id, revision,
                     || request_for_work.is_cancelled()).map_err(crate::nomo_mark::session_window::structure_error)?
                 {
                     return Ok(Vec::new());

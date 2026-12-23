@@ -41,10 +41,10 @@ impl Store {
         let old = previous.index_generation;
         match scan.phase {
             0 => {
-                let mut statement = db.prepare("SELECT start,end,id,json_extract(payload,'$.sourceHash'),json_extract(payload,'$.kind') FROM blocks WHERE generation=?1 AND start>=?2 ORDER BY start LIMIT 64").map_err(sql)?;
-                let rows = statement.query_map(params![generation,scan.byte], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<u32>>(3)?,r.get::<_,String>(4)?))).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)?;
+                let mut statement = db.prepare("SELECT start,end,id,source_hash,kind FROM blocks WHERE generation=?1 AND start>=?2 ORDER BY start LIMIT 64").map_err(sql)?;
+                let rows = statement.query_map(params![generation,scan.byte], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,rusqlite::types::Value>(2)?,r.get::<_,Option<u32>>(3)?,r.get::<_,rusqlite::types::Value>(4)?))).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)?;
                 for (start,end,id,hash,kind) in &rows {
-                    let same: bool = hash.is_some() && db.query_row("SELECT EXISTS(SELECT 1 FROM projected_blocks WHERE generation=?1 AND id=?2 AND json_extract(payload,'$.sourceHash') IS ?3 AND json_extract(payload,'$.kind')=?4)",params![old,id,hash,kind],|r|r.get(0)).map_err(sql)?;
+                    let same: bool = hash.is_some() && db.query_row("SELECT EXISTS(SELECT 1 FROM projected_blocks WHERE generation=?1 AND id=?2 AND source_hash IS ?3 AND kind=?4)",params![old,id,hash,kind],|r|r.get(0)).map_err(sql)?;
                     if !same { scan.ranges.push(json!({"fromByte":start,"toByte":end})); }
                     scan.byte = (*end).max(start+1);
                 }
