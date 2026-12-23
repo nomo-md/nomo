@@ -317,6 +317,10 @@ impl DocumentHost {
         if self.status().path.is_none() { ToolbarLocale::current(cx).app_text("document.untitled").into() }
         else { self.title() }
     }
+    /// 首段换段后才有草稿标题，后台取名完成前不显示“未命名”。
+    pub(crate) fn has_tab_title(&self) -> bool {
+        self.status().path.is_some() || self.metadata.draft_title.is_some()
+    }
     /// 只改变标签显示，文件名、窗口标题和保存建议名保持各自原有规则。
     pub(crate) fn tab_title(&self, cx: &App) -> String {
         if self.status().path.is_none() && let Some(title) = &self.metadata.draft_title {

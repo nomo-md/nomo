@@ -90,6 +90,8 @@ pub(crate) struct Tab {
     document: Entity<DocumentHost>,
     pub(crate) mode: EditorMode,
     preview: bool,
+    // 仅自动留下的白纸延迟显示标签，首段草稿与空白页的复用条件分开判断。
+    defer_tab: bool,
     enter_started: Option<Instant>,
     dirty: bool,
     dirty_animation_started: Option<Instant>,
@@ -829,11 +831,23 @@ impl Workspace {
         self.tree_animation=Some(TreeChevronAnimation {path,id:self.tree_animation_id,started:Instant::now(),from,to});
     }
 
+    // 精简模式启动和关闭最后一篇共用空白页。已有文档或打开请求时不抢占焦点。
+    fn ensure_blank_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() && self.comparison.items.is_empty()
+            && !self.home_visible && !self.closing_window && !self.folder_open_pending()
+            && self.opening.is_empty() && self.open_requests.pending.is_empty()
+        {
+            let generation = self.next_open_intent();
+            self.open_document_from(None, false, None, application_dialogs::OpenSource::BlankPage, generation, window, cx);
+        }
+    }
+
     fn open_document_from(&mut self,path:Option<PathBuf>,preview:bool,anchor:Option<String>,source:application_dialogs::OpenSource,generation:u64,window:&mut Window,cx:&mut Context<Self>) {
         let Some(manager)=self.services.clone() else {return;};
         // 已核准关闭的标签走关闭门禁，不能再次提交已明确放弃的失败输入。
-        let blank_after_close = matches!(source, application_dialogs::OpenSource::BlankAfterClose);
-        if !blank_after_close && let Some(current)=self.document() {
+        let blank_page = matches!(source, application_dialogs::OpenSource::BlankPage);
+        let replacing_last = blank_page && self.comparison.last_close.is_some();
+        if !blank_page && let Some(current)=self.document() {
             let (path, anchor, source) = (path.clone(), anchor.clone(), source.clone());
             if !self.prepare_document_transition(&current, false, window, cx, move |workspace, window, cx| {
                 workspace.open_document_from(path, preview, anchor, source, generation, window, cx);
@@ -847,9 +861,13 @@ impl Workspace {
         // 查询服务按 owner 取消任务；每文档独立 owner 防止后台标签误取消活动文档。
         let id=comparison::next_tab_key();
         let layout_doc=self.saved_open_document(&source);
-        let replace_blank = if path.is_some() && matches!(source, application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile) {
-            self.replaceable_blank(cx)
-        } else { None };
+        let replace_blank = match &source {
+            application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile
+                if path.is_some() => self.replaceable_blank(cx),
+            application_dialogs::OpenSource::Recovery(_, _, None, _) | application_dialogs::OpenSource::DiskRecovery(_, None, _)
+                if self.is_blank_page(cx) => self.replaceable_blank(cx),
+            _ => None,
+        };
         let owner=match &source { application_dialogs::OpenSource::Reload(document,_) | application_dialogs::OpenSource::DiskRecovery(_,Some(document),_) | application_dialogs::OpenSource::Recovery(_,false,Some(document),_) => document.read(cx).port().owner, _ => format!("{}:document-{}",self.owner,id) };
         let first_file_open = path.is_some() && anchor.is_none()
             && matches!(&source, application_dialogs::OpenSource::File | application_dialogs::OpenSource::NewFile);
@@ -859,7 +877,7 @@ impl Workspace {
         let requested=path.clone();
         let recovery=match &source {application_dialogs::OpenSource::Recovery(candidate,copy,_,_)=>Some((candidate.clone(),*copy)),application_dialogs::OpenSource::Layout(_,Some(candidate))=>Some((candidate.clone(),false)),_=>None};
         let fresh=matches!(&source,application_dialogs::OpenSource::Reload(_,_)|application_dialogs::OpenSource::DiskRecovery(_,_,_));
-        if !blank_after_close { self.last_notice=Some(ToolbarLocale::current(cx).app_text("workspace.opening").into()); }
+        if !blank_page { self.last_notice=Some(ToolbarLocale::current(cx).app_text("workspace.opening").into()); }
         let mut restored_layout=layout_doc;
         let task=cx.background_executor().spawn(async move {
             request.check()?;
@@ -986,9 +1004,9 @@ impl Workspace {
                         let document=cx.new(|cx|DocumentHost::workspace(port,adapter,status,if mode==EditorMode::Source {ViewMode::Source}else{ViewMode::Semantic},open_profile,cx));
                         application_dialogs::mark_recovered_change(workspace,&document,&source,cx);
                         if mode==EditorMode::Split {if let Err(e)=document.update(cx,|host,cx|host.change_mode(mode,cx)) {workspace.notice=Some(e.to_string().into());return false;}}
-                        if blank_after_close && !workspace.finish_last_tab_close(window, cx) { return false; }
+                        if replacing_last && !workspace.finish_last_tab_close(window, cx) { return false; }
                         let subscriptions=workspace.subscribe_document(&document,window,cx);
-                        if !blank_after_close { let _=document.update(cx,|host,cx|host.set_active(false,cx)); }
+                        if !blank_page { let _=document.update(cx,|host,cx|host.set_active(false,cx)); }
                         if let Some(FileStart::Reading(position)) = file_start {
                             document.update(cx, |host, cx| host.restore_file_viewport(position.byte, position.fraction, cx));
                         }
@@ -1003,12 +1021,16 @@ impl Workspace {
                             workspace.replace_tree(parent.to_path_buf(), cx);
                             if let Some(tree) = &mut workspace.tree { tree.inferred_from_file = true; }
                         }
+                        let takes_placeholder = (replace_blank.is_some() && workspace.is_blank_page(cx))
+                            || (layout_doc.is_none() && workspace.replace_unloaded_placeholder(cx));
                         let dirty=document.read(cx).is_dirty(cx);
+                        let defer_tab = blank_page || (layout_doc.as_ref().is_some_and(|saved| saved.is_placeholder())
+                            && open_requests::pristine_blank(document.read(cx).status()));
                         let (index, replace_blank) = workspace.mount_opened_tab(Tab {
-                            key: tab_key, document, mode, preview: preview && !dirty,
-                            enter_started: (!blank_after_close).then(Instant::now),
+                            key: tab_key, document, mode, preview: preview && !dirty, defer_tab,
+                            enter_started: (!defer_tab).then(Instant::now),
                             dirty, dirty_animation_started: dirty.then(Instant::now), hover: ScalarMotion::default(),
-                            close_hover: ScalarMotion::default(), active_color: ScalarMotion::settled(blank_after_close),
+                            close_hover: ScalarMotion::default(), active_color: ScalarMotion::settled(blank_page),
                             hidden_hover: ScalarMotion::default(), autosave: None, outline_scroll: UniformListScrollHandle::new(),
                             _subscriptions: subscriptions,
                         }, replace_blank, window, cx);
@@ -1026,8 +1048,10 @@ impl Workspace {
                                 host.restore_workspace_position(saved.byte,saved.fraction,selection,cx);
                             });
                         } else {
-                            // 期间排队的文件随后接管这个空白页，先确保它有可用的编辑器和焦点。
-                            let generation = if blank_after_close { workspace.open_requests.generation } else { generation };
+                            // 批量打开时首个成功的文件先接替白纸，后续文件按顺序追加。后一个打开失败也有可用正文。
+                            let generation = if blank_page || (takes_placeholder && !workspace.open_requests.pending.is_empty()) {
+                                workspace.open_requests.generation
+                            } else { generation };
                             workspace.activate_after_open(index,generation,AfterOpen {anchor,selection:reload_selection,save_as,replace_blank,..Default::default()},window,cx);
                             workspace.record_layout(cx);
                         }
@@ -1083,7 +1107,7 @@ impl Workspace {
                         workspace.open_path_now(request,window,cx);
                     }
                 }
-                if blank_after_close && !accepted && workspace.comparison.closing.is_some() {
+                if replacing_last && !accepted && workspace.comparison.closing.is_some() {
                     workspace.cancel_close(cx);
                 }
                 workspace.finish_recovery_attempt(&source,recovery_finished,cx);
@@ -1314,7 +1338,7 @@ impl Workspace {
         self.record_layout(cx);
         if let Some(item)=next.and_then(|key|self.comparison.item(key)) && !self.closing_window && !self.folder_open_pending() && self.comparison.batch.is_empty() && self.load_saved_item(item,window,cx) {return;}
         self.after_tabs_removed(window,cx);
-        self.refill_after_close(window, cx);
+        self.ensure_blank_page(window, cx);
     }
     fn after_tabs_removed(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         if self.tabs.is_empty() {
@@ -1761,6 +1785,19 @@ impl Workspace {
     }
 
     fn render_tabs(&mut self, theme: &Theme, page_title_opacity: f32, layout: TabRailLayout, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = self.tab_rail(layout, cx);
+        // 异步创建白纸的第一帧还没有文档，避免先单独闪出一个加号。
+        let starting_blank = self.comparison.items.is_empty() && (self.start_blank || !self.opening.is_empty());
+        if starting_blank || self.awaiting_first_title(cx).is_some() {
+            // 只去掉标签、加号和凸起轮廓，保留正文位置与精简模式的窗口拖动区。
+            self.surface.clear();
+            self.comparison.rail.set(None);
+            self.tab_overflow.set(false);
+            self.tab_menu_button_bounds.set(None);
+            self.tab_menu_open = false;
+            self.tab_action_hover.reset();
+            return bar;
+        }
         let inset = tab_inset(layout.height);
         let tab_height = layout.height - inset;
         let rows=self.tab_rows(cx);
@@ -1780,6 +1817,8 @@ impl Workspace {
                 let dirty=row.dirty;
                 if let Some(tab_index)=row.tab {
                     let tab=&mut self.tabs[tab_index];
+                    // 已显示过的标签在撤销换段、清空内容或关闭其他文档后继续显示。
+                    tab.defer_tab = false;
                     if tab.dirty != dirty {
                         tab.dirty = dirty;
                         tab.dirty_animation_started = dirty.then(Instant::now);
@@ -1988,6 +2027,10 @@ impl Workspace {
                 .when(layout.titlebar_drag, |slot| slot.h(px(layout.height)))
                 .when(!layout.titlebar_drag, |slot| slot.h(px(28.0)).mb(px(2.0)))
                 .items_center().justify_center().child(action));
+        bar.child(documents)
+    }
+
+    fn tab_rail(&self, layout: TabRailLayout, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut bar = div()
             .id("tabs")
             .relative()
@@ -2034,7 +2077,7 @@ impl Workspace {
                     }));
             }
         }
-        bar.child(documents)
+        bar
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {

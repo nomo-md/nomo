@@ -17,9 +17,8 @@ pub(in crate::ui::workspace) struct GroupClose {
 }
 
 // 标签清单还包括按需恢复的文档，不能只按已挂载的宿主数量判断最后一页。
-fn sole_blank_tab(items: &[TabItem], key: u64, path: Option<&str>, bytes: u64, dirty: bool) -> bool {
-    matches!(items, [TabItem::Single(only)] if *only == key)
-        && path.is_none() && bytes == 0 && !dirty
+fn sole_blank_tab(items: &[TabItem], key: u64, defer_tab: bool) -> bool {
+    defer_tab && matches!(items, [TabItem::Single(only)] if *only == key)
 }
 
 impl Workspace {
@@ -55,7 +54,7 @@ impl Workspace {
         self.pending_tree_click.take();
         self.deferred_open = None;
         let generation = self.open_requests.generation;
-        self.open_document_from(None, false, None, application_dialogs::OpenSource::BlankAfterClose, generation, window, cx);
+        self.open_document_from(None, false, None, application_dialogs::OpenSource::BlankPage, generation, window, cx);
     }
 
     pub(in crate::ui::workspace) fn resume_last_tab_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -79,7 +78,7 @@ impl Workspace {
         self.comparison.items.clear();
         self.comparison.batch.clear();
         self.active = 0;
-        // 新页已经就绪，下一帧轮廓直接跟随新标签宽度，避免滑过旁边的加号。
+        // 新页没有标签，清掉旧标签的轮廓和切换动画。
         self.surface.clear();
         self.toast = None;
         self.dismiss_search(cx);
@@ -87,23 +86,23 @@ impl Workspace {
         true
     }
 
-    pub(in crate::ui::workspace) fn can_close_document_tab(&self, cx: &App) -> bool {
-        let [tab] = self.tabs.as_slice() else { return true; };
+    pub(in crate::ui::workspace) fn awaiting_first_title(&self, cx: &App) -> Option<&Tab> {
+        let [tab] = self.tabs.as_slice() else { return None; };
+        if !sole_blank_tab(&self.comparison.items, tab.key, tab.defer_tab) { return None; }
         let host = tab.document.read(cx);
-        let status = host.status();
-        // 尚未写入会话的输入、批注和组字仍走原来的收尾与保存确认。
-        !sole_blank_tab(&self.comparison.items, tab.key, status.path.as_deref(), status.byte_length, host.is_dirty(cx))
-            || status.has_reviews || self.review_ui.has_draft(&tab.document) || host.has_composition(cx)
+        (!host.has_tab_title() && !host.status().has_reviews && !self.review_ui.has_draft(&tab.document)
+            && !host.has_failed_input(cx) && !host.editing_locked()).then_some(tab)
     }
 
-    // 只从成功关闭单标签或组合标签的路径调用。窗口退出、工作区切换和跨窗拖动不补页。
-    pub(in crate::ui::workspace) fn refill_after_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() && self.comparison.items.is_empty()
-            && !self.home_visible && !self.closing_window && !self.folder_open_pending()
-            && self.opening.is_empty() && self.open_requests.pending.is_empty()
-        {
-            self.new_file(window, cx);
-        }
+    pub(in crate::ui::workspace) fn is_blank_page(&self, cx: &App) -> bool {
+        let Some(tab) = self.awaiting_first_title(cx) else { return false; };
+        let host = tab.document.read(cx);
+        // 首段尚未取名时也可能有输入、撤销历史或未保存内容，仍按草稿处理。
+        open_requests::pristine_blank(host.status()) && !host.is_dirty(cx) && !host.has_composition(cx)
+    }
+
+    pub(in crate::ui::workspace) fn can_close_document_tab(&self, cx: &App) -> bool {
+        !self.is_blank_page(cx)
     }
 
     pub(in crate::ui::workspace) fn close_item(
@@ -424,18 +423,185 @@ mod tests {
     #[test]
     fn protect_only_the_last_empty_untitled_tab() {
         let last = [TabItem::Single(1)];
-        assert!(sole_blank_tab(&last, 1, None, 0, false));
-        assert!(!sole_blank_tab(&last, 1, Some("empty.md"), 0, false));
-        assert!(!sole_blank_tab(&last, 1, None, 1, false));
-        assert!(!sole_blank_tab(&last, 1, None, 0, true));
+        assert!(sole_blank_tab(&last, 1, true));
+        assert!(!sole_blank_tab(&last, 1, false), "主动新建的空标签可以关闭");
+        assert!(!sole_blank_tab(&last, 2, true));
     }
 
     #[test]
     fn unloaded_tabs_and_comparison_members_still_count_when_closing() {
         let tabs = [TabItem::Single(1), TabItem::Single(2)];
-        assert!(!sole_blank_tab(&tabs, 1, None, 0, false));
+        assert!(!sole_blank_tab(&tabs, 1, true));
         let pair = TabItem::Pair(Pair { left: 1, right: 2, focused: 1, ratio: 0.5 });
-        assert!(!sole_blank_tab(&[pair], 1, None, 0, false));
+        assert!(!sole_blank_tab(&[pair], 1, true));
+    }
+
+    fn isolated_workspace_app() -> Option<gpui::TestAppContext> {
+        // 工作区启动会读写会话、布局和主页，独立进程避免修改其他并行测试或真实用户的数据目录。
+        if std::env::var_os("NOMO_BLANK_PAGE_TEST").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env("NOMO_BLANK_PAGE_TEST", "1")
+                .env("NOMO_DATA_DIR", dir.path())
+                .status().unwrap();
+            assert!(result.success());
+            return None;
+        }
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(Theme::light());
+            cx.set_global(MotionPreference::default());
+            cx.set_global(Settings::default());
+            Settings::set_with(cx, "softwareUpdateAutoCheckEnabled", false.into(), false);
+            cx.set_global(crate::images::ImageStore::default());
+            cx.set_global(crate::embeds::EmbedStore::default());
+            crate::ui::reload_key_bindings(cx);
+        });
+        Some(app)
+    }
+
+    #[test]
+    fn compact_start_without_restore_waits_for_the_first_paragraph() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        app.update(|cx| {
+            Settings::set_with(cx, "compactMode", true.into(), false);
+            Settings::set_with(cx, "restoreSessionOnStartup", false.into(), false);
+        });
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        let top = view.update(cx, |w, cx| {
+            assert!(w.tree.is_none());
+            assert!(w.is_blank_page(cx));
+            assert!(w.comparison.rail.get().is_none());
+            assert!(w.layout_snapshot(cx).documents[&w.tab().unwrap().key].is_placeholder());
+            w.outline_ui.bounds.get().unwrap().top()
+        });
+        cx.simulate_keystrokes("a");
+        view.update(cx, |w, cx| {
+            assert_eq!(w.tab().unwrap().document.read(cx).status().byte_length, 1);
+            assert!(w.comparison.rail.get().is_none());
+            assert!(w.replaceable_blank(cx).is_none());
+            assert!(!w.layout_snapshot(cx).documents[&w.tab().unwrap().key].is_placeholder());
+        });
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |w, cx| {
+            assert!(w.comparison.rail.get().is_some());
+            assert_eq!(w.tab().unwrap().document.read(cx).tab_title(cx), "a");
+            assert_eq!(w.outline_ui.bounds.get().unwrap().top(), top);
+        });
+    }
+
+    #[test]
+    fn blank_page_after_close_keeps_the_editor_and_reuses_the_single_slot() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(NewFile);
+        view.update(cx, |w, cx| {
+            assert!(w.can_close_document_tab(cx));
+            assert!(w.comparison.rail.get().is_some());
+        });
+        cx.dispatch_action(CloseTab);
+        let (blank, top) = view.update(cx, |w, cx| {
+            assert!(w.is_blank_page(cx));
+            assert!(w.comparison.rail.get().is_none());
+            (w.tab().unwrap().key, w.outline_ui.bounds.get().unwrap().top())
+        });
+        cx.dispatch_action(NewFile);
+        view.update(cx, |w, cx| {
+            assert_eq!(w.tabs.len(), 1);
+            assert_eq!(w.tab().unwrap().key, blank);
+            assert!(w.can_close_document_tab(cx));
+            assert!(w.comparison.rail.get().is_some());
+        });
+        cx.dispatch_action(CloseTab);
+        let files = tempfile::tempdir().unwrap();
+        let file = files.path().join("empty.md");
+        std::fs::write(&file, "").unwrap();
+        let file = file.canonicalize().unwrap();
+        cx.update(|win, cx| view.update(cx, |w, cx| w.open_path_with_anchor(&file, false, None, win, cx)));
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            assert_eq!(w.comparison.items.len(), 1);
+            assert_eq!(w.document().unwrap().read(cx).path().as_deref(), Some(file.as_path()));
+            assert!(w.comparison.rail.get().is_some());
+        });
+        cx.dispatch_action(CloseTab);
+        view.update(cx, |w, cx| assert!(w.is_blank_page(cx)));
+        let other = files.path().join("next.md");
+        std::fs::write(&other, "next").unwrap();
+        let other = other.canonicalize().unwrap();
+        cx.update(|win, cx| view.update(cx, |w, cx| {
+            let requests = [&file, &other].map(|path| OpenRequest { path: Some(path.clone()), ..Default::default() });
+            w.open_batch(requests, win, cx);
+        }));
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            let paths: Vec<_> = w.comparison.items.iter()
+                .map(|item| w.host_for(item.first()).unwrap().read(cx).path().unwrap()).collect();
+            assert_eq!(paths, [file.clone(), other.clone()]);
+            assert_eq!(w.document().unwrap().read(cx).path(), Some(other));
+        });
+        cx.dispatch_action(CloseTab);
+        cx.dispatch_action(CloseTab);
+        view.update(cx, |w, cx| assert!(w.is_blank_page(cx)));
+        cx.simulate_keystrokes("a");
+        let draft = view.update(cx, |w, cx| {
+            assert_eq!(w.document().unwrap().read(cx).status().byte_length, 1);
+            assert!(w.comparison.rail.get().is_none());
+            assert_eq!(w.outline_ui.bounds.get().unwrap().top(), top);
+            assert!(w.can_close_document_tab(cx));
+            assert!(w.replaceable_blank(cx).is_none());
+            w.document().unwrap()
+        });
+        // 首段尚未换段，打开文件也不能覆盖这一字草稿。
+        cx.update(|win, cx| view.update(cx, |w, cx| w.open_path_with_anchor(&file, false, None, win, cx)));
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            assert_eq!(w.comparison.items.len(), 2);
+            assert_eq!(w.document().unwrap().read(cx).path().as_deref(), Some(file.as_path()));
+            assert!(w.comparison.rail.get().is_some());
+        });
+        cx.dispatch_action(CloseTab);
+        view.update(cx, |w, cx| {
+            assert_eq!(w.document().unwrap(), draft);
+            assert_eq!(draft.read(cx).status().byte_length, 1);
+            assert!(draft.read(cx).is_dirty(cx));
+        });
+        cx.dispatch_action(crate::editor::Undo);
+        view.update(cx, |w, cx| {
+            let status = w.tab().unwrap().document.read(cx).status();
+            assert_eq!(status.byte_length, 0);
+            assert!(status.can_redo);
+            assert!(w.can_close_document_tab(cx));
+            assert!(w.comparison.rail.get().is_some());
+        });
+        cx.update(|_, cx| Settings::set_with(cx, "compactMode", true.into(), false));
+        cx.dispatch_action(CloseTab);
+        let compact_top = view.update(cx, |w, cx| {
+            assert!(w.is_blank_page(cx));
+            assert!(w.comparison.rail.get().is_none());
+            w.outline_ui.bounds.get().unwrap().top()
+        });
+        for key in ["b", "c", "shift-enter", "d"] {
+            cx.simulate_keystrokes(key);
+            view.update(cx, |w, cx| {
+                assert!(w.comparison.rail.get().is_none(), "首段输入 {key} 后不显示标签和加号");
+                assert!(!w.tab().unwrap().document.read(cx).has_tab_title());
+            });
+        }
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |w, cx| {
+            assert!(w.comparison.rail.get().is_some());
+            assert_eq!(w.outline_ui.bounds.get().unwrap().top(), compact_top);
+            assert_eq!(w.tab().unwrap().document.read(cx).tab_title(cx), "bc");
+        });
+        cx.dispatch_action(crate::editor::Undo);
+        view.update(cx, |w, _| assert!(w.comparison.rail.get().is_some()));
     }
 
     #[test]

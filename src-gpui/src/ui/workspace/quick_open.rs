@@ -104,14 +104,10 @@ impl Workspace {
                 self.start_blank = true;
             }
         }
-        // 等会话恢复和系统打开请求先选定文档。每次进入空工作区只新建一次。
+        // 精简启动自动补白纸，只有用户明确新建时才直接显示标签。
         if self.start_blank && self.startup == Startup::Ready && !self.tab_interaction_busy(window) {
             self.start_blank = false;
-            if self.tabs.is_empty() && self.comparison.items.is_empty() && self.opening.is_empty()
-                && self.open_requests.pending.is_empty() && !self.waiting_library_close
-            {
-                self.new_file(window, cx);
-            }
+            if !self.waiting_library_close { self.ensure_blank_page(window, cx); }
         }
     }
 

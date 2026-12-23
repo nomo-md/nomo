@@ -20,6 +20,8 @@ pub(in crate::ui::workspace) struct SavedDocument {
     kept_in: Option<String>,
     pub(in crate::ui::workspace) mode: EditorMode,
     pub(in crate::ui::workspace) dirty: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    placeholder: bool,
     #[serde(default)]
     pub(in crate::ui::workspace) revision: u64,
     pub(in crate::ui::workspace) byte: u64,
@@ -29,6 +31,10 @@ pub(in crate::ui::workspace) struct SavedDocument {
     pub(in crate::ui::workspace) legacy_line: Option<u64>,
 }
 impl SavedDocument {
+    pub(in crate::ui::workspace) fn is_placeholder(&self) -> bool {
+        self.placeholder && self.path.is_none() && !self.dirty && self.revision == 0 && self.kept_in.is_none()
+    }
+
     pub(in crate::ui::workspace) fn display_title(&self, cx: &App) -> String {
         self.path
             .as_ref()
@@ -338,6 +344,7 @@ impl Workspace {
             kept_in: None,
             mode: self.mini.saved_mode(tab.key, tab.mode),
             dirty: doc.is_dirty(cx),
+            placeholder: tab.defer_tab && open_requests::pristine_blank(doc.status()),
             revision: doc.status().revision,
             byte,
             fraction,
@@ -569,6 +576,10 @@ impl Workspace {
         target
     }
     fn apply_saved_layout(&mut self, mut saved: SavedLayout, window: &mut Window, cx: &mut Context<Self>) {
+        // 切换目录带回草稿时，旧白纸不再单独占据一个位置。
+        if saved.documents.len() > 1 && saved.documents.values().any(|doc| !doc.is_placeholder()) {
+            saved.documents.retain(|_, doc| !self.unused_placeholder(doc, cx));
+        }
         saved.normalize();
         let folder = saved.folder.as_ref().filter(|path| crate::webdav::is_remote(path) || path.is_dir()).cloned();
         if saved.documents.is_empty() && folder.is_none() {
@@ -846,6 +857,25 @@ impl Workspace {
             }
         }
     }
+    // 异常退出时布局可能落后于正文。恢复记录优先，查询失败也保留原条目。
+    fn unused_placeholder(&self, saved: &SavedDocument, cx: &App) -> bool {
+        saved.is_placeholder() && matches!(self.layout_recovery_candidate(&saved.session, cx), Ok(None))
+    }
+
+    // 双击文件启动时，旧白纸只有布局记录。新文件就绪后再移除，打开失败仍能恢复白纸。
+    pub(in crate::ui::workspace) fn replace_unloaded_placeholder(&mut self, cx: &App) -> bool {
+        let &[TabItem::Single(key)] = self.comparison.items.as_slice() else { return false; };
+        if !self.tabs.is_empty() || self.comparison.layout.loading.is_some()
+            || !self.comparison.layout.pending.get(&key).is_some_and(|saved| self.unused_placeholder(saved, cx))
+        {
+            return false;
+        }
+        self.comparison.layout.pending.remove(&key);
+        self.comparison.remove_member(key);
+        self.open_requests.fallback_tab = None;
+        true
+    }
+
     pub(in crate::ui::workspace) fn saved_open_document(
         &self,
         source: &application_dialogs::OpenSource,
@@ -982,7 +1012,7 @@ mod tests {
             (i as u64, SavedDocument {
                 session: session.into(), path: path.map(PathBuf::from),
                 kept_in: path.is_none().then(|| "123-456".into()), dirty: path.is_none(),
-                mode: EditorMode::Semantic, revision: 4, byte: 3, fraction: 0.4,
+                mode: EditorMode::Semantic, placeholder: false, revision: 4, byte: 3, fraction: 0.4,
                 selection: DocumentSelection::caret(3), legacy_line: None,
             })
         }).collect();
@@ -997,6 +1027,30 @@ mod tests {
             book: LayoutBook { windows, legacy_imported: true, resume: None }, path: PathBuf::new(),
             claims: HashMap::new(), error: None, importing: false,
         }
+    }
+
+    #[test]
+    fn startup_layout_distinguishes_the_placeholder_from_an_explicit_new_tab_and_drafts() {
+        let mut saved = layout(1, &[("blank", None)]);
+        let doc = saved.documents.get_mut(&0).unwrap();
+        doc.dirty = false;
+        doc.revision = 0;
+        doc.kept_in = None;
+        let explicit = serde_json::to_value(&*doc).unwrap();
+        assert!(explicit.get("placeholder").is_none());
+        assert!(!serde_json::from_value::<SavedDocument>(explicit).unwrap().is_placeholder());
+
+        doc.placeholder = true;
+        let mut restored: SavedDocument = serde_json::from_slice(&serde_json::to_vec(&*doc).unwrap()).unwrap();
+        assert!(restored.is_placeholder());
+        restored.dirty = true;
+        assert!(!restored.is_placeholder());
+        restored.dirty = false;
+        restored.revision = 1;
+        assert!(!restored.is_placeholder());
+        restored.revision = 0;
+        restored.path = Some("empty.md".into());
+        assert!(!restored.is_placeholder());
     }
 
     #[test]

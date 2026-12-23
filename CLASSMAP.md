@@ -14,7 +14,7 @@
 | 精简模式快速入口 | `src-gpui/src/ui/workspace/quick_open.rs`、`workspace/quick_open/`、`workspace/empty_sidebar.rs` | 精简模式的四格图标、菜单及原主页快捷键共用临时面板，复用主页收藏、分组、文件夹、归档和最近记录。仅搜索主页记录，支持悬停预览，打开文档时复用已有标签。未打开目录时，移入左栏可访问收藏和最近的文件夹 |
 | 文件预览标签 | `src-gpui/src/ui/workspace.rs`、`workspace/open_requests.rs`、`workspace/preview_tab.rs` | 文件树单击复用预览标签，双击或编辑后固定。新文件就绪后只替换无修改、无撤销和重做历史的独立预览，保留原位置。文件树悬停卡由 `explorer_preview.rs` 负责 |
 | Windows 组合标签 | `src-gpui/src/ui/workspace/comparison.rs`、`comparison_ui.rs`、`comparison_close.rs`、`comparison_drag.rs`、`comparison_layout.rs` | 展示项与文档会话分离；双文档焦点、标签/成员拖放、批量关闭、跨窗归属移交及按需恢复 |
-| 普通工作区恢复 | `src-gpui/src/ui/workspace/comparison_layout.rs`、`comparison_close.rs`、`folder_workspace.rs`、`workspace.rs` | 三平台记录标签顺序、活动文档、模式、选区、阅读位置及文件夹；关闭时保留草稿，未命名草稿随目录切换，已有文件的修改随原目录恢复；默认启动恢复上次一起退出的窗口和布局，可在「设置 → 通用 → 启动时打开」选择「主页」（精简模式为「新建文件」），文件启动复用或追加并激活指定标签；macOS／Linux 将组合记录展开，沿用有界清单与按需恢复 |
+| 普通工作区恢复 | `src-gpui/src/ui/workspace/comparison_layout.rs`、`comparison_close.rs`、`folder_workspace.rs`、`workspace.rs` | 三平台记录标签顺序、活动文档、模式、选区、阅读位置及文件夹；关闭时保留草稿，未命名草稿随目录切换，已有文件的修改随原目录恢复；默认启动恢复上次一起退出的窗口和布局，可在「设置 → 通用 → 启动时」选择「打开主页」（精简模式为「新建文件」），文件启动复用或追加并激活指定标签；macOS／Linux 将组合记录展开，沿用有界清单与按需恢复 |
 | 编辑收尾与文档切换 | `src-gpui/src/ui/workspace/document_transition.rs`、`nomo_mark/workspace_host.rs`、`nomo_mark/object_ui.rs` | 组字和对象草稿收尾、确认后继续切换或关闭；单个待执行意图、临时订阅，无正文镜像或轮询 |
 | 右下角控件 | `src-gpui/src/ui/workspace/status.rs` | 缩放、统计、格式检查和锁图标各自显隐，隐藏时清理对应弹层状态；发布可见控件范围供搜索面板和右侧大纲避让；切换编辑锁先收尾输入 |
 | Markdown 格式检查 | `src-gpui/src/text_document/markdown_lint/`、`markdown_session/lint.rs`、`nomo_mark/markdown_lint.rs`、`ui/workspace/markdown_lint.rs` | 固定修订的原生只读规则扫描；默认／宽松规则、注释作用域、按字节定位的有界诊断；活动文档调度、取消及超预算跳过，不修改正文 |

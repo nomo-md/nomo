@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 const MAX_PENDING_OPENS: usize = 64;
 
 // 撤销到零字节的草稿仍可能重做，已有路径的空文件也不是占位页。
-fn pristine_blank(status: &crate::text_document::markdown_session::MarkdownStatus) -> bool {
+pub(super) fn pristine_blank(status: &crate::text_document::markdown_session::MarkdownStatus) -> bool {
     status.path.is_none() && status.byte_length == 0 && !status.dirty && !status.editing_locked
         && !status.can_undo && !status.can_redo && !status.has_reviews && !status.has_derived_edits
 }
@@ -52,7 +52,8 @@ pub(super) struct OpenRequests {
 
 impl Workspace {
     pub(super) fn replaceable_blank(&self, cx: &App) -> Option<u64> {
-        let tab = self.tab()?;
+        let tab = self.tabs.get(self.active)?;
+        if self.home_visible && !tab.defer_tab { return None; }
         let host = tab.document.read(cx);
         (pristine_blank(host.status())
             && self.comparison.item(tab.key) == Some(TabItem::Single(tab.key))
@@ -68,7 +69,7 @@ impl Workspace {
     pub(super) fn replace_blank_after_open(&mut self, blank: u64, key: u64, cx: &mut Context<Self>) {
         if self.replaceable_blank(cx) != Some(blank) || blank == key
             || self.comparison.item(key) != Some(TabItem::Single(key)) { return; }
-        let Some(document) = self.document() else { return; };
+        let Some(document) = self.host_for(blank) else { return; };
         self.cancel_export_for(&document);
         if let Err(error) = document.update(cx, |host, cx| host.close_document(false, cx)) {
             self.failure_notice = Some(error.to_string().into());
@@ -313,6 +314,10 @@ impl Workspace {
         }
         if request.path.is_some() {
             self.open_path_now(request, window, cx);
+        } else if self.is_blank_page(cx) && self.replaceable_blank(cx).is_some() {
+            // 主动新建只把当前白纸变为一张可关闭的标签，连续新建仍逐张添加。
+            self.tabs[self.active].defer_tab = false;
+            self.activate_after_open(self.active, request.generation, AfterOpen::default(), window, cx);
         } else {
             self.open_document_from(None, false, None, application_dialogs::OpenSource::File, request.generation, window, cx);
         }
@@ -376,6 +381,12 @@ mod tests {
         assert!(!pristine_blank(&changed));
         changed = clean.clone();
         changed.has_reviews = true;
+        assert!(!pristine_blank(&changed));
+        changed = clean.clone();
+        changed.dirty = true;
+        assert!(!pristine_blank(&changed));
+        changed = clean.clone();
+        changed.byte_length = 1;
         assert!(!pristine_blank(&changed));
         let revision = port.submit(DocumentTransaction {
             base_revision: clean.revision, operation_id: "type".into(), history_group_id: "type".into(),

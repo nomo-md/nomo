@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone)]
-pub(super) enum OpenSource { File, NewFile, BlankAfterClose, Layout(u64,Option<RecoveryCandidate>), Reload(Entity<DocumentHost>,u64), Recovery(RecoveryCandidate,bool,Option<Entity<DocumentHost>>,u64), DiskRecovery(RecoveryCandidate,Option<Entity<DocumentHost>>,u64) }
+pub(super) enum OpenSource { File, NewFile, BlankPage, Layout(u64,Option<RecoveryCandidate>), Reload(Entity<DocumentHost>,u64), Recovery(RecoveryCandidate,bool,Option<Entity<DocumentHost>>,u64), DiskRecovery(RecoveryCandidate,Option<Entity<DocumentHost>>,u64) }
 #[derive(Default)]
 pub(super) struct ApplicationDialogs {
     pub close_approved: bool,

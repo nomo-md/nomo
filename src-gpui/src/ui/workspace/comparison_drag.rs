@@ -889,6 +889,7 @@ impl Workspace {
                         document: document.clone(),
                         mode: actual,
                         preview: false,
+                        defer_tab: false,
                         enter_started: Some(Instant::now()),
                         dirty: saved.dirty,
                         dirty_animation_started: None,
