@@ -75,7 +75,7 @@
 | 外部文件变更策略 | `src-gpui/src/ui/workspace/application_dialogs.rs`、`text_document/markdown_session/external.rs` | 干净文档按偏好自动重载／覆盖／忽略；本地修改和删除仍显式选择，忽略继续阻止普通保存，覆盖校验检测令牌；Mini 返回后处理延迟冲突 |
 | 文档会话与保存 | `src-gpui/src/text_document/mod.rs`、`markdown_session.rs`、`markdown_session/{paths,rename,external,recovery,toc}.rs`、`markdown_codec.rs`、`markdown_history.rs` | PieceTree、磁盘正文与历史、快照、保存及重命名事务；Windows 虚拟卷无法返回标准路径时沿用绝对路径，文件身份不足时在覆盖前校验内容；会话编辑锁保护正文事务、历史、批量替换和章节移动；外部身份复核、进程租约和原会话按需恢复 |
 | 结构索引／搜索／统计 | `src-gpui/src/text_document/structure_index/`、`markdown_search/`、`writing_stats/` | `service.rs` 管理未完成的索引和已提交区间，`block_row.rs` 编码块摘要与可选详情，`cold.rs` 在容量紧张时将简单段落合并存储并按需还原。统计映射超过预算时只保留段计数、引用和图片范围，改选按需重算端部。整篇替换直接按新内容校准标题，发布、取消和关闭时由 `structure_index/reclaim.rs` 按块和标题锚点的引用范围分批回收派生页 |
-| 编码、文件写入、格式模板 | `src-gpui/src/models.rs`、`file_system.rs`、`markdown_templates.rs` | 编码定义、原子替换、显式模板来源 |
+| 编码、文件写入、格式模板 | `src-gpui/src/models.rs`、`file_system.rs`、`file_system/desktop.rs`、`markdown_templates.rs` | 编码定义、原子替换、显式模板来源。Windows 本地 NTFS 桌面根目录的已有文档优先用同名硬链接替换，保留图标位置。其他位置和不支持硬链接的卷沿用原保存流程 |
 | Emoji 加载 | `src-gpui/src/nomo_mark/native_emoji.rs`、`ui/emoji_picker.rs` | 按需加载；固定版本 JSON、哈希、虚拟列表和原有缓存预算 |
 | 策略和既有语料 | `src-gpui/resources/` | 策略 JSON、搜索与结构样本 |
 | 应用资源 | `src-gpui/assets/`、`src-gpui/build.rs` | SVG、图标、Windows manifest／版本资源 |

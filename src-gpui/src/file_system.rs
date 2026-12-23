@@ -1,4 +1,4 @@
-//! 原版原子写入实现；UI 适配层共用，不改变替换或编码策略。
+//! 同目录原子写入。文档的桌面兼容处理不影响配置、导出和会话文件。
 use std::{fs::{self,OpenOptions},io::Write,path::{Path,PathBuf},process,time::{SystemTime,UNIX_EPOCH}};
 
 pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -22,11 +22,36 @@ pub(crate) fn write_file_atomically_checked(
     write_atomically(path, write, before_replace, replace_file)
 }
 
+#[cfg(windows)]
+mod desktop;
+
+/// 仅用于本地文档覆盖。新建、WebDAV 和非文档写入由各自的调用方处理。
+pub(crate) fn write_document_atomically_checked(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+    before_replace: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(mut temp) = desktop::open_temp(path) {
+        write_and_sync(&mut temp, write)?;
+        return desktop::replace(path, temp, before_replace);
+    }
+    write_file_atomically_checked(path, write, before_replace)
+}
+
 pub(crate) fn write_new_file_atomically_with(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
     write_atomically(path, write, || Ok(()), rename_no_replace)
+}
+
+fn write_and_sync(
+    file: &mut fs::File,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    write(file).map_err(|error| format!("写入临时保存文件失败：{error}"))?;
+    file.sync_all().map_err(|error| format!("同步临时保存文件失败：{error}"))
 }
 
 fn write_atomically(
@@ -47,19 +72,10 @@ fn write_atomically(
         .open(&temp_path)
         .map_err(|error| format!("创建临时保存文件失败：{error}"))?;
 
-    if let Err(error) = write(&mut temp_file) {
-        drop(temp_file);
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("写入临时保存文件失败：{error}"));
-    }
-    if let Err(error) = temp_file.sync_all() {
-        drop(temp_file);
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("同步临时保存文件失败：{error}"));
-    }
+    let result = write_and_sync(&mut temp_file, write);
     drop(temp_file);
 
-    if let Err(error) = before_replace() {
+    if let Err(error) = result.and_then(|()| before_replace()) {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }

@@ -32,7 +32,7 @@ use super::{
     piece_tree::{Piece, PieceSource, PieceTree},
     TextDocumentError, TextDocumentResult,
 };
-use crate::{file_system::{write_file_atomically_checked, write_new_file_atomically_with}, models::MarkdownEncoding};
+use crate::{file_system::{write_document_atomically_checked, write_new_file_atomically_with}, models::MarkdownEncoding};
 use serde::{Deserialize, Serialize};
 use crate::markdown_templates::{self, InlineTemplate, TemplateUpdate};
 use sha2::{Digest, Sha256};
@@ -1243,7 +1243,7 @@ impl MarkdownDocumentSessionManager {
         } else if observed_target.is_some_and(|change| change.deleted) {
             write_new_file_atomically_with(&disk_path, write)
         } else {
-            write_file_atomically_checked(&disk_path, write, before_replace)
+            write_document_atomically_checked(&disk_path, write, before_replace)
         }.map_err(|e| error(failure_code.get(), e))?;
         let sync_warning = mirror.as_ref().and_then(|mirror| crate::webdav::offline::changed(&mirror.root, &target));
         let identity = Some(BaselineIdentity::read(&target)?);
