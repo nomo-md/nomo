@@ -3422,6 +3422,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pageup", SelectPageUp, context),
         KeyBinding::new("shift-pagedown", SelectPageDown, context),
         KeyBinding::new("backspace", Backspace, context),
+        KeyBinding::new("shift-backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("enter", Newline, context),
         KeyBinding::new("shift-enter", SoftBreak, context),

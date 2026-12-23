@@ -752,6 +752,7 @@ pub fn bind_keys(cx: &mut App) {
     let context = Some("TextField");
     cx.bind_keys([
         KeyBinding::new("backspace", FieldBackspace, context),
+        KeyBinding::new("shift-backspace", FieldBackspace, context),
         KeyBinding::new("delete", FieldDelete, context),
         KeyBinding::new("left", FieldLeft, context),
         KeyBinding::new("shift-left", FieldExtendLeft, context),
