@@ -113,6 +113,10 @@ x11rb = { version = "=0.13.2", features = ["allow-unsafe-code", "randr"] }
 ashpd = { version = "=0.11.1", default-features = false, features = ["async-std", "wayland"] }
 wayland-client = "=0.31.15"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# 工作区测试使用 TestAppContext，Linux 正式构建无需启用 GPUI 测试支持。
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
 [target.'cfg(windows)'.dependencies]
 # gpui_platform 在 Windows 强制启用 windows-manifest。直接使用后端以保留 Nomo 的 DPI 和版本资源。
 # 关闭默认特性后需显式启用 D3D11。快速入口模糊背景使用 test-support 的离屏渲染。
