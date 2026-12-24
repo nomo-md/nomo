@@ -4,7 +4,7 @@
 
 ## 构建和检查
 
-GPUI 核心和平台依赖固定为官方 0.3.0，构建需要 Rust 1.100 或更高版本。根 Cargo 补丁基于 crates.io 对应版本，Windows 平台补丁位于 `vendor/gpui_platform_windows`，GIF 专用纹理复用位于 `vendor/gpui_renderer_d3d11`，Touch Bar 关窗修复位于 `vendor/gpui_platform_macos`。Windows 直接创建平台实例，关闭默认 manifest 后显式开启 D3D11，保留 Nomo 的 DPI、图标和版本资源。Windows 和 macOS 的快速入口用到 `test-support` 离屏渲染，这与仅供测试的 `automation` 功能独立。
+GPUI 核心和平台依赖固定为官方 0.3.0，构建需要 Rust 1.100 或更高版本。根 Cargo 补丁基于 crates.io 对应版本，Windows 平台补丁位于 `vendor/gpui_platform_windows`，GIF 专用纹理复用位于 `vendor/gpui_renderer_d3d11`，Touch Bar 关窗修复位于 `vendor/gpui_platform_macos`。Linux 平台补丁位于 `vendor/gpui_platform_linux`，X11 等待输入法握手完成和窗口获焦后再创建输入上下文。Windows 直接创建平台实例，关闭默认 manifest 后显式开启 D3D11，保留 Nomo 的 DPI、图标和版本资源。Windows 和 macOS 的快速入口用到 `test-support` 离屏渲染，这与仅供测试的 `automation` 功能独立。
 
 Windows 的前台窗口处理 `WM_CHAR` 之后通过 `RDW_INVALIDATE` 请求绘制，消息队列仍可合并重绘。升级 GPUI 时复测连续输入、最小化时暂停动画、GIF 资源回收和选行光标。开窗接口已改为异步，恢复多窗口时需等副窗登记文档后再分配外部打开请求。
 

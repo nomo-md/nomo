@@ -4,7 +4,7 @@
 
 | 职责 | 主入口 | 边界 |
 |---|---|---|
-| 根构建、版本、锁文件 | `Cargo.toml`、`Cargo.lock` | 单成员 workspace；唯一产品版本；根 target；`vendor/gpui_platform_windows` 管理隐藏停帧、选段光标与跨屏、最大化恢复；`vendor/gpui_renderer_d3d11` 复用 GIF 纹理；`vendor/gpui_platform_macos` 修复 Touch Bar 关窗崩溃；`vendor/merman-export` 按字体快照实际长度分配 |
+| 根构建、版本、锁文件 | `Cargo.toml`、`Cargo.lock` | 单成员 workspace；唯一产品版本；根 target；`vendor/gpui_platform_windows` 管理隐藏停帧、选段光标与跨屏、最大化恢复；`vendor/gpui_renderer_d3d11` 复用 GIF 纹理；`vendor/gpui_platform_macos` 修复 Touch Bar 关窗崩溃；`vendor/gpui_platform_linux` 管理 X11 输入法握手与窗口焦点；`vendor/merman-export` 按字体快照实际长度分配 |
 | 启动、菜单、平台打开事件 | `src-gpui/src/main.rs`、`open_instance.rs`、`window_placement.rs` | 默认 Workspace 与 feature 开发入口；首个主窗口恢复上次的位置、大小与最大化状态；系统打开路由、Windows 同数据目录／会话的有界实例消息转交，无参数再次启动唤醒最近使用的工作区窗口，没有工作区窗口时才新建 |
 | 文档主页、收藏与最近记录 | `src-gpui/src/ui/home.rs`、`home/browser.rs`、`home/views.rs`、`home/layout.rs`、`home/history.rs`、`home/menus.rs`、`home/catalog.rs`、`home/navigation.rs`、`home/folder_card.rs`、`home/document_card.rs`、`home/library.rs`、`home/library_order.rs`、`home/thumbnail.rs` | 无文件参数且关闭启动恢复或无可用布局时进入主页，可从“文件”菜单单独恢复草稿；主页、文件夹、已归档、收藏和搜索结果共用上次选择的列表或卡片视图，默认列表。最近文件夹按打开时间排列，复用文件夹动效，分隔条可拖动并记住行数；侧栏显示前五项收藏，单层分组和归档只写入本地记录，主页目录按打开方式设置选择窗口，已选目标不被工作区复用覆盖；卡片悬停时星标淡入、移出时淡出，指向星标时显示底色，点亮时星标回弹并向外散开彩点，减少动态效果时直接切换；文档与文件夹卡片可切换收藏，文件树目录右键支持收藏，主页收藏按项目类型显示图标；目录收藏定位到所属工作区的文件树，收藏路径独立于最近记录持久化且随应用内重命名更新；路径规范化去重，有界封面快照，灰白档案套仅前页使用正文缩略图、背页绘制线条；纸页同向错层与低前套独立弹簧，卡片和排序浮层共用封面 |
 | 旧版记录兼容 | `src-gpui/src/legacy_records.rs`、`legacy_records/workspace_cleanup.rs`、`text_document/markdown_session/legacy.rs`、`ui/workspace/comparison_legacy.rs` | 按标签结构导入旧布局，清理坏记录前保留可恢复的草稿；读取失败静默重试，已导入的布局与已处理的草稿按标记去重 |
