@@ -58,6 +58,30 @@ fn issue_208_backspace_reaches_the_image_row_even_at_a_shared_end_byte() {
 }
 
 #[test]
+fn issue_208_backspace_below_adjacent_images_preserves_both_on_first_press() {
+    for (first, last, suffix) in [
+        ("![甲](a.png)", "![乙](b.png)", ""),
+        ("![甲](a.png)", "![乙](b.png)", "\n\n"),
+        ("![甲](a.png){width=30%} ", "![乙](b.png){width=40%}", "\r\n\r\n"),
+    ] {
+        let mut app = TestAppContext::single();
+        let source = format!("{first}{last}{suffix}");
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, &source, source.len());
+        cx.simulate_keystrokes("backspace");
+        view.update(cx, |v, _| assert_eq!(v.host.parsed.source.as_ref(), source));
+        assert_position(&view, cx, first.len() + last.len());
+        cx.simulate_keystrokes("backspace");
+        view.update(cx, |v, _| assert_eq!(v.host.parsed.source.as_ref(), format!("{first}{suffix}")));
+    }
+
+    let mut app = TestAppContext::single();
+    let inline = "![甲](a.png)正文![乙](b.png)";
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, inline, inline.len());
+    cx.simulate_keystrokes("backspace");
+    view.update(cx, |v, _| assert_eq!(v.host.parsed.source.as_ref(), "![甲](a.png)正文"));
+}
+
+#[test]
 fn issue_208_enter_at_image_end_opens_one_paragraph_but_enter_on_virtual_row_opens_another() {
     for image in ["![图](photo.png)", "![图](data:image/png;base64,YWJj){width=30% align=right}", "<img src=\"photo.png\" width=\"120\">"] {
         for eol in ["\n", "\r\n"] {

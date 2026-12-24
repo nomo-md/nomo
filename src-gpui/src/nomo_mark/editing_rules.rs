@@ -8,6 +8,22 @@ fn replace(parsed: &ParsedWindow, range: Range<usize>, text: String, caret: usiz
         selection: DocumentSelection::caret(base + caret as u64), template_update: None }
 }
 
+/// 续写行和退格使用相同的判断，避免把并排图片中的最后一张当成正文里的行内图。
+fn markdown_images_only(parsed: &ParsedWindow, range: Range<usize>) -> bool {
+    let source = &*parsed.source;
+    let mut end = range.start;
+    for node in parsed.nodes.iter().filter(|node| node.kind == "image"
+        && range.start <= node.source.start && node.source.end <= range.end)
+    {
+        if node.source.start < end { continue; }
+        if !source[end..node.source.start].trim().is_empty() { return false; }
+        let suffix = &source[node.source.end..range.end];
+        let attributes = super::image_properties::markdown_attributes(suffix);
+        end = node.source.end + attributes.map_or(0, |(length, _, _)| length);
+    }
+    end > range.start && source[end..range.end].trim().is_empty()
+}
+
 /// 文件尾部的编辑落点不改写原文；首次输入时才把必要分隔符并入同一事务。
 pub(super) fn trailing_prefix(parsed: &ParsedWindow) -> Option<String> {
     use pulldown_cmark::{Event, Tag};
@@ -28,17 +44,7 @@ pub(super) fn trailing_prefix(parsed: &ParsedWindow) -> Option<String> {
         || (matches!(event, Event::Start(Tag::Paragraph)) && {
             let raw = source[range.clone()].trim();
             if raw.starts_with("![") {
-                let mut end = range.start;
-                for node in parsed.nodes.iter().filter(|node| node.kind == "image"
-                    && range.start <= node.source.start && node.source.end <= range.end)
-                {
-                    if node.source.start < end { continue; }
-                    if !source[end..node.source.start].trim().is_empty() { return None; }
-                    let suffix = &source[node.source.end..range.end];
-                    let attributes = super::image_properties::markdown_attributes(suffix);
-                    end = node.source.end + attributes.map_or(0, |(length, _, _)| length);
-                }
-                end > range.start && source[end..range.end].trim().is_empty()
+                markdown_images_only(parsed, range.clone())
             } else {
                 super::image_properties::html_image_tag(source, range.clone()).is_some_and(|(image, _)| {
                     source[range.start..image.start].trim().is_empty() && source[image.end..range.end].trim().is_empty()
@@ -97,9 +103,12 @@ pub(super) fn standalone_image_end(parsed: &ParsedWindow, at: usize, max_breaks:
     }
     if let Some(image) = super::image_properties::image_range_at(parsed, end - 1)
         && image.end == end
-        && source[commands::line_start(source, image.start)..image.start].trim().is_empty()
     {
-        return Some(image.end);
+        let start = commands::line_start(source, image.start);
+        let prefix = source[start..image.start].trim_start();
+        if prefix.is_empty() || (prefix.starts_with("![") && markdown_images_only(parsed, start..end)) {
+            return Some(end);
+        }
     }
 
     // 对齐的 HTML 图片落在段落标签内，空续写行位于结束标签之外。
