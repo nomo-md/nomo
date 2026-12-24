@@ -42,7 +42,7 @@
 - **Markdown extensions** — Tables, task lists, syntax highlighting, LaTeX equations, Mermaid diagrams and footnotes. Type `/` to open the insert menu.
 - **Local files** — Open files or folders without an account. Use tabs, a document outline and full-text search across files, including unsaved changes.
 - **Typography and themes** — Custom fonts, light and dark themes, Knuth–Plass line breaking, English hyphenation and hanging punctuation.
-- **Print and export** — Print documents or export to PDF, HTML and Word. Text and tables remain editable in Word.
+- **Print and export** — Print documents or export them as PDF, HTML, Word, or PNG images. Text and tables remain editable in Word.
 
 <details>
 <summary>WebDAV sync (Beta)</summary>

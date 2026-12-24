@@ -154,8 +154,9 @@ impl Media<'_> {
     }
 
     fn place(&mut self, picture: Picture, block: bool, alt: &str, width: &str, align: &str) -> Content {
+        let available = if self.job.format == super::Format::Png { super::png::SHEET.content_width() } else { 481.9 };
         let width = crate::nomo_mark::image_properties::ImageWidth::parse(width)
-            .map_or(picture.width, |value| value.resolve(481.9, 0.75).min(481.9));
+            .map_or(picture.width, |value| value.resolve(available, 0.75).min(available));
         let id = self.prepared.placements.len();
         self.prepared.placements.push(Placement { image: picture.id, width, height: picture.height * (width / picture.width),
             block, alt: alt.into(), align: align.into() });
@@ -172,7 +173,9 @@ impl Media<'_> {
                     match self.picture(SourceKind::Image, src, |media| media.image(src))? {
                         Some(picture) => self.place(picture, true, &props.alt, &props.width, &props.align),
                         None => {
-                            self.report.warn("部分图片读取失败、格式不支持或超过媒体预算，已保留替代文字和可用链接");
+                            self.report.warn(if self.job.format == super::Format::Png {
+                                "部分图片未能嵌入，已保留替代文字"
+                            } else { "部分图片读取失败、格式不支持或超过媒体预算，已保留替代文字和可用链接" });
                             run.style.link = link(src, self.path);
                             Content::Text(format!("[图片：{}]", if props.alt.is_empty() { "无法嵌入" } else { &props.alt }))
                         }
@@ -182,7 +185,7 @@ impl Media<'_> {
                     self.enhancements += 1;
                     let result = if tex.len() <= 64 * 1024 && self.enhancements <= 256 {
                         self.picture(SourceKind::Math(*display), tex, |media| {
-                            let (svg, _) = crate::embeds::math_svg(tex, *display, super::pdf::rgb_bytes(media.appearance.theme.fg))?;
+                            let (svg, _) = crate::embeds::math_svg(tex, *display, super::layout::rgb_bytes(media.appearance.theme.fg))?;
                             media.svg(svg.as_bytes(), false)
                         })?
                     } else { None };

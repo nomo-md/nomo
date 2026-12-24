@@ -25,7 +25,7 @@ const MENU_WIDTH: f32 = 278.0;
 /// 只有宿主已经实现并订阅的业务能力才能启用菜单项。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromeCapability {
-    NewWindow, Recent, ExportHtml, ExportPdf, ExportWord, ExportCleanMarkdown, Print, TablePicker, LinkPicker,
+    NewWindow, Recent, ExportHtml, ExportPdf, ExportWord, ExportImage, ExportCleanMarkdown, Print, TablePicker, LinkPicker,
     HeadingLevels, HeadingAdjustment, MathInline, Callout, Details, BlockComment,
     InlineComment, Diagrams, Footnote, Toc, FrontMatter, ClearFormatting,
     Mini, SoftwareUpdate,
@@ -302,6 +302,7 @@ impl Chrome {
                     event(locale.app_text("shortcuts.exportHtml"), "", E::Export(ExportFormat::Html), C::ExportHtml, true),
                     event(locale.app_text("shortcuts.exportPdf"), "", E::Export(ExportFormat::Pdf), C::ExportPdf, true),
                     MenuItem::new(locale.app_text("chrome.exportWord"), "", A::Emit(E::Export(ExportFormat::Word)), doc && self.capable(C::ExportWord) && !self.state.word_export_busy),
+                    event(locale.app_text("chrome.exportImage"), "", E::Export(ExportFormat::Png), C::ExportImage, true),
                 ];
                 if self.state.view_menu.reviews_enabled {
                     items.push(separator());
@@ -348,6 +349,7 @@ impl Chrome {
                 A::Emit(E::Export(ExportFormat::Html)) => Some(Box::new(action::ExportHtml)),
                 A::Emit(E::Export(ExportFormat::Pdf)) => Some(Box::new(action::ExportPdf)),
                 A::Emit(E::Export(ExportFormat::Word)) => Some(Box::new(action::ExportWord)),
+                A::Emit(E::Export(ExportFormat::Png)) => Some(Box::new(action::ExportImage)),
                 A::Emit(E::NewWindow) => Some(Box::new(action::NewWindow)),
                 A::Emit(E::Quit) => Some(Box::new(action::Quit)),
                 A::Emit(E::FrontMatter) => Some(Box::new(action::EditFrontMatter)),

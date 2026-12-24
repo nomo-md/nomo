@@ -73,7 +73,7 @@ use explorer::ExplorerState;
 actions!(
     workspace,
     [
-        NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, ExportCleanMarkdown, PrintDocument,
+        NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, ExportImage, ExportCleanMarkdown, PrintDocument,
         CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind,
         ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         ToggleCompactMode, ToggleFocusMode,
@@ -2335,7 +2335,7 @@ impl Render for Workspace {
             capabilities:vec![ChromeCapability::Recent,ChromeCapability::NewWindow,ChromeCapability::HeadingLevels,ChromeCapability::HeadingAdjustment,ChromeCapability::ClearFormatting,ChromeCapability::LinkPicker,ChromeCapability::TablePicker,ChromeCapability::MathInline,ChromeCapability::Callout,ChromeCapability::Details,ChromeCapability::InlineComment,ChromeCapability::BlockComment,ChromeCapability::FrontMatter,ChromeCapability::Diagrams,ChromeCapability::Footnote,ChromeCapability::Toc]
                 .into_iter().chain([ChromeCapability::SoftwareUpdate])
                 .chain([
-                    ChromeCapability::ExportHtml, ChromeCapability::ExportPdf, ChromeCapability::ExportWord,
+                    ChromeCapability::ExportHtml, ChromeCapability::ExportPdf, ChromeCapability::ExportWord, ChromeCapability::ExportImage,
                     ChromeCapability::ExportCleanMarkdown, ChromeCapability::Print,
                 ].into_iter().filter(|_| self.export_job.is_none()))
                 .chain((self.active_pair().is_none() && status.is_some() && crate::ui::mini::unavailable_reason(window).is_none()).then_some(ChromeCapability::Mini)).collect(),
@@ -2517,6 +2517,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ExportHtml, window, cx| w.export_document(crate::document_export::Format::Html, window, cx)))
             .on_action(cx.listener(|w, _: &ExportPdf, window, cx| w.export_document(crate::document_export::Format::Pdf, window, cx)))
             .on_action(cx.listener(|w, _: &ExportWord, window, cx| w.export_document(crate::document_export::Format::Word, window, cx)))
+            .on_action(cx.listener(|w, _: &ExportImage, window, cx| w.export_document(crate::document_export::Format::Png, window, cx)))
             .when(settings.reviews_enabled && mode.is_some() && self.export_job.is_none(), |root| root
                 .on_action(cx.listener(|w, _: &ExportCleanMarkdown, window, cx| w.export_document(crate::document_export::Format::CleanMarkdown, window, cx))))
             .on_action(cx.listener(|w, _: &PrintDocument, window, cx| w.print_document(window, cx)))

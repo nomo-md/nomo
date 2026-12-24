@@ -430,6 +430,7 @@ fn set_menus(cx: &mut App) {
         MenuItem::action(locale.app_text("menu.exportHtml"), ExportHtml),
         MenuItem::action(locale.app_text("menu.exportPdf"), ExportPdf),
         MenuItem::action(locale.app_text("menu.exportWord"), ExportWord),
+        MenuItem::action(locale.app_text("menu.exportImage"), ExportImage),
     ];
     if cx.global::<settings::Settings>().reviews_enabled {
         exports.push(MenuItem::separator());

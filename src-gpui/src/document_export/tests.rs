@@ -4,6 +4,8 @@ use super::model::{Block, Content};
 use crate::nomo_mark::protocol::{DocumentTransaction, DocumentSelection, SourceEdit};
 use std::{io::Read, sync::atomic::AtomicUsize};
 
+mod png_export;
+
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 struct Folder(PathBuf);
 impl Folder {
@@ -29,7 +31,7 @@ const MERGED: &str = "<table data-nomo-table=\"semantic\"><tbody>\n<tr><th colsp
 
 #[test]
 fn preserves_details_tables_and_inline_semantics() {
-    let request = WindowRequest::default(); let job = Job { request: &request, started: Instant::now() }; let mut report = ExportReport::default();
+    let request = WindowRequest::default(); let job = Job::new(&request, Format::Pdf); let mut report = ExportReport::default();
     let source = format!("---\nprivate: front-matter\n---\n# 中文标题\n\n3. 第三项\n4. 第四项\n\n<details><summary>摘要</summary>\n\n内部 **粗体** 和 <mark>高亮</mark>。\n\n</details>\n\n{MERGED}\n\n脚注[^n]\n\n[^n]: 注释内容\n");
     let model = model::parse(&source, &job, &mut report).unwrap();
     let text: String = model.blocks.iter().filter_map(|b| if let Block::Paragraph(p)=b { Some(p.runs.iter().map(model::Run::label).collect::<String>()) } else { None }).collect();
@@ -45,7 +47,7 @@ fn preserves_details_tables_and_inline_semantics() {
 #[test]
 fn word_is_editable_with_merged_cells_links_and_native_footnotes() {
     let folder = Folder::new(); let path = folder.0.join("sample.docx");
-    let request = WindowRequest::default(); let job = Job { request: &request, started: Instant::now() }; let mut report = ExportReport::default();
+    let request = WindowRequest::default(); let job = Job::new(&request, Format::Word); let mut report = ExportReport::default();
     let source = format!("# 中文标题\n\n[目录跳转](#中文标题) [网站](https://example.com/a?b=1&c=2)\n\n3. 第三项\n4. 第四项\n\n正文 **加粗** <u>下划线</u> <mark>高亮</mark> H~2~O 与脚注[^n]。\n\n{MERGED}\n\n[^n]: 中文脚注。\n");
     let model = model::parse(&source, &job, &mut report).unwrap();
     let mut file = File::create(&path).unwrap(); word::write(&mut file, &model, Default::default(), "中文标题", None, &appearance(), &job, &mut report).unwrap(); drop(file);
@@ -60,7 +62,7 @@ fn word_is_editable_with_merged_cells_links_and_native_footnotes() {
 
 #[test]
 fn pdf_embeds_chinese_and_paginates_tables_without_losing_tail() {
-    let request = WindowRequest::default(); let job = Job { request: &request, started: Instant::now() }; let mut report = ExportReport::default();
+    let request = WindowRequest::default(); let job = Job::new(&request, Format::Pdf); let mut report = ExportReport::default();
     let mut source = "# 中文分页验证\n\n[内部跳转](#尾页标题) [网站](https://example.com/)\n\n粗体 **中文粗体** 与 English 及 العربية。\n\n| 编号 | 内容 |\n| --- | --- |\n".to_owned();
     for n in 0..120 { source.push_str(&format!("| {n} | 分页中文行内容 |\n")); }
     source.push_str("\n# 尾页标题\n\n结束标记。\n");
@@ -177,7 +179,7 @@ fn reviews_export_text_and_caret_notes_from_a_saved_document() {
 #[test]
 fn reviews_keep_paragraph_notes_separate_near_the_page_bottom() {
     let request = WindowRequest::default();
-    let job = Job { request: &request, started: Instant::now() };
+    let job = Job::new(&request, Format::Pdf);
     let mut report = ExportReport::default();
     let source = format!("{}集合地点", "沿河向东走。\n\n".repeat(31));
     let model = model::parse(&source, &job, &mut report).unwrap();
@@ -207,7 +209,7 @@ fn reviews_keep_paragraph_notes_separate_near_the_page_bottom() {
 #[test]
 fn reviews_follow_pages_and_merge_adjacent_glyphs() {
     let request = WindowRequest::default();
-    let job = Job { request: &request, started: Instant::now() };
+    let job = Job::new(&request, Format::Pdf);
     let mut report = ExportReport::default();
     let source = "跨页文字 12345\n\n".repeat(90);
     let model = model::parse(&source, &job, &mut report).unwrap();
@@ -239,7 +241,7 @@ fn reviews_follow_pages_and_merge_adjacent_glyphs() {
 #[test]
 fn reviews_use_source_occurrence_and_partial_word_glyphs_without_reflow() {
     let request = WindowRequest::default();
-    let job = Job { request: &request, started: Instant::now() };
+    let job = Job::new(&request, Format::Pdf);
     let mut report = ExportReport::default();
     let source = "---\ntitle: ignored\n---\n\n[abcdef](https://example.com/)\n\n**abcdef**";
     let model = model::parse(source, &job, &mut report).unwrap();
@@ -270,7 +272,7 @@ fn reviews_use_source_occurrence_and_partial_word_glyphs_without_reflow() {
 #[test]
 fn reviews_keep_long_chinese_text_in_one_native_highlight() {
     let request = WindowRequest::default();
-    let job = Job { request: &request, started: Instant::now() };
+    let job = Job::new(&request, Format::Pdf);
     let mut report = ExportReport::default();
     let source = "沿河步道";
     let model = model::parse(source, &job, &mut report).unwrap();
@@ -292,7 +294,7 @@ fn reviews_keep_long_chinese_text_in_one_native_highlight() {
 #[test]
 fn reviews_identical_quotes_and_comments_stay_on_their_own_pages() {
     let request = WindowRequest::default();
-    let job = Job { request: &request, started: Instant::now() };
+    let job = Job::new(&request, Format::Pdf);
     let mut report = ExportReport::default();
     let source = format!("集合地点\n\n{}集合地点", "沿河向东走。\n\n".repeat(40));
     let model = model::parse(&source, &job, &mut report).unwrap();
@@ -314,18 +316,27 @@ fn reviews_identical_quotes_and_comments_stay_on_their_own_pages() {
 }
 
 #[test]
-fn embeds_formula_diagram_and_local_media_in_both_formats() {
+fn embeds_formula_diagram_and_local_media_in_native_formats() {
     use image::ImageEncoder;
     use base64::Engine;
     let pixels = [255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255]; let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png).write_image(&pixels, 2,2,image::ExtendedColorType::Rgba8).unwrap();
     let source = format!("# 媒体验证\n\n![本地色块](data:image/png;base64,{}){{width=64px}}\n\n公式 $x_{{中文}}^2 + \\frac{{分子}}{{分母}}$。\n\n```mermaid\nflowchart LR\n A[开始] --> B[完成]\n```\n", base64::engine::general_purpose::STANDARD.encode(png));
-    for format in [Format::Pdf, Format::Word] {
-        let request = WindowRequest::default(); let job = Job { request: &request, started: Instant::now() }; let mut report = ExportReport::default();
+    for format in [Format::Pdf, Format::Word, Format::Png] {
+        let request = WindowRequest::default(); let job = Job::new(&request, format); let mut report = ExportReport::default();
         let mut model = model::parse(&source, &job, &mut report).unwrap();
         let appearance = appearance(); let assets = media::prepare(&mut model, None, &appearance, &job, &mut report).unwrap();
         assert_eq!(assets.image_count(), 3, "{:?}", report.warnings);
         let bytes = if format == Format::Pdf { pdf::render(&model, assets, "媒体验证", &appearance, None, &job, &mut report, &[]).unwrap() }
+        else if format == Format::Png {
+            let folder = Folder::new();
+            let path = folder.0.join("media.png");
+            png::write(&path, model, assets, &appearance, &job, &mut report).unwrap();
+            assert_eq!(report.png_count, 1);
+            let data = std::fs::read(path).unwrap();
+            assert_eq!(image::load_from_memory(&data).unwrap().width(), 1080);
+            data
+        }
         else { let folder = Folder::new(); let path = folder.0.join("media.docx"); let mut file = File::create(&path).unwrap(); word::write(&mut file, &model, assets, "媒体验证", None, &appearance, &job, &mut report).unwrap(); drop(file); std::fs::read(path).unwrap() };
         artifact(&format!("media.{}", format.extension()), &bytes);
         if format == Format::Word { assert!(contents(&bytes, "word/document.xml").contains("<w:drawing>")); }
@@ -415,14 +426,14 @@ fn exports_all_five_1080p_placements_and_embeds_each_picture_once() {
 #[test]
 fn cancellation_and_invalid_extension_never_replace_existing_file() {
     let folder = Folder::new(); let old = b"existing output";
-    for format in [Format::Pdf, Format::Word, Format::HtmlWithOutline] {
+    for format in [Format::Pdf, Format::Word, Format::Png, Format::HtmlWithOutline] {
         let path = folder.0.join(format!("old.{}", format.extension())); std::fs::write(&path, old).unwrap();
         let port = NativeWindowPort::open(folder.0.join(format!("session-{}", format.extension())), "cancel-test".into(), None, Some("原文".into())).unwrap();
         let revision = port.status().unwrap().revision; let snapshot = Snapshot::capture(port.clone(), revision, None).unwrap();
         let request = WindowRequest::default(); request.cancel();
         assert!(export(format, snapshot.clone(), &path, "取消", appearance(), request).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), old);
-        let request = WindowRequest::default(); let job = Job { request: &request, started: Instant::now() };
+        let request = WindowRequest::default(); let job = Job::new(&request, format);
         let result = crate::file_system::write_file_atomically_checked(&path, |file| {
             file.write_all(b"new complete data").unwrap(); request.cancel(); Ok(())
         }, || job.check());
@@ -436,7 +447,7 @@ fn cancellation_and_invalid_extension_never_replace_existing_file() {
 
 #[test]
 fn network_media_is_explicit_and_canceled_preparation_stops() {
-    let request = WindowRequest::default(); let job = Job { request: &request, started: Instant::now() }; let mut report = ExportReport::default();
+    let request = WindowRequest::default(); let job = Job::new(&request, Format::Pdf); let mut report = ExportReport::default();
     let mut model = model::parse("![远程图片](https://example.invalid/image.png)\n", &job, &mut report).unwrap();
     assert_eq!(media::prepare(&mut model, None, &appearance(), &job, &mut report).unwrap().image_count(), 0);
     assert!(!report.warnings.is_empty());
@@ -445,7 +456,7 @@ fn network_media_is_explicit_and_canceled_preparation_stops() {
 }
 
 #[test]
-fn base64_html_pdf_and_word_preserve_real_images() {
+fn base64_html_pdf_word_and_png_preserve_real_images() {
     use image::ImageEncoder;
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png).write_image(&[55,23,25,255],1,1,image::ExtendedColorType::Rgba8).unwrap();
@@ -453,7 +464,7 @@ fn base64_html_pdf_and_word_preserve_real_images() {
     let source = format!("![单图]({url}){{width=24px}}\r\n\r\n![引用][id]\r\n\r\n[id]: {url}\r\n\r\n<img src=\"{url}\" width=\"42\">");
     let folder = Folder::new();
     let port = NativeWindowPort::open(folder.0.join("session"),"images".into(),None,Some(source)).unwrap();
-    for format in [Format::Html,Format::Pdf,Format::Word] {
+    for format in [Format::Html,Format::Pdf,Format::Word,Format::Png] {
         let path = folder.0.join(format!("export.{}", format.extension()));
         let snapshot = Snapshot::capture(port.clone(),0,None).unwrap();
         let report = export(format,snapshot,&path,"内嵌图片",appearance(),WindowRequest::default()).unwrap();
@@ -462,7 +473,8 @@ fn base64_html_pdf_and_word_preserve_real_images() {
             Format::Html => assert_eq!(String::from_utf8(data).unwrap().matches(&url).count(),3,"{:?}", report.warnings),
             Format::Pdf => assert!(String::from_utf8_lossy(&data).contains("/Image"),"{:?}",report.warnings),
             Format::Word => assert_eq!(contents(&data,"word/document.xml").matches("<w:drawing>").count(),3,"{:?}",report.warnings),
-            Format::CleanMarkdown | Format::AnnotatedPdf | Format::HtmlWithOutline => unreachable!("media test only exercises HTML, PDF and Word"),
+            Format::Png => assert!(image::load_from_memory(&data).unwrap().into_rgb8().pixels().any(|p| p.0 == [55, 23, 25])),
+            Format::CleanMarkdown | Format::AnnotatedPdf | Format::HtmlWithOutline => unreachable!(),
         }
     }
     port.close(true).unwrap();
@@ -488,7 +500,7 @@ fn custom_image_paths_export_from_shared_folder() {
     assert!(src.starts_with("../"));
     let source = format!("![图片](<{src}>)");
     let port = NativeWindowPort::open(folder.0.join("session"), "custom-image-export".into(), None, Some(source)).unwrap();
-    for format in [Format::Html, Format::Pdf, Format::Word] {
+    for format in [Format::Html, Format::Pdf, Format::Word, Format::Png] {
         let path = folder.0.join(format!("export.{}", format.extension()));
         let snapshot = Snapshot::capture(port.clone(), 0, Some(document.clone())).unwrap();
         let report = export(format, snapshot, &path, "自定义图片路径", appearance(), WindowRequest::default()).unwrap();
@@ -497,6 +509,7 @@ fn custom_image_paths_export_from_shared_folder() {
             Format::Html => assert!(String::from_utf8(data).unwrap().contains(&crate::embedded_images::encode(&png).unwrap())),
             Format::Pdf => assert!(String::from_utf8_lossy(&data).contains("/Image")),
             Format::Word => assert!(contents(&data, "word/document.xml").contains("<w:drawing>")),
+            Format::Png => assert!(image::load_from_memory(&data).unwrap().into_rgb8().pixels().any(|p| p.0 == [55, 23, 25])),
             Format::CleanMarkdown | Format::AnnotatedPdf | Format::HtmlWithOutline => unreachable!(),
         }
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
@@ -609,7 +622,7 @@ fn html_export_outline_omits_empty_navigation() {
 #[test]
 fn html_output_nested_styles_and_suppressed_content_are_shared_by_exports() {
     let request = WindowRequest::default();
-    let job = Job { request: &request, started: Instant::now() };
+    let job = Job::new(&request, Format::Pdf);
     let mut report = ExportReport::default();
     let source = r#"<script>
 secret

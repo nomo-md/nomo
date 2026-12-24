@@ -10,21 +10,24 @@ mod resources;
 mod remote;
 mod model;
 mod media;
+mod layout;
 mod pdf;
+mod png;
 mod pdf_fonts;
 mod word;
 #[cfg(test)] mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Format { Html, HtmlWithOutline, Pdf, Word, CleanMarkdown, AnnotatedPdf }
+pub(crate) enum Format { Html, HtmlWithOutline, Pdf, Word, Png, CleanMarkdown, AnnotatedPdf }
 impl Format {
-    pub(crate) fn extension(self) -> &'static str { match self { Self::Html | Self::HtmlWithOutline => "html", Self::Pdf | Self::AnnotatedPdf => "pdf", Self::Word => "docx", Self::CleanMarkdown => "md" } }
-    pub(crate) fn label(self) -> &'static str { match self { Self::Html | Self::HtmlWithOutline => "HTML", Self::Pdf | Self::AnnotatedPdf => "PDF", Self::Word => "Word", Self::CleanMarkdown => "Markdown" } }
+    pub(crate) fn extension(self) -> &'static str { match self { Self::Html | Self::HtmlWithOutline => "html", Self::Pdf | Self::AnnotatedPdf => "pdf", Self::Word => "docx", Self::Png => "png", Self::CleanMarkdown => "md" } }
+    pub(crate) fn label(self) -> &'static str { match self { Self::Html | Self::HtmlWithOutline => "HTML", Self::Pdf | Self::AnnotatedPdf => "PDF", Self::Word => "Word", Self::Png => "PNG", Self::CleanMarkdown => "Markdown" } }
 }
 
 // 只由用户触发；排版、字体和资源均随这次任务释放。
-struct Job<'a> { request: &'a WindowRequest, started: Instant }
-impl Job<'_> {
+struct Job<'a> { request: &'a WindowRequest, started: Instant, format: Format }
+impl<'a> Job<'a> {
+    fn new(request: &'a WindowRequest, format: Format) -> Self { Self { request, started: Instant::now(), format } }
     fn check(&self) -> Result<(), String> {
         self.request.check().map_err(|e| e.to_string())?;
         if self.started.elapsed() > Duration::from_secs(120) { return Err("导出超过 120 秒，已取消；已有输出文件未改动。".into()); }
@@ -140,6 +143,7 @@ pub(crate) struct PrintSheet {
 pub(crate) struct ExportReport {
     pub(crate) warnings: Vec<&'static str>,
     pub(crate) pdf_reviews: usize,
+    pub(crate) png_count: usize,
 }
 impl ExportReport {
     fn warn(&mut self, message: &'static str) { if !self.warnings.contains(&message) { self.warnings.push(message); } }
@@ -222,7 +226,7 @@ pub(crate) fn export(format: Format, snapshot: Arc<Snapshot>, target: &Path, tit
     if snapshot.path.as_ref().is_some_and(|path| path == target || path.canonicalize().ok().zip(target.canonicalize().ok()).is_some_and(|(a,b)| a == b)) {
         return Err("导出路径不能覆盖当前 Markdown 原文。".into());
     }
-    let job = Job { request: &request, started: Instant::now() };
+    let job = Job::new(&request, format);
     // WebDAV 的逻辑路径和磁盘上的离线文件也是同一份文档。
     if format == Format::CleanMarkdown && let Some(path) = snapshot.path.as_deref().filter(|p| crate::webdav::is_remote(p)) {
         let local = crate::webdav::offline::local_path(path).map_err(|e| e.to_string())?;
@@ -249,6 +253,10 @@ pub(crate) fn export(format: Format, snapshot: Arc<Snapshot>, target: &Path, tit
     drop(source);
     let assets = media::prepare(&mut model, snapshot.path.as_deref(), &appearance, &job, &mut report)?;
     job.check()?;
+    if format == Format::Png {
+        png::write(target, model, assets, &appearance, &job, &mut report)?;
+        return Ok(report);
+    }
     crate::file_system::write_file_atomically_checked(target, |file| {
         match format {
             Format::Pdf | Format::AnnotatedPdf => {
@@ -258,7 +266,7 @@ pub(crate) fn export(format: Format, snapshot: Arc<Snapshot>, target: &Path, tit
                 for chunk in bytes.chunks(64 * 1024) { job.check()?; file.write_all(chunk).map_err(|e| e.to_string())?; }
             },
             Format::Word => word::write(file, &model, assets, title, snapshot.path.as_deref(), &appearance, &job, &mut report)?,
-            Format::Html | Format::HtmlWithOutline | Format::CleanMarkdown => unreachable!(),
+            Format::Html | Format::HtmlWithOutline | Format::CleanMarkdown | Format::Png => unreachable!(),
         }
         job.check()
     }, || job.check())?;

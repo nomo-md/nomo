@@ -71,6 +71,14 @@ fn export_options(option: ExportOption, filename: &str) -> dialogs::SecondaryDia
     }
 }
 
+fn export_complete(report: &document_export::ExportReport) -> UiMessage {
+    if report.png_count > 1 {
+        UiMessage::new("export.imagesComplete").arg("count", report.png_count)
+    } else {
+        UiMessage::new("export.complete")
+    }
+}
+
 pub(super) struct ExportJob {
     document: gpui::WeakEntity<DocumentHost>,
     snapshot: Arc<Snapshot>,
@@ -176,7 +184,7 @@ impl Workspace {
                     cx.background_executor().spawn(async move {
                         let _permit = permit;
                         let report = document_export::export(format, worker_snapshot, &path, &title, appearance, worker_request).map_err(UiMessage::raw)?;
-                        Ok(Some((UiMessage::new("export.complete"), report)))
+                        Ok(Some((export_complete(&report), report)))
                     }).await
                 } else {
                     let report = super::print::document(worker_snapshot, title, appearance, worker_request, permit, cx).await?;
@@ -231,6 +239,16 @@ mod tests {
         let locale = ToolbarLocale::fallback();
         assert_eq!(options.remember.unwrap().render(locale), "包含批注");
         assert_eq!(UiMessage::new("export.complete").render(locale), "导出成功");
+    }
+
+    #[test]
+    fn png_export_reports_the_count_only_for_split_images() {
+        let locale = ToolbarLocale::fallback();
+        let mut report = document_export::ExportReport::default();
+        report.png_count = 1;
+        assert_eq!(export_complete(&report).render(locale), "导出成功");
+        report.png_count = 3;
+        assert_eq!(export_complete(&report).render(locale), "已导出 3 张图片");
     }
 
     #[test]

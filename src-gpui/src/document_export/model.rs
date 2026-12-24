@@ -1,4 +1,4 @@
-//! PDF/Word 共用的临时语义模型；只在固定快照的后台导出任务中存在。
+//! PDF、Word、PNG 共用的临时语义模型；只在固定快照的后台导出任务中存在。
 use super::{Job, ExportReport};
 use crate::nomo_mark::clipboard_content::HiddenHtml;
 use crate::{markdown_templates::InlineFormat, nomo_mark::{html_table::{self, InlineAtom, HtmlTable, HtmlFragment}, image_properties::ImageProperties, nomo_syntax}};
@@ -9,6 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, ops::Range, sync::Arc};
 pub(super) struct Style {
     pub bold: bool, pub italic: bool, pub mono: bool, pub strike: bool,
     pub underline: bool, pub highlight: bool, pub shift: i8,
+    pub code_block: bool,
     pub color: Option<[u8; 3]>, pub link: Option<String>,
     pub foreground: Option<crate::layout::ColorRole>, pub background: Option<crate::layout::ColorRole>,
     pub font_family: Option<gpui::SharedString>, pub font_scale: u16,
@@ -31,10 +32,10 @@ impl Style {
         self.background.map(|color| composite(match color {
             crate::layout::ColorRole::Palette(index) => theme.palette_bg[usize::from(index).min(6)],
             _ => color.resolve(theme),
-        }, super::pdf::rgb_bytes(theme.document_bg)))
+        }, super::layout::rgb_bytes(theme.document_bg)))
     }
     pub fn foreground_rgb(&self, theme: &crate::theme::Theme) -> Option<[u8; 3]> {
-        self.foreground.map(|color| composite(color.resolve(theme), self.background_rgb(theme).unwrap_or_else(|| super::pdf::rgb_bytes(theme.document_bg))))
+        self.foreground.map(|color| composite(color.resolve(theme), self.background_rgb(theme).unwrap_or_else(|| super::layout::rgb_bytes(theme.document_bg))))
     }
 
     fn format(&mut self, format: InlineFormat) {
@@ -398,7 +399,7 @@ impl Builder<'_> {
             }).unwrap_or_default(), align: align.unwrap_or_default() }),
             Some(InlineAtom::Math(tex)) => Content::Math(tex, false),
             Some(InlineAtom::Comment(text)) => {
-                if matches!(text.trim(), "toc" | "/toc") || crate::text_document::markdown_lint::is_directive(&text) { return Ok(()); }
+                if self.job.format == super::Format::Png || matches!(text.trim(), "toc" | "/toc") || crate::text_document::markdown_lint::is_directive(&text) { return Ok(()); }
                 style.color = Some([55, 120, 65]); Content::Text(text) },
             Some(InlineAtom::Footnote(label)) => Content::Footnote(label), None => Content::Text(run.text),
         };
@@ -462,7 +463,7 @@ impl Builder<'_> {
             if source[at..].starts_with("<!--") {
                 if let Some(end) = source[at+4..].find("-->") {
                     let text = source[at+4..at+4+end].trim();
-                    if !matches!(text, "toc" | "/toc") && !crate::text_document::markdown_lint::is_directive(text) { let mut r = Run::text(text); r.source = Some(base + at..base + at + end + 7); r.style.color = Some([55,120,65]); self.push_run(r)?; }
+                    if self.job.format != super::Format::Png && !matches!(text, "toc" | "/toc") && !crate::text_document::markdown_lint::is_directive(text) { let mut r = Run::text(text); r.source = Some(base + at..base + at + end + 7); r.style.color = Some([55,120,65]); self.push_run(r)?; }
                     at += end+7; continue;
                 }
             }
@@ -506,7 +507,7 @@ impl Builder<'_> {
     }
 }
 
-fn composite(color: gpui::Hsla, background: [u8; 3]) -> [u8; 3] {
+pub(super) fn composite(color: gpui::Hsla, background: [u8; 3]) -> [u8; 3] {
     let color = gpui::Rgba::from(color);
     let channels = [color.r, color.g, color.b];
     std::array::from_fn(|index| (channels[index] * 255.0 * color.a + f32::from(background[index]) * (1.0 - color.a)).round() as u8)

@@ -5,6 +5,9 @@ use resvg::usvg::fontdb::{self, Family, Query, Source, Weight};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod raster;
+pub(super) use raster::Rasterizer;
+
 pub(super) struct Face { pub font: Font, bytes: Arc<Vec<u8>>, index: u32 }
 pub(super) struct Fonts {
     database: Arc<fontdb::Database>, pub faces: Vec<Face>, ids: HashMap<fontdb::ID, usize>,
@@ -62,24 +65,24 @@ impl Fonts {
     }
     fn load(&mut self, id: fontdb::ID) -> Result<Option<usize>, String> {
         if let Some(index) = self.ids.get(&id) { return Ok(Some(*index)); }
-        if self.faces.len() >= 24 { return Err("PDF 字体超过 24 个字面，已有输出文件未改动。".into()); }
+        if self.faces.len() >= 24 { return Err("字体超过 24 个字面，已有输出文件未改动。".into()); }
         let (source, face_index) = self.database.face_source(id).ok_or("字体已不可用")?;
         let bytes = match source {
             Source::File(path) | Source::SharedFile(path, _) => {
                 if let Some(bytes) = self.files.get(&path) { bytes.clone() }
                 else {
                     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-                    if size > 96 * 1024 * 1024 || self.bytes as u64 + size > 128 * 1024 * 1024 { return Err("PDF 字体数据超过 128 MiB 预算。".into()); }
+                    if size > 96 * 1024 * 1024 || self.bytes as u64 + size > 128 * 1024 * 1024 { return Err("字体数据超过 128 MiB 预算。".into()); }
                     use std::io::Read;
                     let mut bytes = Vec::new();
                     std::fs::File::open(&path).map_err(|e| e.to_string())?.take(96 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                    if bytes.len() > 96 * 1024 * 1024 || self.bytes + bytes.len() > 128 * 1024 * 1024 { return Err("PDF 字体数据超过预算。".into()); }
+                    if bytes.len() > 96 * 1024 * 1024 || self.bytes + bytes.len() > 128 * 1024 * 1024 { return Err("字体数据超过预算。".into()); }
                     self.bytes += bytes.len(); let bytes = Arc::new(bytes); self.files.insert(path, bytes.clone()); bytes
                 }
             },
             Source::Binary(bytes) => {
                 let data = bytes.as_ref().as_ref();
-                if self.bytes + data.len() > 128 * 1024 * 1024 { return Err("PDF 字体数据超过预算。".into()); }
+                if self.bytes + data.len() > 128 * 1024 * 1024 { return Err("字体数据超过预算。".into()); }
                 self.bytes += data.len(); Arc::new(data.to_vec())
             },
         };
@@ -88,7 +91,7 @@ impl Fonts {
     }
     pub fn shape(&self, index: usize, text: &str, size: f32, rtl: bool) -> Result<(Vec<KrillaGlyph>, f32), String> {
         let face = &self.faces[index];
-        let font = rustybuzz::Face::from_slice(&face.bytes, face.index).ok_or("PDF 字体整形失败")?;
+        let font = rustybuzz::Face::from_slice(&face.bytes, face.index).ok_or("字体整形失败")?;
         let em = font.units_per_em() as f32;
         let mut buffer = rustybuzz::UnicodeBuffer::new(); buffer.push_str(text); buffer.guess_segment_properties();
         buffer.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
@@ -97,7 +100,7 @@ impl Fonts {
         let mut clusters = infos.iter().map(|i| i.cluster as usize).collect::<Vec<_>>(); clusters.push(text.len()); clusters.sort_unstable(); clusters.dedup();
         let mut glyphs = Vec::with_capacity(infos.len()); let mut width = 0.0;
         for (info, pos) in infos.iter().zip(output.glyph_positions()) {
-            if info.glyph_id == 0 { return Err("PDF 整形产生缺失字形，已取消导出。".into()); }
+            if info.glyph_id == 0 { return Err("整形产生缺失字形，已取消导出。".into()); }
             let start = info.cluster as usize;
             let end = clusters.get(clusters.partition_point(|c| *c <= start)).copied().unwrap_or(text.len());
             glyphs.push(KrillaGlyph::new(GlyphId::new(info.glyph_id), pos.x_advance as f32 / em, pos.x_offset as f32 / em,
