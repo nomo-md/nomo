@@ -33,12 +33,30 @@ pub(crate) fn markup(parsed: &ParsedWindow, range: &Range<usize>, text: &str) ->
 }
 
 pub(crate) fn markdown_cell(parsed: &ParsedWindow, range: &Range<usize>) -> bool {
-    parsed.nodes.iter().any(|node| {
+    markdown_cell_range(parsed, range).is_some()
+}
+
+fn markdown_cell_range<'a>(parsed: &'a ParsedWindow, range: &Range<usize>) -> Option<&'a Range<usize>> {
+    parsed.nodes.iter().find(|node| {
         node.kind == "table-cell" && node.source.start <= range.start && range.end <= node.source.end
             && !(node.source.is_empty() && node.parent.and_then(|parent| parsed.nodes.get(parent)).is_some_and(|row| {
                 row.kind == "table-row" && super::table::ImplicitCell::matches(&node.source, row.source.end)
             }))
-    })
+    }).map(|node| &node.source)
+}
+
+/// 选回刚输入的空格时，选区右端仍需可见。词间空格和填充不改变排版。
+pub(super) fn trailing_cell_spaces(parsed: &ParsedWindow, selection: &Range<usize>) -> Option<Range<usize>> {
+    let end = selection.end;
+    let bytes = parsed.source.as_bytes();
+    if bytes.get(end.checked_sub(1)?) != Some(&b' ')
+        || !matches!(bytes.get(end), None | Some(b' ' | b'\t' | b'|' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    let cell = markdown_cell_range(parsed, selection)?;
+    let start = cell.start + parsed.source[cell.clone()].trim_end_matches([' ', '\t']).len();
+    (cell.start < start && start < end).then_some(start..end)
 }
 
 /// 语义格内输入允许 Markdown 标记，但管道不能意外成为新的列边界。

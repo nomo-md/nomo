@@ -2338,6 +2338,9 @@ impl NomoMark {
         let base = self.host.parsed.identity.from_byte;
         let local = (selection.start.saturating_sub(base) as usize)
             ..(selection.end.saturating_sub(base) as usize);
+        let table_spaces = if self.effective_mode() == ViewMode::Semantic && self.cell_selection.is_none() {
+            super::table_inline::trailing_cell_spaces(&self.host.parsed, &local)
+        } else { None };
         let revealed = if self.effective_mode() == ViewMode::Semantic && self.focus.is_focused(window) {
             // 拖选期间沿用按下时看到的标记几何。松手再按最终两端展开，避免命中反复横跳。
             if self.dragging_selection() && let Some((stamp, mode, visible, _)) = &self.layout_key
@@ -2354,12 +2357,7 @@ impl NomoMark {
         };
         use std::hash::{Hash, Hasher};
         let mut configuration = std::collections::hash_map::DefaultHasher::new();
-        // 只让单元格内空格后的光标影响排版，普通光标移动仍复用布局。
-        let at = self.local_cursor();
-        let table_space_caret = (selection.is_empty() && self.effective_mode() == ViewMode::Semantic
-            && at > 0 && self.host.parsed.source.as_bytes()[at - 1] == b' '
-            && super::table_inline::markdown_cell(&self.host.parsed, &(at..at))).then_some(at);
-        table_space_caret.hash(&mut configuration);
+        table_spaces.hash(&mut configuration);
         self.host.interaction.composing.hash(&mut configuration);
         metrics.font_size.to_bits().hash(&mut configuration);
         metrics.line_height.to_bits().hash(&mut configuration);
@@ -2490,7 +2488,7 @@ impl NomoMark {
                 image_failure: &image_failure,
                 text_layouts: Some(&reuse),
                 table_widths: &self.host.interaction.table_widths,
-                table_space_caret,
+                table_spaces,
                 table_composition: self.host.interaction.marked.as_ref().map(|r| base + r.start as u64),
                 table_measure_revision: measure_revision.finish(),
                 wide_width: width,

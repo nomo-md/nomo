@@ -64,6 +64,49 @@ fn table_typing_spaces_survive_each_layout() {
 }
 
 #[test]
+fn table_trailing_space_selection_stays_visible_and_collapses_in_the_same_cell() {
+    let mut app = TestAppContext::single();
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, "|  | B |\n| --- | --- |\n", 1);
+    for ch in ["A", " "] {
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.replace_ime(None, ch, None, false, cx);
+            v.prepare_layout(720., window, cx);
+        }));
+    }
+    cx.simulate_keystrokes("shift-left");
+    let visible = cx.update(|window, cx| view.update(cx, |v, cx| {
+        v.prepare_layout(720., window, cx);
+        assert_eq!(v.host.selection, DocumentSelection { anchor_byte: 103, head_byte: 102 });
+        let layout = v.layout.as_ref().unwrap();
+        layout.selection_rects(2..3, 0.0..layout.height, &v.host.parsed.source)
+            .iter().any(|rect| rect.2 > 0.0 && rect.3 > 0.0)
+    }));
+    cx.simulate_keystrokes("shift-right");
+    cx.update(|window, cx| view.update(cx, |v, cx| {
+        v.prepare_layout(720., window, cx);
+        assert_eq!((visible, v.host.selection), (true, DocumentSelection::caret(103)));
+        assert_eq!(&*v.host.parsed.source, "|A   | B |\n| --- | --- |\n");
+    }));
+}
+
+#[test]
+fn table_caret_after_word_space_or_left_padding_reuses_layout() {
+    let mut app = TestAppContext::single();
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, "| A B | C |\n| --- | --- |\n", 3);
+    cx.update(|window, cx| view.update(cx, |v, cx| {
+        v.prepare_layout(720., window, cx);
+        let layout = v.layout.clone().unwrap();
+        let reused = [4, 2].map(|at| {
+            v.move_to(at, false, cx);
+            v.prepare_layout(720., window, cx);
+            assert_eq!(v.local_cursor(), at);
+            Rc::ptr_eq(&layout, v.layout.as_ref().unwrap())
+        });
+        assert_eq!(reused, [true, true]);
+    }));
+}
+
+#[test]
 fn issue_208_backspace_reaches_the_image_row_even_at_a_shared_end_byte() {
     let image = "![图](photo.png)";
     for suffix in ["", "\n", "\n\n", "\n\n\n\n后文"] {

@@ -741,7 +741,7 @@ pub struct RenderEnv<'a> {
     pub text_layouts: Option<&'a std::cell::RefCell<crate::layout::TextLayoutReuse>>,
     pub(crate) table_widths: &'a std::cell::RefCell<TableWidths>,
     pub(crate) table_composition: Option<u64>,
-    pub(crate) table_space_caret: Option<usize>,
+    pub(crate) table_spaces: Option<Range<usize>>,
     pub(crate) table_measure_revision: u64,
     /// 宽内容（表格）可用的最大宽度：从正文左缘到编辑区右缘，允许超出正文宽度。
     pub wide_width: f32,
@@ -1752,15 +1752,13 @@ fn collect_table<'a>(events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)
                 }
             }
             Event::End(TagEnd::TableCell) => {
-                // GFM 省略格尾空白。只补到当前光标，否则重排会把下一次输入移到空格前。
+                // GFM 省略格尾空白，只补回光标或选区需要的部分。
                 if let Some(span) = cell_range.take()
-                    && let Some(at) = env.table_space_caret.filter(|&at| span.start < at && at <= span.end)
+                    && let Some(spaces) = &env.table_spaces
+                    && span.start < spaces.start && spaces.end <= span.end
                     && let Some(cell) = table.rows.last_mut().and_then(|(_, _, cells)| cells.last_mut())
                 {
-                    let end = span.start + source[span.clone()].trim_end_matches([' ', '\t']).len();
-                    if span.start < end && end < at {
-                        cell.push(&source[end..at], InlineStyle::default(), Some((end, true)));
-                    }
+                    cell.push(&source[spaces.clone()], InlineStyle::default(), Some((spaces.start, true)));
                 }
             }
             Event::Start(Tag::Strong) => inline.bold += 1,
