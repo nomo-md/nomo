@@ -59,37 +59,54 @@ pub(super) fn trailing_prefix(parsed: &ParsedWindow) -> Option<String> {
     let tail = &source[source.trim_end_matches(['\r', '\n']).len()..];
     Some(commands::line_ending(source, source.len()).repeat(2usize.saturating_sub(tail.bytes().filter(|b| *b == b'\n').count())))
 }
-/// 空续写段落与紧邻的独立图片之间至多隔着一组段落分隔符。
-pub(super) fn image_before_empty_paragraph(parsed: &ParsedWindow, at: usize) -> Option<Range<usize>> {
-    let source = &*parsed.source;
+
+/// 超长内嵌图单独成窗，紧邻空段的落点可能在下一窗口开头或首个换行后。
+pub(super) fn leading_blank_boundary(parsed: &ParsedWindow, selection: DocumentSelection) -> Option<u64> {
+    let base = parsed.identity.from_byte;
+    if base == 0 || selection.anchor_byte != selection.head_byte || parsed.blank_paragraphs.first() != Some(&0) {
+        return None;
+    }
+    let at = usize::try_from(selection.head_byte.checked_sub(base)?).ok()?;
+    matches!(parsed.source.get(..at), Some("" | "\n" | "\r\n")).then_some(base)
+}
+
+fn image_before_empty_paragraph(parsed: &ParsedWindow, at: usize) -> Option<usize> {
     if parsed.blank_paragraphs.binary_search(&at).is_err()
-        && (at != source.len() || parsed.context.has_following_block)
+        && (at != parsed.source.len() || parsed.context.has_following_block)
     {
         return None;
     }
+    standalone_image_end(parsed, at, 2)
+}
+
+pub(super) fn shared_image_prefix(parsed: &ParsedWindow) -> Option<String> {
+    let end = parsed.source.len();
+    if parsed.context.has_following_block || standalone_image_end(parsed, end, 0) != Some(end) { return None; }
+    trailing_prefix(parsed)
+}
+
+/// 空续写段落与紧邻的独立图片之间至多隔着一组段落分隔符。
+pub(super) fn standalone_image_end(parsed: &ParsedWindow, at: usize, max_breaks: usize) -> Option<usize> {
+    let source = &*parsed.source;
     let before = source[..at].trim_end_matches([' ', '\t', '\r', '\n']);
     let end = before.len();
     if !before.ends_with([')', ']', '}', '>'])
-        || source[end..at].bytes().filter(|byte| *byte == b'\n').take(3).count() > 2
+        || source[end..at].bytes().filter(|byte| *byte == b'\n').nth(max_breaks).is_some()
     {
         return None;
     }
-    if end < at
-        && let Some(image) = super::table_inline::atomic_range_at(parsed, end - 1)
+    if let Some(image) = super::image_properties::image_range_at(parsed, end - 1)
         && image.end == end
         && source[commands::line_start(source, image.start)..image.start].trim().is_empty()
     {
-        let markup = &source[image.clone()];
-        if markup.starts_with("![") || markup.as_bytes().get(..4).is_some_and(|tag| tag.eq_ignore_ascii_case(b"<img")) {
-            return Some(image);
-        }
+        return Some(image.end);
     }
 
     // 对齐的 HTML 图片落在段落标签内，空续写行位于结束标签之外。
     let fragment = parsed.html_fragments.iter().find(|fragment| fragment.source.end == end && fragment.label == "<p>")?;
     let [cell] = fragment.cells.as_slice() else { return None; };
     let [run] = cell.runs.as_slice() else { return None; };
-    matches!(run.atom, Some(super::html_table::InlineAtom::Image { .. })).then(|| run.source.clone())
+    matches!(run.atom, Some(super::html_table::InlineAtom::Image { .. })).then_some(run.source.end)
 }
 
 fn completed_html_block(source: &str) -> bool {
@@ -317,8 +334,11 @@ pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, inte
     if !range.is_empty() { return None; }
     let at = range.start;
     let source = &*parsed.source;
-    if matches!(intent, EditIntent::Backspace) && let Some(result) = delete_empty_heading(parsed, at) {
-        return Some(result);
+    if matches!(intent, EditIntent::Backspace) {
+        if let Some(end) = image_before_empty_paragraph(parsed, at) {
+            return Some(move_to(parsed, end));
+        }
+        if let Some(result) = delete_empty_heading(parsed, at) { return Some(result); }
     }
     let eol = commands::line_ending(source, at);
     if matches!(intent, EditIntent::ParagraphBreak) && let Some(result) = typed_block(parsed, at, eol) {

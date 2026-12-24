@@ -147,14 +147,8 @@ fn semantic_command(
     let deleting = range.is_empty() && matches!(&intent, EditIntent::Backspace | EditIntent::Delete);
     let backward = matches!(&intent, EditIntent::Backspace);
     let at = if backward { range.start.checked_sub(1) } else { Some(range.start) };
-    let atom = if deleting {
-        at.and_then(|at| super::table_inline::atomic_range_at(parsed, at)).or_else(|| {
-            if backward { super::editing_rules::image_before_empty_paragraph(parsed, range.start) } else { None }
-        })
-    } else {
-        None
-    };
-    // 先删除紧邻的对象，文末续写段落的保护规则不能拦截图片退格。
+    let atom = if deleting { at.and_then(|at| super::table_inline::atomic_range_at(parsed, at)) } else { None };
+    // 只有光标紧贴对象时才直接删除；空段退格由语义块规则处理。
     if atom.is_none() && let Some(result) = super::editing_rules::semantic(parsed, selection, &intent) {
         return Ok(result);
     }
@@ -1370,6 +1364,79 @@ mod tests {
             );
         }
         source
+    }
+
+    #[test]
+    fn issue_208_backspace_moves_from_blank_paragraph_to_image_without_editing() {
+        for eol in ["\n", "\r\n"] {
+            for image in [
+                "![图](photo.png)",
+                "![图](data:image/png;base64,YWJj){width=30% align=right}",
+                "<img src=\"photo.png\" width=\"120\">",
+                "<p align=\"center\">\n  <img src=\"photo.png\" alt=\"图\">\n</p>",
+            ] {
+                let image = image.replace('\n', eol);
+                let before = format!("前文{eol}{eol}{image}");
+                let end = before.find(&format!("{eol}</p>")).unwrap_or(before.len());
+                for (breaks, after) in [(1, ""), (2, ""), (2, "\n\n后文")] {
+                    let blank = format!("{before}{}", eol.repeat(breaks));
+                    let text = format!("{blank}{}", after.replace('\n', eol));
+                    let parsed = fixture(&text);
+                    let base = parsed.identity.from_byte;
+                    let at = DocumentSelection::caret(base + blank.len() as u64);
+                    let moved = apply_semantic(&parsed, at, EditIntent::Backspace).unwrap();
+                    assert!(moved.edits.is_empty(), "{text:?}: {moved:?}");
+                    assert_eq!(moved.selection, DocumentSelection::caret(base + end as u64), "{text:?}");
+                    let removed = apply_semantic(&parsed, moved.selection, EditIntent::Backspace).unwrap();
+                    let deleted = edited(&parsed, &removed.edits);
+                    assert!(deleted.starts_with("前文") && !deleted.contains("photo.png") && !deleted.contains("data:image"), "{deleted:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue_208_enter_then_backspace_preserves_the_image_and_only_moves_one_row() {
+        use EditIntent::{Backspace, ParagraphBreak};
+        assert_eq!(semantic_keys("![图](a)|\n\n后文", vec![ParagraphBreak, Backspace]), "![图](a)|\n\n\n\n后文");
+        assert_eq!(semantic_keys("![图](a)\n\n\n\n|", vec![Backspace]), "![图](a)\n\n|");
+        assert_eq!(semantic_keys("行内![图](a)|", vec![Backspace]), "行内|");
+        let parsed = fixture("![图](a)\r\n\r\n");
+        let raw = apply(&parsed, DocumentSelection::caret(parsed.identity.to_byte), Backspace).unwrap();
+        assert_eq!(edited(&parsed, &raw.edits), "![图](a)\r\n");
+    }
+
+    #[test]
+    fn issue_208_selected_image_deletes_and_undo_restores_its_source_and_selection() {
+        use crate::nomo_mark::{native_port::NativeWindowPort, session_window::WindowRequest};
+        for image in [
+            "![图](photo.png)",
+            "![图](data:image/png;base64,YWJj){width=30% align=right}",
+            "<p align=\"center\">\n  <img src=\"photo.png\" alt=\"图\">\n</p>",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = format!("前文\n\n{image}\n\n\n\n后文");
+            let port = NativeWindowPort::open(dir.path().into(), "image".into(), None, Some(source.clone())).unwrap();
+            let start = source.find("<img").unwrap_or("前文\n\n".len());
+            for intent in [EditIntent::Backspace, EditIntent::Delete] {
+                let revision = port.status().unwrap().revision;
+                let loaded = port.load_nearby_group(revision, 0, &WindowRequest::default()).unwrap();
+                let parsed = ParsedWindow::parse(loaded.input, "image", 0, loaded.context).unwrap();
+                let hit = super::super::image_properties::image_range_at(&parsed, start).unwrap();
+                let selection = DocumentSelection { anchor_byte: hit.end as u64, head_byte: hit.start as u64 };
+                let operation = format!("delete-{intent:?}");
+                let result = apply_semantic(&parsed, selection, intent).unwrap();
+                let rev = port.submit(DocumentTransaction {
+                    base_revision: revision, operation_id: operation.clone(), history_group_id: operation,
+                    edits: result.edits, selection_before: selection, selection_after: result.selection, template_update: result.template_update,
+                }).unwrap();
+                let deleted = port.copy_range(rev, 0..port.status().unwrap().byte_length).unwrap();
+                assert_eq!(deleted, "前文\n\n\n\n\n\n后文");
+                let (rev, restored) = port.history(rev, false).unwrap();
+                assert_eq!(restored, Some(selection));
+                assert_eq!(port.copy_range(rev, 0..source.len() as u64).unwrap(), source);
+            }
+        }
     }
 
     #[test]

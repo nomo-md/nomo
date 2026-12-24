@@ -99,6 +99,21 @@ pub(super) fn structure_error(error: crate::text_document::TextDocumentError) ->
 }
 
 impl NativeWindowPort {
+    pub(super) fn image_before_blank_window(&self, revision: u64, boundary: u64, at: u64, request: &WindowRequest)
+        -> Result<Option<(LoadedWindow, DocumentSelection)>, ControlError> {
+        let loaded = self.load_nearby_group(revision, boundary - 1, request)?;
+        // 直接复用后台为内嵌图片准备的解析结果，不拼接两窗或重复解析 Base64。
+        if loaded.input.to_byte == boundary && let WindowContext::Prepared(prepared) = &loaded.context
+            && prepared.0.context.embedded_line
+            && let Some(end) = super::editing_rules::standalone_image_end(
+                &prepared.0, loaded.input.text.len(), if at == boundary { 2 } else { 1 })
+        {
+            let caret = DocumentSelection::caret(loaded.input.from_byte + end as u64);
+            return Ok(Some((loaded, caret)));
+        }
+        Ok(None)
+    }
+
     pub(super) fn delete_edge_heading(&self, revision: u64, heading: Range<u64>, total: u64)
         -> Result<Option<super::commands::EditResult>, ControlError> {
         let before = self.read_window(revision, heading.start.saturating_sub(5)..heading.start)?;
@@ -1079,6 +1094,29 @@ mod tests {
         port.close(true).unwrap();
         drop(port);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn issue_208_backspace_crosses_the_window_after_a_large_base64_image() {
+        use crate::nomo_mark::{editing_rules::leading_blank_boundary, parse::ParsedWindow};
+        let image = format!("![图](data:image/png;base64,{}){{width=50%}}", "Abcd".repeat(280_000));
+        for (eol, tail) in [("\n", ""), ("\r\n", "\r\n\r\n后文")] {
+            let dir = tempfile::tempdir().unwrap();
+            let before = format!("前文{eol}{eol}{image}");
+            let text = format!("{before}{eol}{eol}{tail}");
+            let port = NativeWindowPort::open(dir.path().into(), "image".into(), None, Some(text.clone())).unwrap();
+            let request = WindowRequest::default();
+            let at = (before.len() + 2 * eol.len()) as u64;
+            let loaded = port.load_nearby_group(0, at, &request).unwrap();
+            let parsed = ParsedWindow::parse(loaded.input, "blank", 0, loaded.context).unwrap();
+            for byte in [at, parsed.identity.from_byte] {
+                let boundary = leading_blank_boundary(&parsed, DocumentSelection::caret(byte)).unwrap();
+                let (window, caret) = port.image_before_blank_window(0, boundary, byte, &request).unwrap().unwrap();
+                assert_eq!(caret, DocumentSelection::caret(before.len() as u64));
+                assert_eq!(window.input.text, format!("{image}{eol}"));
+            }
+            assert_eq!(port.status().unwrap().revision, 0);
+            assert_eq!(port.copy_range(0, 0..text.len() as u64).unwrap(), text);
+        }
     }
     #[test]
     fn base64_long_images_load_across_pages_and_roundtrip_history() {
