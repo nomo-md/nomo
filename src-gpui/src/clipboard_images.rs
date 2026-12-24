@@ -88,3 +88,29 @@ fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     bmp.extend_from_slice(dib);
     Some(bmp)
 }
+
+#[test]
+fn clipboard_bitmap_dibv5_keeps_alpha() {
+    use crate::image_import::{self, ImageSettings};
+    let mut dib = vec![0u8; 124];
+    // 64 × 32 的自顶向下 DIBV5，BGRA 分量带独立透明度掩码。
+    for (offset, value) in [
+        (0, 124u32), (4, 64), (8, (-32i32) as u32), (16, 3), (20, 64 * 32 * 4),
+        (40, 0x00ff0000), (44, 0x0000ff00), (48, 0x000000ff), (52, 0xff000000), (56, 0x73524742),
+    ] {
+        dib[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    dib[12..16].copy_from_slice(&[1, 0, 32, 0]);
+    let pixels = image::RgbaImage::from_fn(64, 32, |x, y| {
+        let (r, g, b, a) = (x as u8, y as u8, 95, (x * 4) as u8);
+        dib.extend_from_slice(&[b, g, r, a]);
+        image::Rgba([r, g, b, a])
+    });
+    let input = ImageInput::Bytes { name: "pasted-image.bmp".into(), bytes: dib_to_bmp(&dib).unwrap().into() };
+    let mut settings = ImageSettings::read(&image_import::defaults());
+    settings.strategy = crate::embedded_images::STRATEGY.into();
+    let batch = image_import::import_inputs(vec![input], std::path::Path::new(""), &settings, &Default::default()).unwrap();
+    let png = crate::embedded_images::original(&batch.images[0].src).unwrap();
+    assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+    assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), pixels);
+}

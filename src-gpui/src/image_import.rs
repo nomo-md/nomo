@@ -128,11 +128,11 @@ fn normalize_clipboard_bitmap(input: &mut ImageInput) -> Result<(), String> {
     let mut png = Vec::new();
     bitmap.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .map_err(|e| format!("剪贴板位图转 PNG 失败：{e}"))?;
-    if png.len() as u64 > crate::images::MAX_INPUT_BYTES {
-        return Err("转换后的 PNG 超过 32 MiB 输入预算".into());
+    // 原位图已通过输入预算。仅在更小时替换，避免噪声图转码膨胀后无法粘贴。
+    if png.len() < bytes.len() {
+        *name = "pasted-image.png".into();
+        *bytes = png.into();
     }
-    *name = "pasted-image.png".into();
-    *bytes = png.into();
     Ok(())
 }
 
@@ -450,6 +450,41 @@ fn import(paths:&[(PathBuf, String)],document:&Path,settings:&ImageSettings,canc
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+fn check_clipboard_bitmap_preserved(width: u32, height: u32) {
+    let mut state = 1u32;
+    let pixels = image::RgbImage::from_fn(width, height, |_, _| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let [r, g, b, _] = state.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(pixels).write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+    assert!(bmp.len() as u64 <= crate::images::MAX_INPUT_BYTES);
+    let bytes: Arc<[u8]> = bmp.into();
+    let input = ImageInput::Bytes { name: "pasted-image.bmp".into(), bytes: bytes.clone() };
+    let root = tempfile::tempdir().unwrap();
+    let batch = import_inputs(vec![input], &root.path().join("doc.md"), &ImageSettings::read(&defaults()), &Default::default()).unwrap();
+    assert_eq!(batch.failed, 0, "{:?}", batch.errors);
+    let saved = fs::read(root.path().join(&batch.images[0].src)).unwrap();
+    assert_eq!(batch.images[0].alt, "pasted-image.bmp", "BMP {} bytes, saved {} bytes", bytes.len(), saved.len());
+    assert!(batch.images[0].src.ends_with(".bmp"));
+    assert!(saved.as_slice() == bytes.as_ref());
+}
+
+#[test]
+fn clipboard_bitmap_keeps_smaller_bmp() {
+    check_clipboard_bitmap_preserved(1, 1);
+}
+
+#[test]
+fn clipboard_bitmap_stays_importable_near_input_limit() {
+    // 24 位行无需填充，BMP 比 32 MiB 少 74 字节，噪声图转 PNG 后超过输入预算。
+    check_clipboard_bitmap_preserved(4032, 2774);
 }
 
 #[test]
