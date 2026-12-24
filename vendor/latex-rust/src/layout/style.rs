@@ -40,6 +40,16 @@ impl MathStyle {
         matches!(self, Self::Display | Self::DisplayCramped)
     }
 
+    /// Cramped styles use the same branch without losing their cramped metrics.
+    pub(crate) fn choice_index(self) -> usize {
+        match self {
+            Self::Display | Self::DisplayCramped => 0,
+            Self::Text | Self::TextCramped => 1,
+            Self::Script | Self::ScriptCramped => 2,
+            Self::ScriptScript | Self::ScriptScriptCramped => 3,
+        }
+    }
+
     /// True when cramped.
     #[must_use]
     pub fn is_cramped(self) -> bool {

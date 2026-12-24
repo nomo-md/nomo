@@ -217,3 +217,276 @@ fn middle_and_outer_bars_share_a_height() {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn mathchoice_uses_the_local_style_and_only_renders_the_selected_list() {
+    let choice = r"\mathchoice{D}{T}{S}{SS}";
+    for (style, expected) in [
+        (MathStyle::Display, "D"),
+        (MathStyle::Text, "T"),
+        (MathStyle::Script, "S"),
+        (MathStyle::ScriptScript, "SS"),
+    ] {
+        for local in [style, style.cramp()] {
+            assert_eq!(layout(choice, local), layout(expected, local));
+        }
+    }
+    for display in [false, true] {
+        let (outer, fraction) = if display { ("D", "T") } else { ("T", "S") };
+        assert_eq!(svg(choice, display), svg(outer, display));
+        assert_eq!(svg(&format!(r"\frac{{{choice}}}{{{choice}}}"), display),
+            svg(&format!(r"\frac{{{fraction}}}{{{fraction}}}"), display));
+        assert_eq!(svg(&format!("x_{{a_{{{choice}}}}}"), display), svg("x_{a_{SS}}", display));
+        assert_eq!(svg(&format!(r"\scriptstyle {choice}"), display), svg(r"\scriptstyle S", display));
+        assert_eq!(svg(r"a\mathchoice{+b}{+b}{c}{}d", display), svg("a+bd", display));
+        assert_eq!(svg(r"a\mathchoice{}{}{x}{y}+b", display), svg("a+b", display));
+        assert_eq!(svg(r"\mathbf{\mathchoice{x}{x}{}{}}", display), svg(r"\mathbf{x}", display));
+    }
+    let branch = r"\mathchoice{\sum}{\prod}{x}{y}_i^n";
+    assert_eq!(svg(branch, true), svg(r"\sum_i^n", true));
+    assert_eq!(svg(branch, false), svg(r"\prod_i^n", false));
+    assert_eq!(svg(r"\mathchoice{D}{\ref{unused}}{}{}", true), svg("D", true));
+    layout(r"\mathchoice{\color{red}x}{\mathchoice{a}{b}{c}{d}}{+x}{}", MathStyle::Text);
+    assert!(parse(r"\mathchoice{D}{T}{S}").is_err());
+    assert!(parse(r"\mathchoice{D}T{S}{SS}").is_err());
+}
+
+#[test]
+fn determinant_bars_follow_the_height_of_the_matrix() {
+    let span = |tex: &str, expected_count: usize| {
+        let tree = layout(tex, MathStyle::Display);
+        let mut nodes = vec![&tree];
+        let mut heights = Vec::new();
+        while let Some(node) = nodes.pop() {
+            match &node.content {
+                // Matrix rows also have zero-width struts.
+                BoxContent::Rule if node.width > Dim::zero() => heights.push(&node.height + &node.depth),
+                BoxContent::HList(v) | BoxContent::VList(v) | BoxContent::Overlap(v) => nodes.extend(v),
+                _ => {}
+            }
+        }
+        assert_eq!(heights.len(), expected_count, "{tex}");
+        assert!(heights.iter().all(|height| height == &heights[0]));
+        assert!(heights[0] >= (&tree.height + &tree.depth) * Dim::ratio(9, 10));
+        heights.remove(0)
+    };
+    let short = span(r"\begin{vmatrix}a&b\\c&d\end{vmatrix}", 2);
+    let tall = span(r"\begin{vmatrix}a&b&c\\d&e&f\\g&h&i\end{vmatrix}", 2);
+    assert!(tall > short);
+    assert_eq!(span(r"\begin{Vmatrix}a&b&c\\d&e&f\\g&h&i\end{Vmatrix}", 4), tall);
+    for display in [false, true] {
+        assert_eq!(svg(r"\left\lVert\frac{a}{b}\right\rVert", display),
+            svg(r"\left\|\frac{a}{b}\right\|", display));
+    }
+}
+
+#[test]
+fn integrals_keep_their_glyphs_and_script_bounds() {
+    for (cmd, ch) in [(r"\iiiint", '⨌'), (r"\oiiint", '∰')] {
+        for style in [MathStyle::Display, MathStyle::Text] {
+            let op = layout(cmd, style);
+            let glyph = match &op.content {
+                BoxContent::HList(parts) if parts.len() == 1 => &parts[0],
+                _ => &op,
+            };
+            assert!(matches!(glyph.content, BoxContent::Glyph { ch: actual, .. } if actual == ch));
+        }
+        assert!(layout(cmd, MathStyle::Display).height > layout(cmd, MathStyle::Text).height);
+    }
+    assert_eq!(svg(r"\idotsint", true).matches("<path ").count(), 3);
+    assert_eq!(svg(r"\idotsint", false).matches("<path ").count(), 5);
+    for cmd in [r"\int", r"\iint", r"\iiint", r"\iiiint", r"\oint", r"\oiint", r"\oiiint", r"\idotsint"] {
+        for style in [MathStyle::Text, MathStyle::Display, MathStyle::Script] {
+            let op = |tail: &str| layout(&format!("{cmd}{tail}"), style);
+            assert!(op("_i").width >= op("").width, "{cmd}");
+            assert_eq!(op("_0^1"), op(r"\nolimits_0^1"));
+            let stacked = op(r"\limits_0^1");
+            assert_eq!(stacked, op(r"_0\limits^1"));
+            assert!(stacked.depth > op("_0^1").depth, "{cmd}");
+            assert!(stacked.height > op("_0^1").height, "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn compound_limits_follow_local_styles_and_keep_the_thin_space() {
+    for (cmd, split) in [
+        (r"\liminf", r"lim\,inf"), (r"\limsup", r"lim\,sup"),
+        (r"\injlim", r"inj\,lim"), (r"\projlim", r"proj\,lim"),
+    ] {
+        for display in [true, false] {
+            let named = format!(r"\operatorname*{{{split}}}");
+            assert_eq!(svg(&format!("{cmd}_n"), display), svg(&format!("{named}_n"), display));
+            assert_eq!(svg(&format!("x_{{{cmd}_n}}"), display), svg(&format!("x_{{{named}_n}}"), display));
+        }
+    }
+    for cmd in [r"\sum", r"\prod", r"\lim", r"\injlim", r"\projlim", r"\liminf", r"\bigodot"] {
+        let automatic = format!("{cmd}_i^n");
+        let above = format!(r"{cmd}\limits_i^n");
+        let beside = format!(r"{cmd}\nolimits_i^n");
+        assert_eq!(layout(&automatic, MathStyle::Display), layout(&above, MathStyle::Display));
+        assert_eq!(layout(&automatic, MathStyle::Text), layout(&beside, MathStyle::Text));
+        assert_eq!(svg(&format!(r"\frac{{{automatic}}}{{x}}"), true), svg(&format!(r"\frac{{{beside}}}{{x}}"), true));
+    }
+    assert_ne!(svg(r"\injlim", true), svg(r"\operatorname{injlim}", true));
+}
+
+#[test]
+fn array_rules_clear_the_ink_and_extend_through_row_spacing() {
+    let rows = |tex: &str| {
+        let array = layout(tex, MathStyle::Display);
+        let BoxContent::HList(wrapper) = &array.content else { panic!("array expected") };
+        let BoxContent::VList(rows) = &wrapper[0].content else { panic!("stack expected") };
+        rows.clone()
+    };
+    let rule = |row: &MathBox| {
+        let BoxContent::HList(parts) = &row.content else { panic!("data row expected") };
+        let line = parts.iter().find(|part| matches!(part.content, BoxContent::Rule) && !part.width.is_zero()).unwrap();
+        assert_eq!(line.height, row.height);
+        assert_eq!(line.depth, row.depth);
+        line.clone()
+    };
+    let sample = r"\begin{array}{c|c}a&b\\\hline c&d\end{array}";
+    let ruled = rows(sample);
+    assert_eq!(ruled.len(), 3);
+    assert!(matches!(ruled[1].content, BoxContent::Rule));
+    assert!(rule(&ruled[0]).depth > layout("a", MathStyle::Text).depth);
+    assert!(rule(&ruled[2]).height > layout("d", MathStyle::Text).height);
+    assert_eq!(svg(sample, true).matches("<rect ").count(), 3);
+
+    let normal = rows(r"\begin{array}{c|c}1&2\\3&4\end{array}");
+    let spaced = rows(r"\begin{array}{c|c}1&2\\[6pt]3&4\end{array}");
+    assert_eq!((normal.len(), spaced.len()), (2, 2));
+    assert_eq!(&rule(&normal[0]).depth + &rule(&normal[1]).height, Dim::one());
+    assert_eq!(&rule(&spaced[0]).depth - &rule(&normal[0]).depth, Dim::ratio(1, 2));
+    assert_eq!(normal[1], spaced[1]);
+    let tight = layout(r"\begin{array}{c|c}1&2\\[-1pt]3&4\end{array}", MathStyle::Display);
+    assert_eq!(&tight.height + &tight.depth, Dim::ratio(23, 12));
+}
+
+#[test]
+fn extensible_arrows_follow_the_wider_label_and_keep_relation_spacing() {
+    let render = |tex: &str| layout(tex, MathStyle::Display);
+    for (name, heads) in [("xrightarrow", 1), ("xleftarrow", 1), ("xleftrightarrow", 2)] {
+        let short = render(&format!(r"\{name}{{x}}"));
+        let upper = render(&format!(r"\{name}[i]{{abcdefghijk}}"));
+        let lower = render(&format!(r"\{name}[abcdefghijk]{{i}}"));
+        assert!(upper.width > short.width);
+        assert_eq!(upper.width, lower.width);
+        for arrow in [&upper, &lower] {
+            let BoxContent::Overlap(stack) = &arrow.content else { panic!("{name}") };
+            assert_eq!(stack.len(), 3);
+            assert!(stack[1].shift > Dim::zero() && stack[2].shift < Dim::zero());
+            let BoxContent::HList(parts) = &stack[0].content else { panic!("{name}") };
+            assert_eq!(parts.iter().filter(|p| matches!(p.content, BoxContent::Glyph { .. })).count(), heads);
+            assert!(parts.iter().any(|p| matches!(p.content, BoxContent::Rule) && p.width > short.width));
+        }
+        let expr = format!(r"A\{name}[i]{{f}}B");
+        assert_eq!(svg(&expr, true), svg(&format!(r"A\mathrel{{\{name}[i]{{f}}}}B"), true));
+    }
+    assert_eq!(svg(r"a\overset{!}{=}b", false), svg(r"a\mathrel{\overset{!}{=}}b", false));
+    assert!(parse(r"\xleftrightarrow[x]").is_err());
+    assert!(parse(r"\xleftrightarrow[x{y}").is_err());
+}
+
+#[test]
+fn long_braces_and_vectors_cover_their_body_without_repeated_tiles() {
+    let text = "x".repeat(128);
+    for cmd in ["overbrace", "underbrace", "overrightarrow", "underleftrightarrow"] {
+        let tex = format!(r"\{cmd}{{{text}}}");
+        let result = layout(&tex, MathStyle::Script);
+        let BoxContent::Overlap(parts) = &result.content else { panic!("{cmd}") };
+        assert_eq!(parts[0].width, parts[1].width);
+        let BoxContent::HList(pieces) = &parts[1].content else { panic!("{cmd}") };
+        let count = pieces.iter().filter(|item| matches!(item.content, BoxContent::Rule)).count();
+        assert_eq!(count, if cmd.ends_with("brace") { 2 } else { 1 });
+        assert!(pieces.len() <= 9);
+    }
+}
+
+#[test]
+fn math_fonts_preserve_text_spaces_and_nested_styles() {
+    for command in ["textbf", "textit", "textrm", "textsf", "texttt", "textnormal"] {
+        let spaced = format!(r"\{command}{{if true}}");
+        let joined = format!(r"\{command}{{iftrue}}");
+        let nested = format!(r"\text{{{spaced}}}");
+        assert_eq!(svg(&spaced, false), svg(&nested, false), "{command}");
+        assert!(layout(&spaced, MathStyle::Text).width > layout(&joined, MathStyle::Text).width);
+    }
+    let width = |tex| layout(tex, MathStyle::Text).width.clone();
+    assert_eq!(width(r"\textbf{a\,b}") - width(r"\textbf{ab}"), Dim::ratio(3, 18));
+    for (tex, expected) in [
+        (r"\bf xy+\rm z", r"\mathbf{xy}+\mathrm{z}"),
+        (r"\begin{matrix}\bf x&y\end{matrix}", r"\begin{matrix}\mathbf{x}&y\end{matrix}"),
+        (r"\frak{g}", r"\mathfrak{g}"),
+        (r"\mathbf{\mathnormal{ABC}}", "ABC"),
+        (r"\mathbf{\textnormal{if true}}", r"\text{if true}"),
+        (r"\textbf{\textit{a}}", r"\boldsymbol{a}"),
+        (r"\mathbf{v_{\mathrm{in}}}", r"\mathbf{v}_{\mathrm{in}}"),
+        (r"\textbf{if $x>0$ then}", r"\text{\textbf{if $x>0$ then}}"),
+    ] {
+        layout(tex, MathStyle::Text);
+        assert_eq!(svg(tex, false), svg(expected, false), "{tex}");
+    }
+    for name in ["Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega"] {
+        let var = format!(r"\var{name}");
+        let upright = format!(r"\{name}");
+        layout(&var, MathStyle::Display);
+        assert_eq!(svg(&var, true), svg(&format!(r"\mathit{{{upright}}}"), true), "{name}");
+        assert_ne!(svg(&var, true), svg(&upright, true), "{name}");
+    }
+    assert!(parse(r"\textbf{broken").is_err());
+    assert!(parse(r"\textnormal{\unknown}").is_err());
+}
+
+#[test]
+fn legacy_math_in_text_fonts_and_grouped_choices_keep_their_scope() {
+    for (source, expected) in [
+        (r"\textbf{x_i}", r"\mathbf{x_i}"),
+        (r"\textit{\alpha}", r"\mathit{\alpha}"),
+        (r"\mathchoice{\bf a}{\rm b}{c}{d}", r"\mathbf{a}"),
+        (r"\mathchoice{1\over 2}{\rm b}{[}{]}", r"\frac{1}{2}"),
+    ] {
+        layout(source, MathStyle::Display);
+        assert_eq!(svg(source, true), svg(expected, true), "{source}");
+    }
+    assert!(parse(r"\textbf{\unknown}").is_err());
+    assert!(parse(r"\textnormal{x_i}").is_err());
+    assert!(parse(r"\textbf{if $x_1}").is_err());
+}
+
+#[test]
+fn negated_relations_center_the_slash_and_preserve_spacing() {
+    for (overlay, symbol) in [
+        (r"x\not=y", r"x\ne y"),
+        (r"x\not\in S", r"x\notin S"),
+        (r"x\not\subset S", r"x\nsubset S"),
+        (r"\not\exists x", r"\nexists x"),
+    ] {
+        for display in [true, false] {
+            assert_eq!(svg(overlay, display), svg(symbol, display), "{overlay}");
+        }
+    }
+    let mark = layout(r"\not\sim", MathStyle::Display);
+    let BoxContent::Overlap(layers) = &mark.content else { panic!("overlay expected") };
+    let BoxContent::HList(slash) = &layers[1].content else { panic!("slash offset expected") };
+    // STIX draws the zero-advance combining slash to the left of its origin.
+    assert!(slash[0].width > &mark.width / Dim::from_i64(2));
+    assert!(slash[0].width < mark.width);
+}
+
+#[test]
+fn radical_degree_clears_the_short_surd_hook() {
+    // Top of the left hook in the two bundled STIX outlines, in font units.
+    for (tex, hook) in [(r"\sqrt[3]{x^2+1}", 417), (r"\sqrt[3]{\frac{a}{b}}", 807)] {
+        let root = layout(tex, MathStyle::Display);
+        let BoxContent::HList(parts) = &root.content else { panic!("radical expected") };
+        assert_eq!(parts.len(), 5);
+        let degree = &parts[1];
+        let surd = &parts[3];
+        assert!(&degree.width + &parts[2].width >= Dim::zero());
+        let bottom = &degree.shift - &degree.depth - &surd.shift;
+        // Leave at least half a 68-unit rule between the hook and the degree.
+        assert!(bottom >= Dim::ratio(hook + 34, 1000), "{tex}");
+    }
+}

@@ -241,7 +241,10 @@ fn push_collect<'a>(node: &'a MathNode, stack: &mut Vec<Collect<'a>>) {
             }
             stack.push(Collect::Node(base));
         }
-        MathNode::Atom(_, _)
+        // Math choices are local lists, not independent display environments.
+        // Collecting all four branches would number unrendered alternatives.
+        MathNode::Choice(_)
+        | MathNode::Atom(_, _)
         | MathNode::Middle(_)
         | MathNode::SizedDelim(_, _, _)
         | MathNode::Text(_, _)

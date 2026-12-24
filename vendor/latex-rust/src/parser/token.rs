@@ -29,7 +29,7 @@ pub enum Token {
     DisplayShift,
     /// A space character (kept for `\text`; skipped in math lists).
     Space,
-    /// Raw body of a text-mode command (`\text`, `\mbox`, `\intertext`), braces excluded.
+    /// Raw body of a text-mode command, braces excluded.
     TextArg(String),
 }
 
@@ -122,7 +122,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             '\\' => {
                 let token = command(&mut chars)?;
                 let text = matches!(&token, Token::Command(name)
-                    if name == "text" || name == "mbox" || name == "intertext");
+                    if name == "intertext" || super::ast::TextStyle::text_command(name).is_some());
                 out.push(token);
                 if text && chars.peek() == Some(&'{') {
                     chars.next();

@@ -474,7 +474,25 @@ impl Parser {
     }
 
     fn parse_text(&mut self, style: TextStyle) -> Result<MathNode, ParseError> {
-        Ok(MathNode::Text(self.text_run()?, style))
+        let pos = self.pos;
+        let error = match self.text_run() {
+            Ok(run) => return Ok(MathNode::Text(run, style)),
+            Err(err) => err,
+        };
+        // Older Nomo versions parsed \textbf, \textit and similar font
+        // commands as math alphabets. Preserve old notes such as \textbf{x_i}
+        // or \textit{\alpha} when the body is not valid text. Never reinterpret
+        // an explicit inline-math run or retry an exhausted nesting budget.
+        let Some(Token::TextArg(raw)) = self.tokens.get(pos) else { return Err(error) };
+        let levels = self.max_depth.saturating_sub(self.depth).min(self.text_left);
+        if style == TextStyle::Text || levels == 0 || raw.contains('$') || raw.contains(r"\(")
+            || !(matches!(error, ParseError::Unknown(_)) || raw.contains(['^', '_']))
+        {
+            return Err(error);
+        }
+        let raw = raw.clone();
+        let math = self.sub_parse(&raw, levels - 1)?;
+        Ok(collapse_text(apply_text_style(math, style)))
     }
 
     fn parse_sized_delim(&mut self, name: &str) -> Result<MathNode, ParseError> {
@@ -848,7 +866,8 @@ fn is_delimiter_command(name: &str) -> bool {
 fn takes_option(name: &str) -> bool {
     matches!(
         name,
-        "sqrt" | "xrightarrow" | "xleftarrow" | "color" | "textcolor" | "colorbox" | "fcolorbox"
+        "sqrt" | "xrightarrow" | "xleftarrow" | "xleftrightarrow"
+        | "color" | "textcolor" | "colorbox" | "fcolorbox"
     )
 }
 
@@ -1115,6 +1134,7 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
         Accent(AccentKind),
         Delim(Delimiter, Delimiter),
         Row(usize),
+        Choice,
         Substack(usize),
     }
     enum Exploded {
@@ -1129,9 +1149,9 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
             Group,
             StyledAtom,
             Keep,
-            Text,
             Symbol,
             Row,
+            Choice,
             Substack,
             Sup,
             Sub,
@@ -1143,10 +1163,13 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
         }
         let shape = match &*node {
             MathNode::Atom(c, _) if crate::style_map::is_stylable(*c) => Shape::StyledAtom,
+            // A nested text run or explicitly restored math alphabet owns
+            // its font. An enclosing math alphabet must not restyle it.
+            MathNode::Text(_, _) | MathNode::Group(super::ast::MathGroup::Normal, _) => Shape::Keep,
             MathNode::Group(_, _) => Shape::Group,
-            MathNode::Text(_, TextStyle::Text) => Shape::Text,
             MathNode::Symbol(_) => Shape::Symbol,
             MathNode::Row(_) => Shape::Row,
+            MathNode::Choice(_) => Shape::Choice,
             MathNode::Substack(_) => Shape::Substack,
             MathNode::Superscript(_, _) => Shape::Sup,
             MathNode::Subscript(_, _) => Shape::Sub,
@@ -1170,14 +1193,6 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
                 Exploded::Leaf(MathNode::Text(TextRun::plain(&ch.to_string()), style))
             }
             Shape::Keep => Exploded::Leaf(std::mem::replace(node, MathNode::Hline)),
-            Shape::Text => {
-                let s = if let MathNode::Text(s, _) = &mut *node {
-                    std::mem::take(s)
-                } else {
-                    TextRun::default()
-                };
-                Exploded::Leaf(MathNode::Text(s, style))
-            }
             Shape::Symbol => {
                 let name = if let MathNode::Symbol(name) = &mut *node {
                     std::mem::take(name)
@@ -1206,6 +1221,13 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
                     join: Join::Row(n),
                     kids,
                 }
+            }
+            Shape::Choice => {
+                let MathNode::Choice(branches) = node else { unreachable!() };
+                let kids = branches.iter_mut()
+                    .map(|b| std::mem::replace(b, MathNode::Hline))
+                    .collect();
+                Exploded::Kids { join: Join::Choice, kids }
             }
             Shape::Substack => {
                 let kids = if let MathNode::Substack(v) = &mut *node {
@@ -1372,6 +1394,7 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
                         let built = take_many(&mut vals, n);
                         collapse_text(MathNode::Row(built))
                     }
+                    Join::Choice => MathNode::choice(take_many(&mut vals, 4)),
                     Join::Substack(n) => MathNode::Substack(take_many(&mut vals, n)),
                 };
                 vals.push(node);
@@ -1407,15 +1430,19 @@ fn collapse_text(mut node: MathNode) -> MathNode {
         Vec::new()
     };
     let mut out: Vec<MathNode> = Vec::new();
-    for mut n in v {
-        match (out.last_mut(), &mut n) {
-            (Some(MathNode::Text(a, sa)), MathNode::Text(b, sb)) if sa == sb => {
-                a.append(std::mem::take(b));
-            }
-            _ => out.push(n),
-        }
+    for n in v {
+        push_styled(&mut out, n);
     }
     wrap_row(out)
+}
+
+fn push_styled(out: &mut Vec<MathNode>, mut node: MathNode) {
+    match (out.last_mut(), &mut node) {
+        (Some(MathNode::Text(a, sa)), MathNode::Text(b, sb)) if sa == sb => {
+            a.append(std::mem::take(b));
+        }
+        _ => out.push(node),
+    }
 }
 
 fn atom_kind(c: char) -> AtomKind {

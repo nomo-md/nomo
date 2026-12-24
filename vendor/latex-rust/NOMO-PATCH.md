@@ -49,6 +49,24 @@ Nomo's formula compatibility changes (2026-12-24)
 - Regression tests in `src-gpui/src/embeds_math_tests.rs` exercise the host SVG
   path and check layout dimensions, AST round trips and invalid input.
 
+Nomo's math styles and extensible symbol changes (2026-12-24)
+
+- Parse `\mathchoice` as four branches and lay out only the selected list in
+  the local style, including cramped fractions and nested scripts. Preserve all
+  four alternatives when cloning and serializing.
+- Add multiple and dotted integrals, compound limits and uppercase Greek
+  variants. Keep a narrow subscript from clipping a slanted integral.
+- Handle math and text font resets, scoped `\bf` and `\rm`, and `\frak`.
+  Text font commands preserve spaces and nested styles. Older documents used
+  braced text font commands as math alphabets. If a math-only command or
+  subscript makes such a body invalid text, the bounded math parser can
+  still read it. Explicit inline math remains part of the text run.
+- Size annotated arrows from both labels, preserving relation spacing. Use
+  glyph heads and a continuous rule for straight extenders in arrows and
+  braces. Reuse the measured labels rather than laying them out twice.
+- Keep array rules continuous with room for ascenders and descenders. Center
+  negation marks by their ink bounds and leave clearance at the radical hook.
+
 The small manifest omits upstream development dependencies, examples and benches;
 production dependency versions and features are unchanged. The root Cargo patch
 pins this copy, and it is excluded from workspace members. Keep the upstream

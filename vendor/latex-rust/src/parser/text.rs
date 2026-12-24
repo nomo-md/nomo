@@ -1,4 +1,4 @@
-//! Text-mode lexer for the body of `\text{…}`, `\mbox{…}` and `\intertext{…}`.
+//! Text-mode lexer for text commands, including font changes and intertext.
 //!
 //! The tokenizer hands the raw body over as one [`Token::TextArg`](super::Token)
 //! so no math-mode pass ever reads it. This module turns that body into a
@@ -211,6 +211,26 @@ fn scan_math(raw: &str, start: usize, close: Close) -> Option<(&str, usize)> {
     None
 }
 
+// These skips are legal in both text and math. Keep the long spelling
+// for the text printer, which terminates a control word with an empty group.
+fn text_space(command: &str) -> Option<Ctl> {
+    let name = match command {
+        "," | "thinspace" => "thinspace",
+        ":" | ">" | "medspace" => "medspace",
+        ";" | "thickspace" => "thickspace",
+        "!" | "negthinspace" => "negthinspace",
+        "negmedspace" => "negmedspace",
+        "negthickspace" => "negthickspace",
+        "enspace" | "enskip" => "enspace",
+        "quad" => "quad",
+        "qquad" => "qquad",
+        "space" => return Some(Ctl::Item(TextItem::ControlSpace)),
+        "nobreakspace" => return Some(Ctl::Item(TextItem::NoBreakSpace)),
+        _ => return None,
+    };
+    Some(Ctl::Item(TextItem::Symbol(name)))
+}
+
 /// Reads the control sequence whose backslash is at byte `at` of `raw`.
 /// Returns its meaning and the byte index after it.
 fn control(raw: &str, at: usize) -> Result<(Ctl, usize), ParseError> {
@@ -226,7 +246,9 @@ fn control(raw: &str, at: usize) -> Result<(Ctl, usize), ParseError> {
             '\\' => Err(ParseError::Malformed("line break in text".into())),
             '(' => Ok((Ctl::Math, next)),
             ')' => Err(ParseError::Malformed("unmatched math shift in text".into())),
-            _ => Err(ParseError::Unknown(format!("\\{first}"))),
+            _ => text_space(&raw[start..next])
+                .map(|item| (item, next))
+                .ok_or_else(|| ParseError::Unknown(format!("\\{first}"))),
         };
     }
     let mut end = start;
@@ -238,20 +260,16 @@ fn control(raw: &str, at: usize) -> Result<(Ctl, usize), ParseError> {
     while char_at(raw, next).is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) {
         next += 1;
     }
+    if let Some(item) = text_space(name) {
+        return Ok((item, next));
+    }
     let style = match name {
-        "text" | "mbox" => TextStyle::Text,
-        "textrm" => TextStyle::Rm,
-        "textbf" => TextStyle::Bf,
-        "textit" => TextStyle::It,
-        "textsf" => TextStyle::Sf,
-        "texttt" => TextStyle::Tt,
         "ldots" | "dots" => return Ok((Ctl::Item(TextItem::Symbol("ldots")), next)),
-        "quad" => return Ok((Ctl::Item(TextItem::Symbol("quad")), next)),
-        "qquad" => return Ok((Ctl::Item(TextItem::Symbol("qquad")), next)),
         "textbackslash" => return Ok((Ctl::Char('\\'), next)),
         "textasciicircum" => return Ok((Ctl::Char('^'), next)),
         "textasciitilde" => return Ok((Ctl::Char('~'), next)),
-        _ => return Err(ParseError::Unknown(format!("\\{name}"))),
+        _ => TextStyle::text_command(name)
+            .ok_or_else(|| ParseError::Unknown(format!("\\{name}")))?,
     };
     if char_at(raw, next) == Some('{') {
         Ok((Ctl::Open(style), next + 1))

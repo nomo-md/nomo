@@ -221,6 +221,19 @@ pub enum TextStyle {
 }
 
 impl TextStyle {
+    // Top-level and nested text commands use the same text-mode lexer.
+    pub(super) fn text_command(name: &str) -> Option<Self> {
+        Some(match name {
+            "text" | "mbox" | "textnormal" => Self::Text,
+            "textrm" => Self::Rm,
+            "textbf" => Self::Bf,
+            "textit" => Self::It,
+            "textsf" => Self::Sf,
+            "texttt" => Self::Tt,
+            _ => return None,
+        })
+    }
+
     fn gold(self) -> &'static str {
         match self {
             Self::Rm => "rm",
@@ -400,6 +413,8 @@ impl MathLength {
 /// A one-argument math command that keeps its argument as a math list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MathGroup {
+    /// Restore default math letters, even inside another math alphabet.
+    Normal,
     /// Congruence annotation with "mod" and no parentheses.
     Mod,
     /// Parenthesized congruence annotation with "mod".
@@ -419,6 +434,7 @@ pub enum MathGroup {
 impl MathGroup {
     fn command(self) -> &'static str {
         match self {
+            Self::Normal => "mathnormal",
             Self::Mod => "mod",
             Self::Pmod => "pmod",
             Self::Pod => "pod",
@@ -722,20 +738,43 @@ pub enum IntegralKind {
     Iint,
     /// `\iiint`
     Iiint,
+    /// `\iiiint`
+    Iiiint,
+    /// `\idotsint`
+    Idotsint,
     /// `\oint`
     Oint,
     /// `\oiint`
     Oiint,
+    /// `\oiiint`
+    Oiiint,
 }
 
 impl IntegralKind {
+    pub(crate) fn from_command(name: &str) -> Option<Self> {
+        Some(match name {
+            "int" => Self::Int,
+            "iint" => Self::Iint,
+            "iiint" => Self::Iiint,
+            "iiiint" => Self::Iiiint,
+            "idotsint" => Self::Idotsint,
+            "oint" => Self::Oint,
+            "oiint" => Self::Oiint,
+            "oiiint" => Self::Oiiint,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn gold(self) -> &'static str {
         match self {
             Self::Int => "int",
             Self::Iint => "iint",
             Self::Iiint => "iiint",
+            Self::Iiiint => "iiiint",
+            Self::Idotsint => "idotsint",
             Self::Oint => "oint",
             Self::Oiint => "oiint",
+            Self::Oiiint => "oiiint",
         }
     }
 }
@@ -953,6 +992,8 @@ pub enum MathNode {
     SizedDelim(Delimiter, DelimSize, AtomKind),
     /// Horizontal list of nodes.
     Row(Vec<MathNode>),
+    /// \mathchoice branches in display, text, script and scriptscript order.
+    Choice(Box<[MathNode; 4]>),
     /// Matrix or multiline environment. `colspec` is the `{array}` preamble (empty otherwise).
     Matrix(MatrixStyle, Vec<ColSpec>, Vec<EnvRow>),
     /// `\substack{...}` — stacked script-style lines.
@@ -1057,6 +1098,11 @@ fn push_opt(out: &mut Vec<MathNode>, slot: &mut Option<Box<MathNode>>) {
 }
 
 impl MathNode {
+    // The parser, clone and font-style walkers all complete exactly four branches.
+    pub(crate) fn choice(branches: Vec<MathNode>) -> Self {
+        Self::Choice(branches.try_into().expect("four mathchoice branches"))
+    }
+
     pub(crate) fn bare_operator(&self) -> Option<OperatorSpec<'_>> {
         let (name, placement) = match self {
             Self::ConfiguredOperator {
@@ -1108,6 +1154,11 @@ impl MathNode {
             }
             Self::Delimited(_, body, _) | Self::Intertext(body) => push_box(out, body),
             Self::Row(items) | Self::Substack(items) => out.append(items),
+            Self::Choice(branches) => {
+                for branch in branches.iter_mut() {
+                    out.push(std::mem::replace(branch, Self::Hline));
+                }
+            }
             Self::Matrix(_, _, rows) => {
                 for row in rows {
                     row.drain_nodes(out);
@@ -1224,6 +1275,7 @@ enum PairKind {
 
 enum ListKind {
     Row,
+    Choice,
     Substack,
 }
 
@@ -1368,6 +1420,12 @@ fn schedule_clone<'a>(
             tasks.push(CloneTask::Finish(Finish::List(ListKind::Row, items.len())));
             for item in items.iter().rev() {
                 tasks.push(CloneTask::Node(item));
+            }
+        }
+        MathNode::Choice(branches) => {
+            tasks.push(CloneTask::Finish(Finish::List(ListKind::Choice, 4)));
+            for branch in branches.iter().rev() {
+                tasks.push(CloneTask::Node(branch));
             }
         }
         MathNode::Substack(items) => {
@@ -1554,6 +1612,7 @@ fn finish_clone(finish: Finish, done: &mut Vec<MathNode>) {
             let items = done.split_off(start);
             done.push(match kind {
                 ListKind::Row => MathNode::Row(items),
+                ListKind::Choice => MathNode::choice(items),
                 ListKind::Substack => MathNode::Substack(items),
             });
         }
@@ -1942,6 +2001,14 @@ fn gold_expand<'a>(node: &'a MathNode, buf: &mut Vec<GoldOp<'a>>) {
             }
             gold_text(buf, ")");
         }
+        MathNode::Choice(branches) => {
+            gold_text(buf, "(mathchoice");
+            for branch in branches.iter() {
+                gold_text(buf, " ");
+                gold_node(buf, branch);
+            }
+            gold_text(buf, ")");
+        }
         MathNode::Substack(lines) => {
             gold_text(buf, "(substack");
             for ln in lines {
@@ -2276,6 +2343,16 @@ fn write_node<'a>(out: &mut LatexBuf<'a>, node: &'a MathNode) {
             write_delim(out, delim);
         }
         MathNode::Row(items) => write_row(out, items),
+        MathNode::Choice(branches) => {
+            write_cmd(out, "mathchoice");
+            for branch in branches.iter() {
+                if matches!(branch, MathNode::Color(..)) {
+                    write_group(out, branch);
+                } else {
+                    write_arg(out, branch);
+                }
+            }
+        }
         MathNode::Matrix(style, spec, rows) => write_matrix(out, *style, spec, rows),
         MathNode::Substack(lines) => {
             write_cmd(out, "substack");
@@ -2330,24 +2407,17 @@ fn write_node<'a>(out: &mut LatexBuf<'a>, node: &'a MathNode) {
             write_arg(out, expr);
         }
         MathNode::Text(text, style) => {
-            if *style == TextStyle::Text
-                || text
-                    .as_str()
-                    .is_some_and(|t| t.chars().all(|c| c.is_ascii_alphabetic()))
-            {
-                write_cmd(out, style_cmd(*style));
-                out.push('{');
-                print_run(out, text);
-                out.push('}');
+            // A run with spaces or text-mode items needs a text command:
+            // wrapping it in a math alphabet would discard those spaces.
+            let command = if text.as_str().is_some_and(|s| s.chars().all(crate::style_map::is_stylable)) {
+                style_cmd(*style)
             } else {
-                write_cmd(out, style_cmd(*style));
-                out.push('{');
-                write_cmd(out, "text");
-                out.push('{');
-                print_run(out, text);
-                out.push('}');
-                out.push('}');
-            }
+                text_cmd(*style)
+            };
+            write_cmd(out, command);
+            out.push('{');
+            print_run(out, text);
+            out.push('}');
         }
         MathNode::Bmod => write_cmd(out, "bmod"),
         MathNode::Rule(size) => {
@@ -2991,6 +3061,7 @@ fn write_over_under<'a>(
         let cmd = match (name.as_str(), over) {
             ("longrightarrow", Some(_)) => Some("xrightarrow"),
             ("longleftarrow", Some(_)) => Some("xleftarrow"),
+            ("longleftrightarrow", Some(_)) => Some("xleftrightarrow"),
             _ => None,
         };
         if let Some(cmd) = cmd {
@@ -3077,7 +3148,8 @@ pub(crate) fn operator_limits(name: &str) -> Option<bool> {
         "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh"
         | "cosh" | "tanh" | "coth" | "log" | "ln" | "lg" | "exp" | "dim" | "ker" | "deg"
         | "arg" => false,
-        "limsup" | "liminf" | "sup" | "inf" | "max" | "min" | "det" | "gcd" | "lcm" | "Pr"
+        "limsup" | "liminf" | "injlim" | "projlim" | "sup" | "inf" | "max" | "min"
+        | "det" | "gcd" | "lcm" | "Pr"
         | "coprod" | "bigcup" | "bigcap" | "bigsqcup" | "bigvee" | "bigwedge" | "bigoplus"
         | "bigotimes" | "bigodot" | "biguplus" => true,
         _ => return None,

@@ -16,7 +16,8 @@ use crate::parser::AtomKind;
 #[must_use]
 pub fn symbol_atom_kind(name: &str) -> AtomKind {
     match name {
-        "sum" | "prod" | "coprod" | "int" | "iint" | "iiint" | "oint" | "oiint" | "bigwedge"
+        "sum" | "prod" | "coprod" | "int" | "iint" | "iiint" | "iiiint" | "idotsint" | "oint"
+        | "oiint" | "oiiint" | "liminf" | "limsup" | "injlim" | "projlim" | "bigwedge"
         | "bigvee" | "bigcup" | "bigcap" | "bigsqcup" | "bigoplus" | "bigotimes" | "biguplus"
         | "bigodot" | "lim" => AtomKind::Op,
 

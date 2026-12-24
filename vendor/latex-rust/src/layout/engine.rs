@@ -372,6 +372,7 @@ impl Engine<'_> {
             }
             MathNode::Middle(_) => Err(Error::Parse(crate::ParseError::UnmatchedDelimiter)),
             MathNode::Row(items) => self.row(items, style),
+            MathNode::Choice(_) => self.take_item(),
             MathNode::Fraction(kind, _, _) => {
                 let style = frac_math_style(*kind, style);
                 match kind {
@@ -456,7 +457,7 @@ impl Engine<'_> {
                     }
                 }
                 Ok(Item {
-                    class: class_of(inner),
+                    class: class_of(inner, style),
                     bx,
                 })
             }
@@ -510,17 +511,29 @@ impl Engine<'_> {
                 bx: MathBox::empty(),
                 class: None,
             }),
-            MathNode::OverUnder(_base, over, under) => {
-                let mut b = self.take_box()?;
-                let mut needed = b.width.clone();
-                if let Some(_o) = over {
-                    needed = needed.max(&self.take_box()?.width);
+            MathNode::OverUnder(_, over, under) => {
+                let Item { bx, class } = self.take_item()?;
+                let top = over.as_ref().map(|_| self.take_box()).transpose()?;
+                let bottom = under.as_ref().map(|_| self.take_box()).transpose()?;
+                let label_width = top.iter().chain(&bottom)
+                    .fold(Dim::zero(), |width, label| width.max(&label.width));
+                let mut base = bx;
+                if matches!(base.content, BoxContent::Glyph { ch: '⟵' | '⟶' | '⟷', .. }) {
+                    // Keep the long glyph for short labels. For wider labels, use
+                    // the corresponding extensible arrow with a thin margin on both sides.
+                    let needed = label_width + space_width(6, &self.params, style);
+                    if needed > base.width {
+                        base = self.stretch_h(base, &needed, style)?;
+                    }
+                } else if label_width > base.width {
+                    base = self.stretch_h(base, &label_width, style)?;
                 }
-                if let Some(_u) = under {
-                    needed = needed.max(&self.take_box()?.width);
+                let mut result = self.stack_limits(base, top, bottom, style);
+                // Extensible arrows and annotated relations retain relation spacing.
+                if matches!(class, Some(AtomKind::Rel | AtomKind::Bin)) {
+                    result.class = class;
                 }
-                b = self.stretch_h(b, &needed, style)?;
-                self.attach_annotation(b, over.as_deref(), under.as_deref(), style)
+                Ok(result)
             }
             MathNode::Accent(base, kind) => self.accent(base, *kind, style),
             MathNode::CancelTo(value, expr) => self.cancelto(value, expr, style),
@@ -542,7 +555,7 @@ impl Engine<'_> {
             MathNode::Color(c, body) | MathNode::TextColor(c, body) => {
                 let inner = self.take_box()?;
                 Ok(Item {
-                    class: class_of(body),
+                    class: class_of(body, style),
                     bx: color_wrap(*c, inner),
                 })
             }
@@ -645,6 +658,9 @@ impl Engine<'_> {
     }
 
     fn math_group(&self, kind: MathGroup, style: MathStyle) -> Result<Item, Error> {
+        if kind == MathGroup::Normal {
+            return self.take_item();
+        }
         let body = self.take_box()?;
         if let MathGroup::Class(class, _) = kind {
             return Ok(Item { bx: body, class: Some(class) });
@@ -743,19 +759,32 @@ impl Engine<'_> {
                         "ldots" => {
                             kids.push(self.glyph(styled_char('\u{2026}', cur_style), style)?);
                         }
-                        "quad" => {
-                            kids.push(MathBox::kern(self.params.mu(style) * Dim::from_i64(18)));
-                        }
-                        "qquad" => {
-                            kids.push(MathBox::kern(self.params.mu(style) * Dim::from_i64(36)));
-                        }
-                        _ => {
-                            kids.push(MathBox::kern(self.params.mu(style) * Dim::from_i64(4)));
+                        name => {
+                            let units = match name {
+                                "thinspace" => 3,
+                                "medspace" => 4,
+                                "thickspace" => 5,
+                                "negthinspace" => -3,
+                                "negmedspace" => -4,
+                                "negthickspace" => -5,
+                                "enspace" => 9,
+                                "quad" => 18,
+                                "qquad" => 36,
+                                _ => 4,
+                            };
+                            kids.push(MathBox::kern(self.params.mu(style) * Dim::from_i64(units)));
                         }
                     },
                     TextItem::Nested(st, r) => {
                         stack.push((iter, cur_style));
-                        stack.push((r.items().iter(), *st));
+                        // Bold and italic text declarations change independent
+                        // font attributes. A normal run resets both.
+                        let nested_style = match (cur_style, *st) {
+                            (TextStyle::It | TextStyle::Boldsymbol, TextStyle::Bf)
+                            | (TextStyle::Bf | TextStyle::Boldsymbol, TextStyle::It) => TextStyle::Boldsymbol,
+                            _ => *st,
+                        };
+                        stack.push((r.items().iter(), nested_style));
                         break;
                     }
                     TextItem::Math(_) => {
@@ -808,6 +837,40 @@ impl Engine<'_> {
         )
     }
 
+    // amsmath joins two upright words with a thin math space. A literal
+    // \operatorname{liminf} must still use the exact user-supplied name.
+    fn operator_name(&self, spec: OperatorSpec<'_>, style: MathStyle) -> Result<MathBox, Error> {
+        let pair = match (spec.custom, spec.name) {
+            (false, "injlim") => ("inj", "lim"),
+            (false, "projlim") => ("proj", "lim"),
+            (false, "liminf") => ("lim", "inf"),
+            (false, "limsup") => ("lim", "sup"),
+            _ => return Ok(self.text_run(spec.name, TextStyle::Rm, style)?.bx),
+        };
+        Ok(MathBox::hpack(vec![
+            self.text_run(pair.0, TextStyle::Rm, style)?.bx,
+            MathBox::kern(self.space_dim(&SpaceKind::Thin, style)),
+            self.text_run(pair.1, TextStyle::Rm, style)?.bx,
+        ]))
+    }
+
+    // Keep the dotted integral a single operator: stacked limits center on
+    // the whole group and side scripts use the last integral's italic correction.
+    fn dotted_integral(&self, integral: MathBox, style: MathStyle) -> Result<MathBox, Error> {
+        let dots = if style.is_display() {
+            self.glyph('⋯', style)?
+        } else {
+            let dot = self.glyph('⋅', style)?;
+            let gap = if style.script_level() == 0 { Dim::ratio(3, 2) } else { Dim::one() };
+            let kern = MathBox::kern(self.params.mu(style) * gap);
+            MathBox::hpack(vec![dot.clone(), kern.clone(), dot.clone(), kern, dot])
+        };
+        let italic = integral.italic.clone();
+        let mut bx = MathBox::hpack(vec![integral.clone(), dots, integral]);
+        bx.italic = italic;
+        Ok(bx)
+    }
+
     fn operator(
         &self,
         spec: OperatorSpec<'_>,
@@ -832,9 +895,14 @@ impl Engine<'_> {
                 } else {
                     Dim::zero()
                 };
-                self.sized_glyph(ch, &min_height, style)?
+                let operator = self.sized_glyph(ch, &min_height, style)?;
+                if spec.name == "idotsint" {
+                    self.dotted_integral(operator, style)?
+                } else {
+                    operator
+                }
             }
-            None => self.text_run(spec.name, TextStyle::Rm, style)?.bx,
+            None => self.operator_name(spec, style)?,
         };
         if glyph.is_some() {
             let axis = &self.params.axis_height * &self.params.scale(style);
@@ -1030,46 +1098,36 @@ impl Engine<'_> {
 
         let bar = MathBox::rule(rad_b.width.clone(), thick.clone(), Dim::zero())
             .with_shift(&rad_b.height + &gap);
+        let mut height = &inner_ascent + &extra;
+        let mut depth = rad_b.depth.max(&surd_descent);
         let rad_col = MathBox {
             width: rad_b.width.clone(),
-            height: &inner_ascent + &extra,
+            height: height.clone(),
             depth: rad_b.depth.clone(),
             italic: Dim::zero(),
             shift: Dim::zero(),
-            content: BoxContent::Overlap(vec![bar, rad_b.clone()]),
+            content: BoxContent::Overlap(vec![bar, rad_b]),
         };
-        let mut kids = vec![surd, rad_col];
-        let mut width = {
-            let packed = MathBox::hpack(vec![kids[0].clone(), kids[1].clone()]);
-            packed.width.clone()
-        };
-        let mut height = &inner_ascent + &extra;
-        let mut depth = rad_b.depth.max(&surd_descent);
-        if let Some(_d) = deg {
+        let mut width = &surd.width + &rad_col.width;
+        let mut kids = Vec::with_capacity(if deg.is_some() { 5 } else { 2 });
+        if deg.is_some() {
             let db = self.take_box()?;
-            let before = &self.params.radical_kern_before_degree * &s;
-            let after = &self.params.radical_kern_after_degree * &s;
-            let pct = Dim::from_i64(i64::from(self.params.radical_degree_bottom_raise_percent))
-                / Dim::from_i64(100);
-
-            // radicalDegreeBottomRaisePercent is the height of the
-            // degree's ink bottom above the bottom of the radical sign.
-            let raise = &(&(&surd_span * &pct) - &surd_descent) + &db.depth;
+            // A narrow index must not pull the surd past the start of the index.
+            let before = (&self.params.radical_kern_before_degree * &s).clamp_nonneg();
+            let after = (&self.params.radical_kern_after_degree * &s).max(&(-db.width.clone()));
+            let pct = Dim::ratio(i64::from(self.params.radical_degree_bottom_raise_percent), 100);
+            // Keep one stroke of clearance above the hook. On STIX's short
+            // surds, the nominal degree position intersects the hook itself.
+            let raise = &surd_span * &pct - &surd_descent + &db.depth + &thick;
             height = height.max(&(&db.height + &raise));
             depth = depth.max(&(&db.depth - &raise).clamp_nonneg());
-            let deg_box = db.with_shift(raise);
-            kids = vec![
-                MathBox::kern(before),
-                deg_box,
-                MathBox::kern(after),
-                kids[0].clone(),
-                kids[1].clone(),
-            ];
-            width = {
-                let packed = MathBox::hpack(kids.clone());
-                packed.width.clone()
-            };
+            width = width + &before + &db.width + &after;
+            kids.push(MathBox::kern(before));
+            kids.push(db.with_shift(raise));
+            kids.push(MathBox::kern(after));
         }
+        kids.push(surd);
+        kids.push(rad_col);
         Ok(Item {
             class: Some(AtomKind::Inner),
             bx: MathBox {
@@ -1090,6 +1148,7 @@ impl Engine<'_> {
         sup: Option<&MathNode>,
         style: MathStyle,
     ) -> Result<Item, Error> {
+        let base = selected(base, style);
         if let Some(op) = base.bare_operator() {
             return self.operator(op, sub, sup, style);
         }
@@ -1406,12 +1465,78 @@ impl Engine<'_> {
     }
 
     fn assemble_h(&self, ch: char, gid: u16, needed: &Dim, style: MathStyle) -> Option<MathBox> {
-        let parts = self.font.horizontal_assembly_parts(gid);
+        let mut parts = self.font.horizontal_assembly_parts(gid);
         if parts.is_empty() {
-            return None;
+            // STIX has assemblies on the base arrows, not the long glyphs
+            // or their script alternates. Resolve the recipe before scaling.
+            let seed = match ch {
+                '⟵' => '←',
+                '⟶' => '→',
+                '⟷' => '↔',
+                '←' | '→' | '↔' | '⏞' | '⏟' => ch,
+                _ => return None,
+            };
+            let original = self.font.glyph(seed).ok()?.glyph_id;
+            if original == gid {
+                return None;
+            }
+            parts = self.font.horizontal_assembly_parts(original);
+            if parts.is_empty() {
+                return None;
+            }
         }
         let s = self.params.scale(style);
         let fu = |n: u16| Dim::from_font_units(i64::from(n), self.params.units_per_em) * &s;
+        // The straight shafts in STIX arrows and braces can be drawn once
+        // per span. Keep the real heads and cusp, even when a label would
+        // exceed the generic assembly's bounded number of repeated parts.
+        let straight = match (ch, parts.as_slice()) {
+            ('←' | '⟵', [(l, _, _, _, false), (m, _, _, _, true)]) => {
+                Some((Some(*l), *m, None, None))
+            }
+            ('→' | '⟶', [(m, _, _, _, true), (r, _, _, _, false)]) => {
+                Some((None, *m, None, Some(*r)))
+            }
+            ('↔' | '⟷', [(l, _, _, _, false), (m, _, _, _, true), (r, _, _, _, false)]) => {
+                Some((Some(*l), *m, None, Some(*r)))
+            }
+            ('⏞' | '⏟', [
+                (l, _, _, _, false), (a, _, _, _, true), (c, _, _, _, false),
+                (b, _, _, _, true), (r, _, _, _, false),
+            ]) if a == b => Some((Some(*l), *a, Some(*c), Some(*r))),
+            _ => None,
+        };
+        if let Some((left, shaft, center, right)) = straight {
+            let (bottom, top) = self.font.vertical_ink_bounds(shaft);
+            let thickness = Dim::from_font_units(top - bottom, self.params.units_per_em) * &s;
+            let bottom = Dim::from_font_units(bottom, self.params.units_per_em) * &s;
+            // Overlap the straight part of each glyph by one stroke width to
+            // avoid raster seams. A tail without a head keeps a 1mu bearing.
+            let end = |head| match head {
+                Some(id) => self.glyph_id(ch, id, style).ok(),
+                None => Some(MathBox::kern(self.params.mu(style) + &thickness)),
+            };
+            let left = end(left)?;
+            let right = end(right)?;
+            let remainder = needed - &left.width - &right.width;
+            let center = center.map(|id| self.glyph_id(ch, id, style)).transpose().ok()?;
+            let span = match &center {
+                Some(cusp) => (remainder - &cusp.width) / Dim::from_i64(2),
+                None => remainder,
+            };
+            let width = span + &thickness + &thickness;
+            if width > Dim::zero() && thickness > Dim::zero() {
+                let kern = MathBox::kern(-thickness.clone());
+                let bar = MathBox::rule(width, thickness, Dim::zero()).with_shift(bottom);
+                let mut kids = Vec::with_capacity(if center.is_some() { 9 } else { 5 });
+                kids.push(left);
+                if let Some(cusp) = center {
+                    kids.extend([kern.clone(), bar.clone(), kern.clone(), cusp]);
+                }
+                kids.extend([kern.clone(), bar, kern, right]);
+                return Some(shifted_hpack(kids));
+            }
+        }
         let sequence = |copies: u32| {
             let mut v = Vec::new();
             for &(id, start, end, adv, ext) in &parts {
@@ -1518,7 +1643,10 @@ impl Engine<'_> {
         );
 
         let italic = op.italic.clone();
-        let mut slot_width = Dim::zero();
+        // The negative kern before the script slot moves the lower branch
+        // left. Reserve the same amount inside the slot even for a narrow
+        // subscript, so the operator's top-right stroke stays in the SVG.
+        let mut slot_width = italic.clamp_nonneg();
         let mut slot_height = Dim::zero();
         let mut slot_depth = Dim::zero();
         let mut slot_children = Vec::new();
@@ -1583,19 +1711,22 @@ impl Engine<'_> {
         under: Option<&MathNode>,
         style: MathStyle,
     ) -> Result<Item, Error> {
+        let over_b = over.map(|_| self.take_box()).transpose()?;
+        let under_b = under.map(|_| self.take_box()).transpose()?;
+        Ok(self.stack_limits(op, over_b, under_b, style))
+    }
+
+    fn stack_limits(
+        &self,
+        op: MathBox,
+        over_b: Option<MathBox>,
+        under_b: Option<MathBox>,
+        style: MathStyle,
+    ) -> Item {
         let s = self.params.scale(style);
         let op_shift = op.shift.clone();
         let op_h = (&op.height + &op_shift).clamp_nonneg();
         let op_d = (&op.depth - &op_shift).clamp_nonneg();
-
-        let over_b = match over {
-            Some(_) => Some(self.take_box()?),
-            None => None,
-        };
-        let under_b = match under {
-            Some(_) => Some(self.take_box()?),
-            None => None,
-        };
 
         // TeX shifts stacked limits by half the nucleus italic correction
         // in opposite directions. Include this overhang in the SVG bounds.
@@ -1645,7 +1776,7 @@ impl Engine<'_> {
             kids.push(shift_x(ub, x).with_shift(-sh));
         }
 
-        Ok(Item {
+        Item {
             class: Some(AtomKind::Op),
             bx: MathBox {
                 width,
@@ -1655,80 +1786,46 @@ impl Engine<'_> {
                 shift: Dim::zero(),
                 content: BoxContent::Overlap(kids),
             },
-        })
-    }
-
-    fn attach_annotation(
-        &self,
-        op: MathBox,
-        over: Option<&MathNode>,
-        under: Option<&MathNode>,
-        style: MathStyle,
-    ) -> Result<Item, Error> {
-        let s = self.params.scale(style);
-        let op_h = op.height.clone();
-        let op_d = op.depth.clone();
-        let over_b = match over {
-            Some(_) => Some(self.take_box()?),
-            None => None,
-        };
-        let under_b = match under {
-            Some(_) => Some(self.take_box()?),
-            None => None,
-        };
-        let mut width = op.width.clone();
-        if let Some(ref o) = over_b {
-            width = width.max(&o.width);
         }
-        if let Some(ref u) = under_b {
-            width = width.max(&u.width);
-        }
-        let mut height = op_h.clone();
-        let mut depth = op_d.clone();
-        let mut kids = vec![center_in(op, &width)];
-        if let Some(ob) = over_b {
-            let gap = self.params.upper_limit_gap_min.clone() * &s;
-            let rise = self.params.upper_limit_baseline_rise_min.clone() * &s;
-            let extra = gap.max(&rise);
-            height = &height + &ob.height + &ob.depth + &extra;
-            let sh = &op_h + &extra + &ob.depth;
-            kids.push(center_in(ob, &width).with_shift(sh));
-        }
-        if let Some(ub) = under_b {
-            let gap = self.params.lower_limit_gap_min.clone() * &s;
-            let drop = self.params.lower_limit_baseline_drop_min.clone() * &s;
-            let extra = gap.max(&drop);
-            depth = &depth + &ub.height + &ub.depth + &extra;
-            let sh = -(&op_d + &extra + &ub.height);
-            kids.push(center_in(ub, &width).with_shift(sh));
-        }
-        Ok(Item {
-            class: Some(AtomKind::Op),
-            bx: MathBox {
-                width,
-                height,
-                depth,
-                italic: Dim::zero(),
-                shift: Dim::zero(),
-                content: BoxContent::Overlap(kids),
-            },
-        })
     }
 
     fn not_overlay(&self, base: &MathNode, b: MathBox, style: MathStyle) -> Result<Item, Error> {
+        // Prefer the face's negated glyph, keeping the original spacing class.
+        let class = class_of(base, style);
+        if let BoxContent::Glyph { ch, .. } = &b.content {
+            let negated = match ch {
+                '=' => Some('≠'), '≡' => Some('≢'), '∈' => Some('∉'), '∋' => Some('∌'),
+                '⊂' => Some('⊄'), '⊃' => Some('⊅'), '⊆' => Some('⊈'), '⊇' => Some('⊉'),
+                '∃' => Some('∄'), '≤' => Some('≰'), '≥' => Some('≱'),
+                _ => None,
+            };
+            if let Some(bx) = negated.and_then(|c| self.glyph(c, style).ok()) {
+                return Ok(Item { class, bx });
+            }
+        }
         let slash = match self.glyph('\u{0338}', style) {
             Ok(bx) => bx,
             Err(_) => self.glyph('/', style)?,
         };
-        let width = b.width.max(&slash.width);
+        // A combining slash is drawn to the left of its zero-width origin.
+        // Use its ink interval for centering and for the enclosing SVG bounds.
+        let ink = match &slash.content {
+            BoxContent::Glyph { glyph_id, scale, outline: None, .. } => self.font
+                .horizontal_ink(*glyph_id)
+                .map(|(left, right)| (left * scale, right * scale)),
+            _ => None,
+        };
+        let (left, right) = ink.unwrap_or_else(|| (Dim::zero(), slash.width.clone()));
+        let width = b.width.max(&(&right - &left));
         let two = Dim::from_i64(2);
         let b_axis = &(&b.height - &b.depth) / &two;
         let s_axis = &(&slash.height - &slash.depth) / &two;
         let raise = &b_axis - &s_axis;
-        let height = b.height.max(&(&slash.height + &raise).max(&slash.height));
+        let x = (&width - &left - &right) / &two;
+        let height = b.height.max(&(&slash.height + &raise));
         let depth = b.depth.max(&(&slash.depth - &raise).clamp_nonneg());
         Ok(Item {
-            class: class_of(base),
+            class,
             bx: MathBox {
                 width: width.clone(),
                 height,
@@ -1737,7 +1834,7 @@ impl Engine<'_> {
                 shift: Dim::zero(),
                 content: BoxContent::Overlap(vec![
                     center_in(b, &width),
-                    center_in(slash, &width).with_shift(raise),
+                    shift_x(slash, x).with_shift(raise),
                 ]),
             },
         })
@@ -2683,7 +2780,8 @@ impl Engine<'_> {
     ) -> Result<Item, Error> {
         let thick = self.params.fraction_rule_thickness.clone() * self.params.scale(style);
         let padding = self.tex_points_in_root_em(TEX_ARRAY_COLSEP_PT);
-        let row_sep = self.params.em(style) / Dim::from_i64(5);
+        let strut = Self::amsmath_strut(&self.tex_points_in_root_em(TEX_BASELINE_SKIP_PT));
+        let clearance = self.tex_points_in_root_em(TEX_LINE_SKIP_PT);
         let mut kinds = Vec::new();
         let mut data: Vec<Vec<MathBox>> = Vec::new();
         let mut ncols_data = 0;
@@ -2760,23 +2858,20 @@ impl Engine<'_> {
         let mut packed = Vec::new();
         let mut di = 0;
         let mut last_depth = Dim::zero();
-        for (kind, source) in kinds.into_iter().zip(rows) {
+        for (i, (kind, source)) in kinds.into_iter().zip(rows).enumerate() {
             match kind {
                 RowKind::Hline => {
                     packed.push(MathBox::rule(table_w.clone(), thick.clone(), Dim::zero()));
+                    last_depth = last_depth + &thick;
                 }
                 RowKind::Intertext(t) => {
                     if !packed.is_empty() {
-                        packed.push(sep_row(row_sep.clone()));
+                        packed.push(sep_row(clearance.clone()));
                     }
+                    last_depth = t.depth.clone();
                     packed.push(*t);
                 }
                 RowKind::Cells => {
-                    if !packed.is_empty()
-                        && !matches!(packed.last().map(|b| &b.content), Some(BoxContent::Rule))
-                    {
-                        packed.push(sep_row(row_sep.clone()));
-                    }
                     let row = &data[di];
                     let mut rh = Dim::zero();
                     let mut rd = Dim::zero();
@@ -2784,6 +2879,16 @@ impl Engine<'_> {
                         rh = rh.max(&c.height);
                         rd = rd.max(&c.depth);
                     }
+                    // A tall ascender can fill the entire strut. Leave ink clearance
+                    // below a horizontal rule and under each row, even for fractions.
+                    if i > 0 && matches!(rows[i - 1], EnvRow::Hline | EnvRow::Intertext(_)) {
+                        rh = rh + &clearance;
+                    }
+                    let gap = self.extra_gap(source, style);
+                    rh = rh.max(&strut.height);
+                    rd = (&rd + &clearance).max(&strut.depth) + gap.clamp_nonneg();
+                    // Include positive skips inside the data row so that | extends
+                    // to the next row. A negative skip overlaps existing rules.
                     let mut parts = Vec::new();
                     let mut dj = 0;
                     for (j, sp) in spec.iter().enumerate() {
@@ -2806,14 +2911,17 @@ impl Engine<'_> {
                         }
                         if right { parts.push(MathBox::kern(padding.clone())); }
                     }
+                    let mut packed_row = MathBox::hpack(parts);
+                    packed_row.height = rh;
+                    packed_row.depth = rd.clone();
                     last_depth = rd;
-                    packed.push(MathBox::hpack(parts));
+                    packed.push(packed_row);
+                    if gap.cmp(&Dim::zero()) == Some(Ordering::Less) {
+                        last_depth = last_depth + &gap;
+                        packed.push(sep_row(gap));
+                    }
                     di += 1;
                 }
-            }
-            let gap = self.extra_gap(source, style);
-            if !gap.is_zero() {
-                packed.push(sep_row(gap));
             }
         }
         Ok(Item {
@@ -3268,13 +3376,22 @@ fn include_vertical_ink(root: &mut MathBox) {
     root.depth = bottom;
 }
 
-fn class_of(n: &MathNode) -> Option<AtomKind> {
+fn selected(mut node: &MathNode, style: MathStyle) -> &MathNode {
+    while let MathNode::Choice(branches) = node {
+        node = &branches[style.choice_index()];
+    }
+    node
+}
+
+fn class_of(n: &MathNode, style: MathStyle) -> Option<AtomKind> {
     let mut n = n;
     loop {
         match n {
+            MathNode::Choice(branches) => n = &branches[style.choice_index()],
             MathNode::Atom(_, k) => return Some(*k),
             MathNode::Symbol(s) => return Some(symbol_class(s)),
             MathNode::Bmod => return Some(AtomKind::Bin),
+            MathNode::Group(MathGroup::Normal, body) => n = body,
             MathNode::Group(MathGroup::Class(class, _), _) => return Some(*class),
             MathNode::Group(MathGroup::Mod | MathGroup::Smash | MathGroup::SmashTop | MathGroup::SmashBottom, _)
             | MathNode::Rule(_) => return Some(AtomKind::Ord),
@@ -3324,12 +3441,26 @@ fn styled_atoms(
     items: &[MathNode],
     mut style: MathStyle,
 ) -> impl Iterator<Item = (&MathNode, MathStyle)> {
-    items.iter().filter_map(move |node| match node {
-        MathNode::Style(next) => {
-            style = *next;
-            None
+    // Splice the selected list into this row so that binary operators at a
+    // branch boundary see their actual neighbours. Empty branches add no atom.
+    let mut current = items.iter();
+    let mut pending = Vec::new();
+    std::iter::from_fn(move || loop {
+        let Some(node) = current.next() else {
+            current = pending.pop()?;
+            continue;
+        };
+        match node {
+            MathNode::Style(next) => style = *next,
+            MathNode::Choice(_) => match selected(node, style) {
+                MathNode::Row(branch) => {
+                    pending.push(current.clone());
+                    current = branch.iter();
+                }
+                atom => return Some((atom, style)),
+            },
+            _ => return Some((node, style)),
         }
-        _ => Some((node, style)),
     })
 }
 
@@ -3337,11 +3468,13 @@ fn operator_glyph(name: &str) -> Option<char> {
     match name {
         "sum" => Some('∑'),
         "prod" => Some('∏'),
-        "int" => Some('∫'),
+        "int" | "idotsint" => Some('∫'),
         "iint" => Some('∬'),
         "iiint" => Some('∭'),
+        "iiiint" => Some('⨌'),
         "oint" => Some('∮'),
         "oiint" => Some('∯'),
+        "oiiint" => Some('∰'),
         _ => single_glyph(name).filter(|ch| !ch.is_ascii_alphabetic()),
     }
 }

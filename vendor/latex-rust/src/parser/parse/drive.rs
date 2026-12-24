@@ -154,6 +154,7 @@ struct ListState {
     items: Vec<MathNode>,
     phase: ListPhase,
     color: Option<Color>,
+    font: Option<TextStyle>,
 }
 
 struct ParenState {
@@ -251,6 +252,7 @@ enum Cmd {
         parts: Vec<MathNode>,
         phase: One,
     },
+    Choice(Vec<MathNode>),
     Substack(Box<SubstackState>),
     Begin(Box<BeginState>),
 }
@@ -283,6 +285,7 @@ impl Kind {
             items: Vec::new(),
             phase: ListPhase::Scan,
             color: None,
+            font: None,
         }))
     }
 
@@ -407,7 +410,12 @@ fn step_list(
 ) -> Result<Step, ParseError> {
     match st.phase {
         ListPhase::WaitAtom => {
-            st.items.push(take_node(ready)?);
+            let node = take_node(ready)?;
+            if let Some(style) = st.font {
+                super::push_styled(&mut st.items, apply_text_style(node, style));
+            } else {
+                st.items.push(node);
+            }
             st.phase = ListPhase::Scan;
             return Ok(Step::Again);
         }
@@ -416,12 +424,27 @@ fn step_list(
             let Some(c) = st.color.take() else {
                 return Err(internal("color"));
             };
+            let rest = if let Some(style) = st.font { apply_text_style(rest, style) } else { rest };
             st.items.push(MathNode::Color(c, Box::new(rest)));
             return Ok(Step::Done(wrap_row(mem::take(&mut st.items))));
         }
         ListPhase::Scan => {}
     }
     parser.skip_ws();
+    // Old-style font switches apply to the remainder of this math list.
+    // Each group, environment cell and delimiter segment starts a fresh list.
+    if let Some(Token::Command(name)) = parser.peek() {
+        let declaration = match name.as_str() {
+            "bf" => Some(TextStyle::Bf),
+            "rm" => Some(TextStyle::Rm),
+            _ => None,
+        };
+        if let Some(style) = declaration {
+            st.font = Some(style);
+            parser.bump();
+            return Ok(Step::Again);
+        }
+    }
     let look = match parser.peek() {
         None => 0,
         Some(tok) if parser.is_stop(tok, st.stop) => 0,
@@ -1044,6 +1067,24 @@ fn step_cmd(
             phase,
         } => step_xarrow(parser, arrow, under, phase, ready),
         Cmd::Delim { open, parts, phase } => step_delim(parser, open, parts, phase, ready),
+        Cmd::Choice(branches) => {
+            if let Some(branch) = ready.take() {
+                branches.push(branch);
+            }
+            if branches.len() == 4 {
+                return Ok(Step::Done(MathNode::choice(mem::take(branches))));
+            }
+            // The token-level group rules can turn a braced list into a
+            // single delimiter, a font command, or an infix fraction.
+            let kind = match parser.peek_ws() {
+                Some(Token::Char('(' | ')' | '[' | ']')) => Kind::nucleus(),
+                Some(Token::Command(name)) if matches!(name.as_str(),
+                    "mathrm" | "mathbf" | "mathcal" | "mathit" | "mathsf" | "mathtt" | "frac" | "binom"
+                ) => Kind::nucleus(),
+                _ => Kind::arg_group(),
+            };
+            Ok(Step::Call(kind, true))
+        }
         Cmd::Substack(st) => step_substack(parser, st, ready),
         Cmd::Begin(st) => step_begin(parser, st, ready),
     }
@@ -1360,6 +1401,16 @@ fn finish_begin(parser: &mut super::Parser, st: &mut BeginState) -> Result<Step,
 
 #[inline(never)]
 fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseError> {
+    if let Some(kind) = IntegralKind::from_command(name) {
+        return Ok(Classified::Node(MathNode::Integral(kind, None, None)));
+    }
+    if let Some(style) = TextStyle::text_command(name) {
+        // Keep the old single-token forms such as \textbf x.
+        if style != TextStyle::Text && !matches!(parser.peek_ws(), Some(Token::TextArg(_))) {
+            return font(style);
+        }
+        return Ok(Classified::Node(parser.parse_text(style)?));
+    }
     if let Some(display) = operator_limits(name) {
         return Ok(Classified::Node(MathNode::Operator(
             name.to_owned(),
@@ -1455,20 +1506,21 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
             first: None,
             phase: Seq::First,
         })),
-        "mathrm" | "textrm" => font(TextStyle::Rm),
-        "mathbf" | "textbf" => font(TextStyle::Bf),
-        "mathit" | "textit" => font(TextStyle::It),
-        "mathsf" | "textsf" => font(TextStyle::Sf),
-        "mathtt" | "texttt" => font(TextStyle::Tt),
+        "mathnormal" => group(MathGroup::Normal),
+        "mathrm" => font(TextStyle::Rm),
+        "mathbf" => font(TextStyle::Bf),
+        "mathit" => font(TextStyle::It),
+        "mathsf" => font(TextStyle::Sf),
+        "mathtt" => font(TextStyle::Tt),
         "mathbb" => font(TextStyle::Bb),
         "mathcal" => font(TextStyle::Cal),
-        "mathfrak" => font(TextStyle::Frak),
+        "mathfrak" | "frak" => font(TextStyle::Frak),
         "mathscr" => font(TextStyle::Scr),
         "boldsymbol" => font(TextStyle::Boldsymbol),
         "pmb" => font(TextStyle::Pmb),
         "xrightarrow" => start_xarrow(parser, "longrightarrow"),
         "xleftarrow" => start_xarrow(parser, "longleftarrow"),
-        "text" | "mbox" => Ok(Classified::Node(parser.parse_text(TextStyle::Text)?)),
+        "xleftrightarrow" => start_xarrow(parser, "longleftrightarrow"),
         "bmod" => Ok(Classified::Node(MathNode::Bmod)),
         "pmod" => group(MathGroup::Pmod),
         "pod" => group(MathGroup::Pod),
@@ -1574,31 +1626,6 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
         }
         "sum" => Ok(Classified::Node(MathNode::Sum(None, None))),
         "prod" => Ok(Classified::Node(MathNode::Product(None, None))),
-        "int" => Ok(Classified::Node(MathNode::Integral(
-            IntegralKind::Int,
-            None,
-            None,
-        ))),
-        "iint" => Ok(Classified::Node(MathNode::Integral(
-            IntegralKind::Iint,
-            None,
-            None,
-        ))),
-        "iiint" => Ok(Classified::Node(MathNode::Integral(
-            IntegralKind::Iiint,
-            None,
-            None,
-        ))),
-        "oint" => Ok(Classified::Node(MathNode::Integral(
-            IntegralKind::Oint,
-            None,
-            None,
-        ))),
-        "oiint" => Ok(Classified::Node(MathNode::Integral(
-            IntegralKind::Oiint,
-            None,
-            None,
-        ))),
         "lim" => Ok(Classified::Node(MathNode::Limit(None))),
         "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl" | "biggr"
         | "Biggl" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
@@ -1634,6 +1661,7 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
             lines: Vec::new(),
             phase: SubPhase::Open,
         })))),
+        "mathchoice" => Ok(Classified::Cmd(Cmd::Choice(Vec::with_capacity(4)))),
         "displaystyle" => Ok(Classified::Node(MathNode::Style(MathStyle::Display))),
         "textstyle" => Ok(Classified::Node(MathNode::Style(MathStyle::Text))),
         "scriptstyle" => Ok(Classified::Node(MathNode::Style(MathStyle::Script))),

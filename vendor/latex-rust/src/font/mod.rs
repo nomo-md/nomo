@@ -317,7 +317,8 @@ impl MathFont {
         let advance_fu = self
             .advance_fu(gid_u16)
             .ok_or(FontError::MissingGlyph { ch })?;
-        let (height_fu, depth_fu) = self.ink_extents(gid_u16);
+        let (bottom, top) = self.vertical_ink_bounds(gid_u16);
+        let (height_fu, depth_fu) = (top.max(0), (-bottom).max(0));
         let upem = self.units_per_em;
         Ok(GlyphMetrics {
             ch,
@@ -344,16 +345,26 @@ impl MathFont {
         }
     }
 
-    fn ink_extents(&self, gid: u16) -> (i64, i64) {
+    /// Ink bounds in em for overlaid marks whose advance can be zero.
+    pub(crate) fn horizontal_ink(&self, gid: u16) -> Option<(Dim, Dim)> {
+        let metrics = self.face.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let bounds = metrics.bounds(GlyphId::new(u32::from(gid)))?;
+        Some((
+            Dim::from_font_units(trunc_i64(bounds.x_min), self.units_per_em),
+            Dim::from_font_units(trunc_i64(bounds.x_max), self.units_per_em),
+        ))
+    }
+
+    /// Signed bottom and top in font units. Extenders can lie wholly above
+    /// or below the baseline, so their actual thickness needs both bounds.
+    pub(crate) fn vertical_ink_bounds(&self, gid: u16) -> (i64, i64) {
         let metrics = self
             .face
             .glyph_metrics(Size::unscaled(), LocationRef::default());
         let Some(bounds) = metrics.bounds(GlyphId::new(u32::from(gid))) else {
             return (0, 0);
         };
-        let height = trunc_i64(bounds.y_max).max(0);
-        let depth = (-trunc_i64(bounds.y_min)).max(0);
-        (height, depth)
+        (trunc_i64(bounds.y_min), trunc_i64(bounds.y_max))
     }
 }
 

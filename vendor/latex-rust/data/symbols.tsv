@@ -34,6 +34,17 @@ glyph	category	kind	latex	description
 Φ	Greek	Symbol	\Phi	Greek capital Phi
 Ψ	Greek	Symbol	\Psi	Greek capital Psi
 Ω	Greek	Symbol	\Omega	Greek capital Omega
+𝛤	Greek	Symbol	\varGamma	Greek italic capital Gamma
+𝛥	Greek	Symbol	\varDelta	Greek italic capital Delta
+𝛩	Greek	Symbol	\varTheta	Greek italic capital Theta
+𝛬	Greek	Symbol	\varLambda	Greek italic capital Lambda
+𝛯	Greek	Symbol	\varXi	Greek italic capital Xi
+𝛱	Greek	Symbol	\varPi	Greek italic capital Pi
+𝛴	Greek	Symbol	\varSigma	Greek italic capital Sigma
+𝛶	Greek	Symbol	\varUpsilon	Greek italic capital Upsilon
+𝛷	Greek	Symbol	\varPhi	Greek italic capital Phi
+𝛹	Greek	Symbol	\varPsi	Greek italic capital Psi
+𝛺	Greek	Symbol	\varOmega	Greek italic capital Omega
 ε	Greek	Symbol	\varepsilon	Greek variant epsilon
 ϑ	Greek	Symbol	\vartheta	Greek variant theta
 ϖ	Greek	Symbol	\varpi	Greek variant pi
@@ -352,6 +363,7 @@ _	General	Symbol	\_	Underscore
 ∯	Calculus	Operator	\oiint	Double contour integral
 [ ]	General	Container	\xrightarrow{}	Extensible right arrow with label
 [ ]	General	Container	\xleftarrow{}	Extensible left arrow with label
+[ ]	General	Container	\xleftrightarrow{}	Extensible bidirectional arrow with label
 ∔	AMS	Symbol	\dotplus	Dot plus
 ⋋	AMS	Symbol	\leftthreetimes	Left three times
 ⋌	AMS	Symbol	\rightthreetimes	Right three times

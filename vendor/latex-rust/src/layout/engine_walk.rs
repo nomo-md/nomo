@@ -365,6 +365,7 @@ impl Engine<'_> {
     ) -> Result<Vec<ChildJob<'s>>, Error> {
         let mut jobs = Vec::new();
         match node {
+            MathNode::Choice(branches) => jobs.push(tree(&branches[style.choice_index()], style)),
             MathNode::Row(items) => {
                 for (item, local_style) in super::styled_atoms(items, style) {
                     jobs.push(tree(item, local_style));
@@ -433,19 +434,7 @@ impl Engine<'_> {
             MathNode::Limit(sub) => plan_limits(style, sub.as_deref(), None, &mut jobs),
             MathNode::OverUnder(base, over, under) => {
                 jobs.push(tree(base, style));
-                let script = style.into_script();
-                if let Some(over) = over {
-                    jobs.push(tree(over, script));
-                }
-                if let Some(under) = under {
-                    jobs.push(tree(under, script));
-                }
-                if let Some(over) = over {
-                    jobs.push(tree(over, script));
-                }
-                if let Some(under) = under {
-                    jobs.push(tree(under, script));
-                }
+                plan_limits(style, under.as_deref(), over.as_deref(), &mut jobs);
             }
             MathNode::Substack(lines) => {
                 for line in lines {
@@ -688,6 +677,7 @@ fn plan_scripts<'a>(
     exp: Option<&'a MathNode>,
     jobs: &mut Vec<ChildJob<'a>>,
 ) {
+    let base = super::selected(base, style);
     if base.bare_operator().is_none() {
         jobs.push(tree(base, style));
     }
