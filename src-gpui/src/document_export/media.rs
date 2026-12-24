@@ -214,13 +214,16 @@ impl Media<'_> {
         match image::guess_format(&bytes) {
             Ok(format) => {
                 let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-                let mut limits = image::Limits::default(); limits.max_alloc = Some(64 * 1024 * 1024);
-                limits.max_image_width = Some(16_384); limits.max_image_height = Some(16_384); reader.limits(limits);
+                reader.limits(crate::images::raster_limits(16_384));
                 let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
                 let (w, h) = decoder.dimensions();
-                if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16 * 1024 * 1024 || decoder.total_bytes() > 64 * 1024 * 1024 { return Err("图片解码超过预算".into()); }
+                if !crate::images::fits_raster_budget(&decoder, Some(format)) { return Err("图片解码超过预算".into()); }
                 let image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-                let image = if w.max(h) > 2048 { image.resize(2048, 2048, image::imageops::FilterType::Triangle) } else { image };
+                let image = if w.max(h) > 2048 {
+                    let scale = 2048.0 / f64::from(w.max(h));
+                    let side = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+                    crate::images::downsample(&image, side(w), side(h))
+                } else { image };
                 Ok(Bitmap { pixels: image.into_rgba8(), width: w as f32 * 0.75, height: h as f32 * 0.75 })
             },
             Err(_) => self.svg(&bytes, false),

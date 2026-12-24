@@ -262,11 +262,10 @@ fn validate_image_as(path: &Path, source_name: &Path) -> Result<(), String> {
         return crate::images::validate_svg(&encoded);
     }
     let mut reader=image::ImageReader::open(path).map_err(|e|e.to_string())?.with_guessed_format().map_err(|e|e.to_string())?;
-    let mut limits=image::Limits::default();limits.max_alloc=Some(crate::images::MAX_DECODE_BYTES);limits.max_image_width=Some(32768);limits.max_image_height=Some(32768);reader.limits(limits);
+    reader.limits(crate::images::raster_limits(32_768));
+    let format = reader.format();
     let decoder=reader.into_decoder().map_err(|e|format!("图片格式不支持或内容损坏：{e}"))?;
-    use image::ImageDecoder;
-    let (width,height)=decoder.dimensions();
-    if width==0 || height==0 || width>32768 || height>32768 || u64::from(width)*u64::from(height)>crate::images::MAX_INPUT_PIXELS || decoder.total_bytes()>crate::images::MAX_DECODE_BYTES {return Err("图片超过现有尺寸或解码资源预算".into());}
+    if !crate::images::fits_raster_budget(&decoder, format) {return Err("图片超过现有尺寸或解码资源预算".into());}
     drop(decoder);
     Ok(())
 }

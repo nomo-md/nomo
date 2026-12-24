@@ -460,6 +460,21 @@ fn nested_images_use_the_inner_url_without_changing_source() {
 }
 
 #[test]
+fn long_images_share_the_editor_decode_byte_checks() {
+    let request = WindowRequest::default();
+    let job = Job::new(&request, Format::Pdf);
+    let mut report = ExportReport::default();
+    let folder = Folder::new();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&vec![82; 1146 * 16380 * 3], 1146, 16380, image::ExtendedColorType::Rgb8).unwrap();
+    std::fs::write(folder.0.join("tall.jpg"), jpeg).unwrap();
+    let mut model = model::parse("![长图](tall.jpg)", &job, &mut report).unwrap();
+    let media = media::prepare(&mut model, Some(&folder.0.join("n.md")), &appearance(), &job, &mut report).unwrap();
+    assert_eq!(media.image_count(), 1, "{:?}", report.warnings);
+}
+
+#[test]
 fn network_media_is_explicit_and_canceled_preparation_stops() {
     let request = WindowRequest::default(); let job = Job::new(&request, Format::Pdf); let mut report = ExportReport::default();
     let mut model = model::parse("![远程图片](https://example.invalid/image.png)\n", &job, &mut report).unwrap();

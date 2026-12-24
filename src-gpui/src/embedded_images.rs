@@ -1,6 +1,6 @@
 //! Markdown 内嵌图片。路径键只包含摘要，原始数据随解析窗口释放。
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageDecoder, ImageFormat};
+use image::ImageFormat;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -38,7 +38,7 @@ pub fn extension(mime: &str) -> &str {
 }
 
 fn inspect(bytes: &[u8]) -> Result<&'static str, String> {
-    use crate::images::{MAX_DECODE_BYTES, MAX_INPUT_BYTES, MAX_INPUT_PIXELS};
+    use crate::images::MAX_INPUT_BYTES;
     if bytes.is_empty() || bytes.len() as u64 > MAX_INPUT_BYTES {
         return Err("图片为空或超过现有图片输入预算".into());
     }
@@ -58,18 +58,9 @@ fn inspect(bytes: &[u8]) -> Result<&'static str, String> {
         }
     };
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    limits.max_image_width = Some(32768);
-    limits.max_image_height = Some(32768);
-    reader.limits(limits);
+    reader.limits(crate::images::raster_limits(32_768));
     let decoder = reader.into_decoder().map_err(|_| "图片内容损坏")?;
-    let (w, h) = decoder.dimensions();
-    if w == 0
-        || h == 0
-        || u64::from(w) * u64::from(h) > MAX_INPUT_PIXELS
-        || decoder.total_bytes() > MAX_DECODE_BYTES
-    {
+    if !crate::images::fits_raster_budget(&decoder, Some(format)) {
         return Err("图片超过现有尺寸或解码资源预算".into());
     }
     Ok(mime)

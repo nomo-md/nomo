@@ -1,11 +1,11 @@
 //! 图片的异步解码与有界缓存（GPUI 全局状态）。
 //!
-//! 解码前检查输入预算；后台任务和排队数量有界，按最长边和像素数缩小后上传；
+//! 解码前检查输入预算；普通图限制上传大小，长图在预览之上按可见区域请求高清块。
 //! 缓存按估算字节淘汰最久未用的条目。解码完成后递增 `generation` 并刷新窗口，
 //! 语义视图把 generation 纳入含图片块的布局缓存键，从而在尺寸就绪后重排。
 
 use gpui::{App, Global, RenderImage, Task};
-use image::{Frame, ImageDecoder, imageops::FilterType};
+use image::{Frame, ImageDecoder};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
@@ -17,17 +17,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod animation;
 mod gif;
+mod tiles;
 
-/// 解码宽度上限：2× 视网膜屏下约 1200 逻辑像素，足够正文宽度使用。
+/// 普通位图和整图预览的最长边上限，2× 屏下约 1200 逻辑像素。
 const MAX_DECODE_WIDTH: u32 = 2400;
-/// 位图缓存总量上限（BGRA 字节）。
+/// 共享 CPU 缓存上限，涵盖预览、长图原始像素和图块、压缩源、动画工作集。
 const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
-pub(crate) const MAX_INPUT_PIXELS: u64 = 16 * 1024 * 1024;
-pub(crate) const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+// GIF 合成画布和 SVG 栅格化仍按像素数保护。静态位图按实际颜色格式的字节数检查。
+const MAX_INPUT_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BITMAP_PIXELS: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DECODERS: usize = 2;
+// 两个后台解码槽各自限制缩放时同时存活的主要缓冲，不占用对方的额度。
+const RESIZE_WORK_PER_JOB: u64 = 192 * 1024 * 1024 / MAX_DECODERS as u64;
 const MAX_QUEUED: usize = 64;
 const MAX_ENTRIES: usize = 512;
 const MAX_METADATA_BYTES: usize = 512 * 1024;
@@ -82,10 +86,29 @@ fn file_failure(error: std::io::Error) -> Failure {
     }
 }
 type Decoded = (Arc<RenderImage>, u32, u32, usize);
+
+/// 图块和动图在后台使用同一套计费。关闭资源后，最后一个在途任务退出时才归还额度。
+struct Reservation {
+    total: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Reservation {
+    fn new(total: Arc<AtomicUsize>, bytes: usize) -> Arc<Self> {
+        total.fetch_add(bytes, Ordering::Relaxed);
+        Arc::new(Self { total, bytes })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) { self.total.fetch_sub(self.bytes, Ordering::Relaxed); }
+}
+
 struct Loaded {
     bitmap: Decoded,
     stamp: Option<FileStamp>,
     gif: Option<gif::Source>,
+    tiled: Option<tiles::Source>,
 }
 impl Loaded {
     fn cacheable_gif(&self) -> Option<&gif::Source> {
@@ -95,7 +118,7 @@ impl Loaded {
     }
 }
 impl From<Decoded> for Loaded {
-    fn from(bitmap: Decoded) -> Self { Self { bitmap, stamp: None, gif: None } }
+    fn from(bitmap: Decoded) -> Self { Self { bitmap, stamp: None, gif: None, tiled: None } }
 }
 
 enum Entry {
@@ -103,7 +126,7 @@ enum Entry {
     Loading(u64),
     Retrying { at: Instant, attempt: usize },
     /// `used` 用 Cell 记录访问时钟，使绘制阶段只需共享借用即可更新 LRU 顺序。
-    Ready { image: Arc<RenderImage>, width: u32, height: u32, bytes: usize, used: Cell<u64>, version: u64, stamp: Option<FileStamp>, notice: Option<Failure>, gif: Option<animation::CachedGif> },
+    Ready { image: Arc<RenderImage>, width: u32, height: u32, bytes: usize, used: Cell<u64>, version: u64, stamp: Option<FileStamp>, notice: Option<Failure>, gif: Option<animation::CachedGif>, tiled: Option<Box<tiles::Tiled>> },
     Failed { failure: CachedFailure, used: Cell<u64> },
 }
 
@@ -116,6 +139,8 @@ pub struct ImageStore {
     queued: VecDeque<PathBuf>,
     running: usize,
     next_request: u64,
+    tile_queue: RefCell<VecDeque<PathBuf>>,
+    tile_bytes: Arc<AtomicUsize>,
     animations: HashMap<PathBuf, animation::Playback>,
     animation_bytes: Arc<AtomicUsize>,
     animation_queue: RefCell<VecDeque<(PathBuf, u64)>>,
@@ -123,7 +148,7 @@ pub struct ImageStore {
     animation_scheduler: Rc<animation::Scheduler>,
     #[cfg(feature = "automation")]
     animation_frames: Cell<u64>,
-    retired_animations: Vec<Arc<RenderImage>>,
+    retired_images: Vec<Arc<RenderImage>>,
     failures: HashMap<u64, CachedFailure>,
     failure_order: VecDeque<(u64, u64)>,
     retry_wakeup: Option<(Instant, Task<()>)>,
@@ -139,15 +164,23 @@ impl ImageStore {
     #[cfg(feature = "automation")]
     pub(crate) fn automation_state(&self) -> serde_json::Value {
         serde_json::json!({"entries":self.entries.len(),"decodedBytes":self.bytes,"metadataBytes":self.metadata_bytes,
+            "tiledBytes":self.tile_bytes.load(Ordering::Relaxed),"tileCount":self.entries.values().map(|e| match e {
+                Entry::Ready { tiled: Some(tiled), .. } => tiled.count(), _ => 0
+            }).sum::<usize>(),
             "animationReservedBytes":self.animation_bytes.load(Ordering::Relaxed),"animations":self.animations.len(),
             "animationFrames":self.animation_frames.get(),
             "visibleAnimations":self.animations.keys().filter(|path| self.gif(path).is_some_and(animation::CachedGif::is_visible)).count(),
             "gifPosters":self.entries.values().filter(|entry| matches!(entry, Entry::Ready { gif: Some(_), .. })).count(),
-            "pending":self.running+self.queued.len()+self.entries.values().filter(|e|matches!(e,Entry::Retrying{..})).count(),
+            "pending":self.running+self.queued.len()+self.tile_queue.borrow().len()+self.entries.values().filter(|e|matches!(e,Entry::Retrying{..})).count(),
             "failed":self.entries.values().filter(|e|matches!(e,Entry::Failed{..})).count(),
-            "scope":"process CPU cache; decodedBytes is static/poster bitmaps; animationReservedBytes includes bounded working sets and compressed sources; excludes GPU"})
+            "scope":"process CPU cache; decodedBytes covers previews and ordinary bitmaps; tiledBytes and animationReservedBytes include their sources and in-flight reservations; excludes GPU"})
     }
-    fn cache_bytes(&self) -> usize { self.bytes + self.animation_bytes.load(Ordering::Relaxed) }
+    fn cache_bytes(&self) -> usize {
+        self.bytes + self.animation_bytes.load(Ordering::Relaxed) + self.tile_bytes.load(Ordering::Relaxed)
+    }
+    fn queue_full(&self) -> bool {
+        self.queued.len() + self.animation_queue.borrow().len() + self.tile_queue.borrow().len() >= MAX_QUEUED
+    }
     fn gif(&self, path: &Path) -> Option<&animation::CachedGif> {
         match self.entries.get(path) {
             Some(Entry::Ready { gif, .. }) => gif.as_ref(),
@@ -214,12 +247,44 @@ impl ImageStore {
         }
     }
 
-    /// 仅实际可见绘制调用；尺寸／复制等查询继续使用 image() 的静态首帧。
+    pub(crate) fn copy_png(&self, path: &Path) -> Option<impl FnOnce() -> Result<Vec<u8>, String> + Send + use<>> {
+        let image = self.image(path)?;
+        let original = match self.entries.get(path) {
+            Some(Entry::Ready { tiled: Some(tiled), .. }) => Some(tiled.copy_png()),
+            _ => None,
+        };
+        Some(move || {
+            use image::ImageEncoder;
+            if let Some(encode) = original { return encode(); }
+            let bytes = image.as_bytes(0).ok_or("图片数据不可用")?;
+            if bytes.len() > MAX_DECODE_BYTES as usize { return Err("图片超过复制预算（64 MiB）".into()); }
+            let mut rgba = bytes.to_vec();
+            for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            let size = image.size(0);
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&rgba, size.width.0 as u32, size.height.0 as u32, image::ExtendedColorType::Rgba8)
+                .map_err(|_| "无法编码图片")?;
+            Ok(png)
+        })
+    }
+
+    /// 仅实际可见绘制调用，尺寸查询和静态预览不启动高清块或播放任务。
     pub fn paint_frame(&self, path: &Path, poster: Arc<RenderImage>, bounds: gpui::Bounds<gpui::Pixels>,
         corners: gpui::Corners<gpui::Pixels>, window: &mut gpui::Window, cx: &App) {
+        if bounds.intersect(&window.content_mask().bounds).is_empty() { return; }
+        if let Some(Entry::Ready { tiled: Some(tiled), .. }) = self.entries.get(path)
+            && tiled.paint(&poster, bounds, corners, window)
+        {
+            if tiled.needs_work() && !self.queue_full() {
+                self.tile_queue.borrow_mut().push_back(path.to_owned());
+                tiled.queued.set(true);
+                self.animation_scheduler.schedule(&cx.to_async());
+            }
+            return;
+        }
         let image = if let Some(Entry::Ready { version, gif: Some(gif), .. }) = self.entries.get(path)
             && window.is_visible() && !crate::ui::popup::reduced_motion(cx)
-            && !bounds.intersect(&window.content_mask().bounds).is_empty()
         {
             gif.observe(self, poster.id, window, cx);
             let frame = if let Some(playback) = self.animations.get(path) {
@@ -256,10 +321,14 @@ impl ImageStore {
     }
 
     fn remove(&mut self, path: &Path) -> Option<Entry> {
-        let entry = self.entries.remove(path)?;
+        let mut entry = self.entries.remove(path)?;
+        if let Entry::Ready { tiled: Some(tiled), .. } = &mut entry {
+            self.tile_queue.get_mut().retain(|key| key != path);
+            tiled.retire(&mut self.retired_images);
+        }
         if let Some(playback) = self.animations.remove(path) {
             let current = playback.current();
-            if !matches!(&entry, Entry::Ready { image, .. } if Arc::ptr_eq(image, &current)) { self.retired_animations.push(current); }
+            if !matches!(&entry, Entry::Ready { image, .. } if Arc::ptr_eq(image, &current)) { self.retired_images.push(current); }
         }
         self.animation_queue.get_mut().retain(|(key, _)| key != path);
         self.waiting_animations.retain(|(key, _)| key != path);
@@ -278,7 +347,7 @@ impl ImageStore {
         self.queued.retain(|path| matches!(self.entries.get(path), Some(Entry::Queued)));
         if self.entries.is_empty() { self.failures.clear(); self.failure_order.clear(); }
         self.generation = self.generation.wrapping_add(1);
-        retired.append(&mut self.retired_animations);
+        retired.append(&mut self.retired_images);
         retired
     }
     fn complete_loaded(&mut self, path: PathBuf, request: u64, attempt: usize, loaded: Result<Loaded, LoadFailure>, now: Instant) -> Vec<Arc<RenderImage>> {
@@ -300,8 +369,12 @@ impl ImageStore {
         };
         let cacheable_gif = loaded.cacheable_gif().is_some();
         let mut retired = self.insert(path.clone(), Ok(loaded.bitmap));
-        if let Some(Entry::Ready { notice, stamp, gif, .. }) = self.entries.get_mut(&path) {
+        let free = MAX_CACHE_BYTES.saturating_sub(self.cache_bytes());
+        if let Some(Entry::Ready { notice, stamp, gif, tiled, .. }) = self.entries.get_mut(&path) {
             *stamp = loaded.stamp;
+            if let Some(source) = loaded.tiled {
+                *tiled = Some(Box::new(tiles::Tiled::new(source, &self.tile_bytes, free)));
+            }
             if let Some(source) = loaded.gif {
                 if cacheable_gif {
                     *gif = Some(animation::CachedGif::new(source, self.animation_bytes.clone()));
@@ -313,7 +386,7 @@ impl ImageStore {
         while self.cache_bytes() > MAX_CACHE_BYTES {
             if !self.evict_oldest(&mut retired) { break; }
         }
-        retired.append(&mut self.retired_animations);
+        retired.append(&mut self.retired_images);
         retired
     }
     fn next_retry(&self) -> Option<(Instant, &Path, usize)> {
@@ -332,7 +405,7 @@ impl ImageStore {
         true
     }
     fn enqueue(&mut self, path: PathBuf, retired: &mut Vec<Arc<RenderImage>>) {
-        if self.is_pending_or_known(&path) || self.queued.len() + self.animation_queue.borrow().len() >= MAX_QUEUED { return; }
+        if self.is_pending_or_known(&path) || self.queue_full() { return; }
         self.remove(&path);
         self.failures.remove(&Self::path_key(&path));
         let cost = Self::metadata_cost(&path);
@@ -357,7 +430,7 @@ impl ImageStore {
             Ok((image, width, height, bytes)) => {
                 self.failures.remove(&Self::path_key(&path));
                 self.bytes += bytes;
-                self.entries.insert(path, Entry::Ready { image, width, height, bytes, used: Cell::new(self.clock.get()), version: self.generation, stamp: None, notice: None, gif: None });
+                self.entries.insert(path, Entry::Ready { image, width, height, bytes, used: Cell::new(self.clock.get()), version: self.generation, stamp: None, notice: None, gif: None, tiled: None });
                 while self.cache_bytes() > MAX_CACHE_BYTES {
                     if !self.evict_oldest(&mut retired) { break; }
                 }
@@ -371,7 +444,7 @@ impl ImageStore {
         while self.entries.len() > MAX_ENTRIES || self.metadata_bytes > MAX_METADATA_BYTES {
             if !self.evict_oldest(&mut retired) { break; }
         }
-        retired.append(&mut self.retired_animations);
+        retired.append(&mut self.retired_images);
         retired
     }
 }
@@ -384,7 +457,7 @@ pub(crate) fn invalidate(path: &Path, cx: &mut App) {
     if entry.is_none() && !failed { return; }
     store.queued.retain(|queued| queued != path);
     store.generation = store.generation.wrapping_add(1);
-    let retired = std::mem::take(&mut store.retired_animations);
+    let retired = std::mem::take(&mut store.retired_images);
     if let Some(Entry::Ready { image, .. }) = entry { cx.drop_image(image, None); }
     for image in retired { cx.drop_image(image, None); }
     cx.refresh_windows();
@@ -457,15 +530,21 @@ pub fn request(paths: Vec<PathBuf>, cx: &mut App) {
     for path in paths {
         cx.global_mut::<ImageStore>().enqueue(path, &mut retired);
     }
-    retired.append(&mut cx.global_mut::<ImageStore>().retired_animations);
+    retired.append(&mut cx.global_mut::<ImageStore>().retired_images);
     for image in retired { cx.drop_image(image, None); }
     start_pending(cx);
 }
 
+fn make_room(bytes: usize, cx: &mut App) -> bool {
+    tiles::reclaim(bytes, cx);
+    animation::make_room(bytes, cx)
+}
+
 fn start_pending(cx: &mut App) {
     loop {
+        if cx.global::<ImageStore>().running >= MAX_DECODERS { break; }
+        if tiles::start_pending(cx) { continue; }
         let store = cx.global_mut::<ImageStore>();
-        if store.running >= MAX_DECODERS { break; }
         let job = store.queued.pop_front().map(|path| (path, 0)).or_else(|| {
             store.next_retry().filter(|(at, _, _)| *at <= Instant::now())
                 .map(|(_, path, attempt)| (path.to_path_buf(), attempt))
@@ -498,8 +577,9 @@ fn start_pending(cx: &mut App) {
                 if let Ok(loaded) = &decoded
                     && matches!(cx.global::<ImageStore>().entries.get(&path), Some(Entry::Loading(current)) if *current == request)
                 {
-                    let bytes = loaded.bitmap.3 + loaded.cacheable_gif().map_or(0, gif::Source::encoded_bytes);
-                    animation::make_room(bytes, cx);
+                    let bytes = loaded.bitmap.3 + loaded.cacheable_gif().map_or(0, gif::Source::encoded_bytes)
+                        + loaded.tiled.as_ref().map_or(0, tiles::Source::bytes);
+                    make_room(bytes, cx);
                 }
                 let store = cx.global_mut::<ImageStore>();
                 store.running -= 1;
@@ -637,6 +717,44 @@ fn decode(path: &Path) -> Result<Loaded, LoadFailure> {
     Ok(loaded)
 }
 
+pub(crate) fn raster_limits(max_side: u32) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits
+}
+
+pub(crate) fn fits_raster_budget(decoder: &impl ImageDecoder, format: Option<image::ImageFormat>) -> bool {
+    let (width, height) = decoder.dimensions();
+    (1..=32_768).contains(&width) && (1..=32_768).contains(&height)
+        && decoder.total_bytes() <= MAX_DECODE_BYTES
+        && (format != Some(image::ImageFormat::Gif) || u64::from(width) * u64::from(height) <= MAX_INPUT_PIXELS)
+}
+
+/// image 的 Triangle 会先分配原宽 × 目标高的四通道浮点中间图。
+/// 空间不足时用直接按区域取平均的缩略算法，不因临时缓冲过大而拒绝原图。
+pub(crate) fn downsample(image: &image::DynamicImage, width: u32, height: u32) -> image::DynamicImage {
+    let pixels = u64::from(width) * u64::from(height);
+    let scratch = u64::from(image.width()) * u64::from(height) * 16;
+    let output = pixels * u64::from(image.color().bytes_per_pixel());
+    if image.as_bytes().len() as u64 + scratch + output <= RESIZE_WORK_PER_JOB {
+        image.resize_exact(width, height, image::imageops::FilterType::Triangle)
+    } else {
+        image.thumbnail_exact(width, height)
+    }
+}
+
+fn decode_raster(encoded: &[u8]) -> Result<image::DynamicImage, Failure> {
+    let mut reader = image::ImageReader::new(Cursor::new(encoded)).with_guessed_format().map_err(|_| Failure::Decode)?;
+    reader.limits(raster_limits(32_768));
+    let format = reader.format();
+    let error = |error| if matches!(error, image::ImageError::Limits(_)) { Failure::Budget } else { Failure::Decode };
+    let decoder = reader.into_decoder().map_err(error)?;
+    if !fits_raster_budget(&decoder, format) { return Err(Failure::Budget); }
+    image::DynamicImage::from_decoder(decoder).map_err(error)
+}
+
 fn decode_bytes(encoded: Vec<u8>) -> Result<Loaded, Failure> {
     if encoded.len() as u64 > MAX_INPUT_BYTES { return Err(Failure::Budget); }
     if encoded.starts_with(b"GIF87a") || encoded.starts_with(b"GIF89a") {
@@ -645,34 +763,33 @@ fn decode_bytes(encoded: Vec<u8>) -> Result<Loaded, Failure> {
     if std::str::from_utf8(&encoded).is_ok_and(|text| text.trim_start_matches('\u{feff}').trim_start().starts_with('<')) {
         return decode_svg(&encoded).map(Loaded::from);
     }
-    let mut reader = image::ImageReader::new(Cursor::new(encoded)).with_guessed_format().map_err(|_| Failure::Decode)?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    limits.max_image_width = Some(32_768);
-    limits.max_image_height = Some(32_768);
-    reader.limits(limits);
-    let error = |error| if matches!(error, image::ImageError::Limits(_)) { Failure::Budget } else { Failure::Decode };
-    let decoder = reader.into_decoder().map_err(error)?;
-    let (width, height) = decoder.dimensions();
+    let image = decode_raster(&encoded)?;
+    let (width, height) = (image.width(), image.height());
     let pixels = u64::from(width) * u64::from(height);
-    if pixels == 0 || pixels > MAX_INPUT_PIXELS || decoder.total_bytes() > MAX_DECODE_BYTES { return Err(Failure::Budget); }
-    let image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     let scale = (MAX_DECODE_WIDTH as f64 / width.max(height) as f64).min((MAX_BITMAP_PIXELS as f64 / pixels as f64).sqrt()).min(1.0);
-    let image = if scale < 1.0 { image.resize_exact((width as f64 * scale).floor().max(1.0) as u32, (height as f64 * scale).floor().max(1.0) as u32, FilterType::Triangle) } else { image };
-    let mut buffer = image.into_rgba8();
-    // GPUI 的图片纹理为 BGRA。
-    for pixel in buffer.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    let bytes = buffer.len();
-    let render = RenderImage::new(vec![Frame::new(buffer)]);
-    Ok((Arc::new(render), width, height, bytes).into())
+    let (preview, tiled) = if scale < 1.0 {
+        let w = (width as f64 * scale).floor().max(1.0) as u32;
+        let h = (height as f64 * scale).floor().max(1.0) as u32;
+        if tiles::needed(width, height) {
+            let preview = image.thumbnail_exact(w, h);
+            (preview, Some(tiles::Source::new(encoded, image)))
+        } else {
+            (downsample(&image, w, h), None)
+        }
+    } else { (image, None) };
+    let bytes = preview.width() as usize * preview.height() as usize * 4;
+    Ok(Loaded { bitmap: (render_image(preview.into_rgba8()), width, height, bytes), stamp: None, gif: None, tiled })
+}
+
+fn render_image(mut buffer: image::RgbaImage) -> Arc<RenderImage> {
+    for pixel in buffer.chunks_exact_mut(4) { pixel.swap(0, 2); }
+    Arc::new(RenderImage::new(vec![Frame::new(buffer)]))
 }
 
 fn decode_gif(encoded: Vec<u8>) -> Result<Loaded, Failure> {
     let gif = gif::decode(encoded)?;
     let bytes = gif.first.buffer().len();
-    Ok(Loaded { stamp: None, bitmap: (Arc::new(RenderImage::new(vec![gif.first])), gif.width, gif.height, bytes), gif: Some(gif.source) })
+    Ok(Loaded { stamp: None, bitmap: (Arc::new(RenderImage::new(vec![gif.first])), gif.width, gif.height, bytes), gif: Some(gif.source), tiled: None })
 }
 
 fn svg_tree(encoded: &[u8]) -> Result<resvg::usvg::Tree, Failure> {

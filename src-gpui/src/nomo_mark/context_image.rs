@@ -187,24 +187,12 @@ impl NomoMark {
             MenuAction::ImagePath => self.context_copy_text(&resolved.map_or(properties.src, |path| path.to_string_lossy().into_owned()), cx),
             MenuAction::ImageCopy => {
                 let Some(path) = resolved else { self.error(ControlError::Unsupported("无法解析图片路径".into()), cx); return; };
-                let Some(image) = cx.global::<ImageStore>().image(&path) else {
+                let Some(encode) = cx.global::<ImageStore>().copy_png(&path) else {
                     crate::images::request(vec![path], cx);
                     self.error(ControlError::NeedsContext("图片尚未加载完成，请稍后重试复制".into()), cx); return;
                 };
-                // 复用已解码首帧；显式复制最多产生 64 MiB 临时像素，编码离开输入线程。
-                if image.as_bytes(0).is_none_or(|bytes| bytes.len() > 64 * 1024 * 1024) {
-                    self.error(ControlError::Unsupported("图片超过复制预算（64 MiB）".into()), cx); return;
-                }
                 let identity = self.host.parsed.identity.clone();
-                let task = cx.background_executor().spawn(async move {
-                    use image::ImageEncoder;
-                    let mut rgba = image.as_bytes(0).ok_or("图片数据不可用")?.to_vec();
-                    for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
-                    let size = image.size(0);
-                    let mut png = Vec::new();
-                    image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba, size.width.0 as u32, size.height.0 as u32, image::ExtendedColorType::Rgba8).map_err(|_| "无法编码图片")?;
-                    Ok::<_, &'static str>(png)
-                });
+                let task = cx.background_executor().spawn(async move { encode() });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     let _ = this.update(cx, |view, cx| {

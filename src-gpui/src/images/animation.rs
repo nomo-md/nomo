@@ -1,5 +1,5 @@
 //! 可见绘制驱动的有界播放器。任务只持有资源键和解码状态，不持有文档或视图。
-use super::{Entry, ImageStore, gif::{GifStream, Source}};
+use super::{Entry, ImageStore, Reservation, gif::{GifStream, Source}};
 use gpui::{AnyWindowHandle, App, AsyncApp, ElementId, ImageId, RenderImage, Task, Window};
 use image::Frame;
 use std::{cell::{Cell, RefCell}, collections::VecDeque, path::Path, rc::Rc, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::{Duration, Instant}};
@@ -23,7 +23,7 @@ impl Scheduler {
         if self.waiting_for_budget.get() { self.retry_waiting.set(true); }
     }
 
-    fn schedule(&self, cx: &AsyncApp) {
+    pub(super) fn schedule(&self, cx: &AsyncApp) {
         if self.scheduled.replace(true) { return; }
         cx.spawn(async |cx| {
             cx.update(|cx| {
@@ -35,8 +35,8 @@ impl Scheduler {
 }
 
 pub(super) fn enqueue(store: &ImageStore, path: &Path, version: u64, cx: &App) -> bool {
+    if store.queue_full() { return false; }
     let mut queue = store.animation_queue.borrow_mut();
-    if queue.len() + store.queued.len() >= super::MAX_QUEUED { return false; }
     queue.push_back((path.to_owned(), version));
     store.animation_scheduler.schedule(&cx.to_async());
     true
@@ -82,21 +82,6 @@ impl Drop for VisibleGif {
             self.scheduler.schedule(&self.cx);
         }
     }
-}
-
-/// 关闭资源后，在途解码／待回收帧仍持有额度，直到最后一个持有者退出。
-struct Reservation {
-    total: Arc<AtomicUsize>,
-    bytes: usize,
-}
-impl Reservation {
-    fn new(total: Arc<AtomicUsize>, bytes: usize) -> Arc<Self> {
-        total.fetch_add(bytes, Ordering::Relaxed);
-        Arc::new(Self { total, bytes })
-    }
-}
-impl Drop for Reservation {
-    fn drop(&mut self) { self.total.fetch_sub(self.bytes, Ordering::Relaxed); }
 }
 
 pub(super) struct Playback {
@@ -299,7 +284,7 @@ pub(super) fn start_pending(cx: &mut App) -> bool {
         if reduced || !gif.is_visible() { continue; }
         let starting = !store.animations.contains_key(&path);
         let bytes = gif.source.playback_bytes();
-        if starting && !make_room(bytes, cx) {
+        if starting && !super::make_room(bytes, cx) {
             let store = cx.global_mut::<ImageStore>();
             store.gif(&path).unwrap().queued.set(true);
             store.waiting_animations.push_back((path, version));
