@@ -515,4 +515,6 @@ fn set_menus(cx: &mut App) {
             ],
         },
     ]);
+    #[cfg(target_os = "macos")]
+    ui::chrome::ViewMenuState::native_menu_installed(cx);
 }

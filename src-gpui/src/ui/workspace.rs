@@ -78,7 +78,8 @@ actions!(
         ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         ToggleCompactMode, ToggleFocusMode,
         BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
-        ResetOutlinePosition, ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
+        OutlineRight, OutlineLeftTabs, OutlineLeftSplit, ResetOutlinePosition,
+        ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
         Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, ClearFormatting, Paragraph, Quote, BulletList, OrderedList, TaskList, CodeBlock, Table,
         MathBlock, InsertImage, InsertFootnote, InsertToc, InsertCallout, InsertDetails, BlockComment, EditFrontMatter, Rule, PromoteHeading, DemoteHeading, OpenSettings, OpenCommunity, ReportIssue, ShowHome, RecoverDocuments, ToggleMini, Quit
@@ -2574,6 +2575,9 @@ impl Render for Workspace {
                 Settings::toggle(cx, "focusMode");
                 cx.notify();
             }))
+            .on_action(cx.listener(|_, _: &OutlineRight, _, cx| Settings::set(cx, "documentNavigationLayout", serde_json::json!("right-outline"))))
+            .on_action(cx.listener(|_, _: &OutlineLeftTabs, _, cx| Settings::set(cx, "documentNavigationLayout", serde_json::json!("left-tabs"))))
+            .on_action(cx.listener(|_, _: &OutlineLeftSplit, _, cx| Settings::set(cx, "documentNavigationLayout", serde_json::json!("left-split"))))
             .on_action(cx.listener(|w, _: &ResetOutlinePosition, _, cx| w.reset_outline_position(cx)))
             .on_action(cx.listener(|_, _: &ToggleDocumentLineNumbers, _, cx| Settings::toggle(cx, "documentLineNumbersVisible")))
             .on_action(cx.listener(|_, _: &ToggleCodeLineNumbers, _, cx| Settings::toggle(cx, "codeBlockLineNumbersVisible")))

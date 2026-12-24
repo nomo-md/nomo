@@ -101,7 +101,7 @@ impl Default for ChromeState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Menu { CompactRoot, File, Edit, Paragraph, Format, View, Help, ViewReviews, ViewText, ViewCorner, ViewAppearance, Recent, Export, Heading, Diagram, Window }
+enum Menu { CompactRoot, File, Edit, Paragraph, Format, View, Help, ViewOutlineLayout, ViewReviews, ViewText, ViewCorner, ViewAppearance, Recent, Export, Heading, Diagram, Window }
 
 impl Menu {
     const TOP_LEVEL: [Self; 6] = [Self::File, Self::Edit, Self::Paragraph, Self::Format, Self::View, Self::Help];
@@ -111,6 +111,7 @@ impl Menu {
             Self::CompactRoot => locale.app_text("chrome.menu"),
             Self::File => locale.app_text("menu.file"), Self::Edit => locale.app_text("menu.edit"), Self::Paragraph => locale.app_text("chrome.paragraph"),
             Self::Format => locale.app_text("menu.format"), Self::View => locale.app_text("menu.view"), Self::Recent => locale.app_text("chrome.openRecent"),
+            Self::ViewOutlineLayout => locale.app_text("menu.viewOutlineLayout"),
             Self::ViewReviews => locale.app_text("review.title"),
             Self::ViewText => locale.app_text("menu.viewText"), Self::ViewCorner => locale.app_text("menu.viewCorner"), Self::ViewAppearance => locale.app_text("menu.viewAppearance"),
             Self::Export => locale.app_text("chrome.export"), Self::Heading => locale.app_text("chrome.quickInsertHeading"), Self::Diagram => locale.app_text("chrome.diagram"),
@@ -284,7 +285,7 @@ impl Chrome {
                 action(locale.app_text("chrome.imageMenu"), "", || Box::new(action::InsertImage), doc), separator(),
                 event(locale.app_text("shortcuts.clear"), r"Ctrl + \", E::Command(Cmd::ClearFormatting), C::ClearFormatting, true),
             ],
-            Menu::View | Menu::ViewReviews | Menu::ViewText | Menu::ViewCorner | Menu::ViewAppearance => self.state.view_menu.items(menu, locale),
+            Menu::View | Menu::ViewOutlineLayout | Menu::ViewReviews | Menu::ViewText | Menu::ViewCorner | Menu::ViewAppearance => self.state.view_menu.items(menu, locale),
             Menu::Help => vec![
                 action(locale.app_text("menu.community"), "", || Box::new(action::OpenCommunity), true),
                 action(locale.app_text("settings.issue"), "", || Box::new(action::ReportIssue), true),
