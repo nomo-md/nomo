@@ -41,4 +41,10 @@ pub const LINE_SELECTION_CURSOR: gpui::CursorStyle = gpui::CursorStyle::Contextu
 pub use gpui_renderer_d3d11::paint_animation_frame;
 pub use platform::WindowsPlatform;
 
+/// Use the native text backend in tests without creating a Windows platform or window.
+#[cfg(feature = "test-support")]
+pub fn test_text_system() -> anyhow::Result<gpui::TextSystem> {
+    Ok(gpui::TextSystem::new(std::sync::Arc::new(DirectWriteTextSystem::new()?)))
+}
+
 pub(crate) use windows::Win32::Foundation::HWND;

@@ -274,6 +274,7 @@ fn main() {
         let settings = settings::Settings::load();
         webdav::activate(webdav::saved(settings.value("webdav")));
         cx.set_global(settings);
+        theme::set_font_overrides(cx);
         theme::catalog::init(cx);
         cx.set_global(images::ImageStore::default());
         cx.set_global(embeds::EmbedStore::default());
