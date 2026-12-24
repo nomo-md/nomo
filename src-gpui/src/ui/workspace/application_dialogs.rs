@@ -38,6 +38,13 @@ fn spec(kind:SecondaryKind,title:UiMessage,message:UiMessage,actions:Vec<A>,canc
     SecondaryDialog {kind,title,message,detail:None,notes:None,actions,cancel,remember:None,leading:Vec::new()}
 }
 fn display(path:&Path)->String { super::explorer_actions::display_tree_path(path) }
+fn open_in_new_window(path: PathBuf, folder_child: Option<std::ffi::OsString>, cx: &mut App) {
+    if let Some(child) = folder_child {
+        crate::open_workspace(WindowStart::ParentFolder { root: path, child }, cx);
+    } else {
+        crate::open_workspace(vec![path], cx);
+    }
+}
 pub(super) fn clear_external_after_save(workspace:&mut Workspace,document:&Entity<DocumentHost>,cx:&App){
     let id=&document.read(cx).status().document_id;
     workspace.application_dialogs.ignored.remove(id);
@@ -154,7 +161,7 @@ impl Workspace {
     pub(super) fn route_open_request(&mut self,mut request:OpenRequest,window:&mut Window,cx:&mut Context<Self>) {
         let Some(path)=request.path.take() else {self.open_request_here(request,window,cx);return;};
         let foreground = request.generation == self.open_requests.generation;
-        if request.new_window { crate::open_workspace(vec![path],cx); return; }
+        if request.new_window { open_in_new_window(path, request.folder_child, cx); return; }
         if request.favorite_folder {
             self.open_favorite_folder(path, foreground, window, cx);
             return;
@@ -168,10 +175,11 @@ impl Workspace {
             self.forward_mini_open(origin, request, window, cx);
             return;
         }
-        if path.is_dir() {
+        if request.folder_child.is_some() || path.is_dir() {
             // 新窗口的初始请求和弹窗选定的当前窗口已确定目标，不能再次改派。
             if !request.choose_window {self.open_request_here(request,window,cx);return;}
-            if !request.home_folder && self.reuse_open_folder(&path, None, foreground, window, cx) {return;}
+            let reveal = request.folder_child.as_ref().map(|child| path.join(child));
+            if !request.home_folder && self.reuse_open_folder(&path, reveal.as_deref(), foreground, window, cx) {return;}
         }
         if self.reuse_open_document(&request,window,cx) {return;}
         let current=window.window_handle();
@@ -186,7 +194,7 @@ impl Workspace {
         let already=self.saved_path_key(&path).is_some() || self.tabs.iter().any(|tab|tab.document.read(cx).path().as_ref()==Some(&path));
         let preference=cx.global::<Settings>().string("openDefaultBehavior");
         if !request.choose_window || (!request.home_folder && (reusable || belongs || already)) || preference=="current-window" {self.open_request_here(request,window,cx);return;}
-        if preference=="new-window" {crate::open_workspace(vec![path],cx);return;}
+        if preference=="new-window" {open_in_new_window(path, request.folder_child, cx);return;}
         if request.reveal_target {
             self.reveal_window(window, cx);
             request.reveal_target = false;
@@ -214,7 +222,7 @@ impl Workspace {
                 if choice.index<current_index {
                     if let Some((handle,_))=directory_windows.get(choice.index) {let _=handle.update(cx,|target,window,cx|{
                         target.enqueue_open_request(OpenRequest {
-                            path: Some(path), external: request.external, ..Default::default()
+                            path: Some(path), external: request.external, folder_child: request.folder_child, ..Default::default()
                         }, cx);
                         target.drain_open_requests(window,cx);target.reveal_window(window,cx);
                     });}
@@ -223,7 +231,7 @@ impl Workspace {
                     if !workspace.reuse_open_document(&request,window,cx) {workspace.open_requests.pending.push_front(OpenRequest {choose_window:false,..request});}
                 } else if choice.index==current_index+1 {
                     if choice.remember {Settings::set(cx,"openDefaultBehavior",serde_json::json!("new-window"));}
-                    if !workspace.reuse_open_document(&request,window,cx) {crate::open_workspace(vec![path],cx);}
+                    if !workspace.reuse_open_document(&request,window,cx) {open_in_new_window(path, request.folder_child, cx);}
                 }
                 workspace.drain_open_requests(window,cx);
                 cx.notify();

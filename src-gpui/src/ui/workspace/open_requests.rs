@@ -23,6 +23,8 @@ pub(super) struct OpenRequest {
     pub external: bool,
     /// 主页目录入口必须先遵循窗口偏好，不能被空窗口或已有工作区复用短路。
     pub home_folder: bool,
+    /// 从文件树打开上级时，只带上一级子目录名，等目标根路径规范化后再定位。
+    pub folder_child: Option<std::ffi::OsString>,
     pub home_file_root: Option<PathBuf>,
     pub newly_created: bool,
     pub document_only: bool,
@@ -32,6 +34,17 @@ pub(super) struct OpenRequest {
     pub check_record: Option<home::EntryKind>,
     pub generation: u64,
     pub search_jump: Option<super::global_search::Jump>,
+}
+
+fn parent_request(root: &Path, parent: PathBuf) -> Option<OpenRequest> {
+    if parent.as_os_str().is_empty()
+        || (crate::webdav::is_remote(root) && !parent.ancestors().any(crate::webdav::is_root))
+    { return None; }
+    let std::path::Component::Normal(child) = root.strip_prefix(&parent).ok()?.components().next()? else { return None; };
+    Some(OpenRequest {
+        folder_child: Some(child.to_owned()), path: Some(parent), choose_window: true,
+        check_record: Some(home::EntryKind::Folder), ..Default::default()
+    })
 }
 
 #[derive(Clone, Default)]
@@ -55,6 +68,11 @@ pub(super) struct OpenRequests {
 }
 
 impl Workspace {
+    pub(super) fn open_parent_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.tree.as_ref().and_then(|tree| parent_request(&tree.root, parent)) else { return; };
+        self.open_batch([request], window, cx);
+    }
+
     pub(super) fn replaceable_blank(&self, cx: &App) -> Option<u64> {
         let tab = self.tabs.get(self.active)?;
         if self.home_visible && !tab.defer_tab { return None; }
@@ -378,6 +396,29 @@ fn move_into_blank_slot(items: &mut Vec<TabItem>, key: u64, pos: usize) {
 mod tests {
     use super::*;
     use crate::nomo_mark::protocol::{DocumentSelection, DocumentTransaction, SourceEdit};
+
+    #[test]
+    fn parent_folder_request_reveals_only_the_first_child() {
+        let parent = PathBuf::from("文稿");
+        let root = parent.join("随笔").join("旅行手记");
+        let request = parent_request(&root, parent.clone()).unwrap();
+        assert_eq!(request.path.as_deref(), Some(parent.as_path()));
+        assert_eq!(request.folder_child.as_deref(), Some(std::ffi::OsStr::new("随笔")));
+        assert!(request.choose_window && !request.home_folder);
+        assert!(matches!(request.check_record, Some(home::EntryKind::Folder)));
+        assert!(parent_request(&root, root.clone()).is_none());
+        assert!(parent_request(&root, parent.join("其他")).is_none());
+    }
+
+    #[test]
+    fn parent_folder_request_stops_at_the_webdav_mount() {
+        let mount = crate::webdav::Config {
+            address: "https://example.invalid/dav/".into(), root: "文稿".into(), ..Default::default()
+        }.workspace().unwrap();
+        let root = mount.join("随笔").join("旅行手记");
+        assert!(parent_request(&root, mount.clone()).is_some());
+        assert!(parent_request(&root, mount.parent().unwrap().to_owned()).is_none());
+    }
 
     #[test]
     fn file_replaces_only_a_pristine_untitled_document() {

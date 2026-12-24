@@ -3,8 +3,13 @@ use super::*;
 
 pub(crate) enum WindowStart {
     Open(Vec<PathBuf>),
+    ParentFolder { root: PathBuf, child: std::ffi::OsString },
     /// 等待其他窗口交付已保存的布局或移交的文档，精简模式也不预建空白标签。
     Restored,
+}
+
+impl From<Vec<PathBuf>> for WindowStart {
+    fn from(paths: Vec<PathBuf>) -> Self { Self::Open(paths) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +30,7 @@ pub(super) enum WorkspacePage {
 impl WindowStart {
     pub(super) fn initial(&self, restore: bool) -> Startup {
         match self {
-            Self::Restored => Startup::Opening,
+            Self::Restored | Self::ParentFolder { .. } => Startup::Opening,
             Self::Open(_) if restore => Startup::WaitingForLayout,
             Self::Open(paths) if paths.is_empty() => Startup::Ready,
             Self::Open(_) => Startup::Opening,

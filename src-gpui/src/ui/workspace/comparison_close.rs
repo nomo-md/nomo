@@ -517,6 +517,60 @@ mod tests {
     }
 
     #[test]
+    fn root_menu_name_toggles_the_menu_and_blank_space_still_focuses_search() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("abc");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("example.md"), "example").unwrap();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(vec![root]), window.bounds(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let list = view.update(cx, |w, _| w.tree_scroll.0.borrow().base_handle.bounds());
+        let y = list.top() - px(TREE_ROW_HEIGHT / 2.);
+        let name = gpui::point(list.left() + px(TREE_ROW_PADDING + TREE_ROW_INDENT + 2.), y);
+        cx.simulate_mouse_move(name, None, Default::default());
+        cx.simulate_click(name, Default::default());
+        view.update(cx, |w, _| assert!(matches!(w.explorer.menu, Some(explorer_actions::TreeMenu::Root(_)))));
+        cx.simulate_click(name, Default::default());
+        view.update(cx, |w, _| assert!(w.explorer.menu.is_none()));
+        cx.simulate_click(gpui::point(list.left() + px(100.), y), Default::default());
+        cx.simulate_keystrokes("e");
+        view.update(cx, |w, _| {
+            assert!(w.explorer.menu.is_none());
+            assert_eq!(w.explorer.search_query, "e");
+        });
+    }
+
+    #[test]
+    fn parent_folder_switch_preserves_the_draft_and_reveals_the_first_child() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        app.update(|cx| Settings::set_with(cx, "openDefaultBehavior", "current-window".into(), false));
+        let files = tempfile::tempdir().unwrap();
+        let parent = files.path().canonicalize().unwrap();
+        let child = parent.join("随笔");
+        let root = child.join("旅行手记");
+        std::fs::create_dir_all(&root).unwrap();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(vec![root]), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(NewFile);
+        cx.simulate_keystrokes("x");
+        cx.update(|win, cx| view.update(cx, |w, cx| w.open_parent_folder(parent.clone(), win, cx)));
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            assert_eq!(w.tree.as_ref().unwrap().root, parent);
+            assert_eq!(w.explorer.located_folder(), Some(child.as_path()));
+            let draft = w.document().unwrap();
+            assert!(draft.read(cx).is_dirty(cx));
+            assert_eq!(draft.read(cx).status().byte_length, 1);
+        });
+    }
+
+    #[test]
     fn compact_start_without_restore_waits_for_the_first_paragraph() {
         let Some(mut app) = isolated_workspace_app() else { return; };
         app.update(|cx| {

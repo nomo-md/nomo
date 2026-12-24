@@ -380,16 +380,16 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     cx.activate(true);
 }
 
-fn open_workspace(paths: Vec<PathBuf>, cx: &mut App) {
-    let opening = try_open_workspace(paths, cx);
+fn open_workspace(start: impl Into<workspace::WindowStart>, cx: &mut App) {
+    let opening = try_open_workspace(start, cx);
     cx.spawn(async move |_| {
         if let Err(error) = opening.await { app_data::show_error(&format!("打开窗口失败：{error}")); }
     }).detach();
 }
-fn try_open_workspace(paths: Vec<PathBuf>, cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHandle<Workspace>>> {
+fn try_open_workspace(start: impl Into<workspace::WindowStart>, cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHandle<Workspace>>> {
     let first_workspace = !cx.windows().iter().any(|window| window.downcast::<Workspace>().is_some());
     let placement = if first_workspace { WindowPlacement::restore(cx) } else { None };
-    open_workspace_window(workspace::WindowStart::Open(paths), placement, true, cx)
+    open_workspace_window(start.into(), placement, true, cx)
 }
 
 fn open_workspace_window(

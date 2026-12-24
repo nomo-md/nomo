@@ -4,10 +4,18 @@ use crate::file_system::rename_no_replace;
 use crate::ui::toolbar_i18n::{ToolbarLocale, UiMessage};
 use std::io::Write;
 
+mod ancestors;
+mod root_menu;
+
 #[derive(Clone, Copy)]
 pub(super) enum TreeAction { NewFile, NewFolder, Refresh, Collapse, Open, Pin, FolderFavorite(bool), Rename, Duplicate, CopyFile, CopyPath, Reveal, Delete }
 
-pub(super) struct TreeMenu {
+pub(super) enum TreeMenu {
+    Context(ContextMenu),
+    Root(Box<root_menu::RootMenu>),
+}
+
+pub(super) struct ContextMenu {
     path: PathBuf,
     directory: bool,
     root: bool,
@@ -83,13 +91,13 @@ impl Workspace {
 
     pub(super) fn open_tree_menu(&mut self, path: PathBuf, directory: bool, root: bool, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.explorer.clear_folder_reveal();
-        self.explorer.menu = Some(TreeMenu { path, directory, root, position });
+        self.explorer.menu = Some(TreeMenu::Context(ContextMenu { path, directory, root, position }));
         cx.stop_propagation();
         cx.notify();
     }
 
     pub(super) fn render_tree_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.explorer.menu.as_ref()?;
+        let TreeMenu::Context(menu) = self.explorer.menu.as_ref()? else { return None; };
         let locale = ToolbarLocale::current(cx);
         let mut items = Vec::new();
         if menu.directory {

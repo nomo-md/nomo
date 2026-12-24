@@ -555,6 +555,10 @@ impl Workspace {
                 workspace.startup = Startup::Opening;
             }
             workspace.drain_open_requests(window, cx);
+        } else if let WindowStart::ParentFolder { root, child } = start {
+            workspace.open_batch([OpenRequest {
+                path: Some(root), folder_child: Some(child), ..Default::default()
+            }], window, cx);
         }
         #[cfg(feature = "automation")]
         workspace.start_automation(window, cx);
@@ -697,13 +701,14 @@ impl Workspace {
         let Some(path) = request.path.take() else { return; };
         let generation = request.generation;
         if self.explorer.mutating.iter().any(|busy| path.starts_with(busy)) {self.notice=Some(ToolbarLocale::current(cx).app_text("workspace.fileBusy").into());cx.notify();return;}
-        let remote_folder = crate::webdav::is_remote(&path) && request.home_folder;
+        let folder_request = request.home_folder || request.folder_child.is_some();
+        let remote_folder = crate::webdav::is_remote(&path) && folder_request;
         let metadata = if crate::webdav::is_remote(&path) { crate::webdav::offline::local_path(&path).and_then(std::fs::metadata) } else { path.metadata() };
         if request.search_jump.is_some() && !metadata.as_ref().is_ok_and(|entry| entry.is_file()) {
             if let Some(jump) = request.search_jump.take() { jump.stale(cx); }
             return;
         }
-        if request.home_folder && !remote_folder && !metadata.as_ref().is_ok_and(|meta| meta.is_dir()) {
+        if folder_request && !remote_folder && !metadata.as_ref().is_ok_and(|meta| meta.is_dir()) {
             let cause = metadata.err().map_or(std::io::ErrorKind::NotFound, |error| error.kind());
             let message = home::EntryKind::Folder.access_error(&path, cause);
             self.failure_notice = Some(message.render(ToolbarLocale::current(cx)).into());
@@ -721,7 +726,8 @@ impl Workspace {
         if remote_folder || metadata.is_some_and(|metadata| metadata.is_dir()) {
             self.cancel_preview_opens(None);
             let root=crate::webdav::document_path(&path);
-            self.open_folder_workspace(root, None, None, window, cx);
+            let reveal = request.folder_child.map(|child| root.join(child));
+            self.open_folder_workspace(root, reveal, None, window, cx);
             return;
         }
         let path = crate::webdav::document_path(&path);

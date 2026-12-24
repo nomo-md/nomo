@@ -113,6 +113,7 @@ impl Workspace {
             self.outline_ui.suspend_for_navigation();
         }
         let tree_visible = self.tree_panel_visible(&settings);
+        self.sync_root_menu(tree_visible, window, cx);
         if tree_visible != self.navigation.tree_visible {
             self.navigation.tree_visible = tree_visible;
             if tree_visible { self.resume_tree(cx); }

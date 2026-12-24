@@ -136,17 +136,25 @@ impl Workspace {
         let root = (!search_visible).then(|| {
             let hover_path = root_path.clone();
             let menu_path = root_path.clone();
+            // 窄栏保留两个新建按钮，刷新与折叠仍在根目录右键菜单里。
+            let extended = width >= 220.;
             let controls = (!self.explorer.drag.active() && hovered.as_ref() == Some(&root_path))
-                .then(|| tree_controls(&root_path, true, theme, cx));
+                .then(|| tree_controls(&root_path, extended, theme.fg.opacity(0.08), theme, cx));
             let target = self.explorer.drag.is_target(&root_path);
-            tree_root_row().id("tree-root").relative().mx(px(TREE_ROW_PADDING))
-                .text_color(theme.fg).cursor_pointer()
-                .when(!self.explorer.drag.active(), |el| el.hover(|style| style.bg(row_hover)))
+            // 为悬停操作预留位置，避免鼠标移向长目录名旁的菜单时箭头跳开。
+            let name = div().min_w_0().truncate().child(root_name.replace(char::is_control, " "));
+            let title = div().flex_1().min_w_0().flex().items_center();
+            let title = if self.explorer.drag.active() { title.child(name) }
+                else { title.child(self.root_menu_button(name, theme, cx)) };
+            tree_root_row().id("tree-root").relative().min_w_0().mx(px(TREE_ROW_PADDING))
+                .text_color(theme.fg)
                 .when(highlighted_path.as_ref() == Some(&root_path), |el| el.bg(theme.sidebar_active))
                 .when(target, |el| el.child(drop_outline(0.0, theme)).child(tree_drag::receiving_icon(theme)))
-                .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(TreeLabel::new(root_name)))
+                .child(title)
                 .children(root_loading.then(|| tree_spinner("tree-root-spinner", theme.accent, reduce_motion)))
-                .children(controls)
+                .when(!self.explorer.drag.active(), |el| el.child(div().flex_none()
+                    .w(px(if extended { 83. } else { 41. })).children(controls)))
+                .children(self.render_root_menu(theme, cx))
                 .on_hover(cx.listener(move |workspace, entered, _, cx| {
                     if *entered { workspace.explorer.hovered = Some(hover_path.clone()); }
                     else if workspace.explorer.hovered.as_ref() == Some(&hover_path) { workspace.explorer.hovered = None; }
@@ -221,7 +229,7 @@ impl Workspace {
                         else { icon(kind, TREE_ROW_ICON_SIZE, if active { theme.accent } else { theme.muted }).into_any_element() };
                     let marker = active.then(|| tree_selection_marker(list_index, row.depth, selection_animation.as_ref(), theme.accent));
                     let controls = (is_dir && !workspace.explorer.drag.active() && hovered.as_ref() == Some(&path))
-                        .then(|| tree_controls(&path, false, &theme, cx));
+                        .then(|| tree_controls(&path, false, theme.hover, &theme, cx));
                     let editing = edit.as_ref().filter(|(kind, edit_path, _)| matches!(kind, super::explorer_actions::EditKind::Rename) && edit_path == &path)
                         .map(|(_, _, field)| field.clone());
                     let label = if let Some(field) = editing {
@@ -334,10 +342,11 @@ impl Workspace {
         let search_count = if self.explorer.search_query.is_empty() { String::new() } else {
             format!("{}/{}", if self.explorer.search_matches.is_empty() { 0 } else { self.explorer.search_index + 1 }, self.explorer.search_matches.len())
         };
+        // 隐藏输入框保留键盘焦点，鼠标命中区限制在根目录按钮左侧的空隙里。
         let search = search_field.map(|field| div().id("tree-speed-search").absolute()
-            .top(px(if search_visible { 8.0 } else { 14.0 })).left(px(if search_visible { 12.0 } else { 20.0 }))
+            .top(px(if search_visible { 8.0 } else { 14.0 })).left(px(if search_visible { 12.0 } else { 4.0 }))
             .w(px(if search_visible { (width - 24.0).clamp(0.0, 220.0) } else { 1.0 })).h(px(26.0)).flex().items_center()
-            .when(!search_visible, |el| el.opacity(0.0))
+            .when(!search_visible, |el| el.opacity(0.0).overflow_hidden())
             .when(search_visible, |el| el.rounded(px(6.0)).bg(theme.surface).border_1().border_color(theme.border))
             .when(search_visible, |el| el.child(icon(IconName::Search, 13.0, theme.muted)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -505,8 +514,8 @@ pub(super) fn tree_spinner(id: impl Into<gpui::ElementId>, color: gpui::Hsla, re
         })).into_any_element()
 }
 
-fn tree_controls(path: &Path, root: bool, theme: &Theme, cx: &mut Context<Workspace>) -> AnyElement {
-    let actions: &[(IconName, &'static str, super::explorer_actions::TreeAction)] = if root {
+fn tree_controls(path: &Path, extended: bool, hover: gpui::Hsla, theme: &Theme, cx: &mut Context<Workspace>) -> AnyElement {
+    let actions: &[(IconName, &'static str, super::explorer_actions::TreeAction)] = if extended {
         &[(IconName::FilePlus, "tree.newFile", super::explorer_actions::TreeAction::NewFile),
           (IconName::FolderPlus, "tree.newFolder", super::explorer_actions::TreeAction::NewFolder),
           (IconName::RefreshCw, "tree.refresh", super::explorer_actions::TreeAction::Refresh),
@@ -520,7 +529,7 @@ fn tree_controls(path: &Path, root: bool, theme: &Theme, cx: &mut Context<Worksp
         let path = path.to_path_buf();
         let action = *action;
         controls = controls.child(div().id(("tree-control", index)).size(px(20.0)).flex_none().flex().items_center().justify_center()
-            .rounded(px(5.0)).cursor_pointer().hover(|style| style.bg(theme.hover))
+            .rounded(px(5.0)).cursor_pointer().hover(|style| style.bg(hover))
             .child(icon(*name, 12.0, theme.muted)).tooltip(tooltip(ToolbarLocale::current(cx).app_text(tip)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |workspace, _, window, cx| {
