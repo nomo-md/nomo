@@ -446,6 +446,20 @@ fn cancellation_and_invalid_extension_never_replace_existing_file() {
 }
 
 #[test]
+fn nested_images_use_the_inner_url_without_changing_source() {
+    let target = "https://example.invalid/folder/a_(b).jpg?x=2&y=3";
+    let original = format!("![古籍]([{target}]({target}))");
+    let request = WindowRequest::default();
+    let job = Job::new(&request, Format::Pdf);
+    let mut report = ExportReport::default();
+    let model = model::parse(&original, &job, &mut report).unwrap();
+    let Block::Paragraph(p) = &model.blocks[0] else { panic!("expected image paragraph") };
+    let Content::Image(props) = &p.runs[0].content else { panic!("expected image") };
+    assert_eq!(props.src, format!("[{target}]({target})"));
+    assert_eq!(remote::url(&props.src).unwrap().as_str(), target);
+}
+
+#[test]
 fn network_media_is_explicit_and_canceled_preparation_stops() {
     let request = WindowRequest::default(); let job = Job::new(&request, Format::Pdf); let mut report = ExportReport::default();
     let mut model = model::parse("![远程图片](https://example.invalid/image.png)\n", &job, &mut report).unwrap();

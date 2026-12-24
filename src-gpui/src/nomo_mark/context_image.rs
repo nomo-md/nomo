@@ -174,7 +174,9 @@ impl NomoMark {
                 }).detach();
             }
             MenuAction::ImageLocation => {
-                if properties.src.starts_with("http://") || properties.src.starts_with("https://") { cx.open_url(&properties.src); }
+                if let Some(path) = resolved.as_deref().filter(|path| crate::images::is_http_image(path)) {
+                    cx.open_url(&path.to_string_lossy());
+                }
                 else if let Some(path) = resolved {
                     crate::ui::file_manager::reveal(path, cx, |_, message, cx| {
                         cx.emit(ControlEvent::Failure(message));

@@ -536,9 +536,30 @@ pub(crate) fn is_http_image(path: &Path) -> bool {
     path.to_str().is_some_and(|p| p.starts_with("http://") || p.starts_with("https://"))
 }
 
+/// 有些富文本粘贴会把图片地址写成 ![]([说明](https://…))。只在读取资源时
+/// 解开一个完整的行内链接，不改变图片属性、源码范围或普通文件路径。
+pub(crate) fn nested_image_url(source: &str) -> Option<url::Url> {
+    use pulldown_cmark::{Event, LinkType, Parser, Tag};
+    if !source.starts_with('[') || !source.ends_with(')') || source.len() > MAX_METADATA_BYTES / 4
+        || !source.contains("://") || source.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut events = Parser::new(source).into_offset_iter();
+    let (Event::Start(Tag::Paragraph), _) = events.next()? else { return None };
+    let (Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url, .. }), range) = events.next()? else { return None };
+    if range != (0..source.len()) || dest_url.chars().any(char::is_control) { return None; }
+    // URL 解析器会自动补全 "https:相对路径"，仅接受目标本身带有双斜线的网络地址。
+    if !dest_url.split_once(':')?.1.starts_with("//") { return None; }
+    let url = url::Url::parse(&dest_url).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()
+        && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
 pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBuf> {
     if crate::embedded_images::is_data(source) { return Some(crate::embedded_images::key(source)); }
     if source.contains('\0') { return None; }
+    if let Some(url) = nested_image_url(source) { return Some(PathBuf::from(url.as_str())); }
     if let Ok(url) = url::Url::parse(source) {
         if matches!(url.scheme(), "http" | "https") { return Some(PathBuf::from(url.as_str())); }
         if url.scheme() == "file" { return if base.is_some_and(crate::webdav::is_remote) { None } else { url.to_file_path().ok() }; }
@@ -693,6 +714,33 @@ fn decode_svg(encoded: &[u8]) -> Result<Decoded, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_remote_destination_resolves_without_changing_markdown() {
+        use crate::nomo_mark::image_properties::ImageProperties;
+        let url = "https://pic4.zhimg.com/v2-66fa0fd4d67434a546cb6b78cf8208ef_r.jpg";
+        for label in [url, "古籍", ""] {
+            let src = format!("[{label}]({url})");
+            let raw = format!("![图]({src} \"原题\"){{width=640}}");
+            let properties = ImageProperties::read(&raw).unwrap();
+            assert_eq!(properties.src, src);
+            assert_eq!(resolve_source(&properties.src, None), resolve_source(url, None));
+            assert_eq!(properties.write(&raw, true, "\r\n").unwrap(), raw);
+        }
+        let url = "https://example.org/a_(b).png?size=2&v=3#p";
+        assert_eq!(nested_image_url(&format!("[图]({url})")).unwrap().as_str(), url);
+        assert_eq!(nested_image_url(&format!("[https://example.org/other.jpg]({url})")).unwrap().as_str(), url);
+        assert_eq!(resolve_source("images/[v1](draft).png", Some(Path::new("doc"))).unwrap(), Path::new("doc").join("images/[v1](draft).png"));
+        for invalid in [
+            "[a](file:///secret)", "[a](data:image/png;base64,AA==)", "[a](../secret)",
+            "[a](https://user:password@example.org/image)", "[a](javascript:alert(1))",
+            "[https://example.org/image](https:relative)",
+            "[a](https://example.org/a)[b](https://example.org/b)", "[a](https://example.org/a) extra",
+            "prefix[a](https://example.org/a)", "[a]([b](https://example.org/b))",
+        ] {
+            assert!(nested_image_url(invalid).is_none(), "{invalid}");
+        }
+    }
 
     fn bitmap() -> Arc<RenderImage> {
         Arc::new(RenderImage::new(vec![Frame::new(image::RgbaImage::new(1, 1))]))

@@ -176,7 +176,7 @@ impl Media<'_> {
                             self.report.warn(if self.job.format == super::Format::Png {
                                 "部分图片未能嵌入，已保留替代文字"
                             } else { "部分图片读取失败、格式不支持或超过媒体预算，已保留替代文字和可用链接" });
-                            run.style.link = link(src, self.path);
+                            run.style.link = crate::images::nested_image_url(src).map(String::from).or_else(|| link(src, self.path));
                             Content::Text(format!("[图片：{}]", if props.alt.is_empty() { "无法嵌入" } else { &props.alt }))
                         }
                     }

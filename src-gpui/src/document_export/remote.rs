@@ -9,6 +9,7 @@ const MAX_FAILURES: usize = 2048;
 
 pub(super) fn url(source: &str) -> Option<url::Url> {
     if crate::embedded_images::is_data(source) || source.chars().any(char::is_control) { return None; }
+    if let Some(url) = crate::images::nested_image_url(source) { return Some(url); }
     let url = if source.starts_with("//") { url::Url::parse(&format!("https:{source}")) }
         else { url::Url::parse(source) }.ok()?;
     matches!(url.scheme(), "http" | "https").then_some(url)
