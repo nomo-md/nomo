@@ -136,10 +136,8 @@ impl Workspace {
         let root = (!search_visible).then(|| {
             let hover_path = root_path.clone();
             let menu_path = root_path.clone();
-            // 窄栏保留两个新建按钮，刷新与折叠仍在根目录右键菜单里。
-            let extended = width >= 220.;
             let controls = (!self.explorer.drag.active() && hovered.as_ref() == Some(&root_path))
-                .then(|| tree_controls(&root_path, extended, theme.fg.opacity(0.08), theme, cx));
+                .then(|| tree_controls(&root_path, 14.0, theme.fg.opacity(0.08), theme, cx));
             let target = self.explorer.drag.is_target(&root_path);
             // 为右侧操作预留位置，避免悬停时目录名的显示宽度变化。
             let name = div().min_w_0().truncate().child(root_name.replace(char::is_control, " "));
@@ -153,7 +151,7 @@ impl Workspace {
                 .child(title)
                 .children(root_loading.then(|| tree_spinner("tree-root-spinner", theme.accent, reduce_motion)))
                 .when(!self.explorer.drag.active(), |el| el.child(div().flex_none()
-                    .w(px(if extended { 83. } else { 41. })).children(controls)))
+                    .w(px(2.0 * TREE_CONTROL_SIZE + TREE_CONTROL_GAP)).children(controls)))
                 .children(self.render_root_menu(theme, cx))
                 .on_hover(cx.listener(move |workspace, entered, _, cx| {
                     if *entered { workspace.explorer.hovered = Some(hover_path.clone()); }
@@ -229,7 +227,7 @@ impl Workspace {
                         else { icon(kind, TREE_ROW_ICON_SIZE, if active { theme.accent } else { theme.muted }).into_any_element() };
                     let marker = active.then(|| tree_selection_marker(list_index, row.depth, selection_animation.as_ref(), theme.accent));
                     let controls = (is_dir && !workspace.explorer.drag.active() && hovered.as_ref() == Some(&path))
-                        .then(|| tree_controls(&path, false, theme.hover, &theme, cx));
+                        .then(|| tree_controls(&path, 12.0, theme.hover, &theme, cx));
                     let editing = edit.as_ref().filter(|(kind, edit_path, _)| matches!(kind, super::explorer_actions::EditKind::Rename) && edit_path == &path)
                         .map(|(_, _, field)| field.clone());
                     let label = if let Some(field) = editing {
@@ -514,23 +512,21 @@ pub(super) fn tree_spinner(id: impl Into<gpui::ElementId>, color: gpui::Hsla, re
         })).into_any_element()
 }
 
-fn tree_controls(path: &Path, extended: bool, hover: gpui::Hsla, theme: &Theme, cx: &mut Context<Workspace>) -> AnyElement {
-    let actions: &[(IconName, &'static str, super::explorer_actions::TreeAction)] = if extended {
-        &[(IconName::FilePlus, "tree.newFile", super::explorer_actions::TreeAction::NewFile),
-          (IconName::FolderPlus, "tree.newFolder", super::explorer_actions::TreeAction::NewFolder),
-          (IconName::RefreshCw, "tree.refresh", super::explorer_actions::TreeAction::Refresh),
-          (IconName::ChevronsUp, "tree.collapseAll", super::explorer_actions::TreeAction::Collapse)]
-    } else {
-        &[(IconName::FilePlus, "tree.newFile", super::explorer_actions::TreeAction::NewFile),
-          (IconName::FolderPlus, "tree.newFolder", super::explorer_actions::TreeAction::NewFolder)]
-    };
-    let mut controls = div().flex().items_center().gap(px(1.0)).flex_none();
-    for (index, (name, tip, action)) in actions.iter().enumerate() {
+const TREE_CONTROL_SIZE: f32 = 20.0;
+const TREE_CONTROL_GAP: f32 = 1.0;
+
+fn tree_controls(path: &Path, icon_size: f32, hover: gpui::Hsla, theme: &Theme, cx: &mut Context<Workspace>) -> AnyElement {
+    use super::explorer_actions::TreeAction;
+    let actions = [
+        (IconName::FilePlus, "tree.newFile", TreeAction::NewFile),
+        (IconName::FolderPlus, "tree.newFolder", TreeAction::NewFolder),
+    ];
+    let mut controls = div().flex().items_center().gap(px(TREE_CONTROL_GAP)).flex_none();
+    for (index, (name, tip, action)) in actions.into_iter().enumerate() {
         let path = path.to_path_buf();
-        let action = *action;
-        controls = controls.child(div().id(("tree-control", index)).size(px(20.0)).flex_none().flex().items_center().justify_center()
+        controls = controls.child(div().id(("tree-control", index)).size(px(TREE_CONTROL_SIZE)).flex_none().flex().items_center().justify_center()
             .rounded(px(5.0)).cursor_pointer().hover(|style| style.bg(hover))
-            .child(icon(*name, 12.0, theme.muted)).tooltip(tooltip(ToolbarLocale::current(cx).app_text(tip)))
+            .child(icon(name, icon_size, theme.muted)).tooltip(tooltip(ToolbarLocale::current(cx).app_text(tip)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |workspace, _, window, cx| {
                 cx.stop_propagation();
