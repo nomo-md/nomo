@@ -152,8 +152,23 @@ impl MenuItem {
     fn checked(mut self, checked: bool) -> Self { self.checked = Some(checked); self }
 }
 
+mod menu_aim;
+#[cfg(all(test, windows))]
+mod menu_tests;
 mod view_menu;
 pub(crate) use view_menu::{ViewMenuState, native_edit_lock_item, native_view_menu};
+
+struct MenuPanel {
+    menu: Menu,
+    selected: Option<usize>,
+    scroll: ScrollHandle,
+}
+
+impl MenuPanel {
+    fn new(menu: Menu) -> Self {
+        Self { menu, selected: None, scroll: ScrollHandle::new() }
+    }
+}
 
 pub struct Chrome {
     focus: FocusHandle,
@@ -161,12 +176,9 @@ pub struct Chrome {
     caption_focus: window_chrome::CaptionFocus,
     restore_focus: Option<FocusHandle>,
     state: ChromeState,
-    menu: Option<Menu>,
-    submenu: Option<Menu>,
-    selected: Option<usize>,
-    subselected: Option<usize>,
-    menu_scroll: ScrollHandle,
-    submenu_scroll: ScrollHandle,
+    /// 从根到最深的已展开菜单。切换分支时只移除它的后代。
+    menus: Vec<MenuPanel>,
+    menu_aim: Option<menu_aim::MenuAim>,
     context_position: Option<Point<Pixels>>,
 }
 
@@ -181,18 +193,18 @@ impl Chrome {
             focus: cx.focus_handle(), restore_focus: None, state: ChromeState::default(),
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             caption_focus: window_chrome::CaptionFocus::new(cx, true),
-            menu: None, submenu: None, selected: None, subselected: None,
-            menu_scroll: ScrollHandle::new(), submenu_scroll: ScrollHandle::new(), context_position: None,
+            menus: Vec::new(), menu_aim: None, context_position: None,
         }
     }
 
     /// 宿主仅传当前标签摘要；最近项上限与主分支一致，不保留文档 Entity。
     pub fn set_state(&mut self, mut state: ChromeState, cx: &mut Context<Self>) {
         state.recent.truncate(10);
-        if self.state.view_menu.reviews_enabled != state.view_menu.reviews_enabled {
-            self.submenu = None;
-            self.selected = None;
-            self.subselected = None;
+        if self.state.view_menu.reviews_enabled != state.view_menu.reviews_enabled
+            || self.state.view_menu.editing_locked != state.view_menu.editing_locked {
+            self.menu_aim = None;
+            self.menus.truncate(1);
+            if let Some(root) = self.menus.first_mut() { root.selected = None; }
         }
         if self.state != state { self.state = state; cx.notify(); }
     }
@@ -374,15 +386,20 @@ impl Chrome {
         entries
     }
 
+    fn menu_at(&self, depth: usize) -> Option<Menu> { self.menus.get(depth).map(|panel| panel.menu) }
+
     fn open(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_none() { self.restore_focus = window.focused(cx); window.focus(&self.focus, cx); }
-        self.menu = Some(menu); self.submenu = None; self.selected = None; self.subselected = None;
-        self.menu_scroll.set_offset(point(px(0.0), px(0.0))); self.context_position = None;
+        if self.menus.is_empty() { self.restore_focus = window.focused(cx); window.focus(&self.focus, cx); }
+        self.menu_aim = None;
+        self.menus.clear();
+        self.menus.push(MenuPanel::new(menu));
+        self.context_position = None;
         cx.notify();
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None; self.submenu = None; self.selected = None; self.subselected = None;
+        self.menu_aim = None;
+        self.menus.clear();
         self.context_position = None;
         if let Some(focus) = self.restore_focus.take() { window.focus(&focus, cx); }
         // 收起菜单后，指针可能已经离开专注模式的顶栏。
@@ -391,7 +408,7 @@ impl Chrome {
     }
 
     pub fn dismiss_if_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_some() || self.context_position.is_some() {
+        if !self.menus.is_empty() || self.context_position.is_some() {
             self.dismiss(window, cx);
         }
     }
@@ -436,16 +453,22 @@ impl Chrome {
         width + if cfg!(target_os = "macos") { MACOS_RIGHT_INSET } else { 0.0 }
     }
 
-    fn run(&mut self, item: &MenuItem, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_row(&mut self, depth: usize, index: usize, child: Option<Menu>, cx: &mut Context<Self>) {
+        if self.menus[depth].selected == Some(index) && self.menu_at(depth + 1) == child {
+            return;
+        }
+        self.menus[depth].selected = Some(index);
+        self.menus.truncate(depth + 1);
+        if let Some(menu) = child { self.menus.push(MenuPanel::new(menu)); }
+        cx.notify();
+    }
+
+    fn run(&mut self, depth: usize, index: usize, item: &MenuItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_aim = None;
         if !item.enabled { return; }
         if let MenuAction::Submenu(menu) = item.action {
-            if self.submenu.is_some() && self.submenu != Some(menu) {
-                // 精简根菜单展开第三级子菜单时，将当前二级菜单提升为左侧主菜单，保持键盘与视觉清晰。
-                self.menu = self.submenu;
-                self.selected = self.subselected;
-            }
-            self.submenu = Some(menu); self.subselected = None;
-            self.submenu_scroll.set_offset(point(px(0.0), px(0.0))); cx.notify(); return;
+            self.select_row(depth, index, Some(menu), cx);
+            return;
         }
         self.dismiss(window, cx);
         match &item.action {
@@ -458,15 +481,16 @@ impl Chrome {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.menu else { return; };
-        let active = self.submenu.unwrap_or(menu);
-        let entries = self.items(active, window.is_maximized(), cx);
-        let current = if self.submenu.is_some() { self.subselected } else { self.selected };
+        let Some(panel) = self.menus.last() else { return; };
+        self.menu_aim = None;
+        let depth = self.menus.len() - 1;
+        let menu = panel.menu;
+        let entries = self.items(menu, window.is_maximized(), cx);
+        let current = panel.selected;
+        let can_cycle = depth == 0 && !matches!(menu, Menu::Window | Menu::CompactRoot);
         match event.keystroke.key.as_str() {
-            "escape" => {
-                if self.submenu.take().is_some() { self.subselected = None; cx.notify(); }
-                else { self.dismiss(window, cx); }
-            }
+            "escape" | "left" if depth > 0 => { self.menus.pop(); cx.notify(); }
+            "escape" => self.dismiss(window, cx),
             "up" | "down" | "home" | "end" => {
                 let candidates: Vec<_> = entries.iter().enumerate().filter_map(|(ix, item)| (item.enabled && !item.separator).then_some(ix)).collect();
                 if !candidates.is_empty() {
@@ -476,22 +500,22 @@ impl Chrome {
                         "up" => pos.map_or(candidates.len() - 1, |pos| (pos + candidates.len() - 1) % candidates.len()),
                         _ => pos.map_or(0, |pos| (pos + 1) % candidates.len()),
                     };
-                    if self.submenu.is_some() { self.subselected = Some(candidates[next]); self.submenu_scroll.scroll_to_item(candidates[next]); }
-                    else { self.selected = Some(candidates[next]); self.menu_scroll.scroll_to_item(candidates[next]); }
+                    let panel = &mut self.menus[depth];
+                    panel.selected = Some(candidates[next]);
+                    panel.scroll.scroll_to_item(candidates[next]);
                     cx.notify();
                 }
             }
-            "enter" | "space" => { if let Some(item) = current.and_then(|index| entries.get(index)) { self.run(item, window, cx); } }
-            "right" => {
-                if let Some(item) = current.and_then(|index| entries.get(index)).filter(|item| matches!(item.action, MenuAction::Submenu(_))) {
-                    self.run(item, window, cx);
-                } else if self.submenu.is_none() && !matches!(menu, Menu::Window | Menu::CompactRoot) {
+            key @ ("enter" | "space" | "right") => {
+                if let Some(index) = current && let Some(item) = entries.get(index)
+                    && (key != "right" || matches!(item.action, MenuAction::Submenu(_))) {
+                    self.run(depth, index, item, window, cx);
+                } else if key == "right" && can_cycle {
                     self.open(Menu::TOP_LEVEL[(menu.index() + 1) % Menu::TOP_LEVEL.len()], window, cx);
                 }
             }
             "left" => {
-                if self.submenu.take().is_some() { self.subselected = None; cx.notify(); }
-                else if !matches!(menu, Menu::Window | Menu::CompactRoot) { self.open(Menu::TOP_LEVEL[(menu.index() + Menu::TOP_LEVEL.len() - 1) % Menu::TOP_LEVEL.len()], window, cx); }
+                if can_cycle { self.open(Menu::TOP_LEVEL[(menu.index() + Menu::TOP_LEVEL.len() - 1) % Menu::TOP_LEVEL.len()], window, cx); }
             }
             "tab" => self.dismiss(window, cx),
             _ => return,
@@ -499,11 +523,27 @@ impl Chrome {
         cx.stop_propagation();
     }
 
-    fn menu_panel(&self, menu: Menu, nested: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn menu_width(&self, depth: usize, locale: ToolbarLocale, window: &Window) -> Pixels {
+        let preferred = px(if locale.is_chinese() { MENU_WIDTH } else { 360.0 });
+        if self.menu_at(0) != Some(Menu::CompactRoot) { return preferred; }
+
+        // 打开第一列就为后两列预留空间，窄窗优先缩短没有快捷键的根菜单。
+        let left = Self::titlebar_left_padding(window) + 2.0 * TITLEBAR_BUTTON_HEIGHT;
+        let gaps = 2.0 * 2.0; // 两处侧开间距，各 2px。
+        let available = window.viewport_size().width - window.client_inset().unwrap_or_default() * 2.0
+            - px(left + TITLEBAR_EDGE_INSET + gaps);
+        let root = (available - preferred * 2.0).clamp(px(144.0), preferred);
+        if depth == 0 { root } else { ((available - root) / 2.0).floor().clamp(px(0.0), preferred) }
+    }
+
+    fn menu_panel(&self, depth: usize, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let locale = ToolbarLocale::current(cx);
         let theme = Theme::ui(cx);
         let compact = window.viewport_size().height <= px(700.0);
-        let selected = if nested { self.subselected } else { self.selected };
+        let panel = &self.menus[depth];
+        let menu = panel.menu;
+        // 关掉或切换分支后，下一帧绘制前还可能收到旧行的鼠标事件。
+        let current = move |chrome: &Self| chrome.menu_at(depth) == Some(menu);
         let entries = self.items(menu, window.is_maximized(), cx);
         let check_gutter = entries.iter().any(|entry| entry.checked.is_some());
         let mut rows = Vec::with_capacity(entries.len());
@@ -512,7 +552,7 @@ impl Chrome {
                 rows.push(div().h(px(1.0)).my(px(4.0)).bg(theme.border).flex_none().into_any_element()); continue;
             }
             let submenu = match entry.action { MenuAction::Submenu(menu) => Some(menu), _ => None };
-            let highlighted = selected == Some(index);
+            let highlighted = panel.selected == Some(index);
             let enabled = entry.enabled;
             let clicked = entry.clone();
             let color = if !enabled { theme.muted } else if highlighted { theme.on_accent } else { theme.fg };
@@ -523,15 +563,15 @@ impl Chrome {
                 .when(enabled, |el| el.cursor_pointer())
                 .when(!enabled, |el| el.opacity(0.55).tooltip(tooltip(locale.app_text("chrome.currentlyUnavailable"))))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.run(&clicked, window, cx); }))
-                .on_hover(cx.listener(move |this, hover, _, cx| {
-                    if *hover {
-                        if nested { this.subselected = Some(index); }
-                        else {
-                            this.selected = Some(index);
-                            if this.submenu != submenu { this.submenu = submenu; this.subselected = None; this.submenu_scroll.set_offset(point(px(0.0), px(0.0))); }
-                        }
-                        cx.notify();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if !current(this) { return; }
+                    this.run(depth, index, &clicked, window, cx);
+                    if enabled && submenu.is_some() { this.menu_aim = Some(menu_aim::MenuAim::new(depth, window.mouse_position())); }
+                }))
+                .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                    if current(this) && event.pressed_button.is_none() && !cx.has_active_drag() {
+                        this.hover_row(depth, index, submenu.filter(|_| enabled), event.position, window, cx);
                     }
                 }));
             if let Some(name) = entry.icon { row = row.child(icon(name, 14.0, color)); }
@@ -548,20 +588,33 @@ impl Chrome {
                     .when(removable, |el| el.cursor_pointer()).child(icon(IconName::Close, 12.0, color))
                     .tooltip(tooltip(locale.app_text("chrome.removeRecent")))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |_, _, _, cx| { cx.stop_propagation(); if removable { cx.emit(ChromeEvent::RemoveRecent(path.clone())); } })));
+                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); if removable && current(this) { cx.emit(ChromeEvent::RemoveRecent(path.clone())); } })));
             }
-            if let Some(submenu) = submenu.filter(|value| self.submenu == Some(*value)) {
-                let panel = self.menu_panel(submenu, true, window, cx);
+            if let Some(submenu) = submenu.filter(|value| self.menu_at(depth + 1) == Some(*value)) {
+                let panel = self.menu_panel(depth + 1, window, cx);
                 row = row.child(deferred(popup(("chrome-submenu-enter", submenu as usize),
-                    PopupAnchor::Parent, PopupPlacement::Right, panel, reduced_motion(cx))).with_priority(3));
+                    PopupAnchor::Parent, PopupPlacement::Right, panel, reduced_motion(cx))).with_priority(3 + depth));
             }
             rows.push(row.into_any_element());
         }
-        div().id(if nested { "chrome-submenu" } else { "chrome-menu" }).w(px(if locale.is_chinese() { MENU_WIDTH } else { 360.0 }))
+        let offset = panel.scroll.offset().y;
+        div().id(("chrome-menu", menu as usize)).w(self.menu_width(depth, locale, window))
             .max_h((window.viewport_size().height - px(16.0)).max(px(0.0))).py(px(4.0))
             .flex().flex_col().rounded(px(theme.radius_md)).bg(theme.dropdown_bg).border_1().border_color(theme.dropdown_border)
             .shadow(vec![theme.floating_shadow.clone()]).occlude().overflow_y_scroll()
-            .track_scroll(if nested { &self.submenu_scroll } else { &self.menu_scroll })
+            .track_scroll(&panel.scroll)
+            .on_scroll(cx.listener(move |this, _, _, cx| {
+                if !current(this) { return; }
+                let panel = &mut this.menus[depth];
+                let scroll = &panel.scroll;
+                // 滚走触发行时，子菜单不能脱离它留在窗口边缘。
+                if scroll.offset().y.clamp(-scroll.max_offset().y, px(0.0)) != offset {
+                    this.menu_aim = None;
+                    panel.selected = None;
+                    this.menus.truncate(depth + 1);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .children(rows)
@@ -663,17 +716,16 @@ impl Chrome {
                 window.dispatch_action(Box::new(action::ShowHome), cx);
             }));
         let menu_button = Self::SHOW_COMPACT_MENU.then(|| {
-            let menu_open = self.menu.is_some() && self.menu != Some(Menu::Window);
-            let active_menu = self.menu.filter(|menu| *menu != Menu::Window).unwrap_or(Menu::CompactRoot);
-            let trigger = self.toggle_button("chrome-compact-menu", IconName::Menu, menu_open, theme)
+            let active_menu = self.menu_at(0).filter(|menu| *menu != Menu::Window);
+            let trigger = self.toggle_button("chrome-compact-menu", IconName::Menu, active_menu.is_some(), theme)
                 .tooltip(tooltip(locale.app_text("chrome.menu")))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    if this.menu.is_some() && this.menu != Some(Menu::Window) { this.dismiss(window, cx); }
+                    if !this.menus.is_empty() && this.menu_at(0) != Some(Menu::Window) { this.dismiss(window, cx); }
                     else { this.open(Menu::CompactRoot, window, cx); }
                 }));
             let mut wrap = div().relative().flex().flex_col().child(trigger);
-            if menu_open {
-                let panel = self.menu_panel(active_menu, false, window, cx);
+            if let Some(active_menu) = active_menu {
+                let panel = self.menu_panel(0, window, cx);
                 wrap = wrap.child(deferred(popup(("chrome-menu-enter", active_menu as usize),
                     PopupAnchor::Parent, PopupPlacement::BelowLeft, panel, reduced_motion(cx))).with_priority(2));
             }
@@ -714,7 +766,7 @@ impl Chrome {
             let mut nav = div().flex().items_center().gap(px(1.0)).flex_none();
             let menu_padding = if window.viewport_size().width < px(740.0) { px(3.0) } else { px(8.0) };
             for menu in Menu::TOP_LEVEL {
-                let open = self.menu == Some(menu);
+                let open = self.menu_at(0) == Some(menu);
                 let trigger = div().id(("chrome-menu-trigger", menu.index())).h(px(TITLEBAR_BUTTON_HEIGHT)).px(menu_padding)
                     .flex().items_center().rounded(px(TITLEBAR_BUTTON_RADIUS)).cursor_pointer()
                     .when(cfg!(target_os = "windows"), |el| el.occlude())
@@ -722,14 +774,14 @@ impl Chrome {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.menu == Some(menu) { this.dismiss(window, cx); } else { this.open(menu, window, cx); }
+                        if this.menu_at(0) == Some(menu) { this.dismiss(window, cx); } else { this.open(menu, window, cx); }
                     }))
                     .on_hover(cx.listener(move |this, hover, window, cx| {
-                        if *hover && this.menu.is_some() && this.menu != Some(menu) { this.open(menu, window, cx); }
+                        if *hover && !this.menus.is_empty() && this.menu_at(0) != Some(menu) { this.open(menu, window, cx); }
                     }));
                 let mut item = div().relative().flex().flex_col().child(trigger);
                 if open {
-                    let panel = self.menu_panel(menu, false, window, cx);
+                    let panel = self.menu_panel(0, window, cx);
                     item = item.child(deferred(popup(("chrome-menu-enter", menu.index()),
                         PopupAnchor::Parent, PopupPlacement::BelowLeft, panel, reduced_motion(cx))).with_priority(2));
                 }
@@ -752,7 +804,7 @@ impl Render for Chrome {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = ToolbarLocale::current(cx);
         // 切换到没有菜单按钮的布局时，同步收起普通菜单及其遮罩。
-        if !Self::SHOW_COMPACT_MENU && self.state.compact_document && self.menu.is_some_and(|menu| menu != Menu::Window) {
+        if !Self::SHOW_COMPACT_MENU && self.state.compact_document && self.menu_at(0).is_some_and(|menu| menu != Menu::Window) {
             self.dismiss(window, cx);
         }
         let animate_theme = Theme::ui_transition_active(cx);
@@ -820,15 +872,15 @@ impl Render for Chrome {
             };
         }
         root = root.child(right);
-        if self.menu.is_some() {
+        if !self.menus.is_empty() {
             root = root.child(deferred(anchored().position(point(px(0.0), px(TITLEBAR_HEIGHT))).child(
                 div().id("chrome-dismiss-overlay").w(viewport.width).h((viewport.height - px(TITLEBAR_HEIGHT)).max(px(0.0))).occlude()
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.dismiss(window, cx); }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.dismiss(window, cx); }))
             )).with_priority(1));
         }
-        if let Some(position) = self.context_position.filter(|_| self.menu == Some(Menu::Window)) {
-            let panel = self.menu_panel(Menu::Window, false, window, cx);
+        if let Some(position) = self.context_position.filter(|_| self.menu_at(0) == Some(Menu::Window)) {
+            let panel = self.menu_panel(0, window, cx);
             root = root.child(deferred(popup("chrome-window-menu-enter",
                 PopupAnchor::Bounds(gpui::Bounds::new(position, gpui::size(px(0.0), px(0.0)))),
                 PopupPlacement::BelowLeft, panel, reduced_motion(cx))).with_priority(2));
