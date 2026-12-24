@@ -547,7 +547,8 @@ impl NomoMark {
         let previous_selection = self.host.selection;
         self.blink.reset();
         let previous_generation = self.host.parsed.identity.projection_generation;
-        if !self.auxiliary_input && self.host.projected_window_bytes(&result.edits)? > crate::text_document::MAX_EXTENDED_BYTES {
+        if !self.auxiliary_input && !result.edits.is_empty()
+            && self.host.projected_window_bytes(&result.edits)? > crate::text_document::MAX_EXTENDED_BYTES {
             self.host.queue_rewindow(result.edits, result.selection, group, result.template_update)?;
         } else {
             self.host.queue_template_edit(result.edits, result.selection, group, result.template_update)?;
@@ -612,9 +613,25 @@ impl NomoMark {
                     && super::editing_rules::starts_front_matter(&self.host.parsed, self.local_cursor()));
         let range = self.host.selection.range();
         let identity = &self.host.parsed.identity;
+        // 文末图片与虚拟续写行共用一个字节。下方退格只移光标，图右回车只落实已有的续写行。
+        let upstream = self.upstream_caret == Some(range.start);
+        let image_break = if range.is_empty() && range.start == identity.to_byte
+            && matches!((&intent, upstream), (EditIntent::Backspace, false) | (EditIntent::ParagraphBreak, true))
+            && self.effective_mode() == ViewMode::Semantic
+            && let Some(prefix) = super::editing_rules::shared_image_prefix(&self.host.parsed)
+        {
+            if !upstream {
+                self.select(self.host.selection, cx);
+                self.upstream_caret = Some(range.start);
+                self.preferred_x = None;
+                return;
+            }
+            Some(prefix)
+        } else { None };
         if self.windowed_navigation && matches!(intent, EditIntent::Backspace)
             && self.effective_mode() == ViewMode::Semantic
-            && super::editing_rules::window_edge_heading(&self.host.parsed, self.host.selection).is_some()
+            && (super::editing_rules::window_edge_heading(&self.host.parsed, self.host.selection).is_some()
+                || super::editing_rules::leading_blank_boundary(&self.host.parsed, self.host.selection).is_some())
         {
             cx.emit(ControlEvent::EditOutsideWindow {
                 identity: identity.clone(), selection: self.host.selection, intent,
@@ -643,7 +660,9 @@ impl NomoMark {
         let result = if let Some(result) = implicit_edit { result }
         else if let Some(result) = local_boundary_edit { Ok(result) }
         else if let Some(result) = self.selected_cells_edit(&intent) { result }
-        else if self.effective_mode() == ViewMode::Semantic {
+        else if let Some(prefix) = image_break {
+            commands::apply(&self.host.parsed, self.host.selection, EditIntent::Replace(prefix))
+        } else if self.effective_mode() == ViewMode::Semantic {
             commands::apply_semantic(&self.host.parsed, self.host.selection, intent)
         } else {
             commands::apply(&self.host.parsed, self.host.selection, intent)

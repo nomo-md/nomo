@@ -427,7 +427,7 @@ pub enum Family {
     Code,
 }
 
-/// 字体覆盖（来自设置“字体”项）：空串表示使用默认字体。由 `Settings::derive` 在设置变化时更新。
+/// 字体覆盖（来自设置“字体”项）：空串表示使用默认字体。仅在启动和修改字体设置时解析。
 static FONT_OVERRIDES: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
 static THEME_FONTS: std::sync::RwLock<[Vec<String>; 3]> = std::sync::RwLock::new([Vec::new(), Vec::new(), Vec::new()]);
 static CODE_FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -452,9 +452,44 @@ fn set_theme_fonts(variant: &catalog::Variant, cx: &App) {
     if let Ok(mut fonts) = THEME_FONTS.write() { *fonts = stacks; }
 }
 
-pub fn set_font_overrides(document: &str, mono: &str) {
+// GPUI 找不到整个字族时会用常规字形替换所有字重和斜体。
+// 只取回退字族的名称，让 font_for 按原样式选字形，保留用户配置。
+fn resolved_family(system: &gpui::TextSystem, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() { return String::new(); }
+    let id = system.resolve_font(&gpui::font(name.to_owned()));
+    system.get_font_for_id(id).map_or_else(|| name.to_owned(), |font| font.family.to_string())
+}
+
+pub fn set_font_overrides(cx: &App) {
+    let settings = cx.global::<Settings>();
+    let mut document = settings.string("documentFontFamily");
+    if document.trim().is_empty() { document = std::env::var("NOMO_TEXT_FONT").unwrap_or_default(); }
+    let system = cx.text_system();
+    let fonts = (resolved_family(system, &document), resolved_family(system, &settings.string("monoFontFamily")));
     if let Ok(mut overrides) = FONT_OVERRIDES.write() {
-        *overrides = (document.trim().to_string(), mono.trim().to_string());
+        *overrides = fonts;
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn issue_208_missing_family_keeps_italic_and_bold_italic_in_windows_layout() {
+    let system = gpui_platform_windows::test_text_system().unwrap();
+    let family = resolved_family(&system, "Nomo Missing Test Font 208");
+    let system = gpui::WindowTextSystem::new(std::sync::Arc::new(system));
+    for text in ["italic", "中文"] {
+        let face = |font| {
+            let run = gpui::TextRun { len: text.len(), font, color: Hsla::black(),
+                background_color: None, underline: None, strikethrough: None };
+            system.layout_line(text, gpui::px(16.), &[run], None).runs[0].font_id
+        };
+        let regular = gpui::font(family.clone());
+        let italic = regular.clone().italic();
+        assert_ne!(face(regular.clone()), face(italic.clone()), "{text}");
+        let bold_italic = face(italic.clone().bold());
+        assert_ne!(face(regular.bold()), bold_italic, "{text}");
+        assert_ne!(face(italic), bold_italic, "{text}");
     }
 }
 
@@ -476,7 +511,7 @@ fn font_names() -> (gpui::SharedString, gpui::SharedString) {
     let (document, mono) = FONT_OVERRIDES.read().map(|names| names.clone()).unwrap_or_default();
     let (default_document, default_mono) = default_fonts();
     let themed = THEME_FONTS.read().map(|fonts| (fonts[1].first().cloned(), fonts[2].first().cloned())).unwrap_or_default();
-    let document = if document.is_empty() { std::env::var("NOMO_TEXT_FONT").unwrap_or_else(|_| themed.0.unwrap_or_else(|| default_document.into())) } else { document };
+    let document = if document.is_empty() { themed.0.unwrap_or_else(|| default_document.into()) } else { document };
     let mono = if mono.is_empty() { themed.1.unwrap_or_else(|| default_mono.to_string()) } else { mono };
     (document.into(), mono.into())
 }

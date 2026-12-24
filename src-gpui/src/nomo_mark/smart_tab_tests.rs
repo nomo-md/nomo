@@ -34,6 +34,62 @@ fn assert_position(view: &Entity<NomoMark>, cx: &mut VisualTestContext, at: usiz
 }
 
 #[test]
+fn issue_208_backspace_reaches_the_image_row_even_at_a_shared_end_byte() {
+    let image = "![图](photo.png)";
+    for suffix in ["", "\n", "\n\n", "\n\n\n\n后文"] {
+        let mut app = TestAppContext::single();
+        let source = format!("{image}{suffix}");
+        let at = image.len() + suffix.len().min(2);
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, &source, at);
+        let top = cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.base_dir = Some(std::env::temp_dir());
+            v.prepare_layout(500., window, cx);
+            let top = v.visual_caret_at(0).unwrap().1;
+            assert!(v.visual_caret_at(at).unwrap().1 > top, "{source:?}");
+            v.invalidate();
+            top
+        }));
+        cx.simulate_keystrokes("backspace");
+        assert_position(&view, cx, image.len());
+        view.update(cx, |v, _| assert_eq!(v.visual_caret_at(image.len()).unwrap().1, top));
+        cx.simulate_keystrokes("backspace");
+        view.update(cx, |v, _| assert_eq!(v.host.parsed.source.as_ref(), suffix));
+    }
+}
+
+#[test]
+fn issue_208_enter_at_image_end_opens_one_paragraph_but_enter_on_virtual_row_opens_another() {
+    for image in ["![图](photo.png)", "![图](data:image/png;base64,YWJj){width=30% align=right}", "<img src=\"photo.png\" width=\"120\">"] {
+        for eol in ["\n", "\r\n"] {
+            let source = format!("前文{eol}{eol}{image}");
+            let end = 100 + source.len() as u64;
+            let mut app = TestAppContext::single();
+            let (view, cx) = editor(&mut app, ViewMode::Semantic, &source, source.len());
+            cx.simulate_keystrokes("backspace");
+            view.update(cx, |v, _| assert_eq!(v.upstream_caret, Some(end), "{source:?}"));
+            cx.simulate_keystrokes("enter");
+            let next = format!("{source}{eol}{eol}");
+            view.update(cx, |v, _| {
+                assert_eq!(v.host.parsed.source.as_ref(), next);
+                assert_eq!(v.host.selection, DocumentSelection::caret(100 + next.len() as u64));
+                assert_eq!(v.host.pending_count(), 1);
+            });
+            cx.simulate_keystrokes("backspace");
+            view.update(cx, |v, _| {
+                assert_eq!(v.host.parsed.source.as_ref(), next);
+                assert_eq!(v.host.selection, DocumentSelection::caret(end));
+                assert_eq!(v.host.pending_count(), 1);
+            });
+
+            let mut app = TestAppContext::single();
+            let (view, cx) = editor(&mut app, ViewMode::Semantic, &source, source.len());
+            cx.simulate_keystrokes("enter");
+            view.update(cx, |v, _| assert_eq!(v.host.parsed.source.as_ref(), format!("{next}{eol}{eol}")));
+        }
+    }
+}
+
+#[test]
 fn nested_tab_and_shift_tab_only_move_the_caret_in_both_modes() {
     let source = "**前 *重点* 后**";
     for mode in [ViewMode::Semantic, ViewMode::Source] {

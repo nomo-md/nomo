@@ -656,11 +656,19 @@ impl DocumentHost {
         let heading = if backward && semantic {
             crate::nomo_mark::editing_rules::window_edge_heading(&view.host.parsed, selection)
         } else { None };
+        let blank_boundary = if backward && semantic {
+            crate::nomo_mark::editing_rules::leading_blank_boundary(&view.host.parsed, selection)
+        } else { None };
         let total = self.total_bytes;
         if (backward && at == 0 && heading.is_none()) || (!backward && at >= total) { return; }
         let request = self.begin_session_action(cx);
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
+            if let Some(boundary) = blank_boundary
+                && let Some(target) = port.image_before_blank_window(revision, boundary, at, &request)?
+            {
+                return Ok(target);
+            }
             let edge_edit = if let Some(heading) = &heading {
                 port.delete_edge_heading(revision, heading.clone(), total)?
             } else { None };

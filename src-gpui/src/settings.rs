@@ -356,6 +356,7 @@ impl Settings {
         if key == "reviewsEnabled" { crate::set_menus(cx); }
         if key == "filePreviewEnabled" && value.as_bool() == Some(false) { cx.defer(crate::ui::workspace::Workspace::pin_preview_tabs); }
         if key == "respectGitIgnore" { cx.defer(crate::ui::workspace::Workspace::refresh_gitignore_preference); }
+        if matches!(key, "documentFontFamily" | "monoFontFamily") { theme::set_font_overrides(cx); }
         // 影响排版结果的设置需要让文本与块布局缓存失效。
         if matches!(key, "documentFontFamily" | "monoFontFamily" | "codeBlockLineNumbersVisible" | "codeBlockPreviewLines" | "inlineCodeRenderingEnabled") {
             layout::bump_generation();
@@ -436,7 +437,6 @@ impl Settings {
         self.inline_code_rendering = self.bool("inlineCodeRenderingEnabled");
         self.copy_markdown = self.string("defaultCopyFormat") == "markdown";
         self.default_code_language = self.string("defaultCodeBlockLanguage");
-        theme::set_font_overrides(&self.string("documentFontFamily"), &self.string("monoFontFamily"));
     }
 }
 

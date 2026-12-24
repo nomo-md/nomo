@@ -376,10 +376,7 @@ impl NomoMark {
                 return Target::Table { source: table.source, row, column: cell.column,
                     rows: table.rows.len(), columns: table.separator.cells.len(), header: true };
             }
-            if let Some(mut range) = self.image_range_at(at) {
-                if parsed.source[range.end..].starts_with('{') {
-                    if let Some(end) = parsed.source[range.end..].find('}') { range.end += end + 1; }
-                }
+            if let Some(range) = self.image_range_at(at) {
                 return Target::Image(range);
             }
             if LinkDraft::begin(parsed, DocumentSelection::caret(parsed.identity.from_byte + at as u64)).is_ok_and(|link| link.active)
@@ -680,7 +677,14 @@ impl NomoMark {
             A::CodeLanguage => if let Target::Block(range, _) = menu.target {
                 self.open_code_language(range.start, window, cx);
             },
-            A::Delete => match menu.target { Target::Block(r, _) | Target::Table { source: r, .. } | Target::Image(r) => self.context_replace(r, String::new(), cx), _ => {} },
+            A::Delete => match menu.target {
+                Target::Image(range) => {
+                    let wrapper = crate::nomo_mark::image_properties::alignment_wrapper(&self.host.parsed, &range);
+                    self.context_replace(wrapper.unwrap_or(range), String::new(), cx);
+                }
+                Target::Block(r, _) | Target::Table { source: r, .. } => self.context_replace(r, String::new(), cx),
+                _ => {}
+            },
             A::Table(intent) => self.table_command(intent, cx),
             A::FitTableWidths => if let Target::Table { source, .. } = menu.target {
                 let anchor = self.host.parsed.identity.from_byte + source.start as u64;

@@ -1,7 +1,34 @@
 //! 图片属性的局部往返。未修改时返回原字节；标题/表格保持单行 Markdown 属性写法。
-use super::{nomo_syntax::{HtmlTag, html_tag}, protocol::ControlError};
+use super::{html_table::InlineAtom, nomo_syntax::{HtmlTag, html_tag}, parse::ParsedWindow, protocol::ControlError};
 use pulldown_cmark::{Event, Parser, Tag};
 use std::ops::Range;
+
+/// 单击选图和右键菜单使用键盘删除的对象边界，包含已识别的 Markdown 图片属性。
+pub(super) fn image_range_at(parsed: &ParsedWindow, at: usize) -> Option<Range<usize>> {
+    let range = super::table_inline::atomic_range_at(parsed, at)?;
+    let raw = &parsed.source[range.clone()];
+    (raw.starts_with("![") || raw.as_bytes().get(..4).is_some_and(|tag| tag.eq_ignore_ascii_case(b"<img")))
+        .then_some(range)
+}
+
+/// 只在整图删除时扩展到独立的对齐容器。可见内容只有图片时，源码中仍可能有链接或空标签。
+pub(super) fn alignment_wrapper(parsed: &ParsedWindow, image: &Range<usize>) -> Option<Range<usize>> {
+    let source = &parsed.source;
+    if source.as_bytes().get(image.start) != Some(&b'<') { return None; }
+    let fragment = parsed.html_fragments.iter().find(|fragment| fragment.source.contains(&image.start))?;
+    let [cell] = fragment.cells.as_slice() else { return None; };
+    let [run] = cell.runs.as_slice() else { return None; };
+    if cell.source != fragment.source || cell.align.is_none()
+        || !matches!(run.atom, Some(InlineAtom::Image { .. })) || run.source != *image
+        || !source[cell.content.start..image.start].trim_ascii().is_empty()
+        || !source[image.end..cell.content.end].trim_ascii().is_empty()
+    {
+        return None;
+    }
+    let tag = html_tag(source, fragment.source.start)?;
+    (matches!(tag.name.as_str(), "p" | "div") && tag.attrs.len() == 1 && tag.attrs.contains_key("align"))
+        .then(|| fragment.source.clone())
+}
 
 /// 块级 HTML 图片的光标和删除共用实际标签范围，行尾换行及周围 HTML 留在原位。
 pub(crate) fn html_image_tag(source: &str, range: Range<usize>) -> Option<(Range<usize>, HtmlTag)> {
