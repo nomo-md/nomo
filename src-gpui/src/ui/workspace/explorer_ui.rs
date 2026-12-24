@@ -141,7 +141,7 @@ impl Workspace {
             let controls = (!self.explorer.drag.active() && hovered.as_ref() == Some(&root_path))
                 .then(|| tree_controls(&root_path, extended, theme.fg.opacity(0.08), theme, cx));
             let target = self.explorer.drag.is_target(&root_path);
-            // 为悬停操作预留位置，避免鼠标移向长目录名旁的菜单时箭头跳开。
+            // 为右侧操作预留位置，避免悬停时目录名的显示宽度变化。
             let name = div().min_w_0().truncate().child(root_name.replace(char::is_control, " "));
             let title = div().flex_1().min_w_0().flex().items_center();
             let title = if self.explorer.drag.active() { title.child(name) }

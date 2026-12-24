@@ -80,7 +80,7 @@ impl Workspace {
         let label = ToolbarLocale::current(cx).app_text("tree.rootMenu");
         // 内边距向左扩展命中区，名称仍和拖放时的文字对齐。
         div().id("tree-root-menu-button").relative().min_w_0().h(px(24.)).ml(px(-6.)).px(px(6.))
-            .flex().items_center().gap(px(6.)).rounded(px(5.)).cursor_pointer()
+            .flex().items_center().rounded(px(5.)).cursor_pointer()
             .aria_label(label).hover(|s| s.bg(theme.fg.opacity(0.08)))
             .child(name)
             .when_some(self.root_menu(), |el, menu| {
@@ -88,7 +88,6 @@ impl Workspace {
                 el.bg(theme.fg.opacity(0.12)).child(gpui::canvas(move |bounds, _, _| trigger.set(bounds), |_, _, _, _| {})
                     .absolute().inset_0())
             })
-            .child(icon(IconName::ChevronsUpDown, 14., theme.muted))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|w, _, window, cx| {
                 cx.stop_propagation();
