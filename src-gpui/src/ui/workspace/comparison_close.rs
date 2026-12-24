@@ -660,6 +660,36 @@ mod tests {
     }
 
     #[test]
+    fn issue239_restores_old_draft_titles_before_loading_background_tabs() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let root = std::path::PathBuf::from(std::env::var_os("NOMO_DATA_DIR").unwrap());
+        std::fs::create_dir(root.join("drafts")).unwrap();
+        std::fs::write(root.join("drafts/file.md"), format!("# 文件草稿\n\n{}", "字".repeat(4096))).unwrap();
+        let config = serde_json::json!({"workspace":{"settings":{"main":{
+            "activeTabId":"active", "tabs":[
+                {"id":"inline", "markdown":"**内嵌**草稿\n\n正文", "dirty":true},
+                {"id":"file", "draftId":"file", "dirty":true},
+                {"id":"active", "markdown":"活动草稿\n\n正文", "dirty":true}
+            ]
+        }}}});
+        std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            assert_eq!(w.tabs.len(), 1);
+            assert_eq!(w.tab().unwrap().document.read(cx).tab_title(cx), "活动草稿");
+            assert_eq!(w.unloaded_tabs().count(), 2);
+            let saved = w.layout_snapshot(cx);
+            let encoded = serde_json::to_vec(&saved).unwrap();
+            let restored: super::super::layout::SavedLayout = serde_json::from_slice(&encoded).unwrap();
+            let titles: Vec<_> = restored.items.iter().map(|item| restored.documents[&item.first()].tab_title(cx)).collect();
+            assert_eq!(titles, ["内嵌草稿", "文件草稿", "活动草稿"]);
+        });
+    }
+
+    #[test]
     fn late_input_prevents_discard_when_the_replacement_is_ready() {
         use crate::nomo_mark::protocol::{DocumentSelection, DocumentTransaction, SourceEdit};
         use crate::text_document::markdown_session::SessionMember;

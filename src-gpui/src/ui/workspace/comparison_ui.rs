@@ -195,7 +195,7 @@ impl Render for DocumentTabTooltip {
             let name = if let Some(index) = workspace.tab_index(key) {
                 workspace.tabs[index].document.read(cx).tab_title(cx)
             } else if let Some(saved) = workspace.comparison.layout.pending.get(&key) {
-                saved.display_title(cx)
+                saved.tab_title(cx)
             } else {
                 continue;
             };
@@ -265,7 +265,7 @@ impl Workspace {
                             doc.is_dirty(cx),
                         )
                     } else if let Some(saved) = self.comparison.layout.pending.get(&key) {
-                        (saved.display_title(cx), saved.path.as_deref(), saved.dirty)
+                        (saved.tab_title(cx), saved.path.as_deref(), saved.dirty)
                     } else {
                         continue;
                     };
@@ -608,7 +608,7 @@ impl Workspace {
                                         .layout
                                         .pending
                                         .get(&other)
-                                        .map(|doc| doc.display_title(cx))
+                                        .map(|doc| doc.tab_title(cx))
                                 })
                                 .unwrap_or_default(),
                             Combine(other),

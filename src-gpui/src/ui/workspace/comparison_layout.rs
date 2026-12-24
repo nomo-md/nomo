@@ -1,8 +1,10 @@
 //! 同一份原子布局清单可同时发布移交的两个窗口。正文和撤销历史始终由原会话管理。
 use super::*;
+use crate::nomo_mark::document_host::DraftTitle;
 use crate::ui::toolbar_i18n::{ToolbarLocale, UiMessage};
 use crate::nomo_mark::protocol::DocumentSelection;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 #[path = "comparison_legacy.rs"]
 mod legacy;
 #[path = "folder_workspace.rs"]
@@ -12,12 +14,22 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DOCUMENTS: usize = 512;
 const CLOSED_WINDOWS: usize = 16;
 
+// 选区和标题的修订可不同。异常退出后补取标题时，不能改变旧选区的恢复依据。
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct CachedDraftTitle {
+    revision: u64,
+    // 已查过但尚未换段，后续启动无需再次回放历史。
+    title: Option<DraftTitle>,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(in crate::ui::workspace) struct SavedDocument {
     pub(in crate::ui::workspace) path: Option<PathBuf>,
     pub(in crate::ui::workspace) session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_title: Option<CachedDraftTitle>,
     pub(in crate::ui::workspace) mode: EditorMode,
     pub(in crate::ui::workspace) dirty: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -33,6 +45,13 @@ pub(in crate::ui::workspace) struct SavedDocument {
 impl SavedDocument {
     pub(in crate::ui::workspace) fn is_placeholder(&self) -> bool {
         self.placeholder && self.path.is_none() && !self.dirty && self.revision == 0 && self.kept_in.is_none()
+    }
+
+    pub(in crate::ui::workspace) fn tab_title(&self, cx: &App) -> String {
+        if self.path.is_none() && let Some(title) = self.draft_title.as_ref().and_then(|cached| cached.title.as_ref()) {
+            return title.text.clone();
+        }
+        self.display_title(cx)
     }
 
     pub(in crate::ui::workspace) fn display_title(&self, cx: &App) -> String {
@@ -65,6 +84,20 @@ pub(super) struct LayoutBook {
     #[serde(default)]
     legacy_imported: bool,
 }
+impl LayoutBook {
+    fn encode(&mut self) -> Result<Vec<u8>, UiMessage> {
+        let bytes = serde_json::to_vec(&*self).map_err(UiMessage::raw)?;
+        if bytes.len() <= MAX_BYTES { return Ok(bytes); }
+        // 标题可再生成，不能挤掉旧窗口或阻止退出时保留草稿。
+        for window in &mut self.windows {
+            for document in window.documents.values_mut() {
+                document.draft_title = None;
+            }
+        }
+        serde_json::to_vec(self).map_err(UiMessage::raw)
+    }
+}
+
 struct Store {
     book: LayoutBook,
     path: PathBuf,
@@ -74,7 +107,17 @@ struct Store {
 }
 impl gpui::Global for Store {}
 
+struct DraftTitleLoad {
+    _task: Task<()>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for DraftTitleLoad {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Release); }
+}
+
 pub(super) struct LayoutState {
+    draft_titles: Option<DraftTitleLoad>,
     id: u64,
     pub(super) tracked: bool,
     flush: Option<Task<()>>,
@@ -97,6 +140,7 @@ impl Default for LayoutState {
             // 普通标签与组合标签使用同一份恢复记录。
             tracked: true,
             flush: None,
+            draft_titles: None,
             pending: Default::default(),
             target: None,
             after_load: None,
@@ -119,7 +163,7 @@ impl Store {
         layouts.extend(self.book.windows.iter().cloned());
         let mut next = LayoutBook { windows: layouts, legacy_imported: !retry, resume: self.book.resume.clone() };
         let mut limited = excess != 0;
-        while imported > 0 && serde_json::to_vec(&next).map_err(UiMessage::raw)?.len() > MAX_BYTES {
+        while imported > 0 && next.encode()?.len() > MAX_BYTES {
             next.windows.remove(0);
             imported -= 1;
             limited = true;
@@ -267,8 +311,8 @@ impl Store {
         }
         self.persist(next)
     }
-    fn persist(&mut self, next: LayoutBook) -> Result<(), UiMessage> {
-        let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+    fn persist(&mut self, mut next: LayoutBook) -> Result<(), UiMessage> {
+        let bytes = next.encode()?;
         if bytes.len() > MAX_BYTES {
             return Err(UiMessage::new("layout.budget").arg("size", "2 MiB"));
         }
@@ -376,6 +420,9 @@ impl Workspace {
             path: doc.path(),
             session: doc.status().document_id.clone(),
             kept_in: None,
+            draft_title: doc.saved_draft_title().map(|title| CachedDraftTitle {
+                revision: doc.status().revision, title: Some(title),
+            }),
             mode: self.mini.saved_mode(tab.key, tab.mode),
             dirty: doc.is_dirty(cx),
             placeholder: tab.defer_tab && open_requests::pristine_blank(doc.status()),
@@ -654,11 +701,14 @@ impl Workspace {
         cx.global_mut::<Store>().claims.remove(&self.comparison.layout.id);
         self.comparison.layout.id = saved.id;
         self.comparison.layout.tracked = true;
-        self.comparison.layout.pending = saved
-            .documents
-            .into_iter()
-            .map(|(key, doc)| (keys[&key], doc))
-            .collect();
+        let item = saved.active
+            .and_then(|key| keys.get(&key))
+            .and_then(|key| self.comparison.item(*key))
+            .or_else(|| self.comparison.items.first().copied());
+        let opening = item.filter(|_| self.open_requests.pending.is_empty());
+        let mut pending = saved.documents.into_iter().map(|(key, doc)| (keys[&key], doc)).collect();
+        self.restore_pending_titles(&mut pending, opening, cx);
+        self.comparison.layout.pending = pending;
         self.claim_layout(cx);
         if let Some(folder) = folder {
             if self.tree.as_ref().is_none_or(|tree| tree.root != folder) {
@@ -674,11 +724,6 @@ impl Workspace {
             self.clear_tree_search(cx);
             self.explorer.search_focused = None;
         }
-        let item = saved
-            .active
-            .and_then(|key| keys.get(&key))
-            .and_then(|key| self.comparison.item(*key))
-            .or_else(|| self.comparison.items.first().copied());
         if !self.open_requests.pending.is_empty() {
             // 双击文件时只挂接标签清单，由打开队列直接加载目标，避免先读上次活动文档再切换。
             self.open_requests.fallback_tab = item.map(TabItem::focused);
@@ -689,6 +734,51 @@ impl Workspace {
             cx.notify();
         }
     }
+    fn restore_pending_titles(
+        &mut self, pending: &mut BTreeMap<u64, SavedDocument>, opening: Option<TabItem>, cx: &mut Context<Self>,
+    ) {
+        self.comparison.layout.draft_titles = None;
+        let mut missing = Vec::new();
+        for (&key, saved) in pending {
+            if saved.path.is_some() { continue; }
+            let cached = saved.draft_title.take();
+            let Ok(Some(candidate)) = self.layout_recovery_candidate(&saved.session, cx) else { continue; };
+            if !candidate.verified || candidate.path.is_some() { continue; }
+            if let Some(current) = cached.filter(|cache| cache.revision == candidate.revision) {
+                saved.draft_title = Some(current);
+                continue;
+            }
+            if !opening.is_some_and(|item| item.contains(key)) {
+                missing.push((key, candidate));
+            }
+        }
+        if missing.is_empty() { return; }
+
+        // 旧布局没有标题。按窗口串行补取，不创建后台文档宿主，也不阻塞活动标签。
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
+            for (key, candidate) in missing {
+                let flag = cancelled.clone();
+                let session = candidate.document_id.clone();
+                let Some(cached) = cx.background_executor().spawn(async move {
+                    let head = candidate.untitled_prefix(DraftTitle::HEAD_BYTES, &flag)?;
+                    Some(CachedDraftTitle { revision: candidate.revision, title: DraftTitle::from_prefix(&head) })
+                }).await else { continue; };
+                if cancelled.load(Ordering::Acquire) { return; }
+                if this.update(cx, |workspace, cx| {
+                    let Some(doc) = workspace.comparison.layout.pending.get_mut(&key) else { return; };
+                    if doc.session == session && doc.path.is_none() && doc.draft_title.is_none() {
+                        // 随正常布局快照持久化，不让后台取名改变最近窗口顺序。
+                        if cached.title.is_some() { cx.notify(); }
+                        doc.draft_title = Some(cached);
+                    }
+                }).is_err() { return; }
+            }
+        });
+        self.comparison.layout.draft_titles = Some(DraftTitleLoad { _task: task, cancel });
+    }
+
     pub(super) fn load_to_close(
         &mut self,
         item: TabItem,
@@ -954,7 +1044,12 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.comparison.layout.pending.remove(&key);
+        if let Some(saved) = self.comparison.layout.pending.remove(&key)
+            && accepted && let Some(CachedDraftTitle { revision, title: Some(title) }) = saved.draft_title
+            && let Some(doc) = self.host_for(key)
+        {
+            doc.update(cx, |host, _| host.restore_draft_title(title, &saved.session, revision));
+        }
         if !accepted {
             self.comparison.layout.after_load = None;
             let fallback = self
@@ -1049,7 +1144,7 @@ mod tests {
         let documents = entries.iter().enumerate().map(|(i, &(session, path))| {
             (i as u64, SavedDocument {
                 session: session.into(), path: path.map(PathBuf::from),
-                kept_in: path.is_none().then(|| "123-456".into()), dirty: path.is_none(),
+                kept_in: path.is_none().then(|| "123-456".into()), dirty: path.is_none(), draft_title: None,
                 mode: EditorMode::Semantic, placeholder: false, revision: 4, byte: 3, fraction: 0.4,
                 selection: DocumentSelection::caret(3), legacy_line: None,
             })
@@ -1058,6 +1153,23 @@ mod tests {
             id, documents, draft_slots: BTreeMap::new(), active: Some(0), folder: Some(format!("folder-{id}").into()),
             inferred_folder: false, items: (0..entries.len() as u64).map(TabItem::Single).collect(),
         }
+    }
+
+    #[test]
+    fn issue239_optional_title_never_displaces_drafts_at_the_layout_limit() {
+        let mut book = store(vec![layout(1, &[("draft", None)])]).book;
+        let before = book.encode().unwrap();
+        let mut old: LayoutBook = serde_json::from_slice(&before).unwrap();
+        let draft = old.windows[0].documents.get_mut(&0).unwrap();
+        assert!(draft.draft_title.is_none());
+        draft.session.push_str(&"x".repeat(MAX_BYTES - before.len()));
+        let session = draft.session.clone();
+        draft.draft_title = Some(CachedDraftTitle { revision: 4, title: DraftTitle::from_prefix(b"Plan\n\nBody") });
+        assert!(draft.draft_title.is_some());
+        let encoded = old.encode().unwrap();
+        assert_eq!(encoded.len(), MAX_BYTES);
+        assert_eq!(old.windows[0].documents[&0].session, session);
+        assert!(old.windows[0].documents[&0].draft_title.is_none());
     }
 
     fn store(windows: Vec<SavedLayout>) -> Store {

@@ -1799,6 +1799,27 @@ mod tests {
         drop(manager);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn issue239_title_preview_reads_the_kept_revision_without_adopting_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = MarkdownDocumentSessionManager::new(dir.path().join("sessions")).unwrap();
+        let draft = manager.open("main", None, Some(String::new())).unwrap();
+        let first = edit(&manager, &draft, "one", "a", 0, 0, "旧标题\n\n正文");
+        let last = edit(&manager, &first, "two", "b", 0, 3, "新");
+        let member = SessionMember {
+            document_id: last.document_id.clone(), owner: "main".into(), revision: Some(last.revision),
+        };
+        let mut kept = manager.close_documents(vec![(member, CloseDisposition::KeepDraft)], || Ok(())).unwrap();
+        let candidate = kept.pop().unwrap();
+        assert_eq!(candidate.revision, last.revision);
+        assert!(candidate.untitled_prefix(4096, &true.into()).is_none());
+        assert_eq!(candidate.untitled_prefix(9, &false.into()).unwrap(), "新标题".as_bytes());
+        assert_eq!(candidate.untitled_prefix(4096, &false.into()).unwrap(), "新标题\n\n正文".as_bytes());
+        assert!(manager.session(&last.document_id).is_err());
+        assert_eq!(manager.adopt_recovery("main", &candidate, false, || false).unwrap().revision, last.revision);
+        manager.close("main", &last.document_id, true).unwrap();
+    }
+
     fn fixture() -> (PathBuf, MarkdownDocumentSessionManager) {
         let root = std::env::temp_dir().join(id("nomo-markdown"));
         fs::create_dir_all(&root).unwrap();

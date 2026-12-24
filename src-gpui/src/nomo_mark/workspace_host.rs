@@ -68,10 +68,26 @@ fn read_preview_head(port: &NativeWindowPort, revision: u64, end: u64) -> Option
 const DRAFT_HEAD_BYTES: usize = 4096;
 const DRAFT_TITLE_CHARS: usize = 24;
 
-#[derive(Debug, PartialEq, Eq)]
-struct DraftTitle {
-    text: String,
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DraftTitle {
+    pub(crate) text: String,
     break_at: u64,
+    #[serde(skip)]
+    stale: bool,
+}
+
+impl DraftTitle {
+    pub(crate) const HEAD_BYTES: usize = DRAFT_HEAD_BYTES;
+
+    pub(crate) fn from_prefix(bytes: &[u8]) -> Option<Self> {
+        // 旧草稿的字节前缀可能截在多字节字符中间。
+        let head = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?,
+            Err(_) => return None,
+        };
+        draft_title_from_head(head, None)
+    }
 }
 
 /// 正文修改不碰标题。改写首段时只跟踪分隔符的字节位置，等再次换段才取文字。
@@ -86,6 +102,8 @@ fn draft_title_needs_refresh(title: &mut Option<DraftTitle>, edits: &[SourceEdit
         }
     }
     if touches_first && let Some(title) = title {
+        // 改写尚未换段时保留当前显示，但不能把旧文字当作新修订的标题写入布局。
+        title.stale = true;
         title.break_at = super::super::commands::map_selection(DocumentSelection::caret(boundary), edits).head_byte;
         return title.break_at == 0;
     }
@@ -146,7 +164,7 @@ fn draft_title<'a, E: std::borrow::Borrow<pulldown_cmark::Event<'a>>>(
             _ => {}
         }
     }
-    Some(DraftTitle { text: title, break_at: break_at? })
+    Some(DraftTitle { text: title, break_at: break_at?, stale: false })
 }
 
 fn draft_title_from_head(source: &str, outside_break: Option<u64>) -> Option<DraftTitle> {
@@ -321,6 +339,22 @@ impl DocumentHost {
     pub(crate) fn has_tab_title(&self) -> bool {
         self.status().path.is_some() || self.metadata.draft_title.is_some()
     }
+    pub(crate) fn saved_draft_title(&self) -> Option<DraftTitle> {
+        if self.status().path.is_some() || self.metadata.draft_title_task.is_some() { return None; }
+        self.metadata.draft_title.as_ref().filter(|title| !title.stale).cloned()
+    }
+
+    /// 仅在原会话和修订一致时恢复。首段很长时，换段位置可能超出页首读取范围。
+    pub(crate) fn restore_draft_title(&mut self, title: DraftTitle, session: &str, revision: u64) {
+        let status = self.status();
+        if status.path.is_none() && status.document_id == session && status.revision == revision
+            && title.break_at < status.byte_length && !title.text.is_empty() && title.text.len() <= DRAFT_HEAD_BYTES
+        {
+            self.metadata.draft_title_task = None;
+            self.metadata.draft_title = Some(title);
+        }
+    }
+
     /// 只改变标签显示，文件名、窗口标题和保存建议名保持各自原有规则。
     pub(crate) fn tab_title(&self, cx: &App) -> String {
         if self.status().path.is_none() && let Some(title) = &self.metadata.draft_title {
@@ -930,6 +964,7 @@ fn draft_tab_title_waits_for_completion_and_skips_later_paragraphs() {
     assert!(!draft_title_needs_refresh(&mut title, &[edit(5, 5, "正文\n\n更多")]));
     assert!(!draft_title_needs_refresh(&mut title, &[edit(0, 3, "改写")]));
     assert_eq!(title.as_ref().unwrap().text, "one");
+    assert!(title.as_ref().unwrap().stale);
     assert_eq!(title.as_ref().unwrap().break_at, 6);
     assert!(draft_title_needs_refresh(&mut title, &[edit(6, 6, "\n\n")]));
     title = draft_title_from_head("改写\n\n\n\n正文", None);

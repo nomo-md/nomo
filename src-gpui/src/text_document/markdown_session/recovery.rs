@@ -25,6 +25,7 @@ pub(crate) struct RecoveryCandidate {
     pub path: Option<PathBuf>,
     pub conflict: bool,
     pub verified: bool,
+    pub revision: u64,
     modified: std::time::SystemTime,
     pub change: Option<ExternalChange>,
     _lease: Option<Arc<SessionLease>>,
@@ -37,18 +38,36 @@ impl RecoveryCandidate {
             return draft.with_reader(|r| pattern.scan(r, encoding_rs::UTF_8, self.path.as_deref(), limit, cancel, progress).map_err(|e| e.to_string()))
                 .map_err(|cause| error("draft-read", cause));
         }
+        let (manifest, current) = self.read_snapshot(cancel)?;
+        pattern.scan(current.reader(), encoding_rs::UTF_8, manifest.path.as_deref(), limit, cancel, progress)
+    }
+
+    /// 仅供旧布局补取标签。沿用搜索的只读快照，不接管会话或改变恢复状态。
+    pub(crate) fn untitled_prefix(&self, limit: usize, cancel: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+        if !self.verified || self.path.is_some() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(draft) = &self.legacy {
+            return draft.read_prefix(limit).ok();
+        }
+        let (manifest, current) = self.read_snapshot(cancel).ok()?;
+        if manifest.path.is_some() || manifest.revision != self.revision { return None; }
+        current.read_range(0, current.len().min(limit as u64) as usize).ok()
+    }
+
+    fn read_snapshot(&self, cancel: &std::sync::atomic::AtomicBool) -> TextDocumentResult<(Manifest, DocumentSnapshot)> {
         let root = self.root.join(&self.document_id);
         let file = File::open(root.join("manifest.json"))?;
         if file.metadata()?.len() > 1024 * 1024 { return Err(error("recovery-budget","恢复元数据过大")); }
         let manifest: Manifest = serde_json::from_reader(file).map_err(|e| error("recovery-corrupt",e.to_string()))?;
         if manifest.document_id != self.document_id { return Err(error("recovery-conflict","草稿身份已变化")); }
         let current = recovery_snapshot(&root, &manifest, cancel)?;
-        pattern.scan(current.reader(), encoding_rs::UTF_8, manifest.path.as_deref(), limit, cancel, progress)
+        Ok((manifest, current))
     }
 
     pub(super) fn kept(root: &Path, manifest: &Manifest) -> Self {
         Self { root: root.to_owned(), document_id: manifest.document_id.clone(), path: manifest.path.clone(),
-            conflict: manifest.legacy_unconfirmed, verified: true,
+            conflict: manifest.legacy_unconfirmed, verified: true, revision: manifest.revision,
             modified: std::time::SystemTime::now(), change: None, _lease: None, legacy: None }
     }
     pub(crate) fn is_legacy(&self) -> bool {self.legacy.is_some()}
@@ -121,7 +140,7 @@ impl RecoveryCandidate {
                     Err(cause) => {crate::app_logger::warn("Recovery", &format!("无法完整核实草稿，保留手动恢复入口：{cause}"));false},
                 };
                 let (conflict, change) = recovery_change(manifest.path.as_deref(), manifest.revision, &manifest.identity, manifest.legacy_unconfirmed);
-                candidates.push(Self { root: entry.path(), document_id: id, path: manifest.path, conflict, verified, change, modified: file_modified(&path), _lease: Some(lease.clone()), legacy: None });
+                candidates.push(Self { root: entry.path(), document_id: id, path: manifest.path, conflict, verified, revision: manifest.revision, change, modified: file_modified(&path), _lease: Some(lease.clone()), legacy: None });
                 if candidates.len() == 32 { break; }
             }
         }
@@ -229,7 +248,7 @@ impl MarkdownDocumentSessionManager {
             super::super::markdown_search::check_cancel(cancel)?;
             if candidates.iter().any(|candidate|candidate.document_id==draft.id) {continue;}
             let (_, change) = recovery_change(draft.path.as_deref(), 1, &None, true);
-            candidates.push(RecoveryCandidate{root:data_root.into(),document_id:draft.id.clone(),path:draft.path.clone(),conflict:draft.path.is_some(),verified:true,modified:draft.modified,change,_lease:None,legacy:Some(draft)});
+            candidates.push(RecoveryCandidate{root:data_root.into(),document_id:draft.id.clone(),path:draft.path.clone(),conflict:draft.path.is_some(),verified:true,revision:0,modified:draft.modified,change,_lease:None,legacy:Some(draft)});
         }
         candidates.sort_by_key(|candidate|std::cmp::Reverse(candidate.modified));
         Ok((candidates,warning))

@@ -183,6 +183,19 @@ impl Draft {
     }
 
     pub(crate) fn with_reader<T>(&self, read: impl FnOnce(&mut dyn Read) -> Result<T, String>) -> Result<T, String> {
+        self.with_reader_limit(u64::MAX, read)
+    }
+
+    /// 标签只取开头的原始字节，仍校验草稿身份，不标记为已恢复。
+    pub(crate) fn read_prefix(&self, limit: usize) -> Result<Vec<u8>, String> {
+        self.with_reader_limit(limit as u64, |source| {
+            let mut bytes = Vec::new();
+            source.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            Ok(bytes)
+        })
+    }
+
+    fn with_reader_limit<T>(&self, limit: u64, read: impl FnOnce(&mut dyn Read) -> Result<T, String>) -> Result<T, String> {
         match &self.content {
             Content::File { path, len, modified } => {
                 let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -191,9 +204,9 @@ impl Draft {
                 let mut source = File::open(path).map_err(|e| e.to_string())?;
                 let opened = source.metadata().map_err(|e|e.to_string())?;
                 if opened.len()!=*len || opened.modified().ok()!=Some(*modified) {return Err("旧草稿在打开时发生变化，原记录仍保留".into());}
-                let result = read(&mut source)?;
+                let result = read(&mut (&mut source).take(limit))?;
                 let after = fs::metadata(path).map_err(|e| e.to_string())?;
-                if std::io::Seek::stream_position(&mut source).map_err(|e| e.to_string())? != *len || after.len() != *len || after.modified().ok() != Some(*modified) { return Err("旧草稿在读取期间变化，未导入不完整内容".into()); }
+                if std::io::Seek::stream_position(&mut source).map_err(|e| e.to_string())? != limit.min(*len) || after.len() != *len || after.modified().ok() != Some(*modified) { return Err("旧草稿在读取期间变化，未导入不完整内容".into()); }
                 Ok(result)
             }
             Content::Inline { workspace, index, digest } => {
@@ -201,7 +214,7 @@ impl Draft {
                 let text = records.iter().find(|r| &r.key == workspace).and_then(|r| r.draft_tabs().nth(*index))
                     .and_then(|tab| tab["markdown"].as_str()).ok_or("旧内嵌草稿已不存在")?;
                 if format!("{:x}", Sha256::digest(text.as_bytes())) != *digest { return Err("旧内嵌草稿已变化，请重启后重新检查恢复记录".into()); }
-                read(&mut text.as_bytes())
+                read(&mut text.as_bytes().take(limit))
             }
         }
     }
@@ -249,4 +262,34 @@ pub(crate) fn drafts(root: &Path) -> Result<(Vec<Draft>, Option<String>), String
     }
     output.sort_by_key(|draft| std::cmp::Reverse(draft.modified));
     Ok((output, warning))
+}
+
+#[test]
+fn issue239_legacy_file_prefix_preserves_full_import_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("drafts").join("a.md");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let text = format!("标题\n{}", "正文".repeat(1024));
+    fs::write(&path, &text).unwrap();
+    let draft = Draft::file(root.path(), "a", None, String::new()).unwrap();
+    assert_eq!(draft.read_prefix(4096).unwrap(), &text.as_bytes()[..4096]);
+    assert!(draft.with_reader(|_| Ok(())).is_err());
+    assert!(!draft.handled());
+    fs::write(&path, "标题\n替换").unwrap();
+    assert!(draft.read_prefix(4).is_err());
+}
+
+#[test]
+fn issue239_legacy_inline_prefix_checks_the_whole_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |text: &str| {
+        let config = serde_json::json!({"workspace":{"settings":{"main":{"tabs":[{"markdown":text}]}}}});
+        fs::write(root.path().join("config.json"), config.to_string()).unwrap();
+    };
+    write("标题\n正文");
+    let draft = drafts(root.path()).unwrap().0.pop().unwrap();
+    assert_eq!(draft.read_prefix(6).unwrap(), "标题".as_bytes());
+    assert_eq!(draft.read_prefix(4096).unwrap(), "标题\n正文".as_bytes());
+    write("标题\n修改");
+    assert!(draft.read_prefix(6).is_err());
 }

@@ -53,7 +53,7 @@ mod quick_insert_host;
 #[path = "automation.rs"]
 mod automation;
 pub use workspace_host::DocumentEvent;
-pub(crate) use workspace_host::EditTarget;
+pub(crate) use workspace_host::{DraftTitle, EditTarget};
 pub use outline_queries::OutlineHeading;
 pub(crate) use outline_queries::OutlineSnapshot;
 pub(crate) use window_panes::OutlineLayout;
