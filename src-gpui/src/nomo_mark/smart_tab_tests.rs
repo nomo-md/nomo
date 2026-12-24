@@ -34,6 +34,36 @@ fn assert_position(view: &Entity<NomoMark>, cx: &mut VisualTestContext, at: usiz
 }
 
 #[test]
+fn table_typing_spaces_survive_each_layout() {
+    for (prefix, suffix, text) in [
+        ("|", "  | B |\n| --- | --- |\n|  |  |\n", "A B C"),
+        ("| A | B |\n| --- | --- |\n|", "  | next |\n", "在方案 A 中"),
+        ("| A | B |\n| --- | --- |\n| one", "| next |\n", "  two"),
+    ] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, &format!("{prefix}{suffix}"), prefix.len());
+        let mut written = String::new();
+        for ch in text.chars() {
+            written.push(ch);
+            cx.update(|window, cx| view.update(cx, |v, cx| {
+                v.replace_ime(None, &ch.to_string(), None, false, cx);
+                v.prepare_layout(720., window, cx);
+                assert_eq!(&*v.host.parsed.source, format!("{prefix}{written}{suffix}"));
+                assert_eq!(v.local_cursor(), prefix.len() + written.len(), "after {written:?}");
+            }));
+        }
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.replace_ime(None, " ", None, false, cx);
+            v.prepare_layout(720., window, cx);
+            v.command(EditIntent::Backspace, cx);
+            v.prepare_layout(720., window, cx);
+            assert_eq!(&*v.host.parsed.source, format!("{prefix}{text}{suffix}"));
+            assert_eq!(v.local_cursor(), prefix.len() + text.len());
+        }));
+    }
+}
+
+#[test]
 fn issue_208_backspace_reaches_the_image_row_even_at_a_shared_end_byte() {
     let image = "![图](photo.png)";
     for suffix in ["", "\n", "\n\n", "\n\n\n\n后文"] {

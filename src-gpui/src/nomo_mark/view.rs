@@ -41,7 +41,7 @@ mod composition;
 pub(super) mod search_highlights;
 #[path = "keyboard.rs"]
 mod keyboard;
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 #[path = "smart_tab_tests.rs"]
 mod smart_tab_tests;
 #[path = "quick_insert_view.rs"]
@@ -2354,6 +2354,12 @@ impl NomoMark {
         };
         use std::hash::{Hash, Hasher};
         let mut configuration = std::collections::hash_map::DefaultHasher::new();
+        // 只让单元格内空格后的光标影响排版，普通光标移动仍复用布局。
+        let at = self.local_cursor();
+        let table_space_caret = (selection.is_empty() && self.effective_mode() == ViewMode::Semantic
+            && at > 0 && self.host.parsed.source.as_bytes()[at - 1] == b' '
+            && super::table_inline::markdown_cell(&self.host.parsed, &(at..at))).then_some(at);
+        table_space_caret.hash(&mut configuration);
         self.host.interaction.composing.hash(&mut configuration);
         metrics.font_size.to_bits().hash(&mut configuration);
         metrics.line_height.to_bits().hash(&mut configuration);
@@ -2484,6 +2490,7 @@ impl NomoMark {
                 image_failure: &image_failure,
                 text_layouts: Some(&reuse),
                 table_widths: &self.host.interaction.table_widths,
+                table_space_caret,
                 table_composition: self.host.interaction.marked.as_ref().map(|r| base + r.start as u64),
                 table_measure_revision: measure_revision.finish(),
                 wide_width: width,
