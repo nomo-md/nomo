@@ -78,6 +78,12 @@ glyph	category	kind	latex	description
 ⊆	Relations & Logic	Operator	\subseteq	Subset/Superset variations
 ⊇	Relations & Logic	Operator	\supseteq	Subset/Superset variations
 ⊊	Relations & Logic	Operator	\subsetneq	Subset/Superset variations
+⊋	Relations & Logic	Operator	\supsetneq	Superset and not equal
+≔	Relations & Logic	Operator	\coloneqq	Defined as
+≔	Relations & Logic	Operator	\coloneq	Defined as (mathtools)
+⊄	Relations & Logic	Operator	\nsubset	Not a subset
+⊅	Relations & Logic	Operator	\nsupset	Not a superset
+∌	Relations & Logic	Operator	\notni	Does not contain as member
 ∪	Relations & Logic	Operator	\cup	Set Operations (Union, Intersect, Diff)
 ∩	Relations & Logic	Operator	\cap	Set Operations (Union, Intersect, Diff)
 ∖	Relations & Logic	Operator	\setminus	Set Operations (Union, Intersect, Diff)
@@ -138,6 +144,22 @@ lim	Calculus	Operator	\lim_{{} \to {}}	Limits
 }	General	Symbol	\}	Right curly brace
 ⟨	Geometry	Symbol	\langle	Left angle bracket
 ⟩	Geometry	Symbol	\rangle	Right angle bracket
+{	Delimiters	Symbol	\lbrace	Left curly brace
+}	Delimiters	Symbol	\rbrace	Right curly brace
+[	Delimiters	Symbol	\lbrack	Left square bracket
+]	Delimiters	Symbol	\rbrack	Right square bracket
+(	Delimiters	Symbol	\lparen	Left parenthesis
+)	Delimiters	Symbol	\rparen	Right parenthesis
+⟦	Delimiters	Symbol	\llbracket	Left double square bracket
+⟧	Delimiters	Symbol	\rrbracket	Right double square bracket
+⟮	Delimiters	Symbol	\lgroup	Left flattened parenthesis
+⟯	Delimiters	Symbol	\rgroup	Right flattened parenthesis
+⎰	Delimiters	Symbol	\lmoustache	Upper left or lower right curly bracket section
+⎱	Delimiters	Symbol	\rmoustache	Upper right or lower left curly bracket section
+⌜	Delimiters	Symbol	\ulcorner	Upper left corner
+⌝	Delimiters	Symbol	\urcorner	Upper right corner
+⌞	Delimiters	Symbol	\llcorner	Lower left corner
+⌟	Delimiters	Symbol	\lrcorner	Lower right corner
 ‖	General	Symbol	\|	Vertical bar
 ⌊	General	Symbol	\lfloor	Left floor
 ⌋	General	Symbol	\rfloor	Right floor

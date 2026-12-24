@@ -191,6 +191,7 @@ fn push_collect<'a>(node: &'a MathNode, stack: &mut Vec<Collect<'a>>) {
             }
         }
         MathNode::Fraction(_, a, b)
+        | MathNode::Genfrac(_, a, b)
         | MathNode::Superscript(a, b)
         | MathNode::Subscript(a, b)
         | MathNode::CancelTo(a, b) => {
@@ -213,6 +214,7 @@ fn push_collect<'a>(node: &'a MathNode, stack: &mut Vec<Collect<'a>>) {
         | MathNode::Color(_, body)
         | MathNode::TextColor(_, body)
         | MathNode::ColorBox(_, body)
+        | MathNode::Group(_, body)
         | MathNode::Phantom(_, body)
         | MathNode::Intertext(body)
         | MathNode::Tag { body, .. }
@@ -240,8 +242,11 @@ fn push_collect<'a>(node: &'a MathNode, stack: &mut Vec<Collect<'a>>) {
             stack.push(Collect::Node(base));
         }
         MathNode::Atom(_, _)
+        | MathNode::Middle(_)
         | MathNode::SizedDelim(_, _, _)
         | MathNode::Text(_, _)
+        | MathNode::Bmod
+        | MathNode::Rule(_)
         | MathNode::Space(_)
         | MathNode::ConfiguredOperator { .. }
         | MathNode::Style(_)
@@ -256,12 +261,12 @@ fn push_collect<'a>(node: &'a MathNode, stack: &mut Vec<Collect<'a>>) {
 }
 
 fn number_matrix(style: MatrixStyle, rows: &[EnvRow], st: &mut NumberingState) {
-    if style.numbers_rows() {
+    if style.numbers_rows() || matches!(style, MatrixStyle::AlignStar | MatrixStyle::AlignatStar(_) | MatrixStyle::GatherStar) {
         for row in rows {
             match row {
                 EnvRow::Intertext(_) | EnvRow::Hline => {}
                 EnvRow::Cells { number, labels, .. } => {
-                    let display = assign(number, st);
+                    let display = assign(number, style, st);
                     if let Some(d) = &display {
                         st.bind(labels, d);
                     }
@@ -269,7 +274,7 @@ fn number_matrix(style: MatrixStyle, rows: &[EnvRow], st: &mut NumberingState) {
                 }
             }
         }
-    } else if style.numbers_once() {
+    } else if style.numbers_once() || matches!(style, MatrixStyle::MultlineStar | MatrixStyle::EquationStar) {
         let mut number = EqNumber::Default;
         let mut labels = Vec::new();
         for row in rows {
@@ -286,7 +291,7 @@ fn number_matrix(style: MatrixStyle, rows: &[EnvRow], st: &mut NumberingState) {
                 labels.extend(l.iter().cloned());
             }
         }
-        let display = assign(&number, st);
+        let display = assign(&number, style, st);
         if let Some(d) = &display {
             st.bind(&labels, d);
         }
@@ -294,7 +299,7 @@ fn number_matrix(style: MatrixStyle, rows: &[EnvRow], st: &mut NumberingState) {
     }
 }
 
-fn assign(number: &EqNumber, st: &mut NumberingState) -> Option<String> {
+fn assign(number: &EqNumber, style: MatrixStyle, st: &mut NumberingState) -> Option<String> {
     match number {
         EqNumber::Suppress => None,
         EqNumber::Tag { star, body } => {
@@ -302,6 +307,7 @@ fn assign(number: &EqNumber, st: &mut NumberingState) -> Option<String> {
             let display = if *star { plain } else { st.wrap(&plain) };
             Some(display)
         }
+        EqNumber::Default if style.unnumbered() => None,
         EqNumber::Default => Some(st.auto_display()),
     }
 }
@@ -314,8 +320,12 @@ fn node_plain(n: &MathNode) -> String {
             MathNode::Atom(c, _) => out.push(*c),
             MathNode::Text(s, _) => out.push_str(&s.to_plain_string()),
             MathNode::Style(_) => {}
-            MathNode::Symbol(name)
-            | MathNode::Operator(name, _)
+            MathNode::Symbol(name) => match crate::symbols::glyph_char(name) {
+                Some(ch) => out.push(ch),
+                None => out.push_str(name),
+            },
+            MathNode::Space(_) => out.push(' '),
+            MathNode::Operator(name, _)
             | MathNode::ConfiguredOperator { name, .. } => out.push_str(name),
             MathNode::Row(v) => {
                 for child in v.iter().rev() {
@@ -323,7 +333,7 @@ fn node_plain(n: &MathNode) -> String {
                 }
             }
             MathNode::Tag { body, .. } => stack.push(body),
-            other => out.push_str(&other.gold()),
+            other => out.push_str(&other.to_latex()),
         }
     }
     out

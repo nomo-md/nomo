@@ -4,8 +4,8 @@
 //! The math list itself is a TeX-style row of atoms, not an arithmetic tree.
 
 use super::ast::{
-    AccentKind, AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, EqNumber, FracStyle, IntegralKind,
-    MathNode, TextRun, TextStyle,
+    AccentKind, AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, EqNumber, FracStyle, GenfracSpec, IntegralKind,
+    MathLength, MathNode, TextRun, TextStyle,
 };
 use super::group_rules;
 use super::preproc::preprocess;
@@ -258,6 +258,7 @@ pub fn parse_with_options(
         pos: 0,
         depth: 0,
         max_depth: options.max_depth,
+        padded_cells: 0,
         colors: ColorTable::new(),
         ascii_relations: options.ascii_relations,
         bare_operators: options.bare_operators,
@@ -308,7 +309,7 @@ impl Stop {
             Token::AlignmentTab if self.amp => true,
             Token::Command(s) if s == "\\" && self.cr => true,
             Token::Command(s) if s == "cr" && self.cr => true,
-            Token::Command(s) if s == "right" && self.right => true,
+            Token::Command(s) if self.right && matches!(s.as_str(), "middle" | "right") => true,
             Token::Command(s) if s == "end" && self.end_env => true,
             Token::Char(']') if self.rbracket => true,
             _ => false,
@@ -362,6 +363,7 @@ struct Parser {
     depth: usize,
     /// Deepest nesting accepted, from [`ParseOptions::max_depth`].
     max_depth: usize,
+    padded_cells: usize,
     ascii_relations: bool,
     bare_operators: bool,
     unicode_symbols: bool,
@@ -455,6 +457,7 @@ impl Parser {
             colors: std::mem::replace(&mut self.colors, ColorTable::empty()),
             depth: self.max_depth.saturating_sub(left),
             max_depth: self.max_depth,
+            padded_cells: self.padded_cells,
             ascii_relations: self.ascii_relations,
             bare_operators: self.bare_operators,
             unicode_symbols: self.unicode_symbols,
@@ -466,6 +469,7 @@ impl Parser {
         };
         let result = parse_whole(&mut parser);
         self.colors = parser.colors;
+        self.padded_cells = parser.padded_cells;
         result
     }
 
@@ -477,12 +481,7 @@ impl Parser {
         let size = DelimSize::from_command(name)
             .ok_or_else(|| ParseError::Malformed(format!("unknown delimiter size \\{name}")))?;
         let d = self.parse_delimiter()?;
-        let class = DelimSize::class_from_command(name).unwrap_or_else(|| match &d {
-            Delimiter::Char(c) => atom_kind(*c),
-            Delimiter::Named(n) if n == "{" => AtomKind::Open,
-            Delimiter::Named(n) if n == "}" => AtomKind::Close,
-            _ => AtomKind::Open,
-        });
+        let class = DelimSize::class_from_command(name).unwrap_or_else(|| super::ast::delim_class(&d));
         Ok(MathNode::SizedDelim(d, size, class))
     }
 
@@ -550,6 +549,36 @@ impl Parser {
             .define(&name, &model, &spec)
             .map_err(color_err)?;
         Ok(())
+    }
+
+    // Unbraced TeX skips stop at the two-letter unit, leaving the next atom intact.
+    fn skip_length(&mut self, math: bool) -> Result<MathLength, ParseError> {
+        self.skip_ws();
+        let raw = if matches!(self.peek(), Some(Token::BeginGroup)) {
+            self.collect_group_text()?
+        } else {
+            let mut value = String::new();
+            if let Some(Token::Char(c @ ('+' | '-'))) = self.peek() {
+                value.push(*c);
+                self.bump_raw();
+            }
+            while let Some(Token::Char(c @ ('0'..='9' | '.'))) = self.peek() {
+                value.push(*c);
+                self.bump_raw();
+            }
+            self.skip_ws();
+            for _ in 0..2 {
+                let Some(Token::Char(c)) = self.bump_raw() else {
+                    return Err(ParseError::Malformed("missing skip unit".into()));
+                };
+                value.push(c);
+            }
+            value
+        };
+        if math && !raw.trim_end().ends_with("mu") {
+            return Err(ParseError::Malformed("expected a length in mu".into()));
+        }
+        parse_length(&raw)
     }
 
     fn collect_group_text(&mut self) -> Result<String, ParseError> {
@@ -774,6 +803,7 @@ pub(crate) fn option_ends_early(mut tokens: Vec<Token>) -> bool {
         pos: 0,
         depth: 0,
         max_depth: usize::MAX,
+        padded_cells: 0,
         colors: ColorTable::new(),
         ascii_relations: defaults.ascii_relations,
         bare_operators: defaults.bare_operators,
@@ -868,23 +898,53 @@ fn wrap_row(mut items: Vec<MathNode>) -> MathNode {
     }
 }
 
+// A repeat spec can describe an enormous number of columns in a few bytes.
+// Expand in place using a heap stack and check the size before each repeat.
 fn parse_colspec(s: &str) -> Result<Vec<ColSpec>, ParseError> {
     let mut out = Vec::new();
-    for c in s.chars() {
+    const MAX_EXPANDED_SPEC: usize = 1024;
+    let mut repeats = Vec::new();
+    let mut text = s.trim();
+    let malformed = || ParseError::Malformed("invalid array preamble".into());
+    while let Some(c) = text.chars().next() {
+        text = text[c.len_utf8()..].trim_start();
         match c {
             'l' => out.push(ColSpec::Left),
             'c' => out.push(ColSpec::Center),
             'r' => out.push(ColSpec::Right),
             '|' => out.push(ColSpec::VRule),
-            ' ' | '\t' => {}
-            '@' | '!' | '>' | '<' | 'p' | 'm' | 'b' | '*' => {
+            '@' if text.starts_with("{}") => {
+                out.push(ColSpec::NoSpace);
+                text = text[2..].trim_start();
+            }
+            '*' => {
+                let (count, rest) = text.strip_prefix('{').and_then(|s| s.split_once('}'))
+                    .ok_or_else(malformed)?;
+                let count: usize = count.trim().parse().map_err(|_| malformed())?;
+                if count == 0 {
+                    return Err(malformed());
+                }
+                text = rest.trim_start().strip_prefix('{').ok_or_else(malformed)?.trim_start();
+                repeats.push((out.len(), count));
+            }
+            '}' => {
+                let (start, count) = repeats.pop().ok_or_else(malformed)?;
+                let len = out.len() - start;
+                if len == 0 || len.saturating_mul(count) > MAX_EXPANDED_SPEC.saturating_sub(start) {
+                    return Err(ParseError::Unsupported("array repeat size".into()));
+                }
+                for _ in 1..count {
+                    out.extend_from_within(start..start + len);
+                }
+            }
+            '@' | '!' | '>' | '<' | 'p' | 'm' | 'b' => {
                 return Err(ParseError::Unsupported(format!("array preamble `{c}`")))
             }
             other => return Err(ParseError::Malformed(format!("array preamble `{other}`"))),
         }
     }
-    if out.is_empty() {
-        return Err(ParseError::Malformed("empty array preamble".into()));
+    if !repeats.is_empty() || !out.iter().any(|c| matches!(c, ColSpec::Left | ColSpec::Center | ColSpec::Right)) {
+        return Err(malformed());
     }
     Ok(out)
 }
@@ -969,6 +1029,7 @@ fn finish_env_row(cells: Vec<MathNode>, number: EqNumber, labels: Vec<String>) -
         cells,
         number,
         labels,
+        after: None,
     }
 }
 
@@ -1048,6 +1109,8 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
         Subscript,
         SubSup,
         Fraction(FracStyle),
+        Genfrac(Box<GenfracSpec>),
+        Group(super::ast::MathGroup),
         Radical(bool),
         Accent(AccentKind),
         Delim(Delimiter, Delimiter),
@@ -1063,6 +1126,7 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
     }
     let explode = |node: &mut MathNode| -> Exploded {
         enum Shape {
+            Group,
             StyledAtom,
             Keep,
             Text,
@@ -1079,20 +1143,25 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
         }
         let shape = match &*node {
             MathNode::Atom(c, _) if crate::style_map::is_stylable(*c) => Shape::StyledAtom,
-            MathNode::Text(_, _) => Shape::Text,
+            MathNode::Group(_, _) => Shape::Group,
+            MathNode::Text(_, TextStyle::Text) => Shape::Text,
             MathNode::Symbol(_) => Shape::Symbol,
             MathNode::Row(_) => Shape::Row,
             MathNode::Substack(_) => Shape::Substack,
             MathNode::Superscript(_, _) => Shape::Sup,
             MathNode::Subscript(_, _) => Shape::Sub,
             MathNode::SubSup(_, _, _) => Shape::SubSup,
-            MathNode::Fraction(_, _, _) => Shape::Frac,
+            MathNode::Fraction(_, _, _) | MathNode::Genfrac(_, _, _) => Shape::Frac,
             MathNode::Radical(_, _) => Shape::Radical,
             MathNode::Accent(_, _) => Shape::Accent,
             MathNode::Delimited(_, _, _) => Shape::Delim,
             _ => Shape::Keep,
         };
         match shape {
+            Shape::Group => {
+                let MathNode::Group(kind, body) = node else { unreachable!() };
+                Exploded::Kids { join: Join::Group(*kind), kids: vec![take_box(body)] }
+            }
             Shape::StyledAtom => {
                 let ch = match &*node {
                     MathNode::Atom(c, _) => *c,
@@ -1184,14 +1253,14 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
                 }
             }
             Shape::Frac => {
-                let (style, kids) = if let MathNode::Fraction(style, num, den) = &mut *node {
-                    (*style, vec![take_box(num), take_box(den)])
-                } else {
-                    (FracStyle::Frac, Vec::new())
+                let (join, num, den) = match node {
+                    MathNode::Fraction(style, num, den) => (Join::Fraction(*style), num, den),
+                    MathNode::Genfrac(spec, num, den) => (Join::Genfrac(spec.clone()), num, den),
+                    _ => unreachable!(),
                 };
                 Exploded::Kids {
-                    join: Join::Fraction(style),
-                    kids,
+                    join,
+                    kids: vec![take_box(num), take_box(den)],
                 }
             }
             Shape::Radical => {
@@ -1275,6 +1344,12 @@ fn apply_text_style(node: MathNode, style: TextStyle) -> MathNode {
                         let den = take_styled(&mut vals);
                         let num = take_styled(&mut vals);
                         MathNode::Fraction(style, Box::new(num), Box::new(den))
+                    }
+                    Join::Group(kind) => MathNode::Group(kind, Box::new(take_styled(&mut vals))),
+                    Join::Genfrac(spec) => {
+                        let den = take_styled(&mut vals);
+                        let num = take_styled(&mut vals);
+                        MathNode::Genfrac(spec, Box::new(num), Box::new(den))
                     }
                     Join::Radical(true) => {
                         let body = take_styled(&mut vals);
@@ -1382,6 +1457,18 @@ fn is_delimiter_name(name: &str) -> bool {
             | "updownarrow"
             | "Updownarrow"
             | "backslash"
+            | "lbrace"
+            | "rbrace"
+            | "lbrack"
+            | "rbrack"
+            | "lparen"
+            | "rparen"
+            | "llbracket"
+            | "rrbracket"
+            | "ulcorner"
+            | "urcorner"
+            | "llcorner"
+            | "lrcorner"
             | "lgroup"
             | "rgroup"
             | "lmoustache"
@@ -1389,33 +1476,7 @@ fn is_delimiter_name(name: &str) -> bool {
     )
 }
 
-fn delim_from_text(s: &str) -> Result<Delimiter, ParseError> {
-    let s = s.trim();
-    if s.is_empty() || s == "." || s == "\\." {
-        return Ok(Delimiter::Empty);
-    }
-    let mut chars = s.chars();
-    if let (Some(c), None) = (chars.next(), chars.next()) {
-        if is_delimiter_char(c) {
-            return Ok(Delimiter::Char(c));
-        }
-        // The group text of `\{` is `{`: the brace delimiter, as in `\left\{`.
-        if matches!(c, '{' | '}') {
-            return Ok(Delimiter::Named(c.to_string()));
-        }
-        return Err(ParseError::Malformed(format!(
-            "expected delimiter, found char:{c}"
-        )));
-    }
-    let name = s.strip_prefix('\\').unwrap_or(s);
-    if is_delimiter_name(name) {
-        Ok(Delimiter::Named(name.to_string()))
-    } else {
-        Err(ParseError::Malformed(format!("unknown delimiter \\{name}")))
-    }
-}
-
-fn parse_tex_dim(s: &str) -> Result<Dim, ParseError> {
+fn parse_length(s: &str) -> Result<MathLength, ParseError> {
     let s = s.trim();
     if s.is_empty() {
         return Err(ParseError::Malformed("empty dimension".into()));
@@ -1442,10 +1503,16 @@ fn parse_tex_dim(s: &str) -> Result<Dim, ParseError> {
     }
     let num = Dim::parse(&s[..i]);
     let unit = s[i..].trim();
-    // `Dim::in_em` is the one definition of the units (em, mu, pt, bp).
-    let dim = num
-        .in_em(unit)
-        .ok_or_else(|| ParseError::Unsupported(format!("dimension unit {unit}")))?;
+    // Keep absolute lengths in points until the caller supplies the root em size.
+    let dim = match unit {
+        "ex" => num,
+        "mu" | "em" | "" => num.in_em(unit).expect("valid relative unit"),
+        _ => {
+            let (_, n, den) = MathLength::POINTS.into_iter().find(|(name, _, _)| *name == unit)
+                .ok_or_else(|| ParseError::Unsupported(format!("dimension unit {unit}")))?;
+            num * Dim::ratio(n, den)
+        }
+    };
     // A number too large for the exact rational is NaN, which prints as
     // `NaNem` and cannot be read back.
     if dim.is_nan() {
@@ -1453,7 +1520,11 @@ fn parse_tex_dim(s: &str) -> Result<Dim, ParseError> {
             "dimension out of range `{s}`"
         )));
     }
-    Ok(dim)
+    Ok(match unit {
+        "" | "em" | "mu" => MathLength::Em(dim),
+        "ex" => MathLength::Ex(dim),
+        _ => MathLength::Pt(dim),
+    })
 }
 
 fn color_err(e: Error) -> ParseError {

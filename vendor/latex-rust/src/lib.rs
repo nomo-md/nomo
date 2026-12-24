@@ -74,8 +74,8 @@ pub use layout::{
 };
 pub use parser::{
     format_tokens, parse, parse_with_colors, parse_with_options, preprocess, tokenize, AccentKind,
-    AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, EqNumber, FracStyle, IntegralKind,
-    LimitPlacement, MathNode, MatrixStyle, ParseOptions, PhantomKind, SpaceKind, TextItem, TextRun,
+    AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, EqNumber, FracStyle, GenfracSpec, IntegralKind,
+    LimitPlacement, MathGroup, MathLength, MathNode, MatrixStyle, ParseOptions, PhantomKind, SpaceKind, TextItem, TextRun,
     TextStyle, Token, DEFAULT_MAX_NESTING_DEPTH,
 };
 #[cfg(feature = "egui")]

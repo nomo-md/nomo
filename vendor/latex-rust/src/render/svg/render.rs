@@ -137,6 +137,14 @@ pub fn render_svg(tree: &MathBox, font: &MathFont, options: &SvgOptions) -> Resu
         &mut cache,
         &mut body,
     )?;
+    // A formula consisting only of skips has no ink and may have a negative
+    // advance. Supply a valid transparent viewport without changing math layout.
+    let (svg_w, svg_h) = if body.is_empty() {
+        let pixel = Dim::ratio(3, 4);
+        (svg_w.max(&pixel), svg_h.max(&pixel))
+    } else {
+        (svg_w, svg_h)
+    };
     let mut out = String::from(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     out.push('\n');
     out.push_str(&format!(

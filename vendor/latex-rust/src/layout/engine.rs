@@ -2,6 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
+use crate::parser::VerticalAlign;
 
 #[path = "engine_walk.rs"]
 mod walk;
@@ -19,7 +20,8 @@ use crate::layout::{BoxContent, GlyphFallback, MathBox};
 use crate::parser::DEFAULT_MAX_NESTING_DEPTH;
 use crate::parser::{
     AccentKind, AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, FracStyle, LimitPlacement,
-    MathNode, MatrixStyle, OperatorSpec, PhantomKind, SpaceKind, TextItem, TextRun, TextStyle,
+    MathGroup, MathLength, MathNode, MatrixStyle, OperatorSpec, PhantomKind, SpaceKind, TextItem,
+    TextRun, TextStyle,
 };
 use crate::style_map::styled_char;
 use crate::symbols::lookup;
@@ -258,6 +260,7 @@ fn layout_impl(
         root_em_size_pt: em_size_pt.clone(),
         numbers: state,
         idx: Cell::new(start),
+        has_smash: Cell::new(false),
         kids: RefCell::new(Vec::new()),
         kid_i: Cell::new(0),
         arena: RefCell::new(Vec::new()),
@@ -276,6 +279,7 @@ struct Engine<'a> {
     root_em_size_pt: Dim,
     numbers: &'a NumberingState,
     idx: Cell<usize>,
+    has_smash: Cell<bool>,
     /// Precomputed children for the node currently being assembled.
     kids: RefCell<Vec<Item>>,
     kid_i: Cell<usize>,
@@ -333,7 +337,11 @@ struct Item {
 
 impl Engine<'_> {
     fn layout(&self, node: &MathNode, style: MathStyle) -> Result<MathBox, Error> {
-        Ok(self.item(node, style)?.bx)
+        let mut tree = self.item(node, style)?.bx;
+        if self.has_smash.get() {
+            include_vertical_ink(&mut tree);
+        }
+        Ok(tree)
     }
 
     /// Lay out `node`, refusing to descend past `max_depth`.
@@ -362,21 +370,58 @@ impl Engine<'_> {
                     class: Some(symbol_class(name)),
                 })
             }
+            MathNode::Middle(_) => Err(Error::Parse(crate::ParseError::UnmatchedDelimiter)),
             MathNode::Row(items) => self.row(items, style),
-            MathNode::Fraction(kind, num, den) => {
-                self.fraction(num, den, frac_math_style(*kind, style))
+            MathNode::Fraction(kind, _, _) => {
+                let style = frac_math_style(*kind, style);
+                match kind {
+                    FracStyle::Binom | FracStyle::Dbinom | FracStyle::Tbinom => {
+                        let stack = self.fraction(*kind, style, Some(Dim::zero()))?;
+                        self.delimited(&Delimiter::Char('('), stack.bx, &Delimiter::Char(')'), style)
+                    }
+                    _ => self.fraction(*kind, style, None),
+                }
+            }
+            MathNode::Genfrac(spec, _, _) => {
+                let style = spec.style.unwrap_or(style);
+                let rule = spec.thickness.as_ref().map(|width| self.length(width, style));
+                let stack = self.fraction(FracStyle::Frac, style, rule)?;
+                if matches!((&spec.left, &spec.right), (Delimiter::Empty, Delimiter::Empty)) {
+                    Ok(stack)
+                } else {
+                    self.delimited(&spec.left, stack.bx, &spec.right, style)
+                }
             }
             MathNode::Radical(deg, rad) => self.radical(deg.as_deref(), rad, style),
             MathNode::Superscript(base, exp) => self.scripts(base, None, Some(exp), style),
             MathNode::Subscript(base, sub) => self.scripts(base, Some(sub), None, style),
             MathNode::SubSup(base, sub, exp) => self.scripts(base, Some(sub), Some(exp), style),
-            MathNode::Delimited(open, body, close) => self.delimited(open, body, close, style),
+            MathNode::Delimited(open, body, close) => match middle_row(body) {
+                Some(items) => self.delimited_parts(open, items, close, style),
+                None => self.delimited(open, self.take_box()?, close, style),
+            },
             MathNode::SizedDelim(d, size, k) => {
                 let needed = self.explicit_delim_span(*size, style);
                 Ok(Item {
                     class: Some(*k),
                     bx: self.delim_box(d, &needed, style)?,
                 })
+            }
+            MathNode::Bmod => Ok(Item {
+                class: Some(AtomKind::Bin),
+                bx: self.text_run("mod", TextStyle::Rm, style)?.bx,
+            }),
+            MathNode::Group(kind, _) => self.math_group(*kind, style),
+            MathNode::Rule(size) => {
+                let width = self.length(&size.0, style);
+                let height = self.length(&size.1, style);
+                let mut bx = MathBox::rule(width, height, Dim::zero());
+                if !bx.width.cmp(&Dim::zero()).is_some_and(|o| o.is_gt())
+                    || !bx.height.cmp(&Dim::zero()).is_some_and(|o| o.is_gt())
+                {
+                    bx.content = BoxContent::Empty;
+                }
+                Ok(Item { bx, class: Some(AtomKind::Ord) })
             }
             MathNode::Space(kind) => Ok(Item {
                 bx: MathBox::kern(self.space_dim(kind, style)),
@@ -591,6 +636,55 @@ impl Engine<'_> {
         })
     }
 
+    fn length(&self, value: &MathLength, style: MathStyle) -> Dim {
+        match value {
+            MathLength::Em(d) => d * &self.params.em(style),
+            MathLength::Ex(d) => d * &self.params.x_height * self.params.scale(style),
+            MathLength::Pt(d) => d / &self.root_em_size_pt,
+        }
+    }
+
+    fn math_group(&self, kind: MathGroup, style: MathStyle) -> Result<Item, Error> {
+        let body = self.take_box()?;
+        if let MathGroup::Class(class, _) = kind {
+            return Ok(Item { bx: body, class: Some(class) });
+        }
+
+        if matches!(kind, MathGroup::Smash | MathGroup::SmashTop | MathGroup::SmashBottom) {
+            // Children retain their real geometry for drawing. Only the wrapper
+            // has reduced dimensions for surrounding scripts and delimiters.
+            self.has_smash.set(true);
+            let mut bx = MathBox::hpack(vec![body]);
+            if kind != MathGroup::SmashBottom {
+                bx.height = Dim::zero();
+            }
+            if kind != MathGroup::SmashTop {
+                bx.depth = Dim::zero();
+            }
+            return Ok(Item { bx, class: Some(AtomKind::Ord) });
+        }
+
+        // amsmath uses 18mu in displays, 12mu for inline \mod, 8mu for
+        // parenthesized annotations. Only the prefix is upright.
+        let parens = kind != MathGroup::Mod;
+        let before = if style.is_display() { 18 } else if parens { 8 } else { 12 };
+        let skip = |units| MathBox::kern(space_width(units, &self.params, style));
+        let mut pieces = vec![skip(before)];
+        if parens {
+            pieces.push(self.glyph('(', style)?);
+        }
+        if kind != MathGroup::Pod {
+            pieces.push(self.text_run("mod", TextStyle::Rm, style)?.bx);
+            pieces.push(skip(6));
+        }
+        pieces.push(body);
+        if parens {
+            pieces.push(self.glyph(')', style)?);
+        }
+        let class = if parens { AtomKind::Close } else { AtomKind::Ord };
+        Ok(Item { bx: MathBox::hpack(pieces), class: Some(class) })
+    }
+
     fn space_dim(&self, kind: &SpaceKind, style: MathStyle) -> Dim {
         let mu = self.params.mu(style);
         match kind {
@@ -602,6 +696,7 @@ impl Engine<'_> {
             SpaceKind::Qquad => self.params.em(style) * Dim::from_i64(2),
             SpaceKind::ControlSpace => self.params.em(style) / Dim::from_i64(3),
             SpaceKind::Hspace(d) => d * &self.params.scale(style),
+            SpaceKind::Length(len) => self.length(len, style),
         }
     }
 
@@ -768,11 +863,17 @@ impl Engine<'_> {
         for (node, local_style) in styled_atoms(items, style) {
             laid.push((node, local_style, self.take_item()?));
         }
+        // A skip adds to the glue between atoms. It does not turn a binary
+        // operator into a unary one. Look past runs of skips in one linear pass.
+        let mut next = laid.iter().filter_map(|(_, _, item)| item.class).skip(1);
+        let mut prev = None;
         let mut classes = Vec::with_capacity(laid.len());
-        for (i, (_, _, item)) in laid.iter().enumerate() {
-            let prev = i.checked_sub(1).and_then(|j| laid[j].2.class);
-            let next = laid.get(i + 1).and_then(|x| x.2.class);
-            classes.push(item.class.map(|c| convert_bin(prev, c, next)));
+        for (_, _, item) in &laid {
+            classes.push(item.class.map(|c| {
+                let class = convert_bin(prev, c, next.next());
+                prev = Some(class);
+                class
+            }));
         }
         let class = match classes.as_slice() {
             [only] => *only,
@@ -780,15 +881,21 @@ impl Engine<'_> {
         };
         let mut out = Vec::new();
         let mut previous = None;
+        let mut after_bmod = false;
         for ((node, local_style, item), current) in laid.into_iter().zip(classes) {
+            let bmod = matches!(node, MathNode::Bmod);
             if let (Some(left), Some(right)) = (previous, current) {
-                let mu = atom_space_mu(left, right, local_style);
+                // Unlike ordinary binary glue, \bmod keeps 5mu on each side in scripts.
+                let mu = if bmod || after_bmod { 5 } else { atom_space_mu(left, right, local_style) };
                 let width = space_width(mu, &self.params, local_style);
                 if !width.is_zero() {
                     out.push(MathBox::kern(width));
                 }
             }
-            previous = current;
+            if current.is_some() {
+                previous = current;
+                after_bmod = bmod;
+            }
             let italic = (row_needs_math_italic_kern(node) && !item.bx.italic.is_zero())
                 .then(|| item.bx.italic.clone());
             out.push(item.bx);
@@ -802,53 +909,89 @@ impl Engine<'_> {
         })
     }
 
-    fn fraction(&self, _num: &MathNode, _den: &MathNode, style: MathStyle) -> Result<Item, Error> {
-        let num_b = self.take_box()?;
-        let den_b = self.take_box()?;
+    fn fraction(
+        &self,
+        kind: FracStyle,
+        style: MathStyle,
+        thickness: Option<Dim>,
+    ) -> Result<Item, Error> {
+        let mut num = self.take_box()?;
+        let den = self.take_box()?;
         let s = self.params.scale(style);
-        let axis = &self.params.axis_height * &s;
-        let thick = &self.params.fraction_rule_thickness * &s;
-        let half = &thick / &Dim::from_i64(2);
-        let (shift_up0, shift_dn0, gap_num, gap_den) = if style.is_display() {
-            (
-                &self.params.fraction_numerator_display_style_shift_up * &s,
-                &self.params.fraction_denominator_display_style_shift_down * &s,
-                &self.params.fraction_num_display_style_gap_min * &s,
-                &self.params.fraction_denom_display_style_gap_min * &s,
-            )
+        let thick = thickness.unwrap_or_else(|| &self.params.fraction_rule_thickness * &s);
+        if matches!(kind, FracStyle::Cfrac | FracStyle::CfracLeft | FracStyle::CfracRight) {
+            // amsmath inserts a strut in the numerator of each continued fraction.
+            let strut = Self::amsmath_strut(&self.tex_points_in_root_em(TEX_BASELINE_SKIP_PT));
+            num.height = num.height.max(&strut.height);
+            num.depth = num.depth.max(&strut.depth);
+        }
+        let alignment = match kind {
+            FracStyle::CfracLeft => ColSpec::Left,
+            FracStyle::CfracRight => ColSpec::Right,
+            _ => ColSpec::Center,
+        };
+        let width = num.width.max(&den.width);
+        let num = align_in(num, &width, alignment);
+        let den = center_in(den, &width);
+        let mut parts = Vec::with_capacity(3);
+        let (rise, drop) = if thick.is_zero() {
+            // A stack has its own baseline shifts. Split any additional
+            // clearance equally instead of leaving space for a phantom rule.
+            let (up, down, gap) = if style.is_display() {
+                (
+                    &self.params.stack_top_display_style_shift_up,
+                    &self.params.stack_bottom_display_style_shift_down,
+                    &self.params.stack_display_style_gap_min,
+                )
+            } else {
+                (
+                    &self.params.stack_top_shift_up,
+                    &self.params.stack_bottom_shift_down,
+                    &self.params.stack_gap_min,
+                )
+            };
+            let up = up * &s;
+            let down = down * &s;
+            let clearance = &up + &down - &num.depth - &den.height;
+            let extra = (gap * &s - clearance).clamp_nonneg() / Dim::from_i64(2);
+            (up + &extra, down + extra)
         } else {
-            (
-                &self.params.fraction_numerator_shift_up * &s,
-                &self.params.fraction_denominator_shift_down * &s,
-                &self.params.fraction_numerator_gap_min * &s,
-                &self.params.fraction_denominator_gap_min * &s,
-            )
+            let axis = &self.params.axis_height * &s;
+            let half = &thick / &Dim::from_i64(2);
+            let (up, down, gap_num, gap_den) = if style.is_display() {
+                (
+                    &self.params.fraction_numerator_display_style_shift_up,
+                    &self.params.fraction_denominator_display_style_shift_down,
+                    &self.params.fraction_num_display_style_gap_min,
+                    &self.params.fraction_denom_display_style_gap_min,
+                )
+            } else {
+                (
+                    &self.params.fraction_numerator_shift_up,
+                    &self.params.fraction_denominator_shift_down,
+                    &self.params.fraction_numerator_gap_min,
+                    &self.params.fraction_denominator_gap_min,
+                )
+            };
+            let rise = (up * &s).max(&(&axis + &half + gap_num * &s + &num.depth));
+            let drop = (down * &s).max(&(&den.height + gap_den * &s + &half - &axis).clamp_nonneg());
+            parts.push(MathBox::rule(width.clone(), thick, Dim::zero()).with_shift(&axis - &half));
+            (rise, drop)
         };
-        let num_shift = shift_up0.max(&(&axis + &half + &gap_num + &num_b.depth));
-        let den_shift = shift_dn0.max(&(&den_b.height + &gap_den + &half - &axis).clamp_nonneg());
-        let content_width = num_b.width.max(&den_b.width);
-        let num_c = center_in(num_b, &content_width);
-        let den_c = center_in(den_b, &content_width);
-        let num_h = num_c.height.clone();
-        let den_d = den_c.depth.clone();
-        let bar = MathBox::rule(content_width.clone(), thick.clone(), Dim::zero())
-            .with_shift(&axis - &half);
-        let inner = MathBox {
-            width: content_width,
-            height: &num_shift + &num_h,
-            depth: &den_shift + &den_d,
-            italic: Dim::zero(),
-            shift: Dim::zero(),
-            content: BoxContent::Overlap(vec![
-                num_c.with_shift(num_shift),
-                bar,
-                den_c.with_shift(-den_shift),
-            ]),
-        };
-
+        let height = &rise + &num.height;
+        let depth = &drop + &den.depth;
+        parts.insert(0, num.with_shift(rise));
+        parts.push(den.with_shift(-drop));
         Ok(Item {
             class: Some(AtomKind::Inner),
-            bx: inner,
+            bx: MathBox {
+                width,
+                height,
+                depth,
+                italic: Dim::zero(),
+                shift: Dim::zero(),
+                content: BoxContent::Overlap(parts),
+            },
         })
     }
 
@@ -951,6 +1094,13 @@ impl Engine<'_> {
             return self.operator(op, sub, sup, style);
         }
         let base_it = self.take_item()?;
+        if let MathNode::Group(MathGroup::Class(AtomKind::Op, mode), _) = base {
+            if *mode == LimitPlacement::AboveBelow
+                || (*mode == LimitPlacement::Display && style.is_display())
+            {
+                return self.attach_large_op_limits(base_it.bx, sup, sub, style);
+            }
+        }
         self.attach_scripts_to_box(base_it.bx, base_it.class, sub, sup, style)
     }
 
@@ -1096,13 +1246,11 @@ impl Engine<'_> {
     fn delimited(
         &self,
         open: &Delimiter,
-        _body: &MathNode,
+        body_b: MathBox,
         close: &Delimiter,
         style: MathStyle,
     ) -> Result<Item, Error> {
-        let body_b = self.take_box()?;
-        let s = self.params.scale(style);
-        let axis = &self.params.axis_height * &s;
+        let axis = &self.params.axis_height * &self.params.scale(style);
         let needed = self.delimiter_target(&body_b.height, &body_b.depth, &axis);
         let left = self.center_delimiter(self.delim_box(open, &needed, style)?, &axis);
         let right = self.center_delimiter(self.delim_box(close, &needed, style)?, &axis);
@@ -1110,6 +1258,39 @@ impl Engine<'_> {
             class: Some(AtomKind::Inner),
             bx: shifted_hpack(vec![left, body_b, right]),
         })
+    }
+
+    fn delimited_parts(
+        &self,
+        open: &Delimiter,
+        items: &[MathNode],
+        close: &Delimiter,
+        style: MathStyle,
+    ) -> Result<Item, Error> {
+        let axis = &self.params.axis_height * &self.params.scale(style);
+        // All non-delimiter children have already been laid out exactly once.
+        // Measure them together before choosing any of the three delimiters.
+        let mut height = Dim::zero();
+        let mut depth = Dim::zero();
+        for item in self.kids.borrow().iter() {
+            height = height.max(&item.bx.height);
+            depth = depth.max(&item.bx.depth);
+        }
+        let needed = self.delimiter_target(&height, &depth, &axis);
+        let left = self.center_delimiter(self.delim_box(open, &needed, style)?, &axis);
+        let right = self.center_delimiter(self.delim_box(close, &needed, style)?, &axis);
+        let span = needed.max(&(&left.height + &left.depth)).max(&(&right.height + &right.depth));
+        let mut row = Vec::with_capacity(items.len() + 2);
+        row.push(left);
+        for item in items {
+            row.push(if let MathNode::Middle(d) = item {
+                self.center_delimiter(self.delim_box(d, &span, style)?, &axis)
+            } else {
+                self.take_box()?
+            });
+        }
+        row.push(right);
+        Ok(Item { class: Some(AtomKind::Inner), bx: shifted_hpack(row) })
     }
 
     fn delimiter_target(&self, height: &Dim, depth: &Dim, axis: &Dim) -> Dim {
@@ -1146,6 +1327,8 @@ impl Engine<'_> {
     fn delim_box(&self, d: &Delimiter, needed: &Dim, style: MathStyle) -> Result<MathBox, Error> {
         match d {
             Delimiter::Empty => Ok(MathBox::empty()),
+            Delimiter::Char('<') => self.sized_glyph('⟨', needed, style),
+            Delimiter::Char('>') => self.sized_glyph('⟩', needed, style),
             Delimiter::Char(c) => self.sized_glyph(*c, needed, style),
             Delimiter::Named(n) => {
                 let ch = named_delim(n)?;
@@ -1169,6 +1352,20 @@ impl Engine<'_> {
                 best_span = span;
                 best = cand;
             }
+        }
+        // STIX supplies no taller variants of these straight bars. Keep
+        // the advance and math-axis alignment without tiling glyphs.
+        if matches!(ch, '|' | '‖') && best_span.cmp(needed) == Some(Ordering::Less) {
+            let scale = self.params.scale(style);
+            let axis = &self.params.axis_height * &scale;
+            let half = needed / &Dim::from_i64(2);
+            let stroke = &self.params.fraction_rule_thickness * &scale;
+            let bar = MathBox::rule(stroke, &half + &axis, &half - &axis);
+            if ch == '|' {
+                return Ok(center_in(bar, &best.width));
+            }
+            let gap = MathBox::kern(self.params.mu(style) * Dim::from_i64(2));
+            return Ok(center_in(MathBox::hpack(vec![bar.clone(), gap, bar]), &best.width));
         }
         Ok(best)
     }
@@ -1957,7 +2154,7 @@ impl Engine<'_> {
 
         let gaps = self.substack_interrow_gaps(&rows);
 
-        let stack = self.center_amsmath_stack(rows, &gaps, style);
+        let stack = self.amsmath_stack(rows, &gaps, &[], VerticalAlign::Center, style);
 
         // Large-operator limit placement overwrites the outer
         // MathBox::shift. Keep substack vcentering on the child.
@@ -2002,116 +2199,61 @@ impl Engine<'_> {
         } else {
             style
         };
+        use MatrixStyle::*;
         match style_m {
-            MatrixStyle::Align => self.align_env(rows, body_style, true),
-            MatrixStyle::Aligned => self.amsmath_aligned(rows, body_style),
-            MatrixStyle::Split => self.align_env(rows, body_style, false),
-            MatrixStyle::Gather => self.gather_env(rows, body_style),
-            MatrixStyle::Multline => self.multline_env(rows, body_style),
-            MatrixStyle::Equation => self.equation_env(rows, body_style),
-            MatrixStyle::Array => self.array_env(spec, rows, body_style),
-            MatrixStyle::Cases => self.cases_env(rows, body_style),
-            _ => self.centered_matrix(style_m, rows, body_style),
+            Align | AlignStar | Alignat(_) | AlignatStar(_) => self.align_env(style_m, rows, body_style, true),
+            Aligned | PositionedAligned(_) | Alignedat(..) => self.amsmath_aligned(style_m, rows, body_style),
+            Split => self.align_env(style_m, rows, body_style, false),
+            Gather | GatherStar => self.gather_env(rows, body_style),
+            Multline | MultlineStar => self.multline_env(rows, body_style),
+            Equation | EquationStar => self.equation_env(rows, body_style),
+            Array | PositionedArray(_) => self.array_env(style_m, spec, rows, body_style),
+            _ => self.amsmath_grid(style_m, spec, rows, body_style),
         }
     }
 
-    // AMSMath matrix/cases/aligned layouts have
-    // environment-specific cell styles, physical spacing and vertical
-    // centering rules that the generic grid does not.
-    fn centered_matrix(
+    fn amsmath_grid(
         &self,
-        style_m: MatrixStyle,
+        env: MatrixStyle,
+        spec: &[ColSpec],
         rows: &[EnvRow],
         style: MathStyle,
     ) -> Result<Item, Error> {
         let data = data_cells(rows)?;
-
-        let cells = self.layout_environment_rows(&data, MathStyle::Text)?;
-
-        let column_gap = self.tex_points_in_root_em(TEX_ARRAY_COLSEP_PT * 2);
-
-        let baseline_skip = self.tex_points_in_root_em(TEX_BASELINE_SKIP_PT);
-        let line_skip = self.tex_points_in_root_em(TEX_LINE_SKIP_PT);
-
-        let packed_rows = self.build_amsmath_rows(
-            cells,
-            &column_gap,
-            &baseline_skip,
-            |_| ColSpec::Center,
-            |column| column > 0,
+        let cells = self.layout_environment_rows(&data)?;
+        let mut baseline = self.tex_points_in_root_em(TEX_BASELINE_SKIP_PT);
+        let skip = self.tex_points_in_root_em(TEX_LINE_SKIP_PT);
+        let mut column_gap = self.tex_points_in_root_em(TEX_ARRAY_COLSEP_PT * 2);
+        let mut alignment = spec.first().copied().unwrap_or(ColSpec::Center);
+        let mut strut = baseline.clone();
+        if env.is_cases() {
+            column_gap = Dim::one();
+            alignment = ColSpec::Left;
+            strut = &baseline * Dim::ratio(6, 5);
+        } else if matches!(env, MatrixStyle::Smallmatrix | MatrixStyle::Subarray) {
+            baseline = self.tex_points_in_root_em(6);
+            column_gap = self.params.em(MathStyle::Text) / Dim::from_i64(3);
+            strut = Dim::zero();
+        }
+        let packed = self.build_amsmath_rows(
+            cells, &column_gap, &strut, |_| alignment, |column| column > 0,
         );
-
-        let gaps = self.tex_interrow_gaps(&packed_rows, &baseline_skip, &line_skip, &Dim::zero());
-
-        let stack = self.center_amsmath_stack(packed_rows, &gaps, style);
-
-        let bx = self.wrap_amsmath_stack(stack, matrix_delims(style_m), style)?;
-
-        Ok(Item {
-            class: Some(AtomKind::Inner),
-            bx,
-        })
+        let gaps = match env {
+            MatrixStyle::Subarray => self.substack_interrow_gaps(&packed),
+            MatrixStyle::Gathered(_) => self.aligned_interrow_gaps(&packed),
+            _ => self.tex_interrow_gaps(&packed, &baseline, &skip, &Dim::zero()),
+        };
+        let stack = self.amsmath_stack(packed, &gaps, rows, env.position(), style);
+        let bx = self.wrap_amsmath_stack(stack, matrix_delims(env), style)?;
+        Ok(Item { class: Some(AtomKind::Inner), bx })
     }
 
-    fn cases_env(&self, rows: &[EnvRow], style: MathStyle) -> Result<Item, Error> {
-        let data = data_cells(rows)?;
-
-        let cells = self.layout_environment_rows(&data, MathStyle::Text)?;
-
-        let baseline_skip = self.tex_points_in_root_em(TEX_BASELINE_SKIP_PT);
-        let line_skip = self.tex_points_in_root_em(TEX_LINE_SKIP_PT);
-        let array_stretch = Dim::ratio(6, 5);
-
-        let packed_rows = self.build_amsmath_rows(
-            cells,
-            &Dim::one(),
-            &(&baseline_skip * &array_stretch),
-            |_| ColSpec::Left,
-            |column| column > 0,
-        );
-
-        let gaps = self.tex_interrow_gaps(&packed_rows, &baseline_skip, &line_skip, &Dim::zero());
-
-        let stack = self.center_amsmath_stack(packed_rows, &gaps, style);
-
-        let bx = self.wrap_amsmath_stack(stack, (Some('{'), None), style)?;
-
-        Ok(Item {
-            class: Some(AtomKind::Inner),
-            bx,
-        })
-    }
-
-    fn amsmath_aligned(&self, rows: &[EnvRow], style: MathStyle) -> Result<Item, Error> {
+    fn amsmath_aligned(&self, env: MatrixStyle, rows: &[EnvRow], style: MathStyle) -> Result<Item, Error> {
         if rows.iter().any(|row| !matches!(row, EnvRow::Cells { .. })) {
-            return self.align_env(rows, style, false);
+            return self.align_env(env, rows, style, false);
         }
 
-        let mut cells = Vec::with_capacity(rows.len());
-
-        for row in rows {
-            let EnvRow::Cells { cells: row, .. } = row else {
-                unreachable!("non-cell aligned rows handled above");
-            };
-
-            let mut laid = Vec::with_capacity(row.len());
-
-            for (column, _cell) in row.iter().enumerate() {
-                let mut bx = self.take_box()?;
-
-                if column % 2 == 1 {
-                    let leading = self.aligned_leading_ord_space()?;
-
-                    if !leading.is_zero() {
-                        bx = MathBox::hpack(vec![MathBox::kern(leading), bx]);
-                    }
-                }
-
-                laid.push(bx);
-            }
-
-            cells.push(laid);
-        }
+        let cells = self.layout_environment_rows(&data_cells(rows)?)?;
 
         let pair_gap = self.tex_points_in_root_em(TEX_MIN_ALIGN_SEP_PT);
 
@@ -2126,12 +2268,12 @@ impl Engine<'_> {
                     ColSpec::Left
                 }
             },
-            |column| column > 0 && column % 2 == 0,
+            |column| env.pairs().is_none() && column > 0 && column % 2 == 0,
         );
 
         let gaps = self.aligned_interrow_gaps(&packed_rows);
 
-        let stack = self.center_amsmath_stack(packed_rows, &gaps, style);
+        let stack = self.amsmath_stack(packed_rows, &gaps, rows, env.position(), style);
 
         let bx = self.wrap_amsmath_stack(stack, (None, None), style)?;
 
@@ -2147,8 +2289,7 @@ impl Engine<'_> {
 
     fn layout_environment_rows(
         &self,
-        rows: &[Vec<MathNode>],
-        _style: MathStyle,
+        rows: &[&[MathNode]],
     ) -> Result<Vec<Vec<MathBox>>, Error> {
         rows.iter()
             .map(|row| {
@@ -2157,12 +2298,6 @@ impl Engine<'_> {
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect()
-    }
-
-    fn aligned_leading_ord_space(&self) -> Result<Dim, Error> {
-        let bare = self.take_box()?;
-        let with_ord = self.take_box()?;
-        Ok((&with_ord.width - &bare.width).clamp_nonneg())
     }
 
     fn amsmath_strut(stretch: &Dim) -> MathBox {
@@ -2244,35 +2379,57 @@ impl Engine<'_> {
             .collect()
     }
 
-    fn center_amsmath_stack(&self, rows: Vec<MathBox>, gaps: &[Dim], style: MathStyle) -> MathBox {
-        debug_assert_eq!(gaps.len(), rows.len().saturating_sub(1),);
+    fn extra_gap(&self, row: &EnvRow, style: MathStyle) -> Dim {
+        match row {
+            EnvRow::Cells { after: Some(value), .. } => self.length(value, style),
+            _ => Dim::zero(),
+        }
+    }
 
-        let mut children = Vec::with_capacity(rows.len().saturating_mul(2).saturating_sub(1));
-
-        for (row_index, row) in rows.into_iter().enumerate() {
-            if let Some(gap) = row_index.checked_sub(1).and_then(|index| gaps.get(index)) {
-                if !gap.is_zero() {
-                    children.push(sep_row(gap.clone()));
+    fn amsmath_stack(
+        &self,
+        rows: Vec<MathBox>,
+        gaps: &[Dim],
+        source: &[EnvRow],
+        position: VerticalAlign,
+        style: MathStyle,
+    ) -> MathBox {
+        debug_assert_eq!(gaps.len(), rows.len().saturating_sub(1));
+        let mut children = Vec::with_capacity(rows.len().saturating_mul(2));
+        let mut last_depth = rows.last().map(|r| r.depth.clone()).unwrap_or_else(Dim::zero);
+        for (i, row) in rows.into_iter().enumerate() {
+            children.push(row);
+            let mut gap = gaps.get(i).cloned().unwrap_or_else(Dim::zero);
+            if let Some(source) = source.get(i) {
+                gap = gap + self.extra_gap(source, style);
+                if i == gaps.len() {
+                    last_depth = last_depth + &gap;
                 }
             }
-
-            children.push(row);
+            if !gap.is_zero() {
+                children.push(sep_row(gap));
+            }
         }
+        self.position_stack(children, last_depth, position, style)
+    }
 
+    // vpack puts the first baseline at zero. Move the whole child, so the
+    // surrounding horizontal box records the adjusted height and depth.
+    fn position_stack(
+        &self, children: Vec<MathBox>, last_depth: Dim, position: VerticalAlign, style: MathStyle,
+    ) -> MathBox {
         if children.is_empty() {
             return MathBox::empty();
         }
-
         let mut stack = MathBox::vpack(children);
-
-        let span = &stack.height + &stack.depth;
-
-        let axis = &self.params.axis_height * &self.params.scale(style);
-
-        let desired_height = &(&span / &Dim::from_i64(2)) + &axis;
-
-        stack.shift = &desired_height - &stack.height;
-
+        stack.shift = match position {
+            VerticalAlign::Top => Dim::zero(),
+            VerticalAlign::Bottom => &stack.depth - last_depth,
+            VerticalAlign::Center => {
+                let axis = &self.params.axis_height * &self.params.scale(style);
+                (&stack.depth - &stack.height) / Dim::from_i64(2) + axis
+            }
+        };
         stack
     }
 
@@ -2307,11 +2464,10 @@ impl Engine<'_> {
         Ok(shifted_hpack(children))
     }
 
-    fn align_env(&self, rows: &[EnvRow], style: MathStyle, numbered: bool) -> Result<Item, Error> {
+    fn align_env(&self, env: MatrixStyle, rows: &[EnvRow], style: MathStyle, numbered: bool) -> Result<Item, Error> {
         let mut math_rows: Vec<Vec<MathBox>> = Vec::new();
         let mut nums: Vec<Option<MathBox>> = Vec::new();
         let mut extras: Vec<RowKind> = Vec::new();
-        let mut ncols = 0;
         for row in rows {
             match row {
                 EnvRow::Hline => {
@@ -2325,7 +2481,6 @@ impl Engine<'_> {
                     for _cell in cells {
                         rboxes.push(self.take_box()?);
                     }
-                    ncols = ncols.max(rboxes.len());
                     math_rows.push(rboxes);
                     extras.push(RowKind::Cells);
                     if numbered {
@@ -2337,7 +2492,7 @@ impl Engine<'_> {
                 }
             }
         }
-        self.finish_align(math_rows, nums, extras, ncols, style, numbered)
+        self.finish_align(math_rows, nums, extras, style, env, rows)
     }
 
     fn finish_align(
@@ -2345,10 +2500,11 @@ impl Engine<'_> {
         math_rows: Vec<Vec<MathBox>>,
         nums: Vec<Option<MathBox>>,
         extras: Vec<RowKind>,
-        ncols: usize,
         style: MathStyle,
-        numbered: bool,
+        env: MatrixStyle,
+        rows: &[EnvRow],
     ) -> Result<Item, Error> {
+        let ncols = math_rows.iter().map(Vec::len).max().unwrap_or(0);
         let mut col_w = vec![Dim::zero(); ncols];
         for row in &math_rows {
             for (j, cell) in row.iter().enumerate() {
@@ -2359,7 +2515,7 @@ impl Engine<'_> {
         let row_sep = self.params.em(style) / Dim::from_i64(5);
         let mut packed = Vec::new();
         let mut mi = 0;
-        for extra in extras {
+        for (extra, source) in extras.into_iter().zip(rows) {
             match extra {
                 RowKind::Hline => {
                     return Err(Error::Unsupported {
@@ -2379,7 +2535,7 @@ impl Engine<'_> {
                     let mut parts = Vec::new();
                     let row = pad_row(math_rows[mi].clone(), ncols);
                     for (j, cell) in row.into_iter().enumerate() {
-                        if j > 0 && j % 2 == 0 {
+                        if env.pairs().is_none() && j > 0 && j % 2 == 0 {
                             parts.push(MathBox::kern(pair_sep.clone()));
                         }
                         let align = if j % 2 == 0 {
@@ -2390,12 +2546,16 @@ impl Engine<'_> {
                         parts.push(align_in(cell, &col_w[j], align));
                     }
                     let mut body = MathBox::hpack(parts);
-                    if numbered {
+                    if !nums.is_empty() {
                         body = self.attach_number(body, nums[mi].clone(), style);
                     }
                     packed.push(body);
                     mi += 1;
                 }
+            }
+            let gap = self.extra_gap(source, style);
+            if !gap.is_zero() {
+                packed.push(sep_row(gap));
             }
         }
         Ok(Item {
@@ -2427,7 +2587,7 @@ impl Engine<'_> {
         let max_w = bodies.iter().fold(Dim::zero(), |w, b| w.max(&b.width));
         let mut packed = Vec::new();
         let mut bi = 0;
-        for kind in kinds {
+        for (kind, source) in kinds.into_iter().zip(rows) {
             if !packed.is_empty() {
                 packed.push(sep_row(row_sep.clone()));
             }
@@ -2443,6 +2603,10 @@ impl Engine<'_> {
                     bi += 1;
                 }
                 RowKind::Hline => {}
+            }
+            let gap = self.extra_gap(source, style);
+            if !gap.is_zero() {
+                packed.push(sep_row(gap));
             }
         }
         Ok(Item {
@@ -2479,17 +2643,21 @@ impl Engine<'_> {
             } else {
                 ColSpec::Center
             };
-            packed.push(align_in(b, &max_w, align));
+            let mut line = align_in(b, &max_w, align);
+            if i + 1 == n {
+                if let Some(number) = self.take_number() {
+                    line = self.attach_number(line, Some(self.number_box(&number, MathStyle::Text)?), style);
+                }
+            }
+            packed.push(line);
+            let gap = self.extra_gap(&rows[i], style);
+            if !gap.is_zero() {
+                packed.push(sep_row(gap));
+            }
         }
-        let mut inner = MathBox::vpack(packed);
-        let num = match self.take_number() {
-            Some(s) => Some(self.number_box(&s, MathStyle::Text)?),
-            None => None,
-        };
-        inner = self.attach_number(inner, num, style);
         Ok(Item {
             class: Some(AtomKind::Inner),
-            bx: inner,
+            bx: MathBox::vpack(packed),
         })
     }
 
@@ -2508,12 +2676,13 @@ impl Engine<'_> {
 
     fn array_env(
         &self,
+        env: MatrixStyle,
         spec: &[ColSpec],
         rows: &[EnvRow],
         style: MathStyle,
     ) -> Result<Item, Error> {
         let thick = self.params.fraction_rule_thickness.clone() * self.params.scale(style);
-        let col_sep = self.params.mu(style) * Dim::from_i64(10);
+        let padding = self.tex_points_in_root_em(TEX_ARRAY_COLSEP_PT);
         let row_sep = self.params.em(style) / Dim::from_i64(5);
         let mut kinds = Vec::new();
         let mut data: Vec<Vec<MathBox>> = Vec::new();
@@ -2540,7 +2709,7 @@ impl Engine<'_> {
         } else {
             spec.to_vec()
         };
-        let mut ndata = spec.iter().filter(|c| !c.is_rule()).count();
+        let mut ndata = spec.iter().filter(|c| !c.is_rule() && **c != ColSpec::NoSpace).count();
         while ndata < ncols_data {
             spec.push(ColSpec::Center);
             ndata += 1;
@@ -2563,7 +2732,7 @@ impl Engine<'_> {
         for row in &data {
             let mut dj = 0;
             for (j, sp) in spec.iter().enumerate() {
-                if sp.is_rule() {
+                if sp.is_rule() || *sp == ColSpec::NoSpace {
                     continue;
                 }
                 if dj < row.len() {
@@ -2572,16 +2741,26 @@ impl Engine<'_> {
                 dj += 1;
             }
         }
+        // Each data cell contributes half the normal gap on either side,
+        // unless the preamble explicitly removed it with @{}.
+        let pad = |j: usize| {
+            let data = !spec[j].is_rule() && spec[j] != ColSpec::NoSpace;
+            (
+                data && (j == 0 || spec[j - 1] != ColSpec::NoSpace),
+                data && spec.get(j + 1) != Some(&ColSpec::NoSpace),
+            )
+        };
         let mut table_w = Dim::zero();
-        for (j, _) in spec.iter().enumerate() {
-            if j > 0 && !spec[j].is_rule() && !spec[j - 1].is_rule() {
-                table_w = &table_w + &col_sep;
-            }
-            table_w = &table_w + &col_w[j];
+        for (j, width) in col_w.iter().enumerate() {
+            let (left, right) = pad(j);
+            if left { table_w = table_w + &padding; }
+            if right { table_w = table_w + &padding; }
+            table_w = table_w + width;
         }
         let mut packed = Vec::new();
         let mut di = 0;
-        for kind in kinds {
+        let mut last_depth = Dim::zero();
+        for (kind, source) in kinds.into_iter().zip(rows) {
             match kind {
                 RowKind::Hline => {
                     packed.push(MathBox::rule(table_w.clone(), thick.clone(), Dim::zero()));
@@ -2608,9 +2787,9 @@ impl Engine<'_> {
                     let mut parts = Vec::new();
                     let mut dj = 0;
                     for (j, sp) in spec.iter().enumerate() {
-                        if j > 0 && !sp.is_rule() && !spec[j - 1].is_rule() {
-                            parts.push(MathBox::kern(col_sep.clone()));
-                        }
+                        if *sp == ColSpec::NoSpace { continue; }
+                        let (left, right) = pad(j);
+                        if left { parts.push(MathBox::kern(padding.clone())); }
                         if sp.is_rule() {
                             parts.push(MathBox {
                                 width: thick.clone(),
@@ -2625,15 +2804,21 @@ impl Engine<'_> {
                             parts.push(align_in(cell, &col_w[j], *sp));
                             dj += 1;
                         }
+                        if right { parts.push(MathBox::kern(padding.clone())); }
                     }
+                    last_depth = rd;
                     packed.push(MathBox::hpack(parts));
                     di += 1;
                 }
             }
+            let gap = self.extra_gap(source, style);
+            if !gap.is_zero() {
+                packed.push(sep_row(gap));
+            }
         }
         Ok(Item {
             class: Some(AtomKind::Inner),
-            bx: MathBox::vpack(packed),
+            bx: shifted_hpack(vec![self.position_stack(packed, last_depth, env.position(), style)]),
         })
     }
 }
@@ -2663,11 +2848,11 @@ enum RowKind {
     Intertext(Box<MathBox>),
 }
 
-fn data_cells(rows: &[EnvRow]) -> Result<Vec<Vec<MathNode>>, Error> {
+fn data_cells(rows: &[EnvRow]) -> Result<Vec<&[MathNode]>, Error> {
     let mut out = Vec::new();
     for r in rows {
         match r {
-            EnvRow::Cells { cells, .. } => out.push(cells.clone()),
+            EnvRow::Cells { cells, .. } => out.push(cells.as_slice()),
             EnvRow::Hline => {
                 return Err(Error::Unsupported {
                     what: "hline in this environment".into(),
@@ -2734,7 +2919,7 @@ fn align_in(inner: MathBox, width: &Dim, align: ColSpec) -> MathBox {
                 content: std::mem::replace(&mut packed.content, BoxContent::Empty),
             }
         }
-        ColSpec::VRule => inner,
+        ColSpec::VRule | ColSpec::NoSpace => inner,
     }
 }
 
@@ -3034,10 +3219,53 @@ fn accent_candidates(kind: AccentKind) -> &'static [char] {
 
 fn frac_math_style(kind: FracStyle, ambient: MathStyle) -> MathStyle {
     match kind {
-        FracStyle::Frac => ambient,
-        FracStyle::Dfrac | FracStyle::Cfrac => MathStyle::Display,
-        FracStyle::Tfrac => MathStyle::Text,
+        FracStyle::Frac | FracStyle::Binom => ambient,
+        FracStyle::Dfrac | FracStyle::Dbinom | FracStyle::Cfrac
+        | FracStyle::CfracLeft | FracStyle::CfracRight => MathStyle::Display,
+        FracStyle::Tfrac | FracStyle::Tbinom => MathStyle::Text,
     }
+}
+
+// Only separators at this level belong to the current delimiter pair.
+fn middle_row(body: &MathNode) -> Option<&[MathNode]> {
+    match body {
+        MathNode::Row(items) if matches!(items.get(1), Some(MathNode::Middle(_))) => Some(items),
+        _ => None,
+    }
+}
+
+// A standalone SVG cannot paint outside its viewport. Only formulas with
+// \smash need this pass, after all internal spacing decisions have been made.
+fn include_vertical_ink(root: &mut MathBox) {
+    let mut top = root.height.clone();
+    let mut bottom = root.depth.clone();
+    let mut pending = vec![(&*root, Dim::zero())];
+    while let Some((node, parent)) = pending.pop() {
+        let y = parent + &node.shift;
+        match &node.content {
+            BoxContent::Empty | BoxContent::Kern(_) => continue,
+            BoxContent::HList(items) | BoxContent::Overlap(items) => {
+                pending.extend(items.iter().map(|item| (item, y.clone())));
+            }
+            BoxContent::VList(items) => {
+                let mut below = Dim::zero();
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        below = below + &item.height;
+                    }
+                    pending.push((item, &y - &below));
+                    below = below + &item.depth;
+                }
+            }
+            BoxContent::Color(_, inner) | BoxContent::BackColor(_, inner)
+            | BoxContent::Frame { inner, .. } => pending.push((inner, y.clone())),
+            _ => {}
+        }
+        top = top.max(&(&node.height + &y));
+        bottom = bottom.max(&(&node.depth - &y));
+    }
+    root.height = top;
+    root.depth = bottom;
 }
 
 fn class_of(n: &MathNode) -> Option<AtomKind> {
@@ -3046,6 +3274,11 @@ fn class_of(n: &MathNode) -> Option<AtomKind> {
         match n {
             MathNode::Atom(_, k) => return Some(*k),
             MathNode::Symbol(s) => return Some(symbol_class(s)),
+            MathNode::Bmod => return Some(AtomKind::Bin),
+            MathNode::Group(MathGroup::Class(class, _), _) => return Some(*class),
+            MathNode::Group(MathGroup::Mod | MathGroup::Smash | MathGroup::SmashTop | MathGroup::SmashBottom, _)
+            | MathNode::Rule(_) => return Some(AtomKind::Ord),
+            MathNode::Group(MathGroup::Pmod | MathGroup::Pod, _) => return Some(AtomKind::Close),
             MathNode::ConfiguredOperator { .. }
             | MathNode::Operator(_, _)
             | MathNode::Sum(_, _)
@@ -3053,10 +3286,12 @@ fn class_of(n: &MathNode) -> Option<AtomKind> {
             | MathNode::Integral(_, _, _)
             | MathNode::Limit(_) => return Some(AtomKind::Op),
             MathNode::Fraction(_, _, _)
+            | MathNode::Genfrac(_, _, _)
             | MathNode::Radical(_, _)
             | MathNode::Matrix(_, _, _)
             | MathNode::Substack(_)
             | MathNode::Delimited(_, _, _) => return Some(AtomKind::Inner),
+            MathNode::Middle(_) => return None,
             MathNode::SizedDelim(_, _, k) => return Some(*k),
             MathNode::Superscript(b, _)
             | MathNode::Subscript(b, _)
@@ -3198,11 +3433,7 @@ fn named_delim(n: &str) -> Result<char, Error> {
         "Downarrow" => '⇓',
         "updownarrow" => '↕',
         "Updownarrow" => '⇕',
-        other => {
-            return Err(Error::Unsupported {
-                what: format!("delimiter {other}"),
-            });
-        }
+        other => return symbol_char(other),
     };
     Ok(c)
 }
@@ -3214,7 +3445,8 @@ fn matrix_delims(s: MatrixStyle) -> (Option<char>, Option<char>) {
         MatrixStyle::Vmatrix => (Some('|'), Some('|')),
         MatrixStyle::VVmatrix => (Some('‖'), Some('‖')),
         MatrixStyle::BBmatrix => (Some('{'), Some('}')),
-        MatrixStyle::Cases => (Some('{'), None),
+        MatrixStyle::Cases | MatrixStyle::Dcases => (Some('{'), None),
+        MatrixStyle::Rcases | MatrixStyle::Drcases => (None, Some('}')),
         _ => (None, None),
     }
 }

@@ -11,8 +11,8 @@ mod text;
 mod token;
 
 pub use ast::{
-    AccentKind, AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, EqNumber, FracStyle, IntegralKind,
-    LimitPlacement, MathNode, MatrixStyle, PhantomKind, SpaceKind, TextItem, TextRun, TextStyle,
+    AccentKind, AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, EqNumber, FracStyle, GenfracSpec, IntegralKind,
+    LimitPlacement, MathGroup, MathLength, MathNode, MatrixStyle, PhantomKind, SpaceKind, TextItem, TextRun, TextStyle,
 };
 pub use parse::{
     parse, parse_with_colors, parse_with_options, ParseOptions, DEFAULT_MAX_NESTING_DEPTH,
@@ -20,4 +20,5 @@ pub use parse::{
 pub use preproc::preprocess;
 pub use token::{format_tokens, tokenize, Token};
 
+pub use ast::VerticalAlign;
 pub(crate) use ast::OperatorSpec;

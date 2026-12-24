@@ -9,21 +9,22 @@
 //! grow with the number of states and could overflow a 256 KiB thread.
 
 use std::mem;
+use crate::parser::VerticalAlign;
 
 use crate::color::Color;
 use crate::dim::Dim;
 use crate::error::ParseError;
 use crate::layout::MathStyle;
-use crate::parser::ast::{operator_limits, LimitPlacement};
+use crate::parser::ast::{operator_limits, GenfracSpec, LimitPlacement};
 use crate::parser::ast::{
     AccentKind, AtomKind, ColSpec, Delimiter, EnvRow, EqNumber, FracStyle, IntegralKind, MathNode,
-    MatrixStyle, PhantomKind, SpaceKind, TextStyle,
+    MathGroup, MathLength, MatrixStyle, PhantomKind, SpaceKind, TextStyle,
 };
 use crate::parser::token::Token;
 
 use super::{
-    apply_scripts, apply_text_style, atom_kind, collapse_text, delim_from_text, finish_env_row,
-    is_empty_node, parse_colspec, parse_tex_dim, peel_row_meta, wrap_row, Stop,
+    apply_scripts, apply_text_style, atom_kind, collapse_text, finish_env_row,
+    is_empty_node, parse_colspec, parse_length, peel_row_meta, wrap_row, Stop,
 };
 
 /// Run the parser from the current token position.
@@ -192,13 +193,8 @@ enum Cmd {
         num: Option<Box<MathNode>>,
         phase: Seq,
     },
-    Binom {
-        num: Option<Box<MathNode>>,
-        phase: Seq,
-    },
     Genfrac {
-        left: String,
-        right: String,
+        spec: Option<Box<GenfracSpec>>,
         num: Option<Box<MathNode>>,
         phase: Seq,
     },
@@ -220,6 +216,11 @@ enum Cmd {
     },
     Font {
         style: TextStyle,
+        phase: One,
+    },
+    Group {
+        kind: MathGroup,
+        upright: bool,
         phase: One,
     },
     Phantom {
@@ -247,6 +248,7 @@ enum Cmd {
     },
     Delim {
         open: Delimiter,
+        parts: Vec<MathNode>,
         phase: One,
     },
     Substack(Box<SubstackState>),
@@ -588,6 +590,10 @@ fn nucleus_char(parser: &mut super::Parser, c: char) -> Result<CharNucleus, Pars
         parser.bump();
         return Ok(CharNucleus::Sqrt);
     }
+    if c == '~' {
+        parser.bump();
+        return Ok(CharNucleus::Node(MathNode::Space(SpaceKind::ControlSpace)));
+    }
     if c == '\u{2212}' {
         parser.bump();
         return Ok(CharNucleus::Node(MathNode::Atom('-', atom_kind('-'))));
@@ -768,14 +774,18 @@ fn step_scripts(
             .nucleus
             .as_deref_mut()
             .ok_or_else(|| internal("script nucleus"))?;
-        let op = nucleus.bare_operator().ok_or_else(|| {
-            ParseError::Malformed("limits modifier requires a math operator".into())
-        })?;
-        *nucleus = MathNode::ConfiguredOperator {
-            name: op.name.to_owned(),
-            custom: op.custom,
-            placement,
-        };
+        if let MathNode::Group(MathGroup::Class(AtomKind::Op, mode), _) = nucleus {
+            *mode = placement;
+        } else {
+            let op = nucleus.bare_operator().ok_or_else(|| {
+                ParseError::Malformed("limits modifier requires a math operator".into())
+            })?;
+            *nucleus = MathNode::ConfiguredOperator {
+                name: op.name.to_owned(),
+                custom: op.custom,
+                placement,
+            };
+        }
     }
     let sig = match parser.peek_ws() {
         Some(Token::Subscript) => 1,
@@ -926,7 +936,11 @@ fn step_cmd(
             Pair::Step(step) => Ok(step),
             Pair::Both(n, d) => {
                 if is_empty_node(&n) && is_empty_node(&d) {
-                    return Err(ParseError::Malformed("empty fraction".into()));
+                    let reason = match style {
+                        FracStyle::Binom | FracStyle::Dbinom | FracStyle::Tbinom => "empty binomial",
+                        _ => "empty fraction",
+                    };
+                    return Err(ParseError::Malformed(reason.into()));
                 }
                 Ok(Step::Done(MathNode::Fraction(
                     *style,
@@ -935,41 +949,13 @@ fn step_cmd(
                 )))
             }
         },
-        Cmd::Binom { num, phase } => match pair(num, phase, ready)? {
+        Cmd::Genfrac { spec, num, phase } => match pair(num, phase, ready)? {
             Pair::Step(step) => Ok(step),
-            Pair::Both(n, k) => {
-                if is_empty_node(&n) && is_empty_node(&k) {
-                    return Err(ParseError::Malformed("empty binomial".into()));
-                }
-                Ok(Step::Done(MathNode::Delimited(
-                    Delimiter::Char('('),
-                    Box::new(MathNode::Fraction(
-                        FracStyle::Frac,
-                        Box::new(n),
-                        Box::new(k),
-                    )),
-                    Delimiter::Char(')'),
-                )))
-            }
-        },
-        Cmd::Genfrac {
-            left,
-            right,
-            num,
-            phase,
-        } => match pair(num, phase, ready)? {
-            Pair::Step(step) => Ok(step),
-            Pair::Both(n, d) => {
-                let frac = MathNode::Fraction(FracStyle::Frac, Box::new(n), Box::new(d));
-                if left.is_empty() && right.is_empty() {
-                    return Ok(Step::Done(frac));
-                }
-                Ok(Step::Done(MathNode::Delimited(
-                    delim_from_text(left)?,
-                    Box::new(frac),
-                    delim_from_text(right)?,
-                )))
-            }
+            Pair::Both(n, d) => Ok(Step::Done(MathNode::Genfrac(
+                spec.take().ok_or_else(|| internal("genfrac parameters"))?,
+                Box::new(n),
+                Box::new(d),
+            ))),
         },
         Cmd::CancelTo { value, phase } => match pair(value, phase, ready)? {
             Pair::Step(step) => Ok(step),
@@ -1014,6 +1000,17 @@ fn step_cmd(
                 AccentKind::Not,
             ))),
         },
+        Cmd::Group { kind, upright, phase } => match one_call(phase, ready, true, Kind::arg)? {
+            OneOut::Step(step) => Ok(step),
+            OneOut::Node(body) => {
+                let body = if *upright {
+                    collapse_text(apply_text_style(body, TextStyle::Rm))
+                } else {
+                    body
+                };
+                Ok(Step::Done(MathNode::Group(*kind, Box::new(body))))
+            }
+        },
         Cmd::Font { style, phase } => match one_call(phase, ready, true, Kind::arg)? {
             OneOut::Step(step) => Ok(step),
             OneOut::Node(inner) => Ok(Step::Done(collapse_text(apply_text_style(inner, *style)))),
@@ -1046,7 +1043,7 @@ fn step_cmd(
             under,
             phase,
         } => step_xarrow(parser, arrow, under, phase, ready),
-        Cmd::Delim { open, phase } => step_delim(parser, open, phase, ready),
+        Cmd::Delim { open, parts, phase } => step_delim(parser, open, parts, phase, ready),
         Cmd::Substack(st) => step_substack(parser, st, ready),
         Cmd::Begin(st) => step_begin(parser, st, ready),
     }
@@ -1130,6 +1127,7 @@ fn step_xarrow(
 fn step_delim(
     parser: &mut super::Parser,
     open: &mut Delimiter,
+    parts: &mut Vec<MathNode>,
     phase: &mut One,
     ready: &mut Option<MathNode>,
 ) -> Result<Step, ParseError> {
@@ -1137,11 +1135,24 @@ fn step_delim(
         OneOut::Step(step) => Ok(step),
         OneOut::Node(body) => {
             match parser.bump() {
+                Some(Token::Command(n)) if n == "middle" => {
+                    // As in e-TeX, close this math group and start the next
+                    // at the same depth. Groups and scripts have their own stop sets.
+                    parts.push(body);
+                    parts.push(MathNode::Middle(parser.parse_delimiter()?));
+                    return Ok(Step::Call(Kind::list(Stop::delim()), true));
+                }
                 Some(Token::Command(n)) if n == "right" => {}
                 _ => return Err(ParseError::UnmatchedDelimiter),
             }
             let close = parser.parse_delimiter()?;
             let open = mem::replace(open, Delimiter::Empty);
+            let body = if parts.is_empty() {
+                body
+            } else {
+                parts.push(body);
+                MathNode::Row(mem::take(parts))
+            };
             Ok(Step::Done(MathNode::Delimited(open, Box::new(body), close)))
         }
     }
@@ -1241,6 +1252,13 @@ fn step_begin(
             2 => {
                 parser.bump();
                 push_row(st);
+                if let Some(value) = bracket_option(parser)? {
+                    let gap = super::parse_length(&value)?;
+                    let Some(EnvRow::Cells { after, .. }) = st.rows.last_mut() else {
+                        return Err(ParseError::Malformed("spacing requires a data row".into()));
+                    };
+                    *after = Some(Box::new(gap));
+                }
                 parser.skip_ws();
                 if matches!(parser.peek(), Some(Token::Command(n)) if n == "end") {
                     finish_begin(parser, st)
@@ -1305,7 +1323,32 @@ fn push_row(st: &mut BeginState) {
 
 fn finish_begin(parser: &mut super::Parser, st: &mut BeginState) -> Result<Step, ParseError> {
     parser.expect_end(&st.name)?;
-    if matches!(st.style, MatrixStyle::Cases) {
+    // Grid packing pads short rows to the widest one. A short ragged input
+    // or a repeated preamble must not allocate a huge rectangular grid.
+    const MAX_PADDED_CELLS: usize = 65_536;
+    let mut width = 0;
+    let decorations = st.colspec.iter().filter(|s| matches!(s, ColSpec::VRule | ColSpec::NoSpace)).count();
+    for row in &st.rows {
+        if let EnvRow::Cells { cells, .. } = row {
+            width = width.max(cells.len());
+            if st.style.pairs().is_some_and(|n| cells.len() > n.saturating_mul(2))
+                || (matches!(st.style, MatrixStyle::Subarray | MatrixStyle::Gathered(_)) && cells.len() > 1)
+            {
+                return Err(ParseError::Malformed(format!("too many columns in {}", st.name)));
+            }
+        }
+    }
+    width = st.colspec.len().max(width.saturating_add(decorations));
+    parser.padded_cells = parser.padded_cells.saturating_add(width.saturating_mul(st.rows.len().max(1)));
+    if parser.padded_cells > MAX_PADDED_CELLS {
+        return Err(ParseError::Unsupported("matrix too large".into()));
+    }
+    if matches!(st.style, MatrixStyle::Equation | MatrixStyle::EquationStar)
+        && st.rows.iter().any(|row| matches!(row, EnvRow::Cells { after: Some(_), .. }))
+    {
+        return Err(ParseError::Malformed("row spacing in single-line equation".into()));
+    }
+    if st.style.is_cases() {
         parser.cases_depth = parser.cases_depth.saturating_sub(1);
     }
     Ok(Step::Done(MathNode::Matrix(
@@ -1324,11 +1367,14 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
         )));
     }
     match name {
-        "frac" | "dfrac" | "tfrac" | "cfrac" => {
+        "frac" | "dfrac" | "tfrac" | "cfrac" | "binom" | "dbinom" | "tbinom" => {
             let style = match name {
                 "dfrac" => FracStyle::Dfrac,
                 "tfrac" => FracStyle::Tfrac,
-                "cfrac" => FracStyle::Cfrac,
+                "cfrac" => continued_fraction_style(parser)?,
+                "binom" => FracStyle::Binom,
+                "dbinom" => FracStyle::Dbinom,
+                "tbinom" => FracStyle::Tbinom,
                 _ => FracStyle::Frac,
             };
             Ok(Classified::Cmd(Cmd::Frac {
@@ -1338,22 +1384,11 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
             }))
         }
         "\\" | "cr" => Err(ParseError::RowBreakOutside),
-        "binom" | "dbinom" | "tbinom" => Ok(Classified::Cmd(Cmd::Binom {
+        "genfrac" => Ok(Classified::Cmd(Cmd::Genfrac {
+            spec: Some(Box::new(general_fraction_spec(parser)?)),
             num: None,
             phase: Seq::First,
         })),
-        "genfrac" => {
-            let left = parser.collect_group_text()?;
-            let right = parser.collect_group_text()?;
-            let _thickness = parser.collect_group_text()?;
-            let _style = parser.collect_group_text()?;
-            Ok(Classified::Cmd(Cmd::Genfrac {
-                left,
-                right,
-                num: None,
-                phase: Seq::First,
-            }))
-        }
         "sqrt" => {
             let phase = if matches!(parser.peek_ws(), Some(Token::Char('['))) {
                 parser.bump();
@@ -1367,10 +1402,11 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
             let open = parser.parse_delimiter()?;
             Ok(Classified::Cmd(Cmd::Delim {
                 open,
+                parts: Vec::new(),
                 phase: One::Need,
             }))
         }
-        "right" => Err(ParseError::UnmatchedDelimiter),
+        "middle" | "right" => Err(ParseError::UnmatchedDelimiter),
         "begin" => start_begin(parser),
         "end" => Err(ParseError::Malformed("unexpected \\end".into())),
         "over" => Err(ParseError::Malformed("\\over outside a group".into())),
@@ -1433,10 +1469,41 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
         "xrightarrow" => start_xarrow(parser, "longrightarrow"),
         "xleftarrow" => start_xarrow(parser, "longleftarrow"),
         "text" | "mbox" => Ok(Classified::Node(parser.parse_text(TextStyle::Text)?)),
+        "bmod" => Ok(Classified::Node(MathNode::Bmod)),
+        "pmod" => group(MathGroup::Pmod),
+        "pod" => group(MathGroup::Pod),
+        "mod" => group(MathGroup::Mod),
+        "smash" => match bracket_option(parser)?.as_deref().map(str::trim) {
+            None | Some("tb" | "bt") => group(MathGroup::Smash),
+            Some("t") => group(MathGroup::SmashTop),
+            Some("b") => group(MathGroup::SmashBottom),
+            _ => Err(ParseError::Malformed("invalid smash option".into())),
+        },
+        "mathord" => class(AtomKind::Ord),
+        "mathop" => class(AtomKind::Op),
+        "mathbin" => class(AtomKind::Bin),
+        "mathrel" => class(AtomKind::Rel),
+        "mathopen" => class(AtomKind::Open),
+        "mathclose" => class(AtomKind::Close),
+        "mathpunct" => class(AtomKind::Punct),
+        "mathinner" => class(AtomKind::Inner),
         "operatorname" => {
             let star = matches!(parser.peek_ws(), Some(Token::Char('*')));
             if star {
                 parser.bump();
+            }
+            // Preserve literal names, but parse explicit spacing and symbols as math
+            // instead of dropping the backslash from commands like \,.
+            if matches!(parser.peek_ws(), Some(Token::BeginGroup))
+                && parser.tokens[parser.pos + 1..].iter()
+                    .take_while(|tok| !matches!(tok, Token::EndGroup))
+                    .any(|tok| matches!(tok, Token::Command(_) | Token::BeginGroup | Token::Char('~')))
+            {
+                return Ok(Classified::Cmd(Cmd::Group {
+                    kind: MathGroup::Class(AtomKind::Op, LimitPlacement::default_for(star)),
+                    upright: true,
+                    phase: One::Need,
+                }));
             }
             let name = parser.collect_group_text()?;
             Ok(Classified::Node(MathNode::ConfiguredOperator {
@@ -1445,17 +1512,25 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
                 placement: LimitPlacement::default_for(star),
             }))
         }
-        "," => Ok(Classified::Node(MathNode::Space(SpaceKind::Thin))),
-        ":" | ">" => Ok(Classified::Node(MathNode::Space(SpaceKind::Medium))),
-        ";" => Ok(Classified::Node(MathNode::Space(SpaceKind::Thick))),
-        "!" => Ok(Classified::Node(MathNode::Space(SpaceKind::NegThin))),
-        "quad" => Ok(Classified::Node(MathNode::Space(SpaceKind::Quad))),
-        "qquad" => Ok(Classified::Node(MathNode::Space(SpaceKind::Qquad))),
-        " " => Ok(Classified::Node(MathNode::Space(SpaceKind::ControlSpace))),
-        "hspace" => {
-            let spec = parser.collect_group_text()?;
-            let d = parse_tex_dim(&spec)?;
-            Ok(Classified::Node(MathNode::Space(SpaceKind::Hspace(d))))
+        "," | "thinspace" => space(SpaceKind::Thin),
+        ":" | ">" | "medspace" => space(SpaceKind::Medium),
+        ";" | "thickspace" => space(SpaceKind::Thick),
+        "!" | "negthinspace" => space(SpaceKind::NegThin),
+        "negmedspace" => space(SpaceKind::Hspace(Dim::ratio(-4, 18))),
+        "negthickspace" => space(SpaceKind::Hspace(Dim::ratio(-5, 18))),
+        "enspace" | "enskip" => space(SpaceKind::Hspace(Dim::ratio(1, 2))),
+        "quad" => space(SpaceKind::Quad),
+        "qquad" => space(SpaceKind::Qquad),
+        " " | "space" | "nobreakspace" => space(SpaceKind::ControlSpace),
+        "hspace" | "mspace" | "mkern" | "mskip" | "kern" | "hskip" => {
+            if name == "hspace" && matches!(parser.peek_ws(), Some(Token::Char('*'))) {
+                parser.bump();
+            }
+            let len = parser.skip_length(matches!(name, "mspace" | "mkern" | "mskip"))?;
+            space(match len {
+                MathLength::Em(dim) => SpaceKind::Hspace(dim),
+                other => SpaceKind::Length(other),
+            })
         }
         "phantom" => phantom(PhantomKind::Full),
         "vphantom" => phantom(PhantomKind::Vertical),
@@ -1465,9 +1540,9 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
             Dim::ratio(3, 10),
         ))),
         "rule" => {
-            let _w = parse_tex_dim(&parser.collect_group_text()?)?;
-            let h = parse_tex_dim(&parser.collect_group_text()?)?;
-            Ok(Classified::Node(MathNode::Strut(h, Dim::zero())))
+            let width = parse_length(&parser.collect_group_text()?)?;
+            let height = parse_length(&parser.collect_group_text()?)?;
+            Ok(Classified::Node(MathNode::Rule(Box::new((width, height)))))
         }
         "textcolor" => {
             let c = parser.parse_color_from_cmd()?;
@@ -1591,6 +1666,79 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
     }
 }
 
+fn space(kind: SpaceKind) -> Result<Classified, ParseError> {
+    Ok(Classified::Node(MathNode::Space(kind)))
+}
+
+fn group(kind: MathGroup) -> Result<Classified, ParseError> {
+    Ok(Classified::Cmd(Cmd::Group { kind, upright: false, phase: One::Need }))
+}
+
+fn class(kind: AtomKind) -> Result<Classified, ParseError> {
+    group(MathGroup::Class(kind, LimitPlacement::Display))
+}
+
+fn continued_fraction_style(parser: &mut super::Parser) -> Result<FracStyle, ParseError> {
+    match bracket_option(parser)?.as_deref().map(str::trim) {
+        None | Some("" | "c") => Ok(FracStyle::Cfrac),
+        Some("l") => Ok(FracStyle::CfracLeft),
+        Some("r") => Ok(FracStyle::CfracRight),
+        _ => Err(ParseError::Malformed("expected l, c or r in \\cfrac alignment".into())),
+    }
+}
+
+// Delimiters can be bare or braced. The group rules also unwrap {[} and {]}.
+// Read tokens directly to distinguish a single bar from the double bar \|.
+fn fraction_delimiter(parser: &mut super::Parser) -> Result<Delimiter, ParseError> {
+    if !matches!(parser.peek_ws(), Some(Token::BeginGroup)) {
+        return parser.parse_delimiter();
+    }
+    parser.bump();
+    if matches!(parser.peek_ws(), Some(Token::EndGroup)) {
+        parser.bump();
+        return Ok(Delimiter::Empty);
+    }
+    let delimiter = parser.parse_delimiter()?;
+    if !matches!(parser.bump(), Some(Token::EndGroup)) {
+        return Err(ParseError::Malformed("expected a single fraction delimiter".into()));
+    }
+    Ok(delimiter)
+}
+
+fn general_fraction_spec(parser: &mut super::Parser) -> Result<GenfracSpec, ParseError> {
+    let left = fraction_delimiter(parser)?;
+    let right = fraction_delimiter(parser)?;
+    let rule = parser.collect_group_text()?;
+    let thickness = if rule.trim().is_empty() {
+        None
+    } else {
+        let length = parse_length(&rule)?;
+        let (MathLength::Em(value) | MathLength::Ex(value) | MathLength::Pt(value)) = &length;
+        if value < &Dim::zero() {
+            return Err(ParseError::Malformed("negative fraction rule thickness".into()));
+        }
+        Some(length)
+    };
+    // amsmath also uses unbraced style digits, e.g. \genfrac(){0pt}0.
+    let style_arg = match parser.peek_ws() {
+        Some(Token::Char(c @ '0'..='3')) => {
+            let digit = c.to_string();
+            parser.bump();
+            digit
+        }
+        _ => parser.collect_group_text()?,
+    };
+    let style = match style_arg.trim() {
+        "" => None,
+        "0" => Some(MathStyle::Display),
+        "1" => Some(MathStyle::Text),
+        "2" => Some(MathStyle::Script),
+        "3" => Some(MathStyle::ScriptScript),
+        _ => return Err(ParseError::Malformed("expected fraction style 0, 1, 2 or 3".into())),
+    };
+    Ok(GenfracSpec { left, right, thickness, style })
+}
+
 fn accent(kind: AccentKind) -> Result<Classified, ParseError> {
     Ok(Classified::Cmd(Cmd::Accent {
         kind,
@@ -1626,34 +1774,91 @@ fn start_xarrow(parser: &mut super::Parser, arrow: &str) -> Result<Classified, P
     }))
 }
 
+fn bracket_option(parser: &mut super::Parser) -> Result<Option<String>, ParseError> {
+    if !matches!(parser.peek_ws(), Some(Token::Char('['))) {
+        return Ok(None);
+    }
+    parser.bump();
+    let value = parser.collect_until_char(']')?;
+    parser.bump();
+    Ok(Some(value))
+}
+
+fn env_position(parser: &mut super::Parser) -> Result<VerticalAlign, ParseError> {
+    match bracket_option(parser)?.as_deref().map(str::trim) {
+        None | Some("c") => Ok(VerticalAlign::Center),
+        Some("t") => Ok(VerticalAlign::Top),
+        Some("b") => Ok(VerticalAlign::Bottom),
+        Some(other) => Err(ParseError::Malformed(format!("invalid vertical position [{other}]"))),
+    }
+}
+
+fn alignment_pairs(parser: &mut super::Parser) -> Result<usize, ParseError> {
+    parser.collect_group_text()?.trim().parse::<usize>().ok()
+        .filter(|n| *n > 0 && n.checked_mul(2).is_some())
+        .ok_or_else(|| ParseError::Malformed("invalid alignat column count".into()))
+}
+
 fn start_begin(parser: &mut super::Parser) -> Result<Classified, ParseError> {
+    use MatrixStyle::*;
     let name = parser.collect_group_text()?;
-    let colspec = if name == "array" {
-        let preamble = parser.collect_group_text()?;
-        parse_colspec(&preamble)?
-    } else {
-        Vec::new()
-    };
+    let mut colspec = Vec::new();
     let style = match name.as_str() {
-        "matrix" => MatrixStyle::Matrix,
-        "pmatrix" => MatrixStyle::Pmatrix,
-        "bmatrix" => MatrixStyle::Bmatrix,
-        "vmatrix" => MatrixStyle::Vmatrix,
-        "Vmatrix" => MatrixStyle::VVmatrix,
-        "Bmatrix" => MatrixStyle::BBmatrix,
-        "cases" => MatrixStyle::Cases,
-        "array" => MatrixStyle::Array,
-        "aligned" => MatrixStyle::Aligned,
-        "align" => MatrixStyle::Align,
-        "gather" => MatrixStyle::Gather,
-        "multline" => MatrixStyle::Multline,
-        "equation" => MatrixStyle::Equation,
-        "split" => MatrixStyle::Split,
-        other => {
-            return Err(ParseError::Unsupported(format!("environment {other}")));
+        "matrix" | "matrix*" => Matrix,
+        "pmatrix" | "pmatrix*" => Pmatrix,
+        "bmatrix" | "bmatrix*" => Bmatrix,
+        "vmatrix" | "vmatrix*" => Vmatrix,
+        "Vmatrix" | "Vmatrix*" => VVmatrix,
+        "Bmatrix" | "Bmatrix*" => BBmatrix,
+        "smallmatrix" => Smallmatrix,
+        "cases" => Cases,
+        "dcases" => Dcases,
+        "rcases" => Rcases,
+        "drcases" => Drcases,
+        "array" => {
+            let position = env_position(parser)?;
+            colspec = parse_colspec(&parser.collect_group_text()?)?;
+            match position {
+                VerticalAlign::Center => Array,
+                v => PositionedArray(v),
+            }
         }
+        "subarray" => {
+            colspec = match parser.collect_group_text()?.trim() {
+                "c" => vec![ColSpec::Center],
+                "l" => vec![ColSpec::Left],
+                other => return Err(ParseError::Malformed(format!("invalid subarray alignment {other}"))),
+            };
+            Subarray
+        }
+        "aligned" => match env_position(parser)? {
+            VerticalAlign::Center => Aligned,
+            v => PositionedAligned(v),
+        },
+        "alignedat" => Alignedat(env_position(parser)?, alignment_pairs(parser)?),
+        "alignat" => Alignat(alignment_pairs(parser)?),
+        "alignat*" => AlignatStar(alignment_pairs(parser)?),
+        "align" => Align,
+        "align*" => AlignStar,
+        "gathered" => Gathered(env_position(parser)?),
+        "gather" => Gather,
+        "gather*" => GatherStar,
+        "multline" => Multline,
+        "multline*" => MultlineStar,
+        "equation" => Equation,
+        "equation*" => EquationStar,
+        "split" => Split,
+        other => return Err(ParseError::Unsupported(format!("environment {other}"))),
     };
-    if matches!(style, MatrixStyle::Cases) {
+    if name.ends_with("matrix*") {
+        colspec.push(match bracket_option(parser)?.as_deref().map(str::trim) {
+            None | Some("c") => ColSpec::Center,
+            Some("l") => ColSpec::Left,
+            Some("r") => ColSpec::Right,
+            Some(other) => return Err(ParseError::Malformed(format!("invalid matrix alignment {other}"))),
+        });
+    }
+    if style.is_cases() {
         parser.cases_depth = parser.cases_depth.saturating_add(1);
     }
     Ok(Classified::Cmd(Cmd::Begin(Box::new(BeginState {

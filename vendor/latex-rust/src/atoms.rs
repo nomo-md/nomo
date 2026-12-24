@@ -60,6 +60,9 @@ pub fn symbol_atom_kind(name: &str) -> AtomKind {
         | "in"
         | "ni"
         | "notin"
+        | "notni"
+        | "nsubset"
+        | "nsupset"
         | "vdash"
         | "dashv"
         | "models"
@@ -168,6 +171,8 @@ pub fn symbol_atom_kind(name: &str) -> AtomKind {
         | "varsupsetneq"
         | "subsetneq"
         | "supsetneq"
+        | "coloneq"
+        | "coloneqq"
         | "subsetneqq"
         | "supsetneqq"
         | "vDash"
@@ -244,10 +249,10 @@ pub fn symbol_atom_kind(name: &str) -> AtomKind {
         | "notequiv" => AtomKind::Rel,
 
         "(" | "[" | "{" | "langle" | "lfloor" | "lceil" | "lvert" | "lVert" | "ulcorner"
-        | "llcorner" => AtomKind::Open,
+        | "llcorner" | "lbrace" | "lbrack" | "lparen" | "llbracket" | "lgroup" | "lmoustache" => AtomKind::Open,
 
         ")" | "]" | "}" | "rangle" | "rfloor" | "rceil" | "rvert" | "rVert" | "urcorner"
-        | "lrcorner" => AtomKind::Close,
+        | "lrcorner" | "rbrace" | "rbrack" | "rparen" | "rrbracket" | "rgroup" | "rmoustache" => AtomKind::Close,
 
         "," | ";" | "ldotp" | "cdotp" | "ldots" | "dotsc" | "dotso" => AtomKind::Punct,
 

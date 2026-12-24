@@ -32,8 +32,25 @@ Nomo's operator and math style changes (2026-11-29):
 - Production still uses bundled STIX Two Math. Font comparisons use the same
   layout and SVG renderer with another math face supplied by the caller.
 
+Nomo's formula compatibility changes (2026-12-24)
+
+- Keep binomial stacks separate from ruled fractions. Preserve general fraction
+  delimiters, rule width, math style and continued fraction alignment through
+  parsing, layout and serialization.
+- Support the four modular arithmetic forms, math atom classes, operator spacing,
+  additional relations, named delimiters, `\middle`, explicit lengths, rules
+  and `\smash`. Stretch single and double bars to match their contents. Give
+  whitespace-only SVGs a nonzero viewport without adding visible marks.
+- Interpret vertical alignment, row spacing, repeated array columns and empty
+  `@{}` separators. Handle starred, aligned and compact matrix environments,
+  including numbering and script styles. Repeated preamble expansion is bounded
+  at 1,024 entries. Padded grids share a budget of 65,536 cells per formula
+  because short repeat expressions and uneven rows can require large grids.
+- Regression tests in `src-gpui/src/embeds_math_tests.rs` exercise the host SVG
+  path and check layout dimensions, AST round trips and invalid input.
+
 The small manifest omits upstream development dependencies, examples and benches;
 production dependency versions and features are unchanged. The root Cargo patch
 pins this copy, and it is excluded from workspace members. Keep the upstream
 licenses, font OFL, data headers and NOTICE with this source. Before updating the
-dependency, review both local patches against upstream glyph fallback and math layout.
+dependency, review the local changes against upstream parsing, layout and rendering.

@@ -360,6 +360,85 @@ impl TextRun {
     }
 }
 
+/// A math length measured when the current font and point size are known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MathLength {
+    /// In em (including mu converted to eighteenths of an em).
+    Em(Dim),
+    /// Relative to the current font's x-height.
+    Ex(Dim),
+    /// Absolute TeX points, independent of the local script style.
+    Pt(Dim),
+}
+
+impl MathLength {
+    // TeX points per unit. A finite number of centimetres can be a repeating
+    // decimal in points, so the printer tries the original units as well.
+    pub(crate) const POINTS: [(&'static str, i64, i64); 6] = [
+        ("pt", 1, 1), ("cm", 7227, 254), ("mm", 7227, 2540),
+        ("in", 7227, 100), ("bp", 7227, 7200), ("pc", 12, 1),
+    ];
+
+    pub(crate) fn latex(&self) -> String {
+        match self {
+            Self::Em(d) => d.to_tex_string(),
+            Self::Ex(d) => format!("{}ex", d.to_dec_string()),
+            Self::Pt(d) => {
+                for (unit, n, den) in Self::POINTS {
+                    let factor = Dim::ratio(n, den);
+                    let value = (d / &factor).to_dec_string();
+                    if Dim::parse(&value) * factor == *d {
+                        return format!("{value}{unit}");
+                    }
+                }
+                format!("{}pt", d.to_dec_string())
+            }
+        }
+    }
+}
+
+/// A one-argument math command that keeps its argument as a math list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathGroup {
+    /// Congruence annotation with "mod" and no parentheses.
+    Mod,
+    /// Parenthesized congruence annotation with "mod".
+    Pmod,
+    /// Parenthesized congruence annotation without "mod".
+    Pod,
+    /// Ignore both vertical extents when spacing surrounding expressions.
+    Smash,
+    /// Ignore the height above the baseline.
+    SmashTop,
+    /// Ignore the depth below the baseline.
+    SmashBottom,
+    /// Explicit spacing class, including operators with limit modifiers.
+    Class(AtomKind, LimitPlacement),
+}
+
+impl MathGroup {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Mod => "mod",
+            Self::Pmod => "pmod",
+            Self::Pod => "pod",
+            Self::Smash => "smash",
+            Self::SmashTop => "smash[t]",
+            Self::SmashBottom => "smash[b]",
+            Self::Class(kind, _) => match kind {
+                AtomKind::Ord => "mathord",
+                AtomKind::Op => "mathop",
+                AtomKind::Bin => "mathbin",
+                AtomKind::Rel => "mathrel",
+                AtomKind::Open => "mathopen",
+                AtomKind::Close => "mathclose",
+                AtomKind::Punct => "mathpunct",
+                AtomKind::Inner => "mathinner",
+            },
+        }
+    }
+}
+
 /// Horizontal skip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpaceKind {
@@ -379,6 +458,19 @@ pub enum SpaceKind {
     ControlSpace,
     /// `\hspace{...}` in em.
     Hspace(Dim),
+    /// A skip with a font or point based unit.
+    Length(MathLength),
+}
+
+/// Baseline used when an environment appears beside other math.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalAlign {
+    /// First row.
+    Top,
+    /// Center the stack on the math axis.
+    Center,
+    /// Last row.
+    Bottom,
 }
 
 /// Matrix / alignment environment.
@@ -412,6 +504,36 @@ pub enum MatrixStyle {
     Equation,
     /// `{split}`
     Split,
+    /// Unnumbered display alignments.
+    AlignStar,
+    /// Unnumbered gathered equations.
+    GatherStar,
+    /// Unnumbered multline.
+    MultlineStar,
+    /// Unnumbered single equation.
+    EquationStar,
+    /// Numbered alignment with a fixed number of column pairs.
+    Alignat(usize),
+    /// Unnumbered alignment with a fixed number of column pairs.
+    AlignatStar(usize),
+    /// Inline alignment with a fixed number of column pairs.
+    Alignedat(VerticalAlign, usize),
+    /// Aligned with an explicit vertical position.
+    PositionedAligned(VerticalAlign),
+    /// Array with an explicit vertical position.
+    PositionedArray(VerticalAlign),
+    /// Centered lines of display math.
+    Gathered(VerticalAlign),
+    /// Compact matrix with script-size cells.
+    Smallmatrix,
+    /// Single-column script-size array.
+    Subarray,
+    /// Display-style cases.
+    Dcases,
+    /// Cases with the brace on the right.
+    Rcases,
+    /// Display-style right-braced cases.
+    Drcases,
 }
 
 impl MatrixStyle {
@@ -431,22 +553,75 @@ impl MatrixStyle {
             Self::Multline => "multline",
             Self::Equation => "equation",
             Self::Split => "split",
+            Self::AlignStar => "align*",
+            Self::GatherStar => "gather*",
+            Self::MultlineStar => "multline*",
+            Self::EquationStar => "equation*",
+            Self::Alignat(_) => "alignat",
+            Self::AlignatStar(_) => "alignat*",
+            Self::Alignedat(..) => "alignedat",
+            Self::PositionedAligned(_) => "aligned",
+            Self::PositionedArray(_) => "array",
+            Self::Gathered(_) => "gathered",
+            Self::Smallmatrix => "smallmatrix",
+            Self::Subarray => "subarray",
+            Self::Dcases => "dcases",
+            Self::Rcases => "rcases",
+            Self::Drcases => "drcases",
         }
     }
 
-    /// `align` / `gather` / `multline` / `equation` take display style and numbers.
+    pub(crate) fn position(self) -> VerticalAlign {
+        match self {
+            Self::PositionedAligned(v) | Self::PositionedArray(v)
+            | Self::Gathered(v) | Self::Alignedat(v, _) => v,
+            _ => VerticalAlign::Center,
+        }
+    }
+
+    pub(crate) fn pairs(self) -> Option<usize> {
+        match self {
+            Self::Alignat(n) | Self::AlignatStar(n) | Self::Alignedat(_, n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_cases(self) -> bool {
+        matches!(self, Self::Cases | Self::Dcases | Self::Rcases | Self::Drcases)
+    }
+
+    pub(crate) fn unnumbered(self) -> bool {
+        matches!(self, Self::AlignStar | Self::GatherStar | Self::MultlineStar
+            | Self::EquationStar | Self::AlignatStar(_))
+    }
+
+    fn option(self) -> String {
+        let mut option = match self.position() {
+            VerticalAlign::Top => "[t]".to_string(),
+            VerticalAlign::Bottom => "[b]".to_string(),
+            VerticalAlign::Center => String::new(),
+        };
+        if let Some(n) = self.pairs() {
+            option.push_str(&format!("{{{n}}}"));
+        }
+        option
+    }
+
+    /// Environments with display-style cells.
     #[must_use]
     pub fn is_display_env(self) -> bool {
         matches!(
             self,
-            Self::Align | Self::Gather | Self::Multline | Self::Equation
+            Self::Align | Self::Gather | Self::Multline | Self::Equation | Self::Alignat(_)
+            | Self::AlignStar | Self::GatherStar | Self::MultlineStar | Self::EquationStar
+            | Self::AlignatStar(_) | Self::Dcases | Self::Drcases | Self::Gathered(_)
         )
     }
 
     /// Rows are numbered unless `\nonumber` / `\notag` / `\tag` says otherwise.
     #[must_use]
     pub fn numbers_rows(self) -> bool {
-        matches!(self, Self::Align | Self::Gather)
+        matches!(self, Self::Align | Self::Gather | Self::Alignat(_))
     }
 
     /// One equation number for the whole environment (last line for `multline`).
@@ -467,15 +642,18 @@ pub enum ColSpec {
     Right,
     /// `|`
     VRule,
+    /// Suppress intercolumn space with `@{}`.
+    NoSpace,
 }
 
 impl ColSpec {
-    fn gold(self) -> char {
+    fn gold(self) -> &'static str {
         match self {
-            Self::Left => 'l',
-            Self::Center => 'c',
-            Self::Right => 'r',
-            Self::VRule => '|',
+            Self::Left => "l",
+            Self::Center => "c",
+            Self::Right => "r",
+            Self::VRule => "|",
+            Self::NoSpace => "@{}",
         }
     }
 
@@ -513,6 +691,8 @@ pub enum EnvRow {
         number: EqNumber,
         /// `\label{...}` keys bound to this row's number.
         labels: Vec<String>,
+        /// Optional explicit inter-row spacing.
+        after: Option<Box<MathLength>>,
     },
     /// `\hline`
     Hline,
@@ -528,6 +708,7 @@ impl EnvRow {
             cells,
             number: EqNumber::Default,
             labels: Vec::new(),
+            after: None,
         }
     }
 }
@@ -673,6 +854,16 @@ pub enum FracStyle {
     Tfrac,
     /// `\cfrac`. Layout uses display style.
     Cfrac,
+    /// \cfrac[l] with a left-aligned numerator.
+    CfracLeft,
+    /// \cfrac[r] with a right-aligned numerator.
+    CfracRight,
+    /// Unruled stacks with parentheses, using the local, display or text style.
+    Binom,
+    /// Display-style binomial coefficient.
+    Dbinom,
+    /// Text-style binomial coefficient.
+    Tbinom,
 }
 
 impl FracStyle {
@@ -682,6 +873,41 @@ impl FracStyle {
             Self::Dfrac => "dfrac",
             Self::Tfrac => "tfrac",
             Self::Cfrac => "cfrac",
+            Self::CfracLeft => "cfrac[l]",
+            Self::CfracRight => "cfrac[r]",
+            Self::Binom => "binom",
+            Self::Dbinom => "dbinom",
+            Self::Tbinom => "tbinom",
+        }
+    }
+}
+
+/// Explicit parameters of a generalized fraction. Kept off the common node
+/// path so ordinary fractions remain small and FracStyle stays Copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenfracSpec {
+    /// Left delimiter, possibly empty.
+    pub left: Delimiter,
+    /// Right delimiter, possibly empty.
+    pub right: Delimiter,
+    /// Empty uses the font default. Zero requests an unruled stack.
+    pub thickness: Option<MathLength>,
+    /// Empty inherits the enclosing math style.
+    pub style: Option<MathStyle>,
+}
+
+impl GenfracSpec {
+    fn thickness_tex(&self) -> String {
+        self.thickness.as_ref().map(MathLength::latex).unwrap_or_default()
+    }
+
+    fn style_tex(&self) -> &'static str {
+        match self.style {
+            None => "",
+            Some(MathStyle::Display | MathStyle::DisplayCramped) => "0",
+            Some(MathStyle::Text | MathStyle::TextCramped) => "1",
+            Some(MathStyle::Script | MathStyle::ScriptCramped) => "2",
+            Some(MathStyle::ScriptScript | MathStyle::ScriptScriptCramped) => "3",
         }
     }
 }
@@ -705,10 +931,12 @@ impl FracStyle {
 pub enum MathNode {
     /// Single character with a TeX atom class.
     Atom(char, AtomKind),
-    /// `\frac` / `\dfrac` / `\tfrac` / `\cfrac` / `{a \over b}`.
+    /// Ordinary fractions, continued fractions and binomial coefficients.
     ///
     /// The style is the command. `\over` is [`FracStyle::Frac`].
     Fraction(FracStyle, Box<MathNode>, Box<MathNode>),
+    /// \genfrac{left}{right}{thickness}{style}{numerator}{denominator}.
+    Genfrac(Box<GenfracSpec>, Box<MathNode>, Box<MathNode>),
     /// `\sqrt` / `\sqrt[n]`. Index `None` is a square root.
     Radical(Option<Box<MathNode>>, Box<MathNode>),
     /// `x^{}`
@@ -719,6 +947,8 @@ pub enum MathNode {
     SubSup(Box<MathNode>, Box<MathNode>, Box<MathNode>),
     /// `\left ... \right`
     Delimited(Delimiter, Box<MathNode>, Delimiter),
+    /// A `\middle` separator sized from the contents of its enclosing `\left` and `\right`.
+    Middle(Delimiter),
     /// `\big` / `\Big` / `\bigg` / `\Bigg` (and `l`/`r`/`m` forms).
     SizedDelim(Delimiter, DelimSize, AtomKind),
     /// Horizontal list of nodes.
@@ -760,6 +990,12 @@ pub enum MathNode {
     CancelTo(Box<MathNode>, Box<MathNode>),
     /// Styled character run (`\mathrm`, `\text`, …).
     Text(TextRun, TextStyle),
+    /// The binary operator `\bmod`.
+    Bmod,
+    /// Congruence annotation or explicit spacing class.
+    Group(MathGroup, Box<MathNode>),
+    /// A visible horizontal rule with explicit width and height.
+    Rule(Box<(MathLength, MathLength)>),
     /// Explicit math skip.
     Space(SpaceKind),
     /// Built-in operator and whether its default uses limits in display style.
@@ -850,7 +1086,10 @@ impl MathNode {
 
     fn drain_children(&mut self, out: &mut Vec<MathNode>) {
         match self {
-            Self::Fraction(_, a, b) | Self::Superscript(a, b) | Self::Subscript(a, b) => {
+            Self::Fraction(_, a, b)
+            | Self::Genfrac(_, a, b)
+            | Self::Superscript(a, b)
+            | Self::Subscript(a, b) => {
                 push_box(out, a);
                 push_box(out, b);
             }
@@ -893,15 +1132,19 @@ impl MathNode {
             | Self::Color(_, body)
             | Self::TextColor(_, body)
             | Self::ColorBox(_, body)
+            | Self::Group(_, body)
             | Self::Phantom(_, body) => push_box(out, body),
             Self::FColorBox(_, _, body) => push_box(out, body),
             Self::Atom(_, _)
+            | Self::Middle(_)
             | Self::SizedDelim(_, _, _)
             | Self::Ref(_)
             | Self::Label(_)
             | Self::NoNumber
             | Self::Hline
             | Self::Text(_, _)
+            | Self::Bmod
+            | Self::Rule(_)
             | Self::Space(_)
             | Self::ConfiguredOperator { .. }
             | Self::Style(_)
@@ -973,6 +1216,7 @@ enum Finish {
 
 enum PairKind {
     Fraction(FracStyle),
+    Genfrac(Box<GenfracSpec>),
     Superscript,
     Subscript,
     CancelTo,
@@ -994,6 +1238,7 @@ enum WrapKind {
     TextColor(Color),
     ColorBox(Color),
     FColorBox(Color, Color),
+    Group(MathGroup),
     Phantom(PhantomKind),
 }
 
@@ -1004,6 +1249,7 @@ enum RowPlan {
         n: usize,
         number: NumPlan,
         labels: Vec<String>,
+        after: Option<Box<MathLength>>,
     },
 }
 
@@ -1039,11 +1285,18 @@ fn schedule_clone<'a>(
         MathNode::SizedDelim(delim, size, kind) => {
             done.push(MathNode::SizedDelim(delim.clone(), *size, *kind));
         }
+        MathNode::Middle(delim) => done.push(MathNode::Middle(delim.clone())),
         MathNode::Ref(key) => done.push(MathNode::Ref(key.clone())),
         MathNode::Label(key) => done.push(MathNode::Label(key.clone())),
         MathNode::NoNumber => done.push(MathNode::NoNumber),
         MathNode::Hline => done.push(MathNode::Hline),
         MathNode::Text(text, style) => done.push(MathNode::Text(text.clone(), *style)),
+        MathNode::Bmod => done.push(MathNode::Bmod),
+        MathNode::Rule(size) => done.push(MathNode::Rule(size.clone())),
+        MathNode::Group(kind, body) => {
+            tasks.push(CloneTask::Finish(Finish::Wrap(WrapKind::Group(*kind))));
+            tasks.push(CloneTask::Node(body));
+        }
         MathNode::Space(kind) => done.push(MathNode::Space(kind.clone())),
         MathNode::Style(style) => done.push(MathNode::Style(*style)),
         MathNode::ConfiguredOperator {
@@ -1066,6 +1319,11 @@ fn schedule_clone<'a>(
         }
         MathNode::Fraction(style, a, b) => {
             tasks.push(CloneTask::Finish(Finish::Pair(PairKind::Fraction(*style))));
+            tasks.push(CloneTask::Node(b));
+            tasks.push(CloneTask::Node(a));
+        }
+        MathNode::Genfrac(spec, a, b) => {
+            tasks.push(CloneTask::Finish(Finish::Pair(PairKind::Genfrac(spec.clone()))));
             tasks.push(CloneTask::Node(b));
             tasks.push(CloneTask::Node(a));
         }
@@ -1227,6 +1485,7 @@ fn schedule_matrix<'a>(
                 cells,
                 number,
                 labels,
+                after,
             } => {
                 let num = match number {
                     EqNumber::Default => NumPlan::Default,
@@ -1237,6 +1496,7 @@ fn schedule_matrix<'a>(
                     n: cells.len(),
                     number: num,
                     labels: labels.clone(),
+                    after: after.clone(),
                 });
                 for cell in cells {
                     kids.push(cell);
@@ -1264,6 +1524,7 @@ fn finish_clone(finish: Finish, done: &mut Vec<MathNode>) {
             let a = Box::new(pop_node(done));
             done.push(match kind {
                 PairKind::Fraction(style) => MathNode::Fraction(style, a, b),
+                PairKind::Genfrac(spec) => MathNode::Genfrac(spec, a, b),
                 PairKind::Superscript => MathNode::Superscript(a, b),
                 PairKind::Subscript => MathNode::Subscript(a, b),
                 PairKind::CancelTo => MathNode::CancelTo(a, b),
@@ -1357,6 +1618,7 @@ fn finish_clone(finish: Finish, done: &mut Vec<MathNode>) {
                 WrapKind::TextColor(color) => MathNode::TextColor(color, body),
                 WrapKind::ColorBox(color) => MathNode::ColorBox(color, body),
                 WrapKind::FColorBox(border, fill) => MathNode::FColorBox(border, fill, body),
+                WrapKind::Group(kind) => MathNode::Group(kind, body),
                 WrapKind::Phantom(phantom) => MathNode::Phantom(phantom, body),
             });
         }
@@ -1376,7 +1638,7 @@ fn finish_clone(finish: Finish, done: &mut Vec<MathNode>) {
                     RowPlan::Intertext => {
                         EnvRow::Intertext(Box::new(kids.next().unwrap_or(MathNode::Hline)))
                     }
-                    RowPlan::Cells { n, number, labels } => {
+                    RowPlan::Cells { n, number, labels, after } => {
                         let mut cells = Vec::with_capacity(n);
                         for _ in 0..n {
                             cells.push(kids.next().unwrap_or(MathNode::Hline));
@@ -1393,6 +1655,7 @@ fn finish_clone(finish: Finish, done: &mut Vec<MathNode>) {
                             cells,
                             number,
                             labels,
+                            after,
                         }
                     }
                 });
@@ -1595,6 +1858,16 @@ fn gold_expand<'a>(node: &'a MathNode, buf: &mut Vec<GoldOp<'a>>) {
             gold_node(buf, d);
             gold_text(buf, ")");
         }
+        MathNode::Genfrac(spec, n, d) => {
+            gold_text(buf, format!(
+                "(genfrac {} {} {:?} {:?} ",
+                spec.left.gold(), spec.right.gold(), spec.thickness_tex(), spec.style_tex()
+            ));
+            gold_node(buf, n);
+            gold_text(buf, " ");
+            gold_node(buf, d);
+            gold_text(buf, ")");
+        }
         MathNode::Radical(None, r) => {
             gold_text(buf, "(sqrt ");
             gold_node(buf, r);
@@ -1635,6 +1908,7 @@ fn gold_expand<'a>(node: &'a MathNode, buf: &mut Vec<GoldOp<'a>>) {
             gold_node(buf, b);
             gold_text(buf, format!(" {})", r.gold()));
         }
+        MathNode::Middle(d) => gold_text(buf, format!("(middle {})", d.gold())),
         MathNode::SizedDelim(d, sz, k) => {
             gold_text(
                 buf,
@@ -1654,11 +1928,11 @@ fn gold_expand<'a>(node: &'a MathNode, buf: &mut Vec<GoldOp<'a>>) {
             }
         }
         MathNode::Matrix(style, spec, rows) => {
-            let mut head = format!("(matrix {}", style.gold());
+            let mut head = format!("(matrix {}{}", style.gold(), style.option());
             if !spec.is_empty() {
                 head.push(' ');
                 for c in spec {
-                    head.push(c.gold());
+                    head.push_str(c.gold());
                 }
             }
             gold_text(buf, head);
@@ -1758,6 +2032,16 @@ fn gold_expand<'a>(node: &'a MathNode, buf: &mut Vec<GoldOp<'a>>) {
                 gold_text(buf, ")");
             }
         }
+        MathNode::Bmod => gold_text(buf, "(bmod)"),
+        MathNode::Rule(size) => {
+            gold_text(buf, format!("(rule {} {})", size.0.latex(), size.1.latex()));
+        }
+        MathNode::Group(kind, body) => {
+            gold_text(buf, format!("({} ", kind.command()));
+            gold_node(buf, body);
+            gold_text(buf, ")");
+        }
+        MathNode::Space(SpaceKind::Length(len)) => gold_text(buf, format!("(space {})", len.latex())),
         MathNode::Space(SpaceKind::Thin) => gold_text(buf, "(space thin)"),
         MathNode::Space(SpaceKind::Medium) => gold_text(buf, "(space medium)"),
         MathNode::Space(SpaceKind::Thick) => gold_text(buf, "(space thick)"),
@@ -1826,6 +2110,7 @@ fn gold_row<'a>(buf: &mut Vec<GoldOp<'a>>, row: &'a EnvRow) {
             cells,
             number,
             labels,
+            after,
         } => {
             gold_text(buf, "(");
             for (i, cell) in cells.iter().enumerate() {
@@ -1847,6 +2132,9 @@ fn gold_row<'a>(buf: &mut Vec<GoldOp<'a>>, row: &'a EnvRow) {
                     gold_node(buf, body);
                     gold_text(buf, ")");
                 }
+            }
+            if let Some(gap) = after {
+                gold_text(buf, format!(" (gap {})", gap.latex()));
             }
             for lab in labels {
                 gold_text(buf, format!(" (label {lab})"));
@@ -1935,6 +2223,27 @@ fn write_node<'a>(out: &mut LatexBuf<'a>, node: &'a MathNode) {
         MathNode::Atom(c, _) => write_atom(out, *c),
         MathNode::Fraction(style, num, den) => {
             write_cmd(out, style.gold());
+            if *style == FracStyle::Cfrac {
+                write_arg_after_option(out, num);
+            } else {
+                write_arg(out, num);
+            }
+            write_arg(out, den);
+        }
+        MathNode::Genfrac(spec, num, den) => {
+            write_cmd(out, "genfrac");
+            for delim in [&spec.left, &spec.right] {
+                out.push('{');
+                if !matches!(delim, Delimiter::Empty) {
+                    write_delim(out, delim);
+                }
+                out.push('}');
+            }
+            out.push('{');
+            out.push_str(&spec.thickness_tex());
+            out.push_str("}{");
+            out.push_str(spec.style_tex());
+            out.push('}');
             write_arg(out, num);
             write_arg(out, den);
         }
@@ -1949,23 +2258,15 @@ fn write_node<'a>(out: &mut LatexBuf<'a>, node: &'a MathNode) {
         MathNode::Subscript(base, sub) => write_scripts(out, base, Some(sub), None),
         MathNode::SubSup(base, sub, sup) => write_scripts(out, base, Some(sub), Some(sup)),
         MathNode::Delimited(open, body, close) => {
-            // `\binom` parses to this tree and costs one level less.
-            if let (
-                Delimiter::Char('('),
-                Delimiter::Char(')'),
-                MathNode::Fraction(FracStyle::Frac, n, d),
-            ) = (open, close, body.as_ref())
-            {
-                write_cmd(out, "binom");
-                write_arg(out, n);
-                write_arg(out, d);
-            } else {
-                write_cmd(out, "left");
-                write_delim(out, open);
-                out.node(body);
-                write_cmd(out, "right");
-                write_delim(out, close);
-            }
+            write_cmd(out, "left");
+            write_delim(out, open);
+            out.node(body);
+            write_cmd(out, "right");
+            write_delim(out, close);
+        }
+        MathNode::Middle(delim) => {
+            write_cmd(out, "middle");
+            write_delim(out, delim);
         }
         MathNode::SizedDelim(delim, size, kind) => {
             out.push('\\');
@@ -2046,6 +2347,28 @@ fn write_node<'a>(out: &mut LatexBuf<'a>, node: &'a MathNode) {
                 print_run(out, text);
                 out.push('}');
                 out.push('}');
+            }
+        }
+        MathNode::Bmod => write_cmd(out, "bmod"),
+        MathNode::Rule(size) => {
+            write_cmd(out, "rule");
+            for len in [&size.0, &size.1] {
+                out.push('{');
+                out.push_str(&len.latex());
+                out.push('}');
+            }
+        }
+        MathNode::Group(kind, body) => {
+            write_cmd(out, kind.command());
+            if *kind == MathGroup::Smash {
+                write_arg_after_option(out, body);
+            } else {
+                write_arg(out, body);
+            }
+            if let MathGroup::Class(AtomKind::Op, mode) = kind {
+                if *mode != LimitPlacement::Display {
+                    write_cmd(out, mode.command());
+                }
             }
         }
         MathNode::Space(kind) => write_space(out, kind),
@@ -2245,7 +2568,7 @@ fn write_row_items_at<'a>(out: &mut LatexBuf<'a>, items: &'a [MathNode], row_sta
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            if row_start && i == 0 && matches!(item, MathNode::Hline | MathNode::Intertext(_)) {
+            if row_start && i == 0 && matches!(item, MathNode::Hline | MathNode::Intertext(_) | MathNode::Atom('[', _)) {
                 true
             } else {
                 match item {
@@ -2284,11 +2607,11 @@ fn write_row_items<'a>(out: &mut LatexBuf<'a>, items: &'a [MathNode]) {
     write_row_items_at(out, items, false);
 }
 
-/// The first cell of an environment row: the parser reads a leading `\hline` or
-/// `\intertext` as a row rule or a text row, so such an item prints braced.
+/// Brace a leading rule, intertext command or opening bracket so it cannot
+/// be mistaken for a row directive or optional argument.
 fn write_cell<'a>(out: &mut LatexBuf<'a>, cell: &'a MathNode) {
     match cell {
-        MathNode::Hline | MathNode::Intertext(_) => write_group(out, cell),
+        MathNode::Hline | MathNode::Intertext(_) | MathNode::Atom('[', _) => write_group(out, cell),
         MathNode::Row(items) if !items.is_empty() => write_row_items_at(out, items, true),
         _ => out.node(cell),
     }
@@ -2549,6 +2872,7 @@ fn write_script_arg<'a>(out: &mut LatexBuf<'a>, node: &'a MathNode) {
             out.push('}');
         }
         MathNode::Color(..) => out.node(node),
+        MathNode::Group(MathGroup::Class(AtomKind::Op, _), _) => write_group(out, node),
         _ if bare_arg(node) => out.node(node),
         _ => write_group(out, node),
     }
@@ -2560,16 +2884,22 @@ fn write_matrix<'a>(
     spec: &[ColSpec],
     rows: &'a [EnvRow],
 ) {
+    let array = matches!(style, MatrixStyle::Array | MatrixStyle::PositionedArray(_) | MatrixStyle::Subarray);
+    let starred = !array && !spec.is_empty();
     write_cmd(out, "begin");
     out.push('{');
     out.push_str(style.gold());
+    if starred {
+        out.push('*');
+    }
     out.push('}');
-    if matches!(style, MatrixStyle::Array) || !spec.is_empty() {
-        out.push('{');
+    out.push_str(&style.option());
+    if array || starred {
+        out.push(if array { '{' } else { '[' });
         for col in spec {
-            out.push(col.gold());
+            out.push_str(col.gold());
         }
-        out.push('}');
+        out.push(if array { '}' } else { ']' });
     }
     let mut prev_cells = false;
     for row in rows {
@@ -2585,6 +2915,7 @@ fn write_matrix<'a>(
                 cells,
                 number,
                 labels,
+                after,
             } => {
                 for (i, cell) in cells.iter().enumerate() {
                     if i > 0 {
@@ -2602,12 +2933,21 @@ fn write_matrix<'a>(
                 if cells.is_empty() {
                     write_eq_meta(out, number, labels);
                 }
+                if let Some(gap) = after {
+                    out.push_str("\\\\[");
+                    out.push_str(&gap.latex());
+                    out.push(']');
+                    prev_cells = false;
+                }
             }
         }
     }
     write_cmd(out, "end");
     out.push('{');
     out.push_str(style.gold());
+    if starred {
+        out.push('*');
+    }
     out.push('}');
 }
 
@@ -2739,7 +3079,7 @@ pub(crate) fn operator_limits(name: &str) -> Option<bool> {
         | "arg" => false,
         "limsup" | "liminf" | "sup" | "inf" | "max" | "min" | "det" | "gcd" | "lcm" | "Pr"
         | "coprod" | "bigcup" | "bigcap" | "bigsqcup" | "bigvee" | "bigwedge" | "bigoplus"
-        | "bigotimes" | "biguplus" => true,
+        | "bigotimes" | "bigodot" | "biguplus" => true,
         _ => return None,
     })
 }
@@ -2757,6 +3097,7 @@ fn write_space(out: &mut LatexBuf<'_>, kind: &SpaceKind) {
         // this reprint parses again. Do not drop the space or replace it with
         // a token that trimming would delete.
         SpaceKind::ControlSpace => out.push_str("\\ "),
+        SpaceKind::Length(len) => write_braced_text(out, "hspace", &len.latex()),
         SpaceKind::Hspace(dim) => {
             write_cmd(out, "hspace");
             out.push('{');
@@ -2815,12 +3156,11 @@ fn sized_suffix(kind: AtomKind, delim: &Delimiter) -> &'static str {
     }
 }
 
-fn delim_class(delim: &Delimiter) -> AtomKind {
+pub(super) fn delim_class(delim: &Delimiter) -> AtomKind {
     match delim {
         Delimiter::Char(c) => atom_class(*c),
-        Delimiter::Named(name) if name == "{" => AtomKind::Open,
-        Delimiter::Named(name) if name == "}" => AtomKind::Close,
-        Delimiter::Empty | Delimiter::Named(_) => AtomKind::Open,
+        Delimiter::Named(name) => crate::symbol_atom_kind(name),
+        Delimiter::Empty => AtomKind::Open,
     }
 }
 

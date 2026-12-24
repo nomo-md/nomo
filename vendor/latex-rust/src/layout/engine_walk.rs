@@ -43,6 +43,7 @@ enum Step<'a> {
 
 struct AlignWalk<'a> {
     rows: &'a [EnvRow],
+    environment: MatrixStyle,
     style: MathStyle,
     numbered: bool,
     depth: usize,
@@ -53,7 +54,6 @@ struct AlignWalk<'a> {
     math_rows: Vec<Vec<MathBox>>,
     nums: Vec<Option<MathBox>>,
     extras: Vec<RowKind>,
-    ncols: usize,
 }
 
 impl Engine<'_> {
@@ -233,15 +233,17 @@ impl Engine<'_> {
             style
         };
         let numbered = match ms {
-            MatrixStyle::Align => true,
+            MatrixStyle::Align | MatrixStyle::AlignStar | MatrixStyle::Alignat(_) | MatrixStyle::AlignatStar(_) => true,
             MatrixStyle::Split => false,
-            MatrixStyle::Aligned if rows.iter().any(|row| !matches!(row, EnvRow::Cells { .. })) => {
+            MatrixStyle::Aligned | MatrixStyle::PositionedAligned(_) | MatrixStyle::Alignedat(..)
+                if rows.iter().any(|row| !matches!(row, EnvRow::Cells { .. })) => {
                 false
             }
             _ => return None,
         };
         Some(AlignWalk {
             rows,
+            environment: *ms,
             style: body,
             numbered,
             depth,
@@ -251,7 +253,6 @@ impl Engine<'_> {
             math_rows: Vec::new(),
             nums: Vec::new(),
             extras: Vec::new(),
-            ncols: 0,
         })
     }
 
@@ -267,9 +268,9 @@ impl Engine<'_> {
                     walk.math_rows,
                     walk.nums,
                     walk.extras,
-                    walk.ncols,
                     walk.style,
-                    walk.numbered,
+                    walk.environment,
+                    walk.rows,
                 )?);
                 return Ok(());
             }
@@ -307,9 +308,9 @@ impl Engine<'_> {
                     let depth = walk.depth;
                     let style = walk.style;
                     stack.push(Work::Align(walk));
-                    for cell in cells.into_iter().rev() {
+                    for (column, cell) in cells.into_iter().enumerate().rev() {
                         stack.push(Work::Enter {
-                            src: Src::Tree(cell),
+                            src: self.alignment_cell(column, cell),
                             style,
                             depth: depth + 1,
                         });
@@ -340,7 +341,6 @@ impl Engine<'_> {
             }
             EnvRow::Cells { .. } => {
                 let rboxes: Vec<MathBox> = kids.into_iter().map(|item| item.bx).collect();
-                walk.ncols = walk.ncols.max(rboxes.len());
                 walk.math_rows.push(rboxes);
                 walk.extras.push(RowKind::Cells);
                 if walk.numbered {
@@ -375,6 +375,11 @@ impl Engine<'_> {
                 jobs.push(tree(num, styled.numerator()));
                 jobs.push(tree(den, styled.denominator()));
             }
+            MathNode::Genfrac(spec, num, den) => {
+                let styled = spec.style.unwrap_or(style);
+                jobs.push(tree(num, styled.numerator()));
+                jobs.push(tree(den, styled.denominator()));
+            }
             MathNode::Radical(deg, rad) => {
                 jobs.push(tree(rad, style.cramp()));
                 if let Some(deg) = deg {
@@ -390,7 +395,18 @@ impl Engine<'_> {
             MathNode::SubSup(base, sub, exp) => {
                 plan_scripts(style, base, Some(sub), Some(exp), &mut jobs);
             }
-            MathNode::Delimited(_, body, _)
+            MathNode::Delimited(_, body, _) => {
+                if let Some(items) = super::middle_row(body) {
+                    for item in items {
+                        if !matches!(item, MathNode::Middle(_)) {
+                            jobs.push(tree(item, style));
+                        }
+                    }
+                } else {
+                    jobs.push(tree(body, style));
+                }
+            }
+            MathNode::Group(_, body)
             | MathNode::Phantom(_, body)
             | MathNode::Color(_, body)
             | MathNode::TextColor(_, body)
@@ -440,7 +456,10 @@ impl Engine<'_> {
             MathNode::Text(run, _) => plan_text(run, style, &mut jobs),
             MathNode::Atom(_, _)
             | MathNode::Symbol(_)
+            | MathNode::Middle(_)
             | MathNode::SizedDelim(_, _, _)
+            | MathNode::Bmod
+            | MathNode::Rule(_)
             | MathNode::Space(_)
             | MathNode::Strut(_, _)
             | MathNode::ConfiguredOperator { .. }
@@ -452,6 +471,16 @@ impl Engine<'_> {
             | MathNode::Hline => {}
         }
         Ok(jobs)
+    }
+
+    // amsmath starts right cells with an empty ordinary atom. This gives
+    // leading relations their left-hand glue without laying out the cell twice.
+    fn alignment_cell<'s>(&self, column: usize, cell: &'s MathNode) -> Src<'s> {
+        if column % 2 == 0 {
+            Src::Tree(cell)
+        } else {
+            Src::Heap(self.push_owned(prefixed_cell(cell)))
+        }
     }
 
     fn plan_matrix<'s>(
@@ -467,8 +496,9 @@ impl Engine<'_> {
             style
         };
         match ms {
-            MatrixStyle::Align | MatrixStyle::Split => Ok(()),
-            MatrixStyle::Aligned => {
+            MatrixStyle::Align | MatrixStyle::AlignStar | MatrixStyle::Split
+            | MatrixStyle::Alignat(_) | MatrixStyle::AlignatStar(_) => Ok(()),
+            MatrixStyle::Aligned | MatrixStyle::PositionedAligned(_) | MatrixStyle::Alignedat(..) => {
                 if rows.iter().any(|row| !matches!(row, EnvRow::Cells { .. })) {
                     return Ok(());
                 }
@@ -477,20 +507,15 @@ impl Engine<'_> {
                         continue;
                     };
                     for (column, cell) in cells.iter().enumerate() {
-                        jobs.push(tree(cell, MathStyle::Display));
-                        if column % 2 == 1 {
-                            jobs.push(tree(cell, MathStyle::Display));
-                            let index = self.push_owned(prefixed_cell(cell));
-                            jobs.push(ChildJob {
-                                src: Src::Heap(index),
-                                style: MathStyle::Display,
-                            });
-                        }
+                        jobs.push(ChildJob {
+                            src: self.alignment_cell(column, cell),
+                            style: MathStyle::Display,
+                        });
                     }
                 }
                 Ok(())
             }
-            MatrixStyle::Gather => {
+            MatrixStyle::Gather | MatrixStyle::GatherStar => {
                 for row in rows {
                     match row {
                         EnvRow::Hline => {}
@@ -502,7 +527,7 @@ impl Engine<'_> {
                 }
                 Ok(())
             }
-            MatrixStyle::Multline => {
+            MatrixStyle::Multline | MatrixStyle::MultlineStar => {
                 if rows.iter().any(|row| !matches!(row, EnvRow::Cells { .. })) {
                     return Ok(());
                 }
@@ -513,28 +538,29 @@ impl Engine<'_> {
                 }
                 Ok(())
             }
-            MatrixStyle::Equation => {
+            MatrixStyle::Equation | MatrixStyle::EquationStar => {
                 if rows.iter().any(|row| !matches!(row, EnvRow::Cells { .. })) {
                     return Ok(());
                 }
                 self.push_equation(rows, body, jobs);
                 Ok(())
             }
-            MatrixStyle::Array => {
+            MatrixStyle::Array | MatrixStyle::PositionedArray(_) => {
                 for row in rows {
                     match row {
                         EnvRow::Hline => {}
                         EnvRow::Intertext(body) => jobs.push(tree(body, MathStyle::Text)),
                         EnvRow::Cells { cells, .. } => {
                             for cell in cells {
-                                jobs.push(tree(cell, body));
+                                jobs.push(tree(cell, MathStyle::Text));
                             }
                         }
                     }
                 }
                 Ok(())
             }
-            MatrixStyle::Cases
+            MatrixStyle::Cases | MatrixStyle::Dcases | MatrixStyle::Rcases | MatrixStyle::Drcases
+            | MatrixStyle::Smallmatrix | MatrixStyle::Subarray | MatrixStyle::Gathered(_)
             | MatrixStyle::Matrix
             | MatrixStyle::Pmatrix
             | MatrixStyle::Bmatrix
@@ -544,10 +570,15 @@ impl Engine<'_> {
                 if rows.iter().any(|row| !matches!(row, EnvRow::Cells { .. })) {
                     return Ok(());
                 }
+                let cell_style = match ms {
+                    MatrixStyle::Smallmatrix | MatrixStyle::Subarray => MathStyle::Script,
+                    MatrixStyle::Dcases | MatrixStyle::Drcases | MatrixStyle::Gathered(_) => MathStyle::Display,
+                    _ => MathStyle::Text,
+                };
                 for row in rows {
                     if let EnvRow::Cells { cells, .. } = row {
                         for cell in cells {
-                            jobs.push(tree(cell, MathStyle::Text));
+                            jobs.push(tree(cell, cell_style));
                         }
                     }
                 }

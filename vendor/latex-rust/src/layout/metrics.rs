@@ -73,6 +73,12 @@ pub struct MathParams {
     pub stack_bottom_shift_down: Dim,
     /// Minimum gap inside a stack.
     pub stack_gap_min: Dim,
+    /// Top shift for an unruled display stack.
+    pub stack_top_display_style_shift_up: Dim,
+    /// Bottom shift for an unruled display stack.
+    pub stack_bottom_display_style_shift_down: Dim,
+    /// Minimum clearance between elements of an unruled display stack.
+    pub stack_display_style_gap_min: Dim,
     /// Radical vertical gap (text).
     pub radical_vertical_gap: Dim,
     /// Radical vertical gap (display).
@@ -166,6 +172,9 @@ impl MathParams {
             stack_top_shift_up: fu(c.stack_top_shift_up),
             stack_bottom_shift_down: fu(c.stack_bottom_shift_down),
             stack_gap_min: fu(c.stack_gap_min),
+            stack_top_display_style_shift_up: fu(c.stack_top_display_style_shift_up),
+            stack_bottom_display_style_shift_down: fu(c.stack_bottom_display_style_shift_down),
+            stack_display_style_gap_min: fu(c.stack_display_style_gap_min),
             radical_vertical_gap: fu(c.radical_vertical_gap),
             radical_display_style_vertical_gap: fu(c.radical_display_style_vertical_gap),
             radical_rule_thickness: fu(c.radical_rule_thickness),

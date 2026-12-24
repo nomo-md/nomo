@@ -604,6 +604,10 @@ fn render_image(pixmap: resvg::tiny_skia::Pixmap) -> Result<(RenderImage, usize)
 }
 
 #[cfg(test)]
+#[path = "embeds_math_tests.rs"]
+mod math_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
