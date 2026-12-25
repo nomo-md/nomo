@@ -115,6 +115,32 @@ mod tests {
     use super::{OutlineRowStyle, FollowScrollMotion, FOLLOW_SCROLL_DURATION};
 
     #[test]
+    fn floating_outline_fades_only_separated_section_numbers() {
+        for title in [
+            "26-12-24-工作记录", "10:35:43", "3D 模型", "2026年计划", "1.1", "1.1小节", "1..2 标题",
+        ] {
+            assert_eq!(super::number_prefix_len(title), 0, "{title}");
+        }
+        for (title, prefix) in [
+            ("1 绪论", "1"), ("1. 第一大节", "1."), ("1.1 第二小节", "1.1"),
+            ("2.3.1.\t方法", "2.3.1."), ("10.2　结果", "10.2"),
+        ] {
+            assert_eq!(&title[..super::number_prefix_len(title)], prefix, "{title}");
+        }
+    }
+
+    #[test]
+    fn floating_outline_fade_stops_before_control_whitespace() {
+        for (title, prefix) in [
+            ("1\u{85}标题", "1"),
+            ("1\u{85}Title", "1"),
+            ("1.2. \u{85}\t标题", "1.2."),
+        ] {
+            assert_eq!(super::number_prefix_len(title), prefix.len(), "{title:?}");
+        }
+    }
+
+    #[test]
     fn outline_follow_centers_rows_at_the_viewport_edges() {
         for docked in [false, true] {
             let style = OutlineRowStyle::new(docked);
@@ -444,12 +470,15 @@ impl OutlineUi {
 }
 
 fn number_prefix_len(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_digit) { return 0; }
-    let mut end = 0;
-    while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') { end += 1; }
-    while end < bytes.len() && bytes[end].is_ascii_whitespace() { end += 1; }
-    end
+    if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) { return 0; }
+    // 编号须独占首个词，避免只淡化日期、时间或 3D 等标题开头的一部分。
+    let Some((prefix, _)) = text.split_once(char::is_whitespace) else { return 0; };
+    let number = prefix.strip_suffix('.').unwrap_or(prefix);
+    if number.split('.').any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
+        return 0;
+    }
+    // TreeLabel 会把控制符换成空格，分隔符的字节数可能改变，只淡化编号本身。
+    prefix.len()
 }
 
 fn fading_outline_row(row: &OutlineVisualRow, style: OutlineRowStyle, theme: &Theme) -> AnyElement {
