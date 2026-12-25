@@ -11,6 +11,7 @@ fn server_url(settings: &ImageSettings) -> Result<url::Url, String> {
     Ok(url)
 }
 fn client() -> Result<reqwest::Client, String> {
+    crate::ensure_tls_provider();
     reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "无法创建 PicGo 请求".into())
 }

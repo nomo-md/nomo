@@ -200,7 +200,15 @@ fn save_closing_workspace_placement(workspace: &Workspace, window: &gpui::Window
     }
 }
 
+pub(crate) fn ensure_tls_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 fn main() {
+    ensure_tls_provider();
     if let Some(code) = app_data::run_command() { std::process::exit(code); }
     #[cfg(target_os = "macos")]
     if let Some(code) = ui::updates::run_install_command() { std::process::exit(code); }

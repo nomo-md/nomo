@@ -66,8 +66,8 @@ sys-locale = "=0.3.2"
 regex = { version = "1" }
 rusqlite = { version = "=0.40.2", features = ["bundled", "fallible_uint", "hooks"] }
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "time"] }
-reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls", "blocking"] }
-rustls = { version = "0.23", default-features = false }
+reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls-no-provider", "blocking"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # 解析远程图片的 Retry-After 日期，并按本地时区显示文件修改时间。
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 roxmltree = "=0.21.2"

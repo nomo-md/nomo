@@ -23,3 +23,7 @@ version = "0.8.1"
 debug = 1
 # 保留 macOS 链接器所需的符号表对齐，不使用默认 debuginfo stripping。
 strip = "none"
+
+[profile.release.package."*"]
+# 仅为主包保留行号调试信息（满足 macOS 符号对齐与 Windows Store PDB 要求），缩减三方依赖体积与链接耗时。
+debug = 0

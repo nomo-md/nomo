@@ -268,6 +268,7 @@ async fn fetch_once(client:&reqwest::Client,endpoint:&str)->Result<Release,Fetch
 fn fetch(endpoint:&str)->Result<Release,UiMessage> {
     let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error|error.to_string())?;
     runtime.block_on(async {
+        crate::ensure_tls_provider();
         let client=reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|error|error.to_string())?;
         match fetch_once(&client,endpoint).await {
             Ok(release)=>{
