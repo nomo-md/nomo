@@ -122,10 +122,21 @@ mod tests {
             assert_eq!(super::number_prefix_len(title), 0, "{title}");
         }
         for (title, prefix) in [
-            ("1 绪论", "1 "), ("1. 第一大节", "1. "), ("1.1 第二小节", "1.1 "),
-            ("2.3.1.\t方法", "2.3.1.\t"), ("10.2　结果", "10.2　"),
+            ("1 绪论", "1"), ("1. 第一大节", "1."), ("1.1 第二小节", "1.1"),
+            ("2.3.1.\t方法", "2.3.1."), ("10.2　结果", "10.2"),
         ] {
             assert_eq!(&title[..super::number_prefix_len(title)], prefix, "{title}");
+        }
+    }
+
+    #[test]
+    fn floating_outline_fade_stops_before_control_whitespace() {
+        for (title, prefix) in [
+            ("1\u{85}标题", "1"),
+            ("1\u{85}Title", "1"),
+            ("1.2. \u{85}\t标题", "1.2."),
+        ] {
+            assert_eq!(super::number_prefix_len(title), prefix.len(), "{title:?}");
         }
     }
 
@@ -461,12 +472,13 @@ impl OutlineUi {
 fn number_prefix_len(text: &str) -> usize {
     if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) { return 0; }
     // 编号须独占首个词，避免只淡化日期、时间或 3D 等标题开头的一部分。
-    let Some((prefix, title)) = text.split_once(char::is_whitespace) else { return 0; };
+    let Some((prefix, _)) = text.split_once(char::is_whitespace) else { return 0; };
     let number = prefix.strip_suffix('.').unwrap_or(prefix);
     if number.split('.').any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
         return 0;
     }
-    text.len() - title.trim_start().len()
+    // TreeLabel 会把控制符换成空格，分隔符的字节数可能改变，只淡化编号本身。
+    prefix.len()
 }
 
 fn fading_outline_row(row: &OutlineVisualRow, style: OutlineRowStyle, theme: &Theme) -> AnyElement {
