@@ -674,6 +674,7 @@ impl NomoMark {
                     "createLink" | "editLink" => "menu-link", "unorderedList" => "bullet-list", "orderedList" => "ordered-list",
                     "taskList" => "task-list", "quote" => "quote", "callout" => "insert-callout", "details" => "insert-details",
                     "codeBlock" => "insert-code-block", "table" => "insert-table", "image" => "insert-image", "mathBlock" => "insert-math-block",
+                    "addReview" => "add-review",
                     _ => "",
                 };
                 item.shortcut = if let MenuAction::Edit(EditIntent::Heading(level)) = &item.action {

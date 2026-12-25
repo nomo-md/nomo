@@ -78,7 +78,7 @@ actions!(
         CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind, OpenImageManager,
         ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         ToggleCompactMode, ToggleFocusMode,
-        BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
+        BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews, AddReview,
         OutlineRight, OutlineLeftTabs, OutlineLeftSplit, ResetOutlinePosition,
         ToggleDocumentLineNumbers, ToggleCodeLineNumbers, ToggleZoomControl, ToggleWritingStats, ToggleLintIndicator, ToggleEditLockButton,
         ToggleTheme, FollowSystemTheme, ToggleTypography, Underline, Highlight, ZoomIn, ZoomOut, ZoomReset, Bold, Italic, Strike, InlineCode, Link,
@@ -2656,6 +2656,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &InsertCallout, window, cx| w.chrome_event(&ChromeEvent::Command(ChromeCommand::Callout), window, cx)))
             .on_action(cx.listener(|w, _: &InsertDetails, window, cx| w.chrome_event(&ChromeEvent::Command(ChromeCommand::Details), window, cx)))
             .on_action(cx.listener(|w, _: &BlockComment, window, cx| w.open_block_comment(window, cx)))
+            .on_action(cx.listener(|w, _: &AddReview, window, cx| w.open_review(None, window, cx)))
             .on_action(cx.listener(|w, _: &EditFrontMatter, window, cx| w.open_front_matter(window, cx)))
             .on_action(cx.listener(|w, _: &Rule, window, cx| w.with_document(window, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::ToggleRule, cx))))
             .on_action(cx.listener(|w, _: &crate::editor::Undo, _, cx| {if let Some(doc)=w.document(){doc.update(cx,|h,cx|h.undo_redo(false,cx));}}))

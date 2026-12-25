@@ -273,6 +273,15 @@ impl ParsedWindow {
                                 content: range.start + 1..range.start + end,
                                 close: range.start + end..range.end,
                             });
+                        } else if matches!(tag, Tag::Link { link_type: pulldown_cmark::LinkType::Autolink | pulldown_cmark::LinkType::Email, .. })
+                            && raw.starts_with('<') && raw.ends_with('>') && raw.len() > 2
+                        {
+                            inline.push(InlineSpan {
+                                format: InlineFormat::Link,
+                                open: range.start..range.start + 1,
+                                content: range.start + 1..range.end - 1,
+                                close: range.end - 1..range.end,
+                            });
                         }
                     }
                 }

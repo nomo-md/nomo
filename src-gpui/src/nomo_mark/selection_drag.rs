@@ -54,6 +54,7 @@ struct Transfer {
     revision: u64,
     moving: bool,
     target: Option<(u64, Caret)>,
+    keep_selection: bool,
 }
 
 pub(super) struct Drag {
@@ -218,9 +219,47 @@ impl NomoMark {
             return false;
         };
         let mut drag = Drag::new(position, self.host.selection);
-        drag.transfer = Some(Transfer { pressed, revision: id.revision, moving: false, target: None });
+        drag.transfer = Some(Transfer { pressed, revision: id.revision, moving: false, target: None, keep_selection: false });
         self.begin_selection_drag(position, None);
         self.selection_drag = Some(drag);
+        true
+    }
+
+    pub(super) fn try_press_image_transfer(
+        &mut self,
+        position: Point<Pixels>,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.windowed_navigation
+            || self.cell_selection.is_some()
+            || self.host.editing_locked()
+            || self.host.pending_count() != 0
+            || self.host.interaction.composing
+            || self.host.parsed.context.reference_pending(&range)
+        {
+            return false;
+        }
+        let range = crate::nomo_mark::image_properties::alignment_wrapper(&self.host.parsed, &range).unwrap_or(range);
+        let id = &self.host.parsed.identity;
+        let revision = id.revision;
+        let base = id.from_byte;
+        let selection = DocumentSelection {
+            anchor_byte: base + range.start as u64,
+            head_byte: base + range.end as u64,
+        };
+        self.select_with_reveal(selection, false, None, cx);
+        let mut drag = Drag::new(position, self.host.selection);
+        drag.transfer = Some(Transfer {
+            pressed: range.start,
+            revision,
+            moving: false,
+            target: None,
+            keep_selection: true,
+        });
+        self.begin_selection_drag(position, Some(range.start));
+        self.selection_drag = Some(drag);
+        self.preferred_x = None;
         true
     }
 
@@ -261,6 +300,7 @@ impl NomoMark {
             return None;
         }
         if !transfer.moving
+            && !transfer.keep_selection
             && let Some(bounds) = self.bounds
         {
             self.move_to_row(transfer.pressed, f32::from(position.y - bounds.top()), false, cx);

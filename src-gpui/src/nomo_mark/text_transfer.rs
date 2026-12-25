@@ -203,6 +203,22 @@ fn inside_code(p: &ParsedWindow, at: usize) -> bool {
             .any(|span| span.format == InlineFormat::Code && (span.content.start..=span.content.end).contains(&at))
 }
 
+fn is_image_source(p: &ParsedWindow, r: &std::ops::Range<usize>) -> bool {
+    if crate::nomo_mark::image_properties::image_range_at(p, r.start).is_some_and(|img| {
+        img == *r || crate::nomo_mark::image_properties::alignment_wrapper(p, &img).is_some_and(|wrap| wrap == *r)
+    }) {
+        return true;
+    }
+    p.source.get(r.clone()).is_some_and(|raw| {
+        raw.starts_with("<p ") || raw.starts_with("<div ")
+    }) && p.html_fragments.iter().any(|fragment| {
+        fragment.source == *r
+            && fragment.cells.len() == 1
+            && fragment.cells[0].runs.len() == 1
+            && matches!(fragment.cells[0].runs[0].atom, Some(crate::nomo_mark::html_table::InlineAtom::Image { .. }))
+    })
+}
+
 fn fragment(
     p: &ParsedWindow,
     range: std::ops::Range<u64>,
@@ -211,6 +227,9 @@ fn fragment(
 ) -> Result<String, ControlError> {
     let r = local_range(&p.source, p.identity.from_byte, range)?;
     if inside_code(p, r.start) && inside_code(p, r.end) && !p.source[r.clone()].contains('\n') {
+        return Ok(p.source[r].to_owned());
+    }
+    if !literal && is_image_source(p, &r) {
         return Ok(p.source[r].to_owned());
     }
     if literal || p.html_cell_at(r.start).is_some() {
@@ -356,5 +375,21 @@ mod tests {
             assert!(transfer.transaction(&port, &cancelled).is_err());
         }
         assert_eq!(port.copy_range(0, 0..6).unwrap(), "abcdef");
+    }
+
+    #[test]
+    fn transfer_moves_markdown_and_html_images_with_one_undo() {
+        let source = "前文 ![配图](a.png) 后文";
+        run(source, "![配图](a.png)", source.len(), true, false, "前文  后文![配图](a.png)", "![配图](a.png)");
+        let aligned = "<p align=\"center\"><img src=\"a.png\" width=\"50%\"></p>\n\n尾段";
+        run(
+            aligned,
+            "<p align=\"center\"><img src=\"a.png\" width=\"50%\"></p>",
+            aligned.len(),
+            true,
+            false,
+            "\n\n尾段<p align=\"center\"><img src=\"a.png\" width=\"50%\"></p>",
+            "<p align=\"center\"><img src=\"a.png\" width=\"50%\"></p>",
+        );
     }
 }

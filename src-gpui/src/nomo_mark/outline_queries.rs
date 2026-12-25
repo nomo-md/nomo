@@ -100,6 +100,8 @@ pub(super) struct OutlineState {
     active_range: std::ops::Range<u64>,
     anchor: Option<u64>,
     fold_anchor: Option<u64>,
+    /// 大纲内移动章节后，保留刷新前的滚动位置与高亮锚点，避免大纲视图跳回顶部或自动居中。
+    keep_scroll_after_move: Option<(u64, u64)>,
     reading_pane: Option<u64>,
     active_request: super::super::session_window::WindowRequest,
     active_task: Option<gpui::Task<()>>,
@@ -131,11 +133,9 @@ impl OutlineState {
     fn begin_fold(&mut self) {
         let anchor = self.anchor;
         self.reset_follow();
-        if !self.docked {
-            // 折叠只改变标题的可见性。记住正文位置，异步查回父标题时只更新高亮。
-            self.fold_anchor = anchor;
-            self.restore_scroll = None;
-        }
+        // 折叠只改变标题的可见性。记住正文位置，异步查回父标题时只更新高亮，不打断当前滚动位置。
+        self.fold_anchor = anchor;
+        self.restore_scroll = None;
     }
     fn apply_active_heading(&mut self, heading: ActiveHeading, current: Option<u64>) {
         self.count = self.count.max(heading.visible_count);
@@ -339,7 +339,7 @@ impl DocumentHost {
         let state = &mut self.queries.outline_state;
         state.request.cancel(); state.serial += 1; state.reset_follow();
         state.navigation_request.cancel(); state.refresh_task = None; state.requested_revision = None;
-        state.dirty_since = None; state.visible_rows = 0..0; state.restore_scroll = None;
+        state.dirty_since = None; state.visible_rows = 0..0; state.restore_scroll = None; state.keep_scroll_after_move = None;
         state.pending = false; state.identity = None; state.error = None; state.active_byte = None; state.active_position = None; state.reset_level = false;
         state.clear_pages();
         if let Some(view) = state.view_id.take() {
@@ -363,6 +363,10 @@ impl DocumentHost {
         // 主动打开不等待无关的首屏引用，也不走输入防抖；查询仍在后台按需执行。
         if !immediate && waiting && state.identity.is_none() { state.requested_revision = None; return; }
         state.requested_revision = Some(revision);
+        if state.keep_scroll_after_move.is_some_and(|(rev, _)| rev != revision) {
+            state.keep_scroll_after_move = None;
+        }
+        let immediate = immediate || state.keep_scroll_after_move.is_some_and(|(rev, _)| rev == revision);
         if immediate || state.identity.is_none() {
             state.dirty_since = None;
             self.load_outline_refresh(cx);
@@ -389,11 +393,15 @@ impl DocumentHost {
         let docked = state.docked;
         let apply_fold_policy = state.fold_policy_dirty || (docked && old_view.is_none());
         let from = state.visible_rows.start;
-        let anchor = state.pages.iter().find_map(|page| from.checked_sub(page.from).and_then(|i| page.rows.get(i)))
-            .map(|row| (row.key(), row.byte));
+        let revision = self.status().revision;
+        let preserve_scroll = state.keep_scroll_after_move.is_some_and(|(rev, _)| rev == revision);
+        let anchor = (!preserve_scroll).then(|| {
+            state.pages.iter().find_map(|page| from.checked_sub(page.from).and_then(|i| page.rows.get(i)))
+                .map(|row| (row.key(), row.byte))
+        }).flatten();
         let active = state.active_byte;
         let active_key = state.pages.iter().flat_map(|page| page.rows.iter()).find(|row| Some(row.byte) == active).map(OutlineHeading::key);
-        let revision = self.status().revision; let port = self.port.clone();
+        let port = self.port.clone();
         cx.spawn(async move |this, cx| {
             let worker_port = port.clone();
             let task = cx.background_executor().spawn(async move {
@@ -440,7 +448,14 @@ impl DocumentHost {
                                 state.identity = Some(identity); state.incomplete = incomplete;
                                 state.fold_policy_dirty = false;
                                 state.active_byte = active; state.anchor = None; state.dirty_since = None;
-                                if restored != from { state.restore_scroll = Some(restored); }
+                                let moved = state.keep_scroll_after_move.take().filter(|(rev, _)| *rev == revision);
+                                if let Some((_, moved_byte)) = moved {
+                                    // 大纲移动章节后保持原滚动位置；仅在总行数减少导致原顶行越界时向上夹紧。
+                                    state.fold_anchor = Some(moved_byte);
+                                    if restored < from { state.restore_scroll = Some(restored); }
+                                } else if restored != from {
+                                    state.restore_scroll = Some(restored);
+                                }
                             }
                             Err(error) => state.error = Some(error.to_string()),
                         }
@@ -555,10 +570,13 @@ impl DocumentHost {
             let result = task.await;
             let _ = this.update(cx, |host, cx| {
                 host.navigating = false;
-                match result.and_then(|moved| moved.map(|(loaded, byte)| host.install(loaded, Some(DocumentSelection::caret(byte)), cx)).transpose()) {
+                match result.and_then(|moved| moved.map(|(loaded, byte)| {
+                    host.queries.outline_state.keep_scroll_after_move = Some((loaded.input.revision, byte));
+                    host.install(loaded, Some(DocumentSelection::caret(byte)), cx)
+                }).transpose()) {
                     Ok(Some(())) => host.message = "章节已移动".into(),
                     Ok(None) => {},
-                    Err(error) => { host.refresh_status(cx); host.action_failed(error, cx); },
+                    Err(error) => { host.queries.outline_state.keep_scroll_after_move = None; host.refresh_status(cx); host.action_failed(error, cx); },
                 }
                 cx.notify();
             });
@@ -575,7 +593,7 @@ impl DocumentHost {
         if identity.revision != revision { return; }
         // 折叠查询期间继续显示旧投影，成功后再一次性交换，避免整张大纲闪为空状态。
         s.begin_fold();
-        let rows = if !s.docked && matches!(query, StructureQuery::SetOutlineFold { .. }) {
+        let rows = if matches!(query, StructureQuery::SetOutlineFold { .. }) {
             // 与过渡动画比较新旧标题时的前后一行缓冲对齐。
             s.visible_rows.start.saturating_sub(1)..s.visible_rows.end.saturating_add(1)
         } else { 0..0 };
@@ -719,6 +737,28 @@ mod tests {
         assert_eq!(state.anchor, None);
         state.apply_active_heading(heading(7, 70, 80, 8), Some(75));
         assert_eq!(state.follow_scroll, Some(7));
+    }
+
+    #[test]
+    fn outline_move_keeps_scroll_position_until_user_navigates() {
+        let mut state = OutlineState::default();
+        state.active_position = Some(12);
+        state.active_byte = Some(120);
+        // 移动后设置 fold_anchor 指向新光标字节：高亮更新到新位置，但不触发大纲自动滚动。
+        state.fold_anchor = Some(300);
+        state.apply_active_heading(
+            ActiveHeading {
+                position: Some(30),
+                byte: Some(300),
+                until_byte: 350,
+                visible_count: 60,
+                projection_complete: true,
+            },
+            Some(300),
+        );
+        assert_eq!(state.active_position, Some(30));
+        assert_eq!(state.active_byte, Some(300));
+        assert_eq!(state.follow_scroll, None);
     }
 
     #[test]

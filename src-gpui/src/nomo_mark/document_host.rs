@@ -454,9 +454,7 @@ impl DocumentHost {
             }
             ControlEvent::DocumentBoundary { identity, end, extend_selection } if self.production => {
                 if self.control.read(cx).host.parsed.identity == *identity {
-                    let byte = if *end { self.total_bytes } else { 0 };
-                    let anchor_byte = if *extend_selection { self.control.read(cx).host.selection.anchor_byte } else { byte };
-                    self.load_at(byte, Some(DocumentSelection { anchor_byte, head_byte: byte }), cx);
+                    self.document_boundary(*end, *extend_selection, cx);
                 }
             }
             ControlEvent::CursorBoundary { identity, unit, forward, extend_selection, delete } if self.production => {

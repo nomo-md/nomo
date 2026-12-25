@@ -104,6 +104,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     shortcut!("insert-callout", "chrome.quickInsertCallout", "insert", Document, action::InsertCallout, &[], &[]),
     shortcut!("insert-details", "chrome.details", "insert", Document, action::InsertDetails, &[], &[]),
     shortcut!("block-comment", "menu.blockComment", "insert", Document, action::BlockComment, &[], &[]),
+    shortcut!("add-review", "review.add", "insert", Document, action::AddReview, &["Ctrl+Alt+R"], &["Command+Alt+R"]),
     shortcut!("front-matter", "menu.editFrontMatter", "insert", Document, action::EditFrontMatter, &[], &[]),
     shortcut!("paragraph-before", "chrome.paragraphBefore", "insert", Editor, mark::ParagraphBefore, &["Ctrl+Shift+Enter"], &["Command+Shift+Enter"]),
     shortcut!("paragraph-after", "chrome.paragraphAfter", "insert", Editor, mark::ParagraphAfter, &["Ctrl+Enter"], &["Command+Enter"]),
@@ -349,21 +350,24 @@ mod tests {
         let copy = SHORTCUTS.iter().find(|entry| entry.id == "copy-markdown").unwrap();
         let inline = SHORTCUTS.iter().find(|entry| entry.id == "inline-code").unwrap();
         let block = SHORTCUTS.iter().find(|entry| entry.id == "insert-code-block").unwrap();
+        let review = SHORTCUTS.iter().find(|entry| entry.id == "add-review").unwrap();
         assert_eq!(copy.windows, &["Ctrl+Shift+C"]);
         assert_eq!(copy.macos, &["Command+Shift+C"]);
         assert_eq!(inline.windows, &["Ctrl+`"]);
         assert_eq!(inline.macos, &["Command+Shift+`"]);
         assert_eq!(block.windows, &["Ctrl+Shift+K"]);
         assert_eq!(block.macos, &["Command+Shift+K"]);
+        assert_eq!(review.windows, &["Ctrl+Alt+R"]);
+        assert_eq!(review.macos, &["Command+Alt+R"]);
         for macos in [false, true] {
             let keys = |entry: &Shortcut| if macos { entry.macos } else { entry.windows };
-            for changed in [copy, inline] {
+            for changed in [copy, inline, review] {
                 for key in keys(changed) {
                     assert!(SHORTCUTS.iter().filter(|entry| entry.id != changed.id).all(|entry| !keys(entry).contains(key)), "conflicting default: {key}");
                 }
             }
         }
-        for entry in [copy, inline, block] {
+        for entry in [copy, inline, block, review] {
             for key in entry.defaults() { assert!(normalize(&key).is_ok()); }
         }
     }

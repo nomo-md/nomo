@@ -50,6 +50,48 @@ impl DocumentHost {
         })
     }
 
+    fn mounted_boundary(&self, end: bool, cx: &Context<Self>) -> Option<Entity<NomoMark>> {
+        let pane = &self.panes[self.active_pane];
+        if pane.stale || pane.viewport.dirty { return None; }
+        let revision = self.status().revision;
+        pane.viewport.mounts.iter().find_map(|mount| {
+            if mount.view == self.control { return None; }
+            let view = mount.view.read(cx);
+            let id = &view.host.parsed.identity;
+            let at_edge = if end { id.to_byte >= self.total_bytes } else { id.from_byte == 0 };
+            if id.revision != revision || !at_edge || view.content_bounds().is_none() { return None; }
+            let index = pane.viewport.groups.binary_search_by_key(&id.from_byte, |g| g.from).ok()?;
+            pane.viewport.groups[index].matches_mount(id, false).then(|| mount.view.clone())
+        })
+    }
+
+    pub(super) fn document_boundary(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        if !self.ready_for_session_action(cx) { return; }
+        let pane = self.active_pane;
+        let revision = self.status().revision;
+        let current_at_edge = {
+            let view = self.control.read(cx);
+            let id = &view.host.parsed.identity;
+            !self.panes[pane].stale && id.revision == revision
+                && if end { id.to_byte >= self.total_bytes } else { id.from_byte == 0 }
+        };
+        if current_at_edge {
+            self.cancel_pane_animation(pane);
+            self.control.update(cx, |v, cx| v.move_to_window_edge(end, extend, cx));
+            return;
+        }
+        if let Some(neighbor) = self.mounted_boundary(end, cx) && self.promote(&neighbor, cx) {
+            self.cancel_pane_animation(pane);
+            neighbor.update(cx, |v, cx| v.move_to_window_edge(end, extend, cx));
+            self.focus_pending = true;
+            cx.notify();
+            return;
+        }
+        let byte = if end { self.total_bytes } else { 0 };
+        let anchor_byte = if extend { self.control.read(cx).host.selection.anchor_byte } else { byte };
+        self.load_at(byte, Some(DocumentSelection { anchor_byte, head_byte: byte }), cx);
+    }
+
     pub(super) fn complete_line_selection(&mut self, selection: DocumentSelection, before: bool, after: bool,
         include_ending: bool, cx: &mut Context<Self>) {
         if self.control.read(cx).host.selection != selection || !self.ready_for_session_action(cx) { return; }

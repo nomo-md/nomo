@@ -280,3 +280,39 @@ fn html_partial_copy_orders_hidden_tags_and_markdown_by_source() {
         assert_eq!(copied.source, expected);
     }
 }
+
+#[test]
+fn html_list_paste_keeps_bullet_inline_with_paragraph_and_preserves_nesting() {
+    let chatgpt = concat!(
+        "<ul>\n",
+        "  <li>\n    <p data-start=\"1\" data-end=\"12\"><strong>要点</strong>：第一项</p>\n  </li>\n",
+        "  <li>\n    <p>第二项</p>\n",
+        "    <ul>\n      <li><p>子项一</p></li>\n      <li><p>子项二</p></li>\n    </ul>\n",
+        "  </li>\n",
+        "</ul>"
+    );
+    assert_eq!(
+        from_html(chatgpt),
+        "- **要点**：第一项\n- 第二项\n  - 子项一\n  - 子项二"
+    );
+    let ordered = "<ol>\n<li><p>第一步</p></li>\n<li><p>第二步</p><p>补充说明</p></li>\n</ol>";
+    assert_eq!(from_html(ordered), "1. 第一步\n2. 第二步\n\n  补充说明");
+}
+
+#[test]
+fn paste_autolink_recognizes_bare_urls_in_share_text_without_breaking_markdown() {
+    let bilibili = "【【4K】Rust 教程-哔哩哔哩】 https://b23.tv/AbCdEfG";
+    assert_eq!(
+        autolink_urls(bilibili),
+        "【【4K】Rust 教程-哔哩哔哩】 [https://b23.tv/AbCdEfG](https://b23.tv/AbCdEfG)"
+    );
+    let with_punct = "参考 https://en.wikipedia.org/wiki/Rust_(programming_language)，和 https://example.com/a.";
+    assert_eq!(
+        autolink_urls(with_punct),
+        "参考 [https://en.wikipedia.org/wiki/Rust_(programming_language)](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)，和 [https://example.com/a](https://example.com/a)."
+    );
+    let existing = "[Nomo](https://github.com/nomo-md/nomo) `<https://a.com>` `https://b.com` <https://c.com>\n```txt\nhttps://d.com\n```\n[ref]: https://e.com\n<a href=\"https://f.com\">f</a>";
+    assert_eq!(autolink_urls(existing), existing);
+    assert_eq!(single_url("  https://b23.tv/AbCdEfG  "), Some("https://b23.tv/AbCdEfG"));
+    assert_eq!(single_url(bilibili), None);
+}

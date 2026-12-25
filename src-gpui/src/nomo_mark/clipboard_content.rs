@@ -474,13 +474,40 @@ pub(super) fn literal_paragraphs(text: &str) -> String {
     output
 }
 
+#[derive(Clone, Copy)]
+struct HtmlList {
+    ordered: bool,
+    next_index: usize,
+    in_item: bool,
+    item_started: bool,
+    item_para_closed: bool,
+}
+
+fn html_list_indent(lists: &[HtmlList], continuation: bool) -> String {
+    let depth = if continuation { lists.len() } else { lists.len().saturating_sub(1) };
+    "  ".repeat(depth)
+}
+
 pub(super) fn from_html(input: &str) -> String {
     let input = sanitize_html(input);
     let mut output = String::new(); let mut at = 0; let mut links = Vec::new();
+    let mut lists: Vec<HtmlList> = Vec::new();
     // 仅在外部粘贴时消除无样式和空的行内包装，内部片段先由 from_rich_clipboard 原样恢复。
     let mut wrappers: Vec<(String, usize, usize)> = Vec::new();
     let mut preserved: Option<(String, usize, bool)> = None;
     let mut overflow = 0usize;
+    let ensure_item_content = |lists: &mut [HtmlList], output: &mut String| {
+        let depth = lists.len();
+        if let Some(list) = lists.last_mut().filter(|l| l.in_item) {
+            if list.item_para_closed {
+                if !output.ends_with('\n') { output.push('\n'); }
+                output.push('\n');
+                output.push_str(&"  ".repeat(depth));
+                list.item_para_closed = false;
+            }
+            list.item_started = true;
+        }
+    };
     while at < input.len() {
         if let Some(tag) = super::nomo_syntax::html_tag(&input, at) {
             let start = at; at = tag.end;
@@ -501,6 +528,7 @@ pub(super) fn from_html(input: &str) -> String {
                 if let Some(tex) = tag.attrs.get("data-tex") {
                     if let Some(length) = input[at..].find(&format!("</{}>", tag.name)) {
                         let display = tag.attrs.get("class").is_some_and(|c| c == "math-block");
+                        if !display { ensure_item_content(&mut lists, &mut output); }
                         if let Some(source) = tag.attrs.get("data-nomo-math-source").filter(|source| {
                             let math = super::nomo_syntax::project_math(source, CLIPBOARD_MARKDOWN);
                             Parser::new_ext(math.as_ref(), CLIPBOARD_MARKDOWN).into_offset_iter().any(|(event, range)| {
@@ -529,6 +557,41 @@ pub(super) fn from_html(input: &str) -> String {
                         output.push_str("\n\n"); output.push_str(&normalize_table(&input[start..end])); output.push_str("\n\n"); at = end;
                     }
                 }
+                "ul" | "ol" => {
+                    if tag.closing {
+                        lists.pop();
+                        if lists.is_empty() {
+                            if !output.is_empty() && !output.ends_with("\n\n") {
+                                if !output.ends_with('\n') { output.push('\n'); }
+                                output.push('\n');
+                            }
+                        } else if let Some(parent) = lists.last_mut().filter(|l| l.in_item) {
+                            parent.item_started = true;
+                            parent.item_para_closed = true;
+                        }
+                    } else {
+                        if lists.is_empty() {
+                            if !output.is_empty() && !output.ends_with("\n\n") {
+                                if !output.ends_with('\n') { output.push('\n'); }
+                                output.push('\n');
+                            }
+                        } else {
+                            if let Some(parent) = lists.last_mut().filter(|l| l.in_item) {
+                                parent.item_started = true;
+                                parent.item_para_closed = false;
+                            }
+                            if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+                        }
+                        let start_index = tag.attrs.get("start").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1);
+                        lists.push(HtmlList {
+                            ordered: tag.name == "ol",
+                            next_index: start_index,
+                            in_item: false,
+                            item_started: false,
+                            item_para_closed: false,
+                        });
+                    }
+                }
                 "p" | "div" | "center" | "details" | "figure" if !tag.closing
                     && (matches!(tag.name.as_str(), "center" | "details" | "figure") || tag.attrs.contains_key("style") || tag.attrs.contains_key("align")) => {
                     if !output.is_empty() && !output.ends_with("\n\n") { output.push_str("\n\n"); }
@@ -536,14 +599,35 @@ pub(super) fn from_html(input: &str) -> String {
                     preserved = Some((tag.name, 1, true));
                 }
                 "a" | "b" | "strong" | "em" | "i" | "s" | "strike" | "del" if !tag.closing && tag.attrs.contains_key("style") => {
+                    ensure_item_content(&mut lists, &mut output);
                     output.push_str(&input[start..at]);
                     preserved = Some((tag.name, 1, false));
                 }
-                "p" | "div" | "section" | "article" | "header" | "footer" | "blockquote" | "dt" | "dd" => { if !output.ends_with("\n\n") && !output.is_empty() { output.push_str("\n\n"); } if tag.name == "blockquote" && !tag.closing { output.push_str("> "); } }
-                "br" => output.push_str("<br>"),
+                "p" | "div" if lists.last().is_some_and(|l| l.in_item) => {
+                    if tag.closing {
+                        if let Some(list) = lists.last_mut() && list.item_started {
+                            list.item_para_closed = true;
+                        }
+                    } else if lists.last().is_some_and(|l| l.item_started) {
+                        if !output.ends_with('\n') { output.push('\n'); }
+                        output.push('\n');
+                        output.push_str(&html_list_indent(&lists, true));
+                        if let Some(list) = lists.last_mut() { list.item_para_closed = false; }
+                    }
+                }
+                "p" | "div" | "section" | "article" | "header" | "footer" | "blockquote" | "dt" | "dd" => {
+                    if !output.ends_with("\n\n") && !output.is_empty() { output.push_str("\n\n"); }
+                    if tag.name == "blockquote" && !tag.closing { output.push_str("> "); }
+                }
+                "br" => { ensure_item_content(&mut lists, &mut output); output.push_str("<br>"); }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { if tag.closing { output.push_str("\n\n"); } else { output.push_str(&format!("\n\n{} ", "#".repeat(tag.name.as_bytes()[1] as usize - b'0' as usize))); } }
-                "strong" | "b" => output.push_str("**"), "em" | "i" => output.push('*'), "s" | "strike" | "del" => output.push_str("~~"),
-                "u" | "ins" | "mark" | "sub" | "sup" | "kbd" | "small" | "big" | "wbr" => output.push_str(&input[start..at]),
+                "strong" | "b" => { if !tag.closing { ensure_item_content(&mut lists, &mut output); } output.push_str("**"); }
+                "em" | "i" => { if !tag.closing { ensure_item_content(&mut lists, &mut output); } output.push('*'); }
+                "s" | "strike" | "del" => { if !tag.closing { ensure_item_content(&mut lists, &mut output); } output.push_str("~~"); }
+                "u" | "ins" | "mark" | "sub" | "sup" | "kbd" | "small" | "big" | "wbr" => {
+                    if !tag.closing { ensure_item_content(&mut lists, &mut output); }
+                    output.push_str(&input[start..at]);
+                }
                 "font" | "span" => {
                     if tag.closing {
                         if overflow > 0 { overflow -= 1; }
@@ -555,14 +639,19 @@ pub(super) fn from_html(input: &str) -> String {
                     } else if wrappers.len() >= 64 || overflow > 0 { overflow += 1; }
                     else {
                         let before = output.len();
-                        if !tag.attrs.is_empty() { output.push_str(&input[start..at]); }
+                        if !tag.attrs.is_empty() {
+                            ensure_item_content(&mut lists, &mut output);
+                            output.push_str(&input[start..at]);
+                        }
                         wrappers.push((tag.name, before, output.len()));
                     }
                 }
                 "pre" if !tag.closing => {
                     if let Some(length) = input[at..].find("</pre>") {
                         let raw = &input[at..at + length];
-                        let raw = raw.strip_prefix("<code>").and_then(|s| s.strip_suffix("</code>")).unwrap_or(raw);
+                        let raw = if let Some(inner_tag) = super::nomo_syntax::html_tag(raw, 0).filter(|t| !t.closing && t.name == "code") {
+                            raw[inner_tag.end..].strip_suffix("</code>").unwrap_or(raw)
+                        } else { raw };
                         let text = html_escape::decode_html_entities(raw);
                         let fence = "`".repeat((text.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1).max(3));
                         let tail = if text.ends_with('\n') { "" } else { "\n" };
@@ -572,14 +661,41 @@ pub(super) fn from_html(input: &str) -> String {
                 }
                 "code" if !tag.closing => {
                     if let Some(length) = input[at..].find("</code>") {
+                        ensure_item_content(&mut lists, &mut output);
                         let text = html_escape::decode_html_entities(&input[at..at + length]);
                         output.push_str(&inline_code(&text));
                         at += length + 7;
                     }
                 }
-                "img" if !tag.closing => output.push_str(&input[start..at]),
-                "li" => output.push_str(if tag.closing { "\n" } else { "- " }),
+                "img" if !tag.closing => { ensure_item_content(&mut lists, &mut output); output.push_str(&input[start..at]); }
+                "li" => {
+                    if tag.closing {
+                        if let Some(list) = lists.last_mut() {
+                            list.in_item = false;
+                            list.item_started = false;
+                            list.item_para_closed = false;
+                        }
+                        if !output.ends_with('\n') { output.push('\n'); }
+                    } else {
+                        if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+                        let indent = html_list_indent(&lists, false);
+                        if let Some(list) = lists.last_mut() {
+                            if list.ordered {
+                                output.push_str(&format!("{indent}{}. ", list.next_index));
+                                list.next_index += 1;
+                            } else {
+                                output.push_str(&format!("{indent}- "));
+                            }
+                            list.in_item = true;
+                            list.item_started = false;
+                            list.item_para_closed = false;
+                        } else {
+                            output.push_str("- ");
+                        }
+                    }
+                }
                 "a" if !tag.closing => {
+                    ensure_item_content(&mut lists, &mut output);
                     let url = tag.attrs.get("href").filter(|url| !url.is_empty());
                     if url.is_some() { output.push('['); }
                     links.push(url.cloned());
@@ -592,7 +708,32 @@ pub(super) fn from_html(input: &str) -> String {
             let end = input[at..].find('<').map_or(input.len(), |n| at + n);
             if end == at { at += 1; continue; }
             if preserved.is_some() { output.push_str(&input[at..end]); }
-            else { output.push_str(&literal(&html_escape::decode_html_entities(&input[at..end]))); }
+            else {
+                let raw = &input[at..end];
+                let skip_list_whitespace = if let Some(list) = lists.last() {
+                    if !list.in_item {
+                        raw.trim().is_empty()
+                    } else if !list.item_started || list.item_para_closed {
+                        raw.trim().is_empty()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !skip_list_whitespace {
+                    let decoded = html_escape::decode_html_entities(raw);
+                    let trimmed = if lists.last().is_some_and(|l| l.in_item && (!l.item_started || l.item_para_closed)) {
+                        decoded.trim_start_matches(['\r', '\n', ' ', '\t'])
+                    } else {
+                        decoded.as_ref()
+                    };
+                    if !trimmed.is_empty() {
+                        ensure_item_content(&mut lists, &mut output);
+                        output.push_str(&literal(trimmed));
+                    }
+                }
+            }
             at = end;
         }
     }
@@ -624,6 +765,193 @@ pub(super) fn from_rich_clipboard(text: &str, html: &str) -> String {
         }
     }
     text.to_owned()
+}
+
+fn url_scheme_len(text: &str) -> Option<usize> {
+    let prefix = text.as_bytes();
+    if prefix.len() >= 8 && prefix[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else if prefix.len() >= 7 && prefix[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn is_url_stop_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '<' | '>' | '"' | '\'' | '\\' | '`' | '，' | '。' | '！' | '？' | '；' | '：' | '、'
+                | '（' | '）' | '【' | '】' | '《' | '》' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'
+        )
+}
+
+fn scan_bare_url_end(text: &str, start: usize) -> Option<usize> {
+    let scheme_len = url_scheme_len(&text[start..])?;
+    let host_start = start + scheme_len;
+    let mut end = host_start;
+    let mut paren_depth = 0usize;
+    for (rel, c) in text[host_start..].char_indices() {
+        if is_url_stop_char(c) {
+            break;
+        }
+        if c == '(' {
+            paren_depth += 1;
+        } else if c == ')' {
+            if paren_depth == 0 {
+                break;
+            }
+            paren_depth -= 1;
+        }
+        end = host_start + rel + c.len_utf8();
+    }
+    while end > host_start {
+        let last = text[host_start..end].chars().next_back()?;
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+            || (last == ')' && paren_depth == 0 && !text[host_start..end].contains('('))
+        {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let host = text[host_start..end].split(['/', '?', '#']).next().unwrap_or("");
+    (!host.is_empty() && host.bytes().any(|b| b.is_ascii_alphanumeric())).then_some(end)
+}
+
+/// 判断整段文本（去首尾空白后）是否恰好是单个合法 http(s) URL。
+pub(super) fn single_url(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return None;
+    }
+    let end = scan_bare_url_end(trimmed, 0)?;
+    (end == trimmed.len()).then_some(trimmed)
+}
+
+/// 将粘贴文本中的裸 `http(s)://` URL 转为标准 Markdown 链接 `[url](url)`，
+/// 同时跳过代码块、行内代码、HTML 标签属性及已有的 Markdown 链接/引用语法。
+pub(super) fn autolink_urls(text: &str) -> String {
+    if !text.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"http")) {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut at = 0usize;
+    let mut changed = false;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: Option<usize> = None;
+    let mut line_start = true;
+    let bytes = text.as_bytes();
+    while at < text.len() {
+        if line_start {
+            let line_end = text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
+            let line = &text[at..line_end];
+            let indent = line.bytes().take_while(|&b| b == b' ').count();
+            let rest = &line.as_bytes()[indent.min(3)..];
+            if let Some((ch, len)) = fence {
+                let run = rest.iter().take_while(|&&b| b == ch).count();
+                if indent <= 3 && run >= len && rest[run..].iter().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                    fence = None;
+                }
+                output.push_str(line);
+                at = line_end;
+                continue;
+            } else if indent <= 3 && rest.first().is_some_and(|&b| b == b'`' || b == b'~') {
+                let ch = rest[0];
+                let run = rest.iter().take_while(|&&b| b == ch).count();
+                if run >= 3 && (ch == b'~' || !rest[run..].contains(&b'`')) {
+                    fence = Some((ch, run));
+                    inline_ticks = None;
+                    output.push_str(line);
+                    at = line_end;
+                    continue;
+                }
+            } else if inline_ticks.is_none() && indent <= 3 && rest.first() == Some(&b'[') {
+                // 跳过 Markdown 引用链接定义行（如 `[ref]: https://example.com`）。
+                if let Some(colon) = line.find("]:")
+                    && !line[..colon].contains('\n')
+                {
+                    output.push_str(line);
+                    at = line_end;
+                    continue;
+                }
+            }
+            line_start = false;
+        }
+        let b = bytes[at];
+        if b == b'\n' {
+            output.push('\n');
+            at += 1;
+            line_start = true;
+            continue;
+        }
+        if b == b'`' {
+            let run = bytes[at..].iter().take_while(|&&c| c == b'`').count();
+            output.push_str(&text[at..at + run]);
+            at += run;
+            if inline_ticks == Some(run) {
+                inline_ticks = None;
+            } else if inline_ticks.is_none() {
+                inline_ticks = Some(run);
+            }
+            continue;
+        }
+        if inline_ticks.is_some() {
+            let ch = text[at..].chars().next().unwrap();
+            output.push(ch);
+            at += ch.len_utf8();
+            continue;
+        }
+        // 跳过 HTML 标签或已有尖括号自动链接 `<...>`
+        if b == b'<' {
+            if let Some(close) = text[at + 1..].find('>') {
+                let inner = &text[at + 1..at + 1 + close];
+                if !inner.contains('\n') && (inner.starts_with('/') || inner.starts_with('!') || inner.starts_with(|c: char| c.is_ascii_alphabetic())) {
+                    output.push_str(&text[at..=at + 1 + close]);
+                    at += close + 2;
+                    continue;
+                }
+            }
+        }
+        // 跳过 Markdown 行内链接/图片目标 `](...)`
+        if b == b']' && bytes.get(at + 1) == Some(&b'(') {
+            let mut cursor = at + 2;
+            let mut depth = 1usize;
+            while cursor < text.len() && depth > 0 {
+                match bytes[cursor] {
+                    b'\\' if cursor + 1 < text.len() => cursor += 2,
+                    b'(' => { depth += 1; cursor += 1; }
+                    b')' => { depth -= 1; cursor += 1; }
+                    b'\n' => break,
+                    _ => cursor += 1,
+                }
+            }
+            if depth == 0 {
+                output.push_str(&text[at..cursor]);
+                at = cursor;
+                continue;
+            }
+        }
+        let prev_boundary = at == 0 || !text[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '<');
+        if prev_boundary && let Some(end) = scan_bare_url_end(text, at) {
+            let url = &text[at..end];
+            let escaped = url.replace('(', "%28").replace(')', "%29");
+            output.push('[');
+            output.push_str(url);
+            output.push_str("](");
+            output.push_str(&escaped);
+            output.push(')');
+            changed = true;
+            at = end;
+            continue;
+        }
+        let ch = text[at..].chars().next().unwrap();
+        output.push(ch);
+        at += ch.len_utf8();
+    }
+    if changed { output } else { text.to_owned() }
 }
 
 fn normalize_table(input: &str) -> String {

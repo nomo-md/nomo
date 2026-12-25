@@ -1362,12 +1362,40 @@ impl NomoMark {
             else if (text.starts_with("---\n") || text.starts_with("---\r\n")) && !self.host.parsed.source.trim().is_empty() { super::clipboard_content::literal(&text) }
             else { text };
         if inserted.is_empty() { return; }
+        if rich_paste && !html_cell {
+            if let Some(url) = super::clipboard_content::single_url(&inserted)
+                && let Some(wrapped) = self.wrap_selection_as_link(url)
+            {
+                inserted = wrapped;
+            } else {
+                inserted = super::clipboard_content::autolink_urls(&inserted);
+            }
+        }
         if rich_paste && !html_cell
             && let Some(prefix) = super::list_commands::pasted_item_prefix(&self.host.parsed, self.host.selection, &inserted)
         {
             inserted.drain(..prefix);
         }
         self.command(EditIntent::Replace(inserted), cx);
+    }
+
+    fn wrap_selection_as_link(&self, url: &str) -> Option<String> {
+        let range = self.host.selection.range();
+        if range.is_empty() { return None; }
+        let local = local_range(&self.host.parsed.source, self.host.parsed.identity.from_byte, range).ok()?;
+        if local.len() > 512 { return None; }
+        let selected = &self.host.parsed.source[local.clone()];
+        if selected.trim().is_empty() || selected.contains(['\n', '\r', '[', ']', '`']) {
+            return None;
+        }
+        if self.host.parsed.events.iter().any(|(event, span)| {
+            matches!(event, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. } | pulldown_cmark::Tag::Image { .. }))
+                && span.start < local.end && local.start < span.end
+        }) {
+            return None;
+        }
+        let escaped = url.replace('(', "%28").replace(')', "%29");
+        Some(format!("[{selected}]({escaped})"))
     }
     pub fn open_menu(&mut self, cx: &mut Context<Self>) {
         self.dismiss_quick_insert(cx);
@@ -1725,6 +1753,10 @@ impl NomoMark {
         };
         if event.click_count == 1 && !event.modifiers.shift {
             if object_at.is_some() && let Some(range) = self.image_range_at(at) {
+                if self.try_press_image_transfer(event.position, range.clone(), cx) {
+                    cx.notify();
+                    return;
+                }
                 self.begin_node_press(event.position, range, None, cx);
                 return;
             }
