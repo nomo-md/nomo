@@ -1575,6 +1575,7 @@ impl DocumentHost {
         self.sync_code_projection(window,cx);
         self.sync_search_marks(cx);
         self.sync_review_marks(cx);
+        self.sync_lint_marks(cx);
         self.prepare_reading_layouts(window,cx);
         // prepaint 前推进，子控件几何、双栏阅读锚点和预取看到的都是本帧实际位置。
         for pane in 0..self.panes.len() {

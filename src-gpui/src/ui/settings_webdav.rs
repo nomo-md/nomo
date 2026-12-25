@@ -134,18 +134,14 @@ impl SettingsWindow {
             .as_ref()
             .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_owned())
             .unwrap_or_default();
-        let panel = div()
-            .w_full()
-            .flex()
-            .flex_col()
+        let panel = settings_card(theme)
             .gap(px(8.))
-            .p(px(14.))
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(10.))
+            .p(px(16.))
             .child(
                 div()
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.heading)
                     .child(locale.app_text("dav.offlineFolder")),
             )
             .child(div().text_sm().text_color(theme.muted).child(display))
@@ -464,9 +460,9 @@ impl CloudCard {
 }
 
 fn labeled(label: &'static str, element: impl IntoElement, theme: &Theme) -> gpui::Div {
-    div().min_w(px(0.)).flex_1().flex().flex_col().gap(px(4.))
-        .child(div().text_size(px(13.)).text_color(theme.muted).child(label))
-        .child(div().w_full().h(px(34.)).flex().items_center().child(element))
+    div().min_w(px(0.)).flex_1().flex().flex_col().gap(px(5.))
+        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.muted).child(label))
+        .child(div().w_full().h(px(32.)).flex().items_center().child(element))
 }
 
 impl Render for CloudCard {
@@ -518,12 +514,11 @@ impl Render for CloudCard {
             .child(div().flex_1())
             .child(action_button(CardAction::Discard, None, ButtonKind::Secondary, dirty))
             .child(if self.pending_removal {
-                action_button(CardAction::ConfirmRemoval, None, ButtonKind::Primary, true)
+                action_button(CardAction::ConfirmRemoval, None, ButtonKind::Danger, true)
             } else {
                 action_button(CardAction::Save, None, ButtonKind::Primary, dirty)
             });
-        div().id("cloud-card").w_full().flex_none().rounded(px(10.)).border_1().border_color(theme.border)
-            .bg(theme.surface).flex().flex_col().child(header)
+        settings_card(&theme).id("cloud-card").child(header)
             .child(if self.pending_removal {
                 div().p(px(16.)).text_color(theme.warning).child(locale.app_text("dav.pendingRemoval")).into_any_element()
             } else { fields.into_any_element() })

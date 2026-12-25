@@ -220,6 +220,7 @@ async fn load_catalog(path: PathBuf) -> Result<EmojiCatalogPayload, String> {
     {
         return Ok(cached);
     }
+    crate::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(5))
@@ -402,6 +403,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
+                crate::ensure_tls_provider();
                 let client = reqwest::Client::builder()
                     .https_only(true)
                     .timeout(Duration::from_secs(5))

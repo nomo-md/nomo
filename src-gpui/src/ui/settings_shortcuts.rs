@@ -18,9 +18,22 @@ fn shortcut_button(
 }
 
 fn keycap(value: &str, theme: &Theme) -> gpui::Div {
-    div().px(px(7.0)).h(px(24.0)).flex().items_center().flex_none()
-        .rounded(px(5.0)).border_1().border_color(theme.border.opacity(0.8))
-        .bg(theme.app_bg).text_size(px(12.0)).text_color(theme.fg).whitespace_nowrap()
+    div()
+        .px(px(7.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .flex_none()
+        .rounded(px(5.0))
+        .border_1()
+        .border_b_2()
+        .border_color(theme.border.opacity(0.9))
+        .bg(theme.app_bg)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .font_family(crate::theme::font_for(crate::theme::Family::Mono, false, false).family)
+        .text_color(theme.fg)
+        .whitespace_nowrap()
         .child(shortcuts::display(value))
 }
 
@@ -186,18 +199,18 @@ impl SettingsWindow {
     }
     pub(super) fn render_shortcuts(&mut self, theme: &Theme, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let locale = ToolbarLocale::current(cx);
-        let padding = if f32::from(viewport.width) <= COMPACT_WIDTH { 16.0 } else { 24.0 };
+        let padding = if f32::from(viewport.width) <= COMPACT_WIDTH { 16.0 } else { 28.0 };
         let search = self.shortcut_search(cx);
         search.update(cx, |field, cx| field.set_placeholder(locale.app_text("shortcuts.search"), cx));
         let query = search.read(cx).content.trim().to_lowercase();
-        let mut more = div().relative().flex_none().child(shortcut_button("shortcuts-more", "···", ButtonKind::Ghost, theme, cx,
+        let mut more = div().relative().flex_none().child(shortcut_button("shortcuts-more", "···", ButtonKind::Secondary, theme, cx,
             |this, window, cx| this.open_shortcut_popup(ShortcutPopup::Menu, window, cx))
             .tooltip(tooltip(locale.app_text("shortcuts.more"))));
         if self.shortcut_popup == Some(ShortcutPopup::Menu) {
             let mut panel = div().id("shortcut-menu").w(px(300.0));
             if self.shortcut_reset_confirm {
                 panel = panel.child(div().text_size(px(13.0)).child(locale.app_text("shortcuts.resetConfirm")))
-                    .child(shortcut_button("shortcuts-confirm-reset", locale.app_text("shortcuts.resetAll"), ButtonKind::Secondary, theme, cx,
+                    .child(shortcut_button("shortcuts-confirm-reset", locale.app_text("shortcuts.resetAll"), ButtonKind::Danger, theme, cx,
                         |this, window, cx| { shortcuts::reset_all(cx); this.close_shortcut_popup(window, cx); }))
                     .child(shortcut_button("shortcuts-cancel-reset", locale.app_text("shortcuts.cancel"), ButtonKind::Ghost, theme, cx,
                         |this, window, cx| this.close_shortcut_popup(window, cx)));
@@ -207,19 +220,38 @@ impl SettingsWindow {
             }
             more = more.child(self.shortcut_overlay(panel, theme, viewport, cx));
         }
-        let toolbar = div().flex_none().px(px(padding)).pt(px(18.0)).pb(px(12.0))
-            .child(div().w_full().max_w(px(740.0)).flex().flex_col().gap(px(10.0))
+        let well_bg = if theme.dark {
+            crate::ui::motion::color(theme.app_bg, theme.surface, 0.35)
+        } else {
+            crate::ui::motion::color(theme.app_bg, theme.border, 0.28)
+        };
+        let filter_well = div()
+            .h(px(32.0))
+            .p(px(2.5))
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .rounded(px(8.0))
+            .bg(well_bg)
+            .border_1()
+            .border_color(theme.border.opacity(0.75))
+            .children(["shortcuts.all", "shortcuts.modified", "shortcuts.unassigned"].into_iter().enumerate().map(|(index, label)| {
+                let active = self.shortcut_filter == index;
+                text_segment(("shortcut-filter", index), locale.app_text(label), active, true, theme)
+                    .flex_none()
+                    .px(px(12.0))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.shortcut_filter = index;
+                        this.scroll.set_offset(point(px(0.0), px(0.0)));
+                        cx.notify();
+                    }))
+            }));
+        let toolbar = div().flex_none().px(px(padding)).pt(px(20.0)).pb(px(12.0))
+            .child(div().w_full().max_w(px(720.0)).flex().flex_col().gap(px(10.0))
                 .child(div().flex().items_center().gap(px(8.0)).child(div().flex_1().min_w(px(0.0)).child(search)).child(more))
-                .child(div().flex().items_center().gap(px(4.0)).children(
-                    ["shortcuts.all", "shortcuts.modified", "shortcuts.unassigned"].into_iter().enumerate().map(|(index, label)| {
-                        shortcut_button(("shortcut-filter", index), locale.app_text(label), ButtonKind::Ghost, theme, cx,
-                            move |this, _, cx| { this.shortcut_filter = index; this.scroll.set_offset(point(px(0.0), px(0.0))); cx.notify(); })
-                            .h(px(28.0)).px(px(10.0)).text_size(px(12.0))
-                            .when(self.shortcut_filter == index, |el| el.bg(theme.sidebar_active).text_color(theme.accent_strong))
-                    })
-                )));
-        let mut content = div().w_full().max_w(px(740.0)).flex().flex_col()
-            .children(shortcuts::warnings(cx).map(|message| div().pb(px(10.0)).text_size(px(12.0)).text_color(theme.warning).child(message)));
+                .child(div().flex().items_center().child(filter_well)));
+        let mut content = div().w_full().max_w(px(720.0)).flex().flex_col().gap(px(18.0))
+            .children(shortcuts::warnings(cx).map(|message| div().text_size(px(12.0)).text_color(theme.warning).child(message)));
         let groups = [("files", "shortcuts.group.files"), ("editing", "shortcuts.group.editing"), ("search", "shortcuts.group.search"),
             ("format", "shortcuts.group.format"), ("insert", "shortcuts.group.insert"), ("view", "shortcuts.group.view")];
         let mut count = 0;
@@ -238,33 +270,48 @@ impl SettingsWindow {
                 count += 1;
                 let trigger = shortcut_button(eid("shortcut-edit", id), "", ButtonKind::Ghost, theme, cx,
                     move |this, window, cx| this.open_shortcut_popup(ShortcutPopup::Editor(id), window, cx))
-                    .h_auto().min_h(px(38.0)).px(px(4.0)).py(px(4.0)).max_w(px(content_width(viewport) * 0.62))
+                    .h_auto().min_h(px(34.0)).px(px(6.0)).py(px(4.0)).max_w(px(content_width(viewport) * 0.6))
                     .justify_end().gap(px(5.0)).tooltip(tooltip(locale.app_text("shortcuts.edit")))
                     .child(div().min_w(px(0.0)).flex().flex_wrap().justify_end().gap(px(5.0))
                         .children(keys.iter().map(|key| keycap(key, theme)))
                         .when(keys.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(theme.muted).child(locale.app_text("shortcuts.unassigned")))))
-                    .child(div().text_size(px(14.0)).text_color(theme.muted).child("···"));
+                    .child(div().text_size(px(13.0)).text_color(theme.muted).child("···"));
                 let mut controls = div().relative().flex_none().child(trigger);
                 if open {
                     let editor = self.shortcut_editor(id, theme, cx);
                     controls = controls.child(self.shortcut_overlay(editor, theme, viewport, cx));
                 }
-                rows.push(div().min_h(px(46.0)).flex_none().flex().items_center().justify_between().gap(px(12.0))
-                    .border_b_1().border_color(theme.border.opacity(0.4))
+                rows.push(div().min_h(px(44.0)).px(px(16.0)).py(px(6.0)).flex_none().flex().items_center().justify_between().gap(px(12.0))
                     .child(div().flex_1().min_w(px(0.0)).flex().items_center().gap(px(7.0))
-                        .child(div().min_w(px(0.0)).text_size(px(13.0)).text_color(theme.heading).child(label))
-                        .when(modified, |el| el.child(div().id(eid("shortcut-modified", id)).size(px(5.0)).flex_none().rounded_full().bg(theme.accent)
+                        .child(div().min_w(px(0.0)).text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.heading).child(label))
+                        .when(modified, |el| el.child(div().id(eid("shortcut-modified", id)).size(px(6.0)).flex_none().rounded_full().bg(theme.accent)
                             .tooltip(tooltip(locale.app_text("shortcuts.modified"))))))
                     .child(controls));
             }
             if !rows.is_empty() {
-                content = content.child(div().pt(px(18.0)).pb(px(6.0)).text_size(px(12.0)).text_color(theme.muted)
-                    .font_weight(FontWeight::SEMIBOLD).child(locale.app_text(title))).children(rows);
+                let mut card = settings_card(theme);
+                for (index, row) in rows.into_iter().enumerate() {
+                    if index > 0 { card = card.child(card_divider(theme)); }
+                    card = card.child(row);
+                }
+                content = content.child(
+                    div().flex_none().flex().flex_col()
+                        .child(section_heading(locale.app_text(title), "", theme))
+                        .child(card),
+                );
             }
         }
-        if count == 0 { content = content.child(div().py(px(36.0)).text_size(px(13.0)).text_color(theme.muted).child(locale.app_text("shortcuts.noResults"))); }
+        if count == 0 {
+            content = content.child(
+                settings_card(theme)
+                    .py(px(36.0))
+                    .items_center()
+                    .justify_center()
+                    .child(div().text_size(px(13.0)).text_color(theme.muted).child(locale.app_text("shortcuts.noResults"))),
+            );
+        }
         let mut reference = div().relative().flex_none().child(shortcut_button("shortcut-reference", locale.app_text("shortcuts.reference"), ButtonKind::Ghost, theme, cx,
-            |this, window, cx| this.open_shortcut_popup(ShortcutPopup::Reference, window, cx)).px(px(0.0)).text_size(px(12.0)));
+            |this, window, cx| this.open_shortcut_popup(ShortcutPopup::Reference, window, cx)).px(px(6.0)).text_size(px(12.0)));
         if self.shortcut_popup == Some(ShortcutPopup::Reference) {
             let panel = div().id("shortcut-reference-panel").w(px(380.0))
                 .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(locale.app_text("shortcuts.reference")))
@@ -277,8 +324,8 @@ impl SettingsWindow {
         div().id("settings-shortcuts").tab_group().flex_1().min_h(px(0.0)).flex().flex_col().child(toolbar)
             .child(div().id("shortcut-list").flex_1().min_h(px(0.0)).overflow_y_scroll().track_scroll(&self.scroll)
                 .px(px(padding)).pb(px(20.0)).child(content))
-            .child(div().flex_none().px(px(padding)).py(px(8.0)).border_t_1().border_color(theme.border.opacity(0.5))
-                .child(div().w_full().max_w(px(740.0)).flex().items_center().justify_end()
+            .child(div().flex_none().px(px(padding)).py(px(8.0)).border_t_1().border_color(theme.border.opacity(0.6))
+                .child(div().w_full().max_w(px(720.0)).flex().items_center().justify_end()
                     .child(reference)))
             .into_any_element()
     }

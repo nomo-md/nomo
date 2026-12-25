@@ -660,6 +660,7 @@ fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
 }
 
 async fn download(source: &str) -> Result<Vec<u8>, LoadFailure> {
+    crate::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .user_agent(concat!("Nomo/", env!("CARGO_PKG_VERSION")))
         .referer(false)

@@ -129,7 +129,7 @@ impl Render for FontPicker {
                         .when(i == picker.selected, |row| row.bg(theme.hover))
                         .on_click(cx.listener(move |picker, _, _, cx| { cx.stop_propagation(); picker.choose(i, cx); }))
                 }).collect()
-            })).track_scroll(&self.scroll).h(px(count.min(7) as f32 * 28.0));
+            })).track_scroll(&self.scroll).h(px(count.min(7) as f32 * 30.0));
             panel = panel.child(list);
         }
         let hint = if self.load.is_some() { Some(locale.app_text("font.loading")) }

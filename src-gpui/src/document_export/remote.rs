@@ -42,6 +42,7 @@ impl RemoteImages {
             else { None };
         if let Some(reason) = refusal { report.warn(reason); return Err(reason.into()); }
         if self.transport.is_none() {
+            crate::ensure_tls_provider();
             let client = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5)).timeout(REQUEST_TIMEOUT)
                 .read_timeout(Duration::from_secs(5)).referer(false).pool_max_idle_per_host(0)

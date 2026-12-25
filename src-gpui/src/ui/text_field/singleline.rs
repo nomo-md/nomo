@@ -51,6 +51,8 @@ impl Line {
             12.
         } else if field.dialog_style {
             scaled(14.)
+        } else if field.settings_style {
+            13.
         } else if field.popover_style {
             14.
         } else {

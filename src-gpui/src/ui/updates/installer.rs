@@ -648,6 +648,7 @@ fn download_attempt(
         open_new(&path).map_err(|error| AttemptError::terminal(UiMessage::raw(error)))?;
     let staged = StagedPath::new(path, lease);
     let transfer = async {
+        crate::ensure_tls_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(25))

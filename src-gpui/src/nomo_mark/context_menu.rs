@@ -14,10 +14,17 @@ pub(super) enum Target {
     Details(Range<usize>, bool), Image(Range<usize>),
 }
 
+pub(super) struct SpellMenuHit {
+    pub range: Range<usize>,
+    pub word: String,
+    pub suggestions: Vec<String>,
+}
+
 pub(super) struct ContextMenu {
     pub identity: WindowIdentity,
     pub selection: DocumentSelection,
     pub target: Target,
+    pub spell: Option<SpellMenuHit>,
     pub position: Point<Pixels>,
     pub pointer: Point<Pixels>,
     pub hit: usize,
@@ -53,6 +60,7 @@ pub(super) enum MenuAction {
     ObjectEdit, ObjectCopy, CodeLanguage, CodeParagraph, Delete,
     Table(TableIntent), FitTableWidths, DetailsDefault, DetailsUnwrap,
     ImageAlign(&'static str), ImageOriginal, ImageSize, ImageAlt, ImageLocation, ImageReload, ImageCopy, ImagePath, ImageSave, ImageEmbed, ImageExtract,
+    SpellReplace(Range<usize>, String), SpellAddWord(String), SpellIgnoreWord(String),
 }
 
 pub(super) struct Item {
@@ -316,6 +324,20 @@ impl NomoMark {
         self.block_menu_open = false;
         self.table_size_picker = false;
         self.context_form = None;
+        // 行列手柄传入的是选区锚点，不能把它当作右键点击的单词。
+        let spell = if self.cell_selection.is_none()
+            && self.host.presentation == Presentation::Editable
+            && !self.host.interaction.protected()
+            && cx.global::<Settings>().spell_check_enabled
+        {
+            self.spell_issue_at(at).map(|(range, word)| {
+                let lang = cx.global::<Settings>().spell_check_language.clone();
+                let suggestions = crate::spell_check::suggest(&word, &lang, 5);
+                SpellMenuHit { range, word, suggestions }
+            })
+        } else {
+            None
+        };
         let (sample, target_detail) = self.extract_context_sample(&target, self.host.selection, at);
         let locale = ToolbarLocale::current(cx);
         let search_field = cx.new(|cx| {
@@ -354,7 +376,7 @@ impl NomoMark {
         let focus = cx.focus_handle();
         window.focus(&search_field.focus_handle(cx), cx);
         self.context_menu = Some(ContextMenu {
-            identity: self.host.parsed.identity.clone(), selection: self.host.selection, target, position, pointer: position, hit: at, focus,
+            identity: self.host.parsed.identity.clone(), selection: self.host.selection, target, spell, position, pointer: position, hit: at, focus,
             search_field, _search_subscription: subscription, query: String::new(), sample, target_detail,
             selected: None, submenu: None, subselected: None, keyboard: false,
             scroll: ScrollHandle::new(), subscroll: ScrollHandle::new(),
@@ -619,6 +641,29 @@ impl NomoMark {
             }
         };
         insert_review_item(&mut items, locale, cx.global::<Settings>(), self.workspace_hosted, editable);
+        if let Some(spell) = &menu.spell {
+            let mut prefix = Vec::new();
+            if spell.suggestions.is_empty() {
+                prefix.push(item("noSpellSuggestions", "pencil", MenuAction::None).enabled(false));
+            } else {
+                for suggestion in &spell.suggestions {
+                    let mut entry = Item::new(
+                        locale,
+                        "spellSuggestion",
+                        "check",
+                        MenuAction::SpellReplace(spell.range.clone(), suggestion.clone()),
+                    );
+                    entry.label = suggestion.clone().into();
+                    entry.enabled = editable;
+                    prefix.push(entry);
+                }
+            }
+            prefix.push(item("spellAddToDictionary", "plus", MenuAction::SpellAddWord(spell.word.clone())));
+            prefix.push(item("spellIgnoreWord", "eye", MenuAction::SpellIgnoreWord(spell.word.clone())));
+            prefix.push(sep());
+            prefix.extend(items);
+            items = prefix;
+        }
         fn update(items: &mut [Item], cx: &App) {
             for item in items {
                 let id = match item.key {
@@ -684,7 +729,7 @@ impl NomoMark {
         let target_at = match &menu.target { Target::Link(at) => Some(*at), Target::Block(r, _) | Target::Image(r) | Target::Details(r, _) => Some(r.start),
             Target::Table { source, row, column, .. } => self.context_table_cell(source, *row, *column), Target::Heading(_) => Some(menu.hit), _ => None };
         // 通用编辑命令保留右键打开时的选区；只有结构／对象动作重新定位到命中处。
-        let selection_action = matches!(&action, A::Cut | A::Copy | A::CopyMarkdown | A::Paste(_) | A::SelectAll | A::Find | A::AddReview | A::Undo | A::Redo | A::Edit(EditIntent::Replace(_)));
+        let selection_action = matches!(&action, A::Cut | A::Copy | A::CopyMarkdown | A::Paste(_) | A::SelectAll | A::Find | A::AddReview | A::Undo | A::Redo | A::Edit(EditIntent::Replace(_)) | A::SpellReplace(_, _) | A::SpellAddWord(_) | A::SpellIgnoreWord(_));
         if !selection_action { if let Some(at) = target_at { self.move_to(at, false, cx); } }
         match action {
             A::None => {}, A::Edit(intent) => self.command(intent, cx),
@@ -781,6 +826,19 @@ impl NomoMark {
             }
             A::ImageAlign(_) | A::ImageOriginal | A::ImageSize | A::ImageAlt | A::ImageLocation | A::ImageReload | A::ImageCopy | A::ImagePath | A::ImageSave | A::ImageEmbed | A::ImageExtract => {
                 if let Target::Image(range) = menu.target { self.context_image_action(action, range, menu.position, window, cx); }
+            }
+            A::SpellReplace(range, replacement) => {
+                self.context_replace(range, replacement, cx);
+            }
+            A::SpellAddWord(word) => {
+                crate::spell_check::add_user_word(&word);
+                self.sync_spell_check(cx);
+                cx.notify();
+            }
+            A::SpellIgnoreWord(word) => {
+                crate::spell_check::ignore_for_session(&word);
+                self.sync_spell_check(cx);
+                cx.notify();
             }
         }
     }

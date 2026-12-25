@@ -322,6 +322,42 @@ mod review_tests {
     }
 }
 
+fn paint_squiggle(
+    origin: Point<Pixels>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    zoom: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    // 跳过极窄片段及过高的大块对象框（如图片占位卡片），保持正文阅读整洁。
+    if w < 3.0 || h > 44.0 * zoom {
+        return;
+    }
+    let step = (2.1 * zoom).max(1.8);
+    let amp = (0.85 * zoom).clamp(0.75, 1.5);
+    let baseline = f32::from(origin.y) + y + (h - 1.0 * zoom).max(amp + 1.0);
+    let start_x = f32::from(origin.x) + x;
+    let end_x = start_x + w;
+    let mut path = gpui::PathBuilder::stroke(px((1.0 * zoom).clamp(0.9, 1.6)));
+    let mut cx = start_x;
+    let mut dir = -1.0f32;
+    path.move_to(point(px(cx), px(baseline)));
+    while cx < end_x {
+        let next_x = (cx + step).min(end_x);
+        let ratio = (next_x - cx) / step;
+        let peak_y = baseline + dir * amp * ratio;
+        path.line_to(point(px(next_x), px(peak_y)));
+        cx = next_x;
+        dir = -dir;
+    }
+    if let Ok(built) = path.build() {
+        window.paint_path(built, color);
+    }
+}
+
 pub(super) fn paint_block(
     layout: &BlockLayout,
     bounds: Bounds<Pixels>,
@@ -332,6 +368,7 @@ pub(super) fn paint_block(
     hit: Option<Range<u64>>,
     search: Option<&super::view::search_highlights::VisibleMatches>,
     reviews: Option<&super::view::ReviewMarks>,
+    diagnostics: &[&super::view::DiagnosticMarks],
     base: u64,
     theme: &Theme,
     store: &ImageStore,
@@ -393,7 +430,22 @@ pub(super) fn paint_block(
     for (x, y, w, h) in hit_rects {
         paint_box(Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))), theme.accent.opacity(0.20), 2.0, Some((theme.accent_strong, 1.0)), window);
     }
-    paint_layer(layout, origin, clip, false, selection.as_ref(), theme, store, window, cx);
+    paint_layer(layout, origin, clip.clone(), false, selection.as_ref(), theme, store, window, cx);
+    if !diagnostics.is_empty() {
+        let zoom = cx.global::<crate::settings::Settings>().zoom;
+        for marks in diagnostics {
+            if marks.ranges.is_empty() {
+                continue;
+            }
+            let color = match marks.kind {
+                super::view::DiagnosticKind::Lint => theme.callout_warning.opacity(0.68),
+                super::view::DiagnosticKind::Spell => theme.danger.opacity(0.85),
+            };
+            for (x, y, w, h) in layout.source_ranges_rects(&marks.ranges, base, clip.clone()) {
+                paint_squiggle(origin, x, y, w, h, zoom, color, window);
+            }
+        }
+    }
 }
 
 fn paint_layer(

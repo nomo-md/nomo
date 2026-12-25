@@ -55,9 +55,41 @@ impl RuleSet {
                 7 | 9 | 10 | 12 | 13 | 27 | 28 | 30 | 33 | 34 | 37 | 38 | 39 | 40 | 41
             )
     }
-    pub(crate) fn supported_count(self) -> usize {
-        RULES.iter().filter(|rule| self.enabled(**rule)).count()
+    pub(crate) fn supported_count_with(self, disabled_mask: u64) -> usize {
+        RULES
+            .iter()
+            .filter(|rule| self.enabled(**rule) && (disabled_mask & (1_u64 << **rule)) == 0)
+            .count()
     }
+}
+
+/// 将设置中的禁用规则数组（如 `["MD013", "MD033"]`）解析为规则位掩码。
+pub(crate) fn parse_disabled_mask(value: &serde_json::Value) -> u64 {
+    let Some(items) = value.as_array() else {
+        return 0;
+    };
+    let mut mask = 0u64;
+    for item in items {
+        let Some(raw) = item.as_str() else { continue; };
+        let trimmed = raw.trim();
+        let digits = trimmed
+            .strip_prefix("MD")
+            .or_else(|| trimmed.strip_prefix("md"))
+            .unwrap_or(trimmed);
+        if let Ok(rule) = digits.parse::<u16>()
+            && RULES.contains(&rule)
+        {
+            mask |= 1_u64 << rule;
+        }
+    }
+    mask
+}
+
+/// 确定性安全自动修复：直接给出基于当前修订的 UTF-8 字节区间与替换文本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LintFix {
+    pub(crate) range: Range<u64>,
+    pub(crate) replacement: String,
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +137,17 @@ pub(crate) struct Issue {
     pub(crate) column: u64,
     pub(crate) range: Range<u64>,
     pub(crate) detail: Detail,
+    pub(crate) fix: Option<LintFix>,
+}
+
+impl Issue {
+    fn heap_bytes(&self) -> usize {
+        self.detail.heap_bytes()
+            + self
+                .fix
+                .as_ref()
+                .map_or(0, |fix| fix.replacement.capacity())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,22 +164,27 @@ pub(crate) struct Report {
     pub(crate) document_id: String,
     pub(crate) revision: u64,
     pub(crate) rule_set: RuleSet,
+    pub(crate) disabled_mask: u64,
     pub(crate) issues: Vec<Issue>,
     pub(crate) total: u64,
     pub(crate) skipped: Option<SkipReason>,
     pub(crate) checked_at: SystemTime,
 }
 impl Report {
-    pub(super) fn new(document_id: String, revision: u64, rule_set: RuleSet) -> Self {
+    pub(super) fn new(document_id: String, revision: u64, rule_set: RuleSet, disabled_mask: u64) -> Self {
         Self {
             document_id,
             revision,
             rule_set,
+            disabled_mask,
             issues: Vec::new(),
             total: 0,
             skipped: None,
             checked_at: SystemTime::now(),
         }
+    }
+    pub(crate) fn fixable_count(&self) -> usize {
+        self.issues.iter().filter(|issue| issue.fix.is_some()).count()
     }
     pub(super) fn skip(mut self, reason: SkipReason) -> Self {
         self.skipped = Some(reason);
@@ -175,6 +223,38 @@ impl<'a> Sink<'a> {
             .saturating_sub(1)
     }
     fn add(&mut self, rule: u16, range: Range<usize>, detail: impl Into<Detail>) {
+        self.add_with_fix(rule, range, detail, None);
+    }
+    fn add_fix(
+        &mut self,
+        rule: u16,
+        range: Range<usize>,
+        detail: impl Into<Detail>,
+        fix_range: Range<usize>,
+        replacement: impl Into<String>,
+    ) {
+        let fix = if fix_range.start <= fix_range.end
+            && fix_range.end <= self.source.len()
+            && self.source.is_char_boundary(fix_range.start)
+            && self.source.is_char_boundary(fix_range.end)
+        {
+            let replacement = replacement.into();
+            (replacement.len() <= MAX_DETAIL_BYTES).then_some(LintFix {
+                range: fix_range.start as u64..fix_range.end as u64,
+                replacement,
+            })
+        } else {
+            None
+        };
+        self.add_with_fix(rule, range, detail, fix);
+    }
+    fn add_with_fix(
+        &mut self,
+        rule: u16,
+        range: Range<usize>,
+        detail: impl Into<Detail>,
+        fix: Option<LintFix>,
+    ) {
         let mut from = range.start.min(self.source.len());
         let mut to = range.end.max(from).min(self.source.len());
         while !self.source.is_char_boundary(from) {
@@ -217,21 +297,22 @@ impl<'a> Sink<'a> {
                 return;
             }
             let removed = self.report.issues.swap_remove(latest.0);
-            self.bytes -= std::mem::size_of::<Issue>() + removed.detail.heap_bytes();
+            self.bytes -= std::mem::size_of::<Issue>() + removed.heap_bytes();
         }
-        let detail = detail.into();
-        let size = std::mem::size_of::<Issue>() + detail.heap_bytes();
-        if self.bytes + size > MAX_RESULT_BYTES {
-            return;
-        }
-        self.bytes += size;
-        self.report.issues.push(Issue {
+        let issue = Issue {
             rule,
             line: index as u64 + 1,
             column,
             range: from as u64..to as u64,
-            detail,
-        });
+            detail: detail.into(),
+            fix,
+        };
+        let size = std::mem::size_of::<Issue>() + issue.heap_bytes();
+        if self.bytes + size > MAX_RESULT_BYTES {
+            return;
+        }
+        self.bytes += size;
+        self.report.issues.push(issue);
     }
     fn finish(mut self) -> Report {
         self.report

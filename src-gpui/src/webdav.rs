@@ -293,6 +293,7 @@ pub(crate) struct Entry {
 
 impl Dav {
     fn new(config: Config, password: String) -> io::Result<Self> {
+        crate::ensure_tls_provider();
         let root = config.workspace()?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())

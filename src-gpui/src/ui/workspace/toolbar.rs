@@ -199,7 +199,7 @@ impl Workspace {
         let gap = if available <= 620.0 { 0.0 } else { 16.0 };
         let show_outline_button = settings.document_navigation_layout == DocumentNavigationLayout::RightOutline;
         // 固定右侧控件优先；剩余按钮按真实按钮宽度折入菜单，保持工具栏高度稳定。
-        let right_width = 78.0 + if show_outline_button { 36.0 } else { 0.0 } + if narrow { 72.0 } else { 152.0 }
+        let right_width = 114.0 + if show_outline_button { 36.0 } else { 0.0 } + if narrow { 72.0 } else { 152.0 }
             + 6.0 + if self.active_pair().is_some() { 68.0 } else { 102.0 }
             + if show_reviews { 36.0 } else { 0.0 };
         let room = (available - 32.0 - gap - right_width).max(0.0);
@@ -300,7 +300,18 @@ impl Workspace {
                 .child(slider("content-width-slider", (width_percent - 45.0) / 45.0, self.width_dragging, 88.0, theme, on_width))
                 .into_any_element()
         };
+        let image_manager_tip = format!(
+            "{} {}",
+            locale.app_text("imageManager.title"),
+            crate::ui::shortcuts::toolbar_label("image-manager", cx)
+        )
+        .trim_end()
+        .to_owned();
         let mut right: Vec<AnyElement> = vec![
+            toolbar_button("image-manager", IconName::FileImage, false, theme)
+                .tooltip(tooltip(image_manager_tip))
+                .on_click(cx.listener(|w, _: &ClickEvent, win, cx| w.open_image_manager(win, cx)))
+                .into_any_element(),
             tool("search", IconName::Search, "查找 ⌘F", self.search.is_some(), |w, win, cx| w.open_search(false, win, cx), cx),
             width_control,
             toolbar_modes(theme)

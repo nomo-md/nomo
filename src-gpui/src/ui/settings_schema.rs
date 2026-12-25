@@ -10,6 +10,8 @@ pub enum Control {
     Text { placeholder: &'static str, compact: bool },
     FontFamily,
     ThemePicker,
+    LintDisabledRules,
+    SpellDictionary,
     Action(&'static str),
 }
 
@@ -99,10 +101,27 @@ pub const CATEGORIES: &[Category] = &[
                 item("quickInsertEnabled", "settings.quickInsertEnabled.label", "settings.quickInsertEnabled.description", Control::Toggle, Support::Full),
                 item("quickInsertTrigger", "settings.quickInsertTrigger.label", "settings.quickInsertTrigger.description", Control::Text { placeholder: "/", compact: true }, Support::Full),
             ]),
-            Group { title: "settings.group.lint", badge: "Beta", items: &[
+            Group { title: "settings.group.lint", badge: "", items: &[
                 item("markdownLintEnabled", "settings.markdownLintEnabled.label", "settings.markdownLintEnabled.description", Control::Toggle, Support::Full),
                 item("markdownLintRuleSet", "settings.markdownLintRuleSet.label", "settings.markdownLintRuleSet.description", Control::Choice(&[("relaxed", "settings.markdownLintRuleSet.choice.relaxed"), ("default", "settings.markdownLintRuleSet.choice.default")]), Support::Full),
+                item("markdownLintInlineEnabled", "settings.markdownLintInlineEnabled.label", "settings.markdownLintInlineEnabled.description", Control::Toggle, Support::Full),
+                item("markdownLintDisabledRules", "settings.markdownLintDisabledRules.label", "settings.markdownLintDisabledRules.description", Control::LintDisabledRules, Support::Full),
             ] },
+            group("settings.group.spellCheck", &[
+                item("spellCheckEnabled", "settings.spellCheckEnabled.label", "settings.spellCheckEnabled.description", Control::Toggle, Support::Full),
+                item("spellCheckLanguage", "settings.spellCheckLanguage.label", "settings.spellCheckLanguage.description", Control::Choice(&[
+                    ("auto", "settings.spellCheckLanguage.choice.auto"),
+                    ("en-US", "settings.spellCheckLanguage.choice.en-US"),
+                    ("en-GB", "settings.spellCheckLanguage.choice.en-GB"),
+                    ("de-DE", "settings.spellCheckLanguage.choice.de-DE"),
+                    ("fr-FR", "settings.spellCheckLanguage.choice.fr-FR"),
+                    ("es-ES", "settings.spellCheckLanguage.choice.es-ES"),
+                    ("ru-RU", "settings.spellCheckLanguage.choice.ru-RU"),
+                ]), Support::Full),
+                item("spellCheckIgnoreCamelCase", "settings.spellCheckIgnoreCamelCase.label", "settings.spellCheckIgnoreCamelCase.description", Control::Toggle, Support::Full),
+                item("spellCheckIgnoreUppercase", "settings.spellCheckIgnoreUppercase.label", "settings.spellCheckIgnoreUppercase.description", Control::Toggle, Support::Full),
+                item("spellCheckUserDictionary", "settings.spellCheckUserDictionary.label", "settings.spellCheckUserDictionary.description", Control::SpellDictionary, Support::Full),
+            ]),
         ]),
     },
     Category { title: "dav.title", icon: IconName::Cloud, page: Page::WebDav },

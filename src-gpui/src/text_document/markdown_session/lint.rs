@@ -9,6 +9,7 @@ impl MarkdownDocumentSessionManager {
         document_id: &str,
         revision: u64,
         rule_set: RuleSet,
+        disabled_mask: u64,
         request: &Request,
     ) -> TextDocumentResult<Report> {
         static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -31,7 +32,7 @@ impl MarkdownDocumentSessionManager {
             }
             session.current.clone()
         };
-        let report = Report::new(document_id.to_owned(), revision, rule_set);
+        let report = Report::new(document_id.to_owned(), revision, rule_set, disabled_mask);
         let result = markdown_lint::scan(&snapshot, report, request)?;
         request.check()?;
         let current = self.status(owner, document_id)?;
@@ -62,7 +63,7 @@ mod tests {
         let manager = MarkdownDocumentSessionManager::new(root.clone()).unwrap();
         let doc = manager.open("main", None, Some(text)).unwrap();
         let report = crate::async_runtime::block_on(manager.markdown_lint(
-            "main", &doc.document_id, doc.revision, rules, &Request::default(),
+            "main", &doc.document_id, doc.revision, rules, 0, &Request::default(),
         )).unwrap();
         manager.close("main", &doc.document_id, true).unwrap();
         drop(manager);
