@@ -58,10 +58,13 @@ pub(super) fn check(
             let count = text[trimmed.len()..].encode_utf16().count();
             if count > 0 && count != br_spaces && !s.config.in_comment(range.start + trimmed.len())
             {
-                out.add(
+                let trailing = range.start + trimmed.len()..range.end;
+                out.add_fix(
                     9,
-                    range.start + trimmed.len()..range.end,
+                    trailing.clone(),
                     Detail::Counts("detail.trailingSpaces", br_spaces as u64, count as u64),
+                    trailing,
+                    "",
                 );
             }
         }
@@ -73,7 +76,10 @@ pub(super) fn check(
                 .filter(|index| !s.config.in_comment(range.start + index));
             if let Some(first) = tabs.next() {
                 let end = tabs.next_back().unwrap_or(first) + 1;
-                out.add(10, range.start + first..range.start + end, "");
+                let tab_range = range.start + first..range.start + end;
+                let spaces = " ".repeat(s.config.number(10, "spaces_per_tab", 1).max(1));
+                let replacement = s.source[tab_range.clone()].replace('\t', &spaces);
+                out.add_fix(10, tab_range.clone(), "", tab_range, replacement);
             }
         }
         blanks = if s.code[line] || !text.trim().is_empty() {
@@ -82,11 +88,21 @@ pub(super) fn check(
             blanks + 1
         };
         if blanks > maximum_blanks {
-            out.add(
-                12,
-                range.clone(),
-                Detail::Counts("detail.expected", maximum_blanks as u64, blanks as u64),
-            );
+            if line + 1 < s.lines.len() {
+                out.add_fix(
+                    12,
+                    range.clone(),
+                    Detail::Counts("detail.expected", maximum_blanks as u64, blanks as u64),
+                    range.start..s.lines[line + 1].start,
+                    "",
+                );
+            } else {
+                out.add(
+                    12,
+                    range.clone(),
+                    Detail::Counts("detail.expected", maximum_blanks as u64, blanks as u64),
+                );
+            }
         }
         if !s.code[line] && !s.html[line] {
             malformed_heading(text, range.start, out);
@@ -205,11 +221,8 @@ pub(super) fn check(
                             let after_quote = prefix.rsplit('>').next().unwrap_or(prefix);
                             let allowed = if prefix.contains('>') { 1 } else { 0 };
                             if after_quote.len() > allowed && after_quote.trim().is_empty() {
-                                out.add(
-                                    23,
-                                    range.start - after_quote.len() + allowed..range.start,
-                                    "",
-                                );
+                                let indent = range.start - after_quote.len() + allowed..range.start;
+                                out.add_fix(23, indent.clone(), "", indent, "");
                             }
                         }
                         if !headings.insert(text.to_owned()) {
@@ -230,7 +243,8 @@ pub(super) fn check(
                         let punctuation = s.config.string(26, "punctuation", ".,;:!。，；：！");
                         let trimmed = text.trim_end_matches(|c| punctuation.contains(c));
                         if trimmed.len() != text.len() && !entity_or_emoji_suffix(text) {
-                            out.add(26, text_range.start + trimmed.len()..text_range.end, "");
+                            let punct = text_range.start + trimmed.len()..text_range.end;
+                            out.add_fix(26, punct.clone(), "", punct, "");
                         }
                         heading_spaces(s, range, out);
                     }
@@ -261,7 +275,14 @@ pub(super) fn check(
                             } else {
                                 &mut bullet_style
                             };
-                            consistent(4, marker, expected, range.start..range.start + 1, out);
+                            if let Some(wanted) = *expected {
+                                if wanted != marker {
+                                    let mark_range = range.start..range.start + 1;
+                                    out.add_fix(4, mark_range.clone(), "", mark_range, wanted.to_string());
+                                }
+                            } else {
+                                *expected = Some(marker);
+                            }
                         }
                     }
                     Tag::BlockQuote(_) => quote_depth += 1,
@@ -385,7 +406,7 @@ pub(super) fn check(
                                     out.add(45, range.clone(), "");
                                 }
                                 if !image && raw_label.trim() != raw_label {
-                                    out.add(39, label.clone(), "");
+                                    out.add_fix(39, label.clone(), "", label.clone(), raw_label.trim());
                                 }
                                 let has_code_or_html =
                                     s.events[i + 1..ends[i]].iter().any(|(event, _)| {
@@ -447,7 +468,7 @@ pub(super) fn check(
                 .char_indices()
                 .next_back()
                 .map_or(last.end, |(index, _)| index);
-            out.add(47, begin..last.end, "");
+            out.add_fix(47, begin..last.end, "", s.source.len()..s.source.len(), s.eol());
         }
     }
     // MD043/044 默认没有 headings/names 参数；非默认配置在指令层明确拒绝。
@@ -480,15 +501,23 @@ pub(super) fn blank_around(rule: u16, s: &Syntax<'_>, range: &Range<usize>, out:
     while last > first && s.blank(last) {
         last -= 1;
     }
+    let quoted = |index: usize| s.line(index).trim_start().starts_with('>');
     if first > s.body_line && !s.blank(first - 1) {
-        out.add(rule, s.lines[first].clone(), "detail.above");
+        if !quoted(first) && !quoted(first - 1) {
+            let at = s.lines[first].start;
+            out.add_fix(rule, s.lines[first].clone(), "detail.above", at..at, s.eol());
+        } else {
+            out.add(rule, s.lines[first].clone(), "detail.above");
+        }
     }
     if last + 1 < s.lines.len() && !s.blank(last + 1) {
-        out.add(
-            rule,
-            s.lines[if rule == 22 { first } else { last }].clone(),
-            "detail.below",
-        );
+        let display = s.lines[if rule == 22 { first } else { last }].clone();
+        if !quoted(last) && !quoted(last + 1) {
+            let at = s.lines[last + 1].start;
+            out.add_fix(rule, display, "detail.below", at..at, s.eol());
+        } else {
+            out.add(rule, display, "detail.below");
+        }
     }
 }
 fn fence_start(line: &str) -> Option<(usize, char)> {
@@ -558,7 +587,7 @@ fn malformed_heading(text: &str, base: usize, out: &mut Sink<'_>) {
     let missing_left = !text.as_bytes()[count].is_ascii_whitespace();
     if !closed && missing_left {
         let length = text[count..].chars().next().map_or(0, char::len_utf8);
-        out.add(18, base..base + count + length, "");
+        out.add_fix(18, base..base + count + length, "", base + count..base + count, " ");
     } else if closed {
         let right = trimmed
             .bytes()
@@ -575,7 +604,8 @@ fn malformed_heading(text: &str, base: usize, out: &mut Sink<'_>) {
         }
         let missing_right = !text.as_bytes()[body_end - 1].is_ascii_whitespace();
         if missing_left || missing_right {
-            out.add(20, base..base + trimmed.len(), "");
+            let fixed = format!("{} {} {}", &text[..count], body.trim(), &trimmed[body_end..]);
+            out.add_fix(20, base..base + trimmed.len(), "", base..base + trimmed.len(), fixed);
         }
     }
 }
@@ -601,14 +631,17 @@ fn heading_spaces(s: &Syntax<'_>, range: &Range<usize>, out: &mut Sink<'_>) {
         let content = &trimmed[count..trimmed.len() - right_hashes];
         let right = content.len() - content.trim_end_matches([' ', '\t']).len();
         if left > 1 {
-            out.add(21, range.start + count + 1..range.start + count + left, "");
+            let span = range.start + count + 1..range.start + count + left;
+            out.add_fix(21, span.clone(), "", span, "");
         }
         if right > 1 {
             let end = range.start + trimmed.len() - right_hashes;
-            out.add(21, end - right + 1..end, "");
+            let span = end - right + 1..end;
+            out.add_fix(21, span.clone(), "", span, "");
         }
     } else if left > 1 {
-        out.add(19, range.start + count + 1..range.start + count + left, "");
+        let span = range.start + count + 1..range.start + count + left;
+        out.add_fix(19, span.clone(), "", span, "");
     }
 }
 fn emphasis_heading(
@@ -681,10 +714,12 @@ fn code_span(s: &Syntax<'_>, range: &Range<usize>, out: &mut Sink<'_>) {
     let start_allowed = padding.max(usize::from(first_backtick));
     let end_allowed = padding.max(usize::from(last_backtick));
     if leading > start_allowed {
-        out.add(38, range.start + ticks..range.start + ticks + leading, "");
+        let span = range.start + ticks..range.start + ticks + leading;
+        out.add_fix(38, span.clone(), "", span, if first_backtick { " " } else { "" });
     }
     if trailing > end_allowed {
-        out.add(38, range.end - ticks - trailing..range.end - ticks, "");
+        let span = range.end - ticks - trailing..range.end - ticks;
+        out.add_fix(38, span.clone(), "", span, if last_backtick { " " } else { "" });
     }
 }
 fn plain_text(s: &Syntax<'_>, range: &Range<usize>, out: &mut Sink<'_>) {

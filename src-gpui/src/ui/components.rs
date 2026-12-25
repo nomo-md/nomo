@@ -334,6 +334,7 @@ pub enum ButtonKind {
     Primary,
     Secondary,
     Ghost,
+    Danger,
     /// 保留次级按钮外观，不注册悬停样式。
     Disabled,
 }
@@ -342,12 +343,16 @@ pub enum ButtonKind {
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, leading: Option<IconName>, kind: ButtonKind, theme: &Theme) -> Stateful<Div> {
     let foreground = button_foreground(kind, theme);
     button_shell(id, kind, theme)
-        .when_some(leading, |el, name| el.child(icon(name, 15.0, foreground)))
+        .when_some(leading, |el, name| el.child(icon(name, 14.0, foreground)))
         .child(label.into())
 }
 
 fn button_foreground(kind: ButtonKind, theme: &Theme) -> Hsla {
-    if kind == ButtonKind::Primary { theme.on_accent } else { theme.fg }
+    match kind {
+        ButtonKind::Primary => theme.on_accent,
+        ButtonKind::Danger => theme.danger,
+        _ => theme.fg,
+    }
 }
 
 pub(super) fn button_shell(id: impl Into<ElementId>, kind: ButtonKind, theme: &Theme) -> Stateful<Div> {
@@ -355,26 +360,42 @@ pub(super) fn button_shell(id: impl Into<ElementId>, kind: ButtonKind, theme: &T
         ButtonKind::Primary => (theme.accent_fill, None),
         ButtonKind::Secondary | ButtonKind::Disabled => (theme.surface, Some(theme.border)),
         ButtonKind::Ghost => (gpui::transparent_black(), None),
+        ButtonKind::Danger => (theme.danger.opacity(0.08), Some(theme.danger.opacity(0.32))),
     };
     let hover = match kind {
         ButtonKind::Primary => super::motion::color(theme.accent_fill, theme.fg, 0.12),
+        ButtonKind::Danger => theme.danger.opacity(0.15),
         _ => theme.hover,
     };
+    let hover_border = match kind {
+        ButtonKind::Danger => Some(theme.danger.opacity(0.55)),
+        ButtonKind::Secondary => Some(super::motion::color(theme.border, theme.fg, 0.18)),
+        _ => None,
+    };
+    let raised = matches!(kind, ButtonKind::Primary | ButtonKind::Secondary);
     div()
         .id(id)
         .h(px(30.0))
-        .px(px(12.0))
+        .px(px(11.0))
         .flex()
         .items_center()
         .gap(px(6.0))
-        .rounded(px(7.0))
+        .rounded(px(6.0))
         .bg(background)
         .text_color(button_foreground(kind, theme))
-        .text_size(px(13.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
         .when_some(border, |el, color| el.border_1().border_color(color))
-        .when(kind != ButtonKind::Disabled, |el| el.hover(move |style| style.bg(hover)).cursor_pointer())
-        .when(kind == ButtonKind::Disabled, |el| el.opacity(0.55).cursor(gpui::CursorStyle::OperationNotAllowed))
+        .when(raised, |el| el.shadow(vec![theme.raised_shadow.clone()]))
+        .when(kind != ButtonKind::Disabled, |el| {
+            el.hover(move |style| {
+                let style = style.bg(hover);
+                if let Some(color) = hover_border { style.border_color(color) } else { style }
+            })
+            .focus_visible(|style| style.border_1().border_color(theme.accent))
+            .cursor_pointer()
+        })
+        .when(kind == ButtonKind::Disabled, |el| el.opacity(0.5).cursor(gpui::CursorStyle::OperationNotAllowed))
 }
 
 /// 浮层卡片（大纲、搜索面板等）：表面色、细边框、圆角与阴影。
@@ -418,42 +439,72 @@ fn settings_raised_shadow(theme: &Theme) -> Vec<gpui::BoxShadow> {
     vec![theme.raised_shadow.clone()]
 }
 
-/// 设置开关：42×24 胶囊。进度由视图的短时动效提供，不持有状态或定时器。
+/// 设置开关：36×20 精致胶囊。进度由视图的短时动效提供，不持有状态或定时器。
 pub fn switch(id: impl Into<ElementId>, progress: f32, theme: &Theme) -> Stateful<Div> {
     let progress = progress.clamp(0.0, 1.0);
+    let off_track = if theme.dark {
+        super::motion::color(theme.surface, theme.fg, 0.16)
+    } else {
+        super::motion::color(theme.app_bg, theme.fg, 0.14)
+    };
+    let track = super::motion::color(off_track, theme.accent_fill, progress);
+    let border = super::motion::color(theme.border, theme.accent_fill, progress);
     div()
         .id(id)
         .relative()
-        .w(px(42.0))
-        .h(px(24.0))
+        .w(px(36.0))
+        .h(px(20.0))
         .flex_none()
         .rounded_full()
+        .border_1()
+        .border_color(border)
         .cursor_pointer()
-        .bg(super::motion::color(super::motion::color(theme.app_bg, theme.muted, 0.16), theme.accent, progress))
-        .child(div().absolute().top(px(3.0)).left(px(3.0 + progress * 18.0))
-            .size(px(18.0)).rounded_full().bg(theme.app_bg).shadow(settings_raised_shadow(theme)))
+        .bg(track)
+        .child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(2.0 + progress * 16.0))
+                .size(px(14.0))
+                .rounded_full()
+                .bg(gpui::rgb(0xffffff))
+                .shadow(settings_raised_shadow(theme)),
+        )
 }
 
-/// 纯文字的分段选项（设置中的二三选一）。
+/// 分段选项：凹槽容器内的浮起胶囊（macOS / Linear 风格）。
 pub fn text_segment(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, enabled: bool, theme: &Theme) -> Stateful<Div> {
+    let active_bg = if theme.dark {
+        super::motion::color(theme.surface, theme.fg, 0.1)
+    } else {
+        theme.surface
+    };
+    let active_border = theme.border.opacity(if theme.dark { 0.85 } else { 0.65 });
     div()
         .id(id)
-        .h(px(theme.control_height))
+        .h(px(26.0))
         .min_w(px(0.0))
         .flex_1()
-        .px(px(4.0))
+        .px(px(10.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(theme.radius_sm))
-        .text_size(px(13.0))
-        .font_weight(FontWeight(650.0))
+        .rounded(px(6.0))
+        .text_size(px(12.5))
+        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .whitespace_nowrap()
         .when(enabled, |el| el.cursor_pointer())
         .when(!enabled, |el| el.cursor(gpui::CursorStyle::OperationNotAllowed))
-        .text_color(if active { theme.on_accent } else { theme.muted })
-        .when(active, |el| el.bg(theme.accent_fill))
-        .when(!active && enabled, |el| el.hover(|style| style.bg(theme.hover)))
+        .text_color(if active { theme.heading } else { theme.muted })
+        .when(active, |el| {
+            el.bg(active_bg)
+                .border_1()
+                .border_color(active_border)
+                .shadow(settings_raised_shadow(theme))
+        })
+        .when(!active && enabled, |el| {
+            el.hover(|style| style.text_color(theme.fg).bg(theme.hover.opacity(0.6)))
+        })
         .child(label.into())
 }
 
@@ -486,9 +537,22 @@ fn slider_with_thumb(id: ElementId, fraction: f32, dragging: bool, width: f32, t
     let solid = matches!(thumb, SliderThumb::Solid);
     let status = matches!(thumb, SliderThumb::Status(_));
     let hover = match thumb { SliderThumb::Status(hover) => hover, _ => 0.0 };
-    let (track, fill_color, knob, border) = (theme.border, if status { theme.border } else { theme.accent }, if solid { theme.accent } else { theme.surface }, theme.accent);
-    let radius = if status { STATUS_SLIDER_THUMB_RADIUS } else if solid { 7.5 } else { 8.0 };
-    let track_height = if solid { 8.0 } else { 4.0 };
+    let track = if solid && theme.dark { theme.fg.opacity(0.16) } else { theme.border };
+    let fill_color = if status { theme.border } else { theme.accent_fill };
+    let knob = if solid {
+        if theme.dark { gpui::rgb(0xf4f6f8).into() } else { theme.surface }
+    } else {
+        theme.surface
+    };
+    let border = if solid {
+        super::motion::color(theme.border, theme.accent, if dragging { 1.0 } else { 0.6 })
+    } else {
+        theme.accent
+    };
+    let halo_color = theme.accent;
+    let radius = if status { STATUS_SLIDER_THUMB_RADIUS } else if solid { 7.0 } else { 8.0 };
+    let track_height = 4.0;
+    let border_width = if solid { 1.5 } else { 2.0 };
     div().id(id).w(px(width)).h(px(if solid { 24.0 } else { 20.0 })).flex_none().cursor_pointer().child(
         gpui::canvas(
             |bounds, _, _| bounds,
@@ -502,15 +566,18 @@ fn slider_with_thumb(id: ElementId, fraction: f32, dragging: bool, width: f32, t
                 };
                 window.paint_quad(quad(left, middle - track_height / 2.0, span, track_height, track, track_height / 2.0));
                 window.paint_quad(quad(left, middle - track_height / 2.0, span * fraction, track_height, fill_color, track_height / 2.0));
-                let visual_radius = radius * (1.0 + 0.15 * hover);
+                let visual_radius = radius * (1.0 + 0.15 * hover + if solid && dragging { 0.08 } else { 0.0 });
                 let knob_center = left + span * fraction;
                 if hover > 0.0 {
                     let ring = visual_radius + 3.0;
-                    window.paint_quad(quad(knob_center - ring, middle - ring, ring * 2.0, ring * 2.0, border.opacity(0.2 * hover), ring));
+                    window.paint_quad(quad(knob_center - ring, middle - ring, ring * 2.0, ring * 2.0, halo_color.opacity(0.2 * hover), ring));
+                } else if solid && dragging {
+                    let ring = visual_radius + 4.0;
+                    window.paint_quad(quad(knob_center - ring, middle - ring, ring * 2.0, ring * 2.0, halo_color.opacity(0.18), ring));
                 }
                 let knob_x = knob_center - visual_radius;
                 window.paint_quad(quad(knob_x, middle - visual_radius, visual_radius * 2.0, visual_radius * 2.0, knob, visual_radius)
-                    .border_color(border).border_widths(px(if solid { 0.0 } else { 2.0 })));
+                    .border_color(border).border_widths(px(border_width)));
                 // 按下与松开可能发生在同一帧；捕获状态不能等下一帧传入 dragging 才生效。
                 let active = std::rc::Rc::new(std::cell::Cell::new(dragging));
                 let on_down = on_change.clone();
@@ -560,23 +627,37 @@ pub fn select(
     options: Vec<gpui::AnyElement>,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Div {
+    let hover_border = super::motion::color(theme.border, theme.fg, 0.22);
+    let hover_bg = super::motion::color(theme.surface, theme.hover, 0.45);
     let trigger = div()
         .id(id)
         .w(px(width))
-        .h(px(theme.control_height))
+        .h(px(32.0))
         .px(px(10.0))
         .flex()
         .items_center()
         .justify_between()
-        .rounded(px(theme.radius_sm))
+        .gap(px(8.0))
+        .rounded(px(6.0))
         .border_1()
         .border_color(if open { theme.accent } else { theme.border })
         .bg(theme.surface)
-        .text_size(px(14.0))
+        .text_size(px(13.0))
+        .text_color(theme.fg)
+        .when(open, |el| {
+            el.shadow(vec![gpui::BoxShadow {
+                inset: false,
+                color: theme.accent.opacity(0.18),
+                offset: gpui::point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(2.0),
+            }])
+        })
+        .when(!open, |el| el.shadow(vec![theme.raised_shadow.clone()]))
         .cursor_pointer()
-        .hover(|style| style.bg(theme.hover))
-        .child(div().overflow_hidden().whitespace_nowrap().child(current.into()))
-        .child(icon(IconName::ChevronDown, 14.0, theme.muted));
+        .when(!open, |el| el.hover(move |style| style.bg(hover_bg).border_color(hover_border)))
+        .child(div().min_w(px(0.0)).flex_1().truncate().child(current.into()))
+        .child(icon(IconName::ChevronDown, 13.0, if open { theme.accent } else { theme.muted }));
     let overlay = open.then(|| {
         gpui::deferred(
             gpui::anchored().position(gpui::point(px(0.0), px(0.0))).child(
@@ -600,10 +681,13 @@ pub fn select(
             div()
                 .id("select-menu")
                 .w(px(width))
+                .max_h(px(280.0))
+                .overflow_y_scroll()
                 .p(px(4.0))
                 .flex()
                 .flex_col()
-                .rounded(px(theme.radius_md))
+                .gap(px(1.0))
+                .rounded(px(8.0))
                 .bg(theme.dropdown_bg)
                 .border_1()
                 .border_color(theme.dropdown_border)
@@ -621,18 +705,20 @@ pub fn select(
 pub fn select_option(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool, theme: &Theme) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(28.0))
+        .h(px(30.0))
         .flex_none()
         .px(px(8.0))
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(8.0))
         .rounded(px(5.0))
-        .text_size(px(12.5))
+        .text_size(px(13.0))
         .cursor_pointer()
         .text_color(if selected { theme.accent_strong } else { theme.fg })
+        .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .when(selected, |el| el.bg(theme.sidebar_active))
         .hover(|style| style.bg(theme.hover))
-        .child(label.into())
-        .when(selected, |el| el.child(icon(IconName::Check, 14.0, theme.accent)))
+        .child(div().min_w(px(0.0)).flex_1().truncate().child(label.into()))
+        .when(selected, |el| el.child(icon(IconName::Check, 13.0, theme.accent)))
 }

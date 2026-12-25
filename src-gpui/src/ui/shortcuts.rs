@@ -118,6 +118,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     shortcut!("toggle-compact-mode", "menu.compactMode", "view", Workspace, action::ToggleCompactMode, &["Ctrl+Alt+C"], &["Command+Alt+C"]),
     shortcut!("toggle-focus-mode", "menu.focusMode", "view", Workspace, action::ToggleFocusMode, &["F8"], &["F8"]),
     shortcut!("toggle-outline", "shortcuts.outline", "view", Workspace, action::ToggleOutline, &["Ctrl+Alt+O"], &["Command+Alt+O"]),
+    shortcut!("image-manager", "imageManager.title", "view", Workspace, action::OpenImageManager, &["Ctrl+Shift+I"], &["Command+Shift+I"]),
     shortcut!("toggle-markdown-mini", "shortcuts.toggleMini", "view", Workspace, action::ToggleMini, &["Ctrl+Alt+M"], &["Command+Alt+M"]),
     shortcut!("zoom-in", "shortcuts.zoomIn", "view", Workspace, action::ZoomIn, &["Ctrl+Shift+="], &["Command+Plus"]),
     shortcut!("zoom-out", "shortcuts.zoomOut", "view", Workspace, action::ZoomOut, &["Ctrl+Shift+-"], &["Command+Alt+-"]),

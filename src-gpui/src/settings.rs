@@ -124,6 +124,12 @@ pub fn default_value(key: &str) -> Value {
         "imageHandlingSettings" => crate::image_import::defaults(),
         "markdownLintEnabled" => json!(false),
         "markdownLintRuleSet" => json!("relaxed"),
+        "markdownLintInlineEnabled" => json!(true),
+        "markdownLintDisabledRules" => json!([]),
+        "spellCheckEnabled" => json!(false),
+        "spellCheckLanguage" => json!("auto"),
+        "spellCheckIgnoreCamelCase" => json!(true),
+        "spellCheckIgnoreUppercase" => json!(true),
         "softwareUpdateAutoCheckEnabled" => json!(true),
         "nativeReleaseNotesVersion" => json!(""),
         "webdav" => json!({}),
@@ -162,6 +168,12 @@ pub struct Settings {
     pub zoom_control_visible: bool,
     pub stats_visible: bool,
     pub markdown_lint_enabled: bool,
+    pub markdown_lint_inline: bool,
+    pub markdown_lint_disabled_mask: u64,
+    pub spell_check_enabled: bool,
+    pub spell_check_language: String,
+    pub spell_check_ignore_camel_case: bool,
+    pub spell_check_ignore_uppercase: bool,
     pub lint_indicator_visible: bool,
     pub edit_lock_button_visible: bool,
     pub stats_metric: StatsMetric,
@@ -207,6 +219,12 @@ impl Default for Settings {
             zoom_control_visible: true,
             stats_visible: true,
             markdown_lint_enabled: false,
+            markdown_lint_inline: true,
+            markdown_lint_disabled_mask: 0,
+            spell_check_enabled: false,
+            spell_check_language: "auto".into(),
+            spell_check_ignore_camel_case: true,
+            spell_check_ignore_uppercase: true,
             lint_indicator_visible: false,
             edit_lock_button_visible: true,
             stats_metric: StatsMetric::Words,
@@ -414,6 +432,13 @@ impl Settings {
         self.zoom_control_visible = self.bool("zoomControlVisible");
         self.stats_visible = self.bool("writingStatsVisible");
         self.markdown_lint_enabled = self.bool("markdownLintEnabled");
+        self.markdown_lint_inline = self.bool("markdownLintInlineEnabled");
+        self.markdown_lint_disabled_mask =
+            crate::text_document::markdown_lint::parse_disabled_mask(&self.value("markdownLintDisabledRules"));
+        self.spell_check_enabled = self.bool("spellCheckEnabled");
+        self.spell_check_language = self.string("spellCheckLanguage");
+        self.spell_check_ignore_camel_case = self.bool("spellCheckIgnoreCamelCase");
+        self.spell_check_ignore_uppercase = self.bool("spellCheckIgnoreUppercase");
         self.lint_indicator_visible = self.markdown_lint_enabled && self.bool("markdownLintIndicatorVisible");
         self.edit_lock_button_visible = self.bool("editLockButtonVisible");
         self.stats_metric = match self.string("writingStatsMetric").as_str() {
@@ -437,6 +462,35 @@ impl Settings {
         self.inline_code_rendering = self.bool("inlineCodeRenderingEnabled");
         self.copy_markdown = self.string("defaultCopyFormat") == "markdown";
         self.default_code_language = self.string("defaultCodeBlockLanguage");
+    }
+
+    pub fn disabled_lint_rules(&self) -> Vec<u16> {
+        let mask = self.markdown_lint_disabled_mask;
+        crate::text_document::markdown_lint::RULES
+            .iter()
+            .copied()
+            .filter(|rule| (mask & (1_u64 << *rule)) != 0)
+            .collect()
+    }
+
+    pub fn disable_lint_rule(cx: &mut App, rule: u16) {
+        let mut rules = cx.global::<Settings>().disabled_lint_rules();
+        if !rules.contains(&rule) {
+            rules.push(rule);
+            rules.sort_unstable();
+            let codes: Vec<Value> = rules.into_iter().map(|r| json!(format!("MD{r:03}"))).collect();
+            Self::set(cx, "markdownLintDisabledRules", Value::Array(codes));
+        }
+    }
+
+    pub fn enable_lint_rule(cx: &mut App, rule: u16) {
+        let mut rules = cx.global::<Settings>().disabled_lint_rules();
+        let before = rules.len();
+        rules.retain(|&r| r != rule);
+        if rules.len() != before {
+            let codes: Vec<Value> = rules.into_iter().map(|r| json!(format!("MD{r:03}"))).collect();
+            Self::set(cx, "markdownLintDisabledRules", Value::Array(codes));
+        }
     }
 }
 

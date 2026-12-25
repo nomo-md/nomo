@@ -45,6 +45,7 @@ mod outline;
 mod reviews;
 mod search;
 mod global_search;
+mod image_manager;
 mod quick_open;
 mod focus_mode;
 use search::SearchPanel;
@@ -74,7 +75,7 @@ actions!(
     workspace,
     [
         NewFile, NewWindow, OpenFile, OpenFolder, Save, SaveAs, ExportHtml, ExportPdf, ExportWord, ExportImage, ExportCleanMarkdown, PrintDocument,
-        CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind,
+        CloseTab, CloseWorkspace, NextTab, PrevTab, Find, FindReplace, ToggleFind, ToggleReplace, FindNext, FindPrev, GlobalFind, OpenImageManager,
         ToggleSource, ModeSemantic, ModeSource, ModeSplit, ToggleEditLock, ToggleOutline, ToggleSidebar, ToggleToolbar,
         ToggleCompactMode, ToggleFocusMode,
         BrowseOpenReviews, BrowseResolvedReviews, BrowseDetachedReviews,
@@ -330,6 +331,7 @@ pub struct Workspace {
     search_position: Option<gpui::Point<gpui::Pixels>>,
     last_search: String,
     global_search: Option<global_search::SearchWindowState>,
+    image_manager: Option<image_manager::ImageManagerState>,
     search_destination: Option<(u64, global_search::Jump)>,
     popover: Option<PendingPopover>,
     outline_scroll: UniformListScrollHandle,
@@ -522,6 +524,7 @@ impl Workspace {
             search_position: None,
             last_search: String::new(),
             global_search: None,
+            image_manager: None,
             search_destination: None,
             popover: None,
             outline_scroll: UniformListScrollHandle::new(),
@@ -2572,6 +2575,7 @@ impl Render for Workspace {
                 .on_action(cx.listener(|w, _: &ModeSplit, window, cx| w.set_mode(EditorMode::Split, window, cx))))
             .on_action(cx.listener(|w, _: &ToggleSidebar, window, cx| w.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|w, _: &GlobalFind, window, cx| w.open_global_search(None, window, cx)))
+            .on_action(cx.listener(|w, _: &OpenImageManager, window, cx| w.open_image_manager(window, cx)))
             .on_action(cx.listener(|w, _: &ToggleToolbar, _, cx| w.toggle_toolbar(cx)))
             .on_action(cx.listener(|_, _: &ToggleCompactMode, _, cx| {
                 Settings::toggle(cx, "compactMode");

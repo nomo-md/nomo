@@ -92,6 +92,8 @@ impl ViewMenuState {
                 action("menu.toggleOutline", "Ctrl + Alt + O", || Box::new(action::ToggleOutline), document).checked(self.outline_visible),
                 MenuItem::submenu(Menu::ViewOutlineLayout, locale),
                 separator(),
+                action("menu.imageManager", "", || Box::new(action::OpenImageManager), true),
+                separator(),
                 action("menu.compactMode", "", || Box::new(action::ToggleCompactMode), true).checked(self.compact_mode),
                 action("menu.focusMode", "", || Box::new(action::ToggleFocusMode), true).checked(self.focus_mode),
             ].into_iter().chain(self.reviews_enabled.then(|| MenuItem::submenu(Menu::ViewReviews, locale))).chain([

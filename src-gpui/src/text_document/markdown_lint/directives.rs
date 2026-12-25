@@ -276,6 +276,7 @@ pub(crate) fn is_directive(content: &str) -> bool {
 pub(super) fn read(
     s: &Syntax<'_>,
     profile: RuleSet,
+    disabled_mask: u64,
     request: &Request,
     started: Instant,
 ) -> TextDocumentResult<Configuration> {
@@ -301,10 +302,11 @@ pub(super) fn read(
     }
     let mut directives = Vec::new();
     let mut entries = vec![("default".to_owned(), Value::Bool(true))];
-    if profile == RuleSet::Relaxed {
-        for rule in RULES.iter().filter(|rule| !profile.enabled(**rule)) {
-            entries.push((format!("MD{rule:03}"), Value::Bool(false)));
-        }
+    for rule in RULES
+        .iter()
+        .filter(|rule| !profile.enabled(**rule) || (disabled_mask & (1_u64 << **rule)) != 0)
+    {
+        entries.push((format!("MD{rule:03}"), Value::Bool(false)));
     }
     let mut configuration_bytes = 0;
     comments.sort_by_key(|range| range.start);

@@ -39,6 +39,8 @@ mod object_ui;
 mod composition;
 #[path = "search_highlights.rs"]
 pub(super) mod search_highlights;
+#[path = "spell_check.rs"]
+mod spell_check;
 #[path = "keyboard.rs"]
 mod keyboard;
 #[cfg(test)]
@@ -92,6 +94,21 @@ pub(super) struct ReviewMarks {
     pub rows: RefCell<Vec<ReviewRow>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiagnosticKind {
+    Lint,
+    #[allow(dead_code)]
+    Spell,
+}
+
+pub(super) struct DiagnosticMarks {
+    pub identity: WindowIdentity,
+    pub revision: u64,
+    pub kind: DiagnosticKind,
+    /// 单调不重叠的可见区间（UTF-8 全局字节范围），供 `BlockLayout::source_ranges_rects` 二分查询。
+    pub ranges: Vec<Range<u64>>,
+}
+
 pub struct NomoMark {
     heading_indicator: node_controls::HeadingIndicator,
     line_numbers: Option<super::line_numbers::Numbers>,
@@ -122,6 +139,9 @@ pub struct NomoMark {
     pub(super) search_hit: Option<DocumentSelection>,
     expanded_image: super::source_view::Expanded,
     pub(super) review_marks: Option<ReviewMarks>,
+    pub(super) lint_marks: Option<DiagnosticMarks>,
+    pub(super) spell_marks: Option<DiagnosticMarks>,
+    spell_state: Option<Box<spell_check::ViewSpellState>>,
     pub(super) find_marks: Option<Box<search_highlights::VisibleMatches>>,
     pub host: WindowHostAdapter,
     pub mode: ViewMode,
@@ -191,6 +211,9 @@ impl NomoMark {
             search_hit: None,
             expanded_image: None,
             review_marks: None,
+            lint_marks: None,
+            spell_marks: None,
+            spell_state: None,
             find_marks: None,
             heading_indicator: Default::default(),
             line_numbers: None,
@@ -2672,6 +2695,21 @@ impl NomoMark {
         let clip = self.visible_bounds.map_or(0.0..f32::from(bounds.size.height), |visible| {
             f32::from(visible.origin.y - bounds.origin.y).max(0.0)..f32::from(visible.origin.y + visible.size.height - bounds.origin.y)
         });
+        let lint_marks = self
+            .lint_marks
+            .as_ref()
+            .filter(|marks| marks.identity == self.host.parsed.identity && self.host.pending_count() == 0);
+        let spell_marks = self
+            .spell_marks
+            .as_ref()
+            .filter(|marks| marks.identity == self.host.parsed.identity && self.host.pending_count() == 0);
+        let mut diagnostics = Vec::new();
+        if let Some(marks) = lint_marks {
+            diagnostics.push(marks);
+        }
+        if let Some(marks) = spell_marks {
+            diagnostics.push(marks);
+        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_block(
                 layout,
@@ -2683,6 +2721,7 @@ impl NomoMark {
                 self.search_hit.filter(|_| self.host.pending_count() == 0).map(|s| s.range()),
                 self.find_marks.as_deref().filter(|marks| marks.revision == self.host.parsed.identity.revision && self.host.pending_count() == 0),
                 self.review_marks.as_ref().filter(|marks| marks.identity == self.host.parsed.identity && self.host.pending_count() == 0),
+                &diagnostics,
                 base,
                 &theme,
                 cx.global::<ImageStore>(),
@@ -3557,6 +3596,7 @@ impl Element for ControlElement {
             }
             v.prepare_heading_indicator(bounds, window, cx);
             v.update_visible_matches(cx);
+            v.sync_spell_check(cx);
             v.report_geometry(window, cx);
         });
         let mut cursors = Vec::new();

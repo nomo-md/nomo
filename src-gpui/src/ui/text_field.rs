@@ -93,7 +93,7 @@ pub struct TextField {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum SearchStyle { Emoji, QuickOpen }
+enum SearchStyle { Emoji, QuickOpen, Settings }
 
 impl EventEmitter<FieldEvent> for TextField {}
 
@@ -200,6 +200,10 @@ impl TextField {
     pub fn set_quick_open_style(&mut self) {
         self.popover_style = true;
         self.search_style = Some(SearchStyle::QuickOpen);
+    }
+    pub fn set_settings_search_style(&mut self) {
+        self.set_settings_style();
+        self.search_style = Some(SearchStyle::Settings);
     }
     pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
         self.invalid = invalid;
@@ -597,15 +601,25 @@ impl Render for TextField {
         let search_bg = self.search_style.map(|style| match style {
             SearchStyle::Emoji => theme.rail_bg,
             SearchStyle::QuickOpen => theme.surface,
+            SearchStyle::Settings => gpui::transparent_black(),
         });
+        let focused = self.focus.is_focused(window);
+        let settings_input = self.settings_style && self.search_style.is_none() && !self.dialog_style;
         let border = if self.invalid {
-            gpui::rgb(0xef4444).into()
+            theme.danger
         } else if let Some(bg) = search_bg {
             bg
-        } else if self.popover_style && self.focus.is_focused(window) {
+        } else if self.popover_style && focused {
             theme.accent
         } else {
             theme.border
+        };
+        let focus_halo = if self.invalid && settings_input {
+            Some(theme.danger.opacity(0.18))
+        } else if settings_input && focused {
+            Some(theme.accent.opacity(0.18))
+        } else {
+            None
         };
         div()
             .relative()
@@ -619,8 +633,12 @@ impl Render for TextField {
                 field
                     .h(px(if self.code_language_style {
                         30.0
+                    } else if self.search_style == Some(SearchStyle::Settings) {
+                        28.0
                     } else if self.dialog_style {
                         scaled(34.)
+                    } else if settings_input {
+                        32.0
                     } else if self.popover_style {
                         34.0
                     } else {
@@ -635,16 +653,38 @@ impl Render for TextField {
                     } else {
                         8.0
                     }))
-                    .rounded(px(if self.popover_style { 4.0 } else { 6.0 }))
+                    .rounded(px(if settings_input {
+                        6.0
+                    } else if self.popover_style {
+                        4.0
+                    } else {
+                        6.0
+                    }))
                     .bg(if let Some(bg) = search_bg {
                         bg
+                    } else if settings_input {
+                        if focused {
+                            theme.surface
+                        } else {
+                            crate::ui::motion::color(theme.app_bg, theme.surface, 0.72)
+                        }
                     } else if self.popover_style && !self.settings_style {
                         theme.app_bg
                     } else {
                         theme.surface
                     })
-                    .border_1()
-                    .border_color(border)
+                    .when(self.search_style != Some(SearchStyle::Settings), |field| {
+                        field.border_1().border_color(border)
+                    })
+                    .when_some(focus_halo, |field, halo| {
+                        field.shadow(vec![gpui::BoxShadow {
+                            inset: false,
+                            color: halo,
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(0.0),
+                            spread_radius: px(2.0),
+                        }])
+                    })
                     .when(self.code_language_style, |field| field.border_0().rounded_none().bg(theme.surface))
             })
             .flex()

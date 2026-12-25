@@ -29,39 +29,107 @@ pub(super) fn item_is_visible(item: &Item, settings: &Settings) -> bool {
         "imageHandlingSettings.uploadProvider" | "imageConnectionTest" => upload,
         "imageHandlingSettings.picgoServerUrl" => upload && !core,
         "imageHandlingSettings.picgoCoreCommand" | "imageHandlingSettings.picgoCoreConfigPath" => upload && core,
+        "markdownLintDisabledRules" => !settings.disabled_lint_rules().is_empty(),
+        "spellCheckUserDictionary" => !crate::spell_check::user_words().is_empty(),
         _ => true,
     }
 }
 
-pub(super) fn section_heading(title: &'static str, badge: &'static str, theme: &Theme) -> Div {
-    div().pb(px(12.0)).flex().items_center().gap(px(8.0)).text_size(px(14.0))
-        .font_weight(FontWeight(750.0)).text_color(theme.heading).child(title)
+pub(super) fn settings_card(theme: &Theme) -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(theme.border.opacity(0.85))
+        .bg(theme.surface)
+        .shadow(vec![gpui::BoxShadow {
+            inset: false,
+            color: theme.workspace_shadow_near,
+            offset: gpui::point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        }])
+}
+
+pub(super) fn card_divider(theme: &Theme) -> Div {
+    div().mx(px(16.0)).h(px(1.0)).flex_none().bg(theme.border.opacity(0.55))
+}
+
+pub(super) fn section_heading(title: impl Into<SharedString>, badge: &'static str, theme: &Theme) -> Div {
+    div()
+        .px(px(4.0))
+        .pb(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.muted)
+        .child(title.into())
         .when(!badge.is_empty(), |el| el.child(settings_badge(badge, theme)))
 }
 
 pub(super) fn settings_badge(label: &'static str, theme: &Theme) -> Div {
-    div().flex_none().px(px(6.0)).py(px(1.0)).rounded_full()
-        .border_1().border_color(theme.accent.opacity(0.42)).text_color(theme.accent)
-        .text_size(px(10.0)).child(label)
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded_full()
+        .border_1()
+        .border_color(theme.accent.opacity(0.35))
+        .bg(theme.accent.opacity(0.08))
+        .text_color(theme.accent)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label)
 }
 
 pub(super) fn readonly_input(value: impl Into<SharedString>, width: f32, theme: &Theme) -> Div {
-    div().w(px(width)).h(px(34.0)).px(px(10.0)).flex().items_center().gap(px(8.0))
-        .rounded(px(4.0)).border_1().border_color(theme.border).bg(theme.surface)
-        .text_size(px(14.0)).text_color(theme.fg).opacity(0.55)
+    div()
+        .w(px(width))
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.border.opacity(0.8))
+        .bg(crate::ui::motion::color(theme.app_bg, theme.surface, 0.5))
+        .text_size(px(13.0))
+        .text_color(theme.muted)
+        .opacity(0.75)
         .cursor(gpui::CursorStyle::OperationNotAllowed)
-        .child(div().min_w(px(0.0)).flex_1().overflow_hidden().whitespace_nowrap().child(value.into()))
+        .child(div().min_w(px(0.0)).flex_1().truncate().child(value.into()))
 }
 
 pub(super) fn unavailable_action(key: &str, label: &'static str, theme: &Theme, locale: ToolbarLocale) -> Div {
-    div().flex().items_center().gap(px(10.0))
-        .when(key != "imageConnectionTest", |el| el.child(div().min_w(px(62.0)).px(px(9.0)).h(px(26.0))
-            .flex().items_center().justify_center().rounded_full().border_1().border_color(theme.border)
-            .bg(theme.surface.opacity(0.78)).text_size(px(13.0)).font_weight(FontWeight(750.0))
-            .text_color(theme.muted).child(locale.app_text("settings.unsupported"))))
-        .child(button(eid("unavailable", key), label, None, ButtonKind::Disabled, theme)
-            .min_w(px(116.0)).h(px(34.0)).justify_center().rounded(px(4.0))
-            .bg(theme.accent).text_color(theme.on_accent).font_weight(FontWeight::BOLD))
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .when(key != "imageConnectionTest", |el| {
+            el.child(
+                div()
+                    .px(px(8.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.app_bg)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted)
+                    .child(locale.app_text("settings.unsupported")),
+            )
+        })
+        .child(button(eid("unavailable", key), label, None, ButtonKind::Disabled, theme))
 }
 
 fn preview_variant(variant: &crate::theme::catalog::Variant) -> Div {
@@ -92,25 +160,29 @@ impl SettingsWindow {
                     .child(div().flex_1().h_full().rounded(px(1.0)).bg(ink.opacity(0.15)))))
                 .child(div().flex_1().min_h_0().child(lines()))
                 .when(value == "left-split", |el| el.child(div().flex_1().min_h_0().border_t_1().border_color(theme.border).child(lines())));
-            let preview = div().relative().w_full().h(px(64.0)).flex_none().flex().overflow_hidden().rounded(px(4.0)).border_1().border_color(theme.border).bg(theme.surface)
+            let preview = div().relative().w_full().h(px(62.0)).flex_none().flex().overflow_hidden().rounded(px(6.0)).border_1().border_color(theme.border.opacity(0.85)).bg(theme.app_bg)
                 .child(rail)
                 .child(div().flex_1().min_w_0().h_full().px(px(8.0)).py(px(14.0)).flex().flex_col().gap(px(5.0))
-                    .children([0.65, 1.0, 0.85, 0.95].into_iter().map(|width| div().w(gpui::relative(width)).h(px(2.0)).rounded_full().bg(theme.muted.opacity(0.25)))))
+                    .children([0.65, 1.0, 0.85, 0.95].into_iter().map(|width| div().w(gpui::relative(width)).h(px(2.0)).rounded_full().bg(theme.muted.opacity(0.28)))))
                 .when(value == "right-outline", |el| el.child(
-                    div().absolute().right(px(7.0)).top(px(13.0)).w(px(32.0)).h(px(33.0))
+                    div().absolute().right(px(7.0)).top(px(12.0)).w(px(32.0)).h(px(34.0))
                         .rounded(px(4.0)).border_1().border_color(theme.border).bg(theme.surface)
                         .shadow(vec![gpui::BoxShadow { inset: false, color: theme.workspace_shadow_near,
                             offset: gpui::point(px(0.0), px(2.0)), blur_radius: px(4.0), spread_radius: px(0.0),
                         }]).child(lines())));
-            div().id(eid("documentNavigationLayout", value)).flex_1().min_w_0().p(px(10.0)).flex().flex_col().gap(px(9.0))
-                .rounded(px(8.0)).border_1().border_color(if selected { theme.accent } else { theme.border })
-                .bg(if selected { theme.accent.opacity(0.06) } else { theme.surface }).cursor_pointer()
-                .hover(|style| style.border_color(theme.accent.opacity(0.65)))
+            div().id(eid("documentNavigationLayout", value)).flex_1().min_w_0().p(px(9.0)).flex().flex_col().gap(px(8.0))
+                .rounded(px(8.0)).border_1().border_color(if selected { theme.accent } else { theme.border.opacity(0.85) })
+                .bg(if selected { theme.accent.opacity(0.06) } else { theme.app_bg.opacity(0.45) }).cursor_pointer()
+                .when(selected, |el| el.shadow(vec![gpui::BoxShadow {
+                    inset: false, color: theme.accent.opacity(0.14),
+                    offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(1.5),
+                }]))
+                .hover(|style| style.border_color(theme.accent.opacity(0.7)))
                 .tooltip(tooltip(locale.app_text(label)))
                 .child(preview)
                 .child(div().w_full().flex().items_center().justify_center().gap(px(5.0)).text_size(px(12.0))
-                    .text_color(if selected { theme.accent } else { theme.fg }).font_weight(FontWeight::MEDIUM)
-                    .child(div().flex_none().opacity(if selected { 1.0 } else { 0.0 }).child(icon(IconName::Check, 12.0, ink)))
+                    .text_color(if selected { theme.accent_strong } else { theme.fg }).font_weight(FontWeight::MEDIUM)
+                    .when(selected, |el| el.child(div().flex_none().child(icon(IconName::Check, 12.0, theme.accent))))
                     .child(div().min_w_0().truncate().child(locale.app_text(label))))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Settings::set(cx, "documentNavigationLayout", json!(value))))
                 .into_any_element()
@@ -170,75 +242,269 @@ impl SettingsWindow {
         let selected = catalog.selected(settings).id.clone();
         let locale = ToolbarLocale::current(cx);
         let language = locale.code();
-        let columns = if content_width(viewport) <= 380.0 { 1 } else { 2 };
+        let columns = if content_width(viewport) <= 420.0 { 1 } else { 2 };
         let kind = if catalog.busy { ButtonKind::Disabled } else { ButtonKind::Secondary };
-        div().flex_none().py(px(12.0)).border_t_1().border_color(theme.border.opacity(0.72)).flex().flex_col().gap(px(12.0))
-            .child(div().text_size(px(14.0)).font_weight(FontWeight(650.0)).text_color(theme.heading).child(locale.app_text("settings.colorThemeId.label")))
-            .child(div().flex().flex_col().gap(px(12.0)).children(catalog.themes.chunks(columns).map(|row| {
-                div().flex().gap(px(12.0)).children(row.iter().map(|preview| {
+        div()
+            .flex_none()
+            .px(px(16.0))
+            .py(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.heading)
+                            .child(locale.app_text("settings.colorThemeId.label")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                button("import-theme", locale.app_text("settings.themeImport"), None, kind, theme)
+                                    .when(!catalog.busy, |el| el.on_click(cx.listener(|_, _, _, cx| catalog::import(cx)))),
+                            )
+                            .child(
+                                button("export-theme", locale.app_text("settings.themeExport"), None, kind, theme)
+                                    .when(!catalog.busy, |el| el.on_click(cx.listener(|_, _, _, cx| catalog::export(cx)))),
+                            ),
+                    ),
+            )
+            .child(div().flex().flex_col().gap(px(10.0)).children(catalog.themes.chunks(columns).map(|row| {
+                div().flex().gap(px(10.0)).children(row.iter().map(|preview| {
                     let active = preview.id == selected;
                     let id = preview.id.clone();
-                    div().id(eid("theme-card", &id)).min_w(px(0.0)).flex_1().flex().flex_col()
-                        .overflow_hidden().rounded(px(theme.radius_md)).border_1().border_color(if active { theme.accent } else { theme.border })
-                        .bg(theme.surface).text_color(theme.fg).cursor_pointer().hover(|style| style.border_color(theme.accent))
+                    div()
+                        .id(eid("theme-card", &id))
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(if active { theme.accent } else { theme.border.opacity(0.85) })
+                        .bg(theme.app_bg.opacity(0.4))
+                        .text_color(theme.fg)
+                        .when(active, |el| {
+                            el.shadow(vec![gpui::BoxShadow {
+                                inset: false,
+                                color: theme.accent.opacity(0.15),
+                                offset: gpui::point(px(0.0), px(0.0)),
+                                blur_radius: px(0.0),
+                                spread_radius: px(1.5),
+                            }])
+                        })
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(theme.accent))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Settings::set(cx, "colorThemeId", json!(id))))
-                        .child(div().h(px(74.0)).flex().border_b_1().border_color(theme.border)
-                            .child(preview_variant(preview.variant(false))).child(preview_variant(preview.variant(true))))
-                        .child(div().min_h(px(42.0)).px(px(12.0)).flex().items_center().justify_between().gap(px(10.0))
-                            .text_size(px(13.0)).font_weight(FontWeight(650.0)).child(preview.name(language).to_string())
-                            .when(active, |el| el.child(div().size(px(18.0)).rounded_full().bg(theme.accent_fill)
-                                .flex().items_center().justify_center().child(icon(IconName::Check, 11.0, theme.on_accent)))))
+                        .child(
+                            div()
+                                .h(px(68.0))
+                                .flex()
+                                .border_b_1()
+                                .border_color(theme.border.opacity(0.8))
+                                .child(preview_variant(preview.variant(false)))
+                                .child(preview_variant(preview.variant(true))),
+                        )
+                        .child(
+                            div()
+                                .min_h(px(36.0))
+                                .px(px(11.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .bg(theme.surface)
+                                .text_size(px(12.5))
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                .text_color(if active { theme.heading } else { theme.fg })
+                                .child(div().min_w(px(0.0)).truncate().child(preview.name(language).to_string()))
+                                .when(active, |el| {
+                                    el.child(
+                                        div()
+                                            .size(px(17.0))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(theme.accent_fill)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(IconName::Check, 10.5, theme.on_accent)),
+                                    )
+                                }),
+                        )
                 }))
             })))
-            .child(div().flex().flex_wrap().gap(px(8.0))
-                .child(button("import-theme", locale.app_text("settings.themeImport"), None, kind, theme)
-                    .when(!catalog.busy, |el| el.on_click(cx.listener(|_, _, _, cx| catalog::import(cx)))))
-                .child(button("export-theme", locale.app_text("settings.themeExport"), None, kind, theme)
-                    .when(!catalog.busy, |el| el.on_click(cx.listener(|_, _, _, cx| catalog::export(cx))))))
             .children(catalog.busy.then(|| div().text_size(px(12.0)).text_color(theme.muted).child(locale.app_text("settings.themeWorking"))))
-            .children((!catalog.message.is_empty()).then(|| div().text_size(px(12.0)).text_color(theme.muted).child(catalog.message.iter().map(|message| message.render(locale)).collect::<Vec<_>>().join("\n"))))
+            .children((!catalog.message.is_empty()).then(|| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted)
+                    .child(catalog.message.iter().map(|message| message.render(locale)).collect::<Vec<_>>().join("\n"))
+            }))
             .into_any_element()
     }
 
     pub(super) fn render_about(&mut self, theme: &Theme, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let locale = ToolbarLocale::current(cx);
-        let mut items = vec![div().w_full().max_w(px(640.0)).flex().flex_col()
-            .child(div().mb(px(14.0)).flex().items_center().gap(px(14.0))
-                .child(gpui::img("app/128x128.png").size(px(54.0)).flex_none())
-                .child(div().flex().items_center().gap(px(9.0))
-                    .child(div().text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(theme.heading).child("Nomo"))
-                    .child(div().min_h(px(20.0)).px(px(7.0)).py(px(1.0)).flex().items_center().rounded_full().border_1().border_color(theme.accent.opacity(0.34))
-                        .bg(crate::ui::motion::color(theme.surface, theme.accent, 0.07)).text_color(theme.accent)
-                        .text_size(px(11.0)).font_weight(FontWeight::BOLD).child(format!("v{}", env!("CARGO_PKG_VERSION"))))))
-            .child(about_detail(locale.app_text("settings.aboutPurpose"), locale.app_text("settings.aboutPurposeDescription"), theme))
-            .child(about_detail(locale.app_text("settings.aboutPlatforms"), locale.app_text("settings.aboutPlatformsDescription"), theme))
-            .child(div().mt(px(16.0)).mb(px(8.0)).flex().gap(px(10.0))
-                .when(f32::from(viewport.width) <= 520.0, |el| el.flex_col())
-                .child(project_link("repository", locale.app_text("settings.repository"), locale.app_text("settings.repositoryDescription"), IconName::Github, "https://github.com/nomo-md/nomo", theme))
-                .child(project_link("issue", locale.app_text("settings.issue"), locale.app_text("settings.issueDescription"), IconName::CircleDot, crate::ui::ISSUE_URL, theme)))
-            .child(div().flex().child(project_link("community", locale.app_text("settings.community"),
-                locale.app_text("settings.communityDescription"), IconName::MessageSquare, crate::ui::community_url(locale), theme)))
-            .into_any_element()];
-        items.extend(ABOUT_ITEMS.iter().map(|item| self.render_item(item, theme, viewport, cx)));
-        vec![div().w_full().max_w(px(640.0)).flex().flex_col().children(items).into_any_element()]
+        let hero = settings_card(theme)
+            .child(
+                div()
+                    .p(px(18.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(gpui::img("app/128x128.png").size(px(52.0)).flex_none())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(theme.heading).child("Nomo"))
+                                    .child(
+                                        div()
+                                            .min_h(px(20.0))
+                                            .px(px(8.0))
+                                            .py(px(1.0))
+                                            .flex()
+                                            .items_center()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(theme.accent.opacity(0.32))
+                                            .bg(theme.accent.opacity(0.08))
+                                            .text_color(theme.accent)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .line_height(gpui::relative(1.45))
+                                    .text_color(theme.muted)
+                                    .child(locale.app_text("settings.aboutPurposeDescription")),
+                            ),
+                    ),
+            )
+            .child(card_divider(theme))
+            .child(about_detail(locale.app_text("settings.aboutPlatforms"), locale.app_text("settings.aboutPlatformsDescription"), theme));
+        let links = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .when(f32::from(viewport.width) <= 520.0, |el| el.flex_col())
+                    .child(project_link("repository", locale.app_text("settings.repository"), locale.app_text("settings.repositoryDescription"), IconName::Github, "https://github.com/nomo-md/nomo", theme))
+                    .child(project_link("issue", locale.app_text("settings.issue"), locale.app_text("settings.issueDescription"), IconName::CircleDot, crate::ui::ISSUE_URL, theme)),
+            )
+            .child(project_link(
+                "community",
+                locale.app_text("settings.community"),
+                locale.app_text("settings.communityDescription"),
+                IconName::MessageSquare,
+                crate::ui::community_url(locale),
+                theme,
+            ));
+        let mut updates_card = settings_card(theme);
+        for (index, item) in ABOUT_ITEMS.iter().enumerate() {
+            if index > 0 {
+                updates_card = updates_card.child(card_divider(theme));
+            }
+            updates_card = updates_card.child(self.render_item(item, theme, viewport, cx));
+        }
+        vec![
+            div()
+                .w_full()
+                .max_w(px(700.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(hero)
+                .child(links)
+                .child(updates_card)
+                .into_any_element(),
+        ]
     }
 }
 
 fn about_detail(label: &'static str, description: &'static str, theme: &Theme) -> Div {
-    div().py(px(13.0)).border_t_1().border_color(theme.border.opacity(0.72)).flex().gap(px(12.0))
-        .child(div().w(px(88.0)).flex_none().text_size(px(13.0)).font_weight(FontWeight(650.0)).text_color(theme.muted).child(label))
-        .child(div().min_w(px(0.0)).flex_1().text_size(px(14.0)).line_height(gpui::relative(1.55)).text_color(theme.fg).child(description))
+    div()
+        .px(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .items_baseline()
+        .gap(px(14.0))
+        .child(div().w(px(84.0)).flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.muted).child(label))
+        .child(div().min_w(px(0.0)).flex_1().text_size(px(13.0)).line_height(gpui::relative(1.5)).text_color(theme.fg).child(description))
 }
 
 fn project_link(id: &'static str, title: &'static str, description: &'static str, glyph: IconName, url: &'static str, theme: &Theme) -> gpui::Stateful<Div> {
-    div().id(eid("project", id)).min_w(px(0.0)).flex_1().min_h(px(76.0)).p(px(12.0)).flex().items_center().gap(px(10.0))
-        .rounded(px(8.0)).border_1().border_color(theme.border).bg(crate::ui::motion::color(theme.app_bg, theme.surface, 0.88))
-        .cursor_pointer().hover(|style| style.border_color(theme.accent).bg(theme.hover))
-        .child(div().size(px(36.0)).flex_none().rounded_full().border_1().border_color(theme.border.opacity(0.72))
-            .bg(theme.app_bg).flex().items_center().justify_center().child(icon(glyph, 24.0, if id == "issue" { theme.accent } else { theme.fg })))
-        .child(div().min_w(px(0.0)).flex_1().flex().flex_col().gap(px(3.0))
-            .child(div().text_size(px(14.0)).font_weight(FontWeight::BOLD).text_color(theme.fg).child(title))
-            .child(div().text_size(px(13.0)).line_height(gpui::relative(1.4)).text_color(theme.muted).child(description)))
-        .child(div().h_full().flex_none().child(icon(IconName::ExternalLink, 16.0, theme.muted)))
+    div()
+        .id(eid("project", id))
+        .min_w(px(0.0))
+        .flex_1()
+        .min_h(px(72.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(theme.border.opacity(0.85))
+        .bg(theme.surface)
+        .shadow(vec![gpui::BoxShadow {
+            inset: false,
+            color: theme.workspace_shadow_near,
+            offset: gpui::point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        }])
+        .cursor_pointer()
+        .hover(|style| style.border_color(theme.accent.opacity(0.75)).bg(crate::ui::motion::color(theme.surface, theme.hover, 0.45)))
+        .child(
+            div()
+                .size(px(34.0))
+                .flex_none()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border.opacity(0.75))
+                .bg(theme.app_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(glyph, 18.0, if id == "issue" { theme.accent } else { theme.fg })),
+        )
+        .child(
+            div()
+                .min_w(px(0.0))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme.heading).child(title))
+                .child(div().text_size(px(12.0)).line_height(gpui::relative(1.4)).text_color(theme.muted).child(description)),
+        )
+        .child(div().flex_none().child(icon(IconName::ExternalLink, 14.0, theme.muted)))
         .on_click(move |_: &ClickEvent, _, cx| cx.open_url(url))
 }

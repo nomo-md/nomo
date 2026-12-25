@@ -32,6 +32,7 @@ mod markdown_templates;
 mod review_action;
 mod reviews;
 mod settings;
+mod spell_check;
 mod app_data;
 mod legacy_records;
 mod theme;

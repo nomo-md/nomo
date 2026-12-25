@@ -35,6 +35,15 @@ impl Syntax<'_> {
             .trim_matches(|c: char| c.is_whitespace() || c == '>')
             .is_empty()
     }
+    pub fn eol(&self) -> &'static str {
+        if let Some(first) = self.lines.first()
+            && self.source.as_bytes().get(first.end) == Some(&b'\r')
+        {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    }
 }
 
 /// 只保留检查需要的文本。每张图记录一个省略点和到该点为止的累计编码长度，
@@ -112,6 +121,17 @@ impl LintSource {
             issue.range.end += omitted(issue.range.end);
             if issue.range.end - issue.range.start > MAX_SELECTION_BYTES as u64 {
                 issue.range.end = issue.range.start;
+            }
+            if let Some(fix) = &mut issue.fix {
+                let start_omitted = omitted(fix.range.start);
+                let end_omitted = omitted(fix.range.end);
+                // 若修复区间跨越被省略的 Base64 数据，放弃自动修复以免破坏图片。
+                if start_omitted != end_omitted {
+                    issue.fix = None;
+                } else {
+                    fix.range.start += start_omitted;
+                    fix.range.end += end_omitted;
+                }
             }
         }
     }
@@ -240,7 +260,13 @@ pub(in crate::text_document) fn scan(
             _ => {}
         }
     }
-    syntax.config = super::directives::read(&syntax, report.rule_set, request, started)?;
+    syntax.config = super::directives::read(
+        &syntax,
+        report.rule_set,
+        report.disabled_mask,
+        request,
+        started,
+    )?;
     let mut sink = Sink::new(source, &syntax.lines, &syntax.config.lines, report);
     rules::check(&syntax, &mut sink, request, started)?;
     checkpoint(request, started)?;

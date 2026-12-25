@@ -103,10 +103,13 @@ pub(super) fn check(
                                     suffix.len() - suffix.trim_start_matches([' ', '\t']).len();
                                 // 五个及以上空格只有首个属于 listItemPrefix，其余是缩进代码。
                                 if whitespace > 1 && whitespace <= 4 && !suffix.trim().is_empty() {
-                                    out.add(
+                                    let span = item.marker.end..item.marker.end + whitespace;
+                                    out.add_fix(
                                         30,
-                                        item.marker.end..item.marker.end + whitespace,
+                                        span.clone(),
                                         Detail::Counts("detail.expected", 1, whitespace as u64),
+                                        span,
+                                        " ",
                                     );
                                 }
                             }
@@ -480,11 +483,8 @@ fn blockquote_spacing(
             };
             if spaces > required && !suffix.trim().is_empty() {
                 // 列表内容的必要缩进由 MD007/MD005 检查，额外引用前缀空格在此报告。
-                out.add(
-                    27,
-                    s.lines[line].start + offset + required..s.lines[line].start + offset + spaces,
-                    "",
-                );
+                let span = s.lines[line].start + offset + required..s.lines[line].start + offset + spaces;
+                out.add_fix(27, span.clone(), "", span, "");
             }
             offset += spaces;
             if offset >= text.len() {
@@ -558,13 +558,15 @@ fn emphasis_spaces(
                 let suffix = &s.source[pair[0].end..s.lines[start_line].end];
                 let leading = suffix.len() - suffix.trim_start().len();
                 if leading > 0 && !suffix.trim().is_empty() {
-                    out.add(37, pair[0].end..pair[0].end + leading, "");
+                    let span = pair[0].end..pair[0].end + leading;
+                    out.add_fix(37, span.clone(), "", span, "");
                 }
                 let end_line = s.line_at(pair[1].start);
                 let prefix = &s.source[s.lines[end_line].start..pair[1].start];
                 let trailing = prefix.len() - prefix.trim_end().len();
                 if trailing > 0 && !prefix.trim().is_empty() {
-                    out.add(37, pair[1].start - trailing..pair[1].start, "");
+                    let span = pair[1].start - trailing..pair[1].start;
+                    out.add_fix(37, span.clone(), "", span, "");
                 }
             }
         }
