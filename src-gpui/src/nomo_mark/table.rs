@@ -107,8 +107,10 @@ pub enum TableIntent {
     InsertRow { after: usize },
     InsertRowBefore { row: usize },
     DeleteRow { row: usize },
+    MoveRow { from: usize, to: usize },
     InsertColumn { at: usize },
     DeleteColumn { column: usize },
+    MoveColumn { from: usize, to: usize },
     Align { column: usize, alignment: Alignment },
     Resize { rows: usize, columns: usize },
     Header { enabled: bool },
@@ -120,8 +122,10 @@ impl TableIntent {
             Self::InsertRow { after } => HtmlTableIntent::InsertRow { at: after + 1 },
             Self::InsertRowBefore { row } => HtmlTableIntent::InsertRow { at: row },
             Self::DeleteRow { row } => HtmlTableIntent::DeleteRow { row },
+            Self::MoveRow { from, to } => HtmlTableIntent::MoveRow { from, to },
             Self::InsertColumn { at } => HtmlTableIntent::InsertColumn { at },
             Self::DeleteColumn { column } => HtmlTableIntent::DeleteColumn { column },
+            Self::MoveColumn { from, to } => HtmlTableIntent::MoveColumn { from, to },
             Self::Align { column, alignment } => HtmlTableIntent::Align { column, alignment },
             Self::Resize { rows, columns } => HtmlTableIntent::Resize { rows, columns },
             Self::Header { enabled } => HtmlTableIntent::Header { enabled },
@@ -273,6 +277,10 @@ impl Table {
     pub(super) fn can_edit_slice_row(&self, parsed: &ParsedWindow, intent: TableIntent) -> bool {
         let Some(slice) = &parsed.context.table_slice else { return false; };
         if slice.html || slice.nested { return false; }
+        if let TableIntent::MoveRow { from, to } = intent {
+            // 页首可能是上一页的半行，页尾也可能尚有续文。两端都是完整正文行才能本页重排。
+            return [from, to].into_iter().all(|row| self.can_edit_slice_row(parsed, TableIntent::InsertRowBefore { row }));
+        }
         let index = match intent {
             TableIntent::InsertRow { after } => after,
             TableIntent::InsertRowBefore { row } | TableIntent::DeleteRow { row } => row,
@@ -304,6 +312,83 @@ impl Table {
             inserted_text: text,
         };
         let mut edits = match intent {
+            TableIntent::MoveRow { from, to } => {
+                if from == to || from.max(to) >= self.rows.len() || (has_header && from.min(to) == 0) {
+                    return Err(ControlError::InvalidRange);
+                }
+                let span = self.rows[from.min(to)].source.start..self.rows[from.max(to)].source.end;
+                let mut text = String::with_capacity(span.len());
+                let mut caret = 0;
+                // 只交换行内容，列表缩进、引用前缀及每个位置原有的换行（含末行无换行）原样保留。
+                let body = |row: &TableRow| {
+                    let end = row.source.start + source[row.source.clone()].trim_end_matches(['\r', '\n']).len();
+                    row_content_start(source, row.source.start..end, &prefix)..end
+                };
+                for i in from.min(to)..=from.max(to) {
+                    let slot = &self.rows[i];
+                    let dest = body(slot);
+                    let incoming = &self.rows[moved_source(i, from, to)];
+                    let content = body(incoming);
+                    text.push_str(&source[slot.source.start..dest.start]);
+                    if i == to {
+                        let first = incoming.cells.first().ok_or(ControlError::InvalidRange)?;
+                        caret = span.start + text.len() + first.start.saturating_sub(content.start);
+                    }
+                    text.push_str(&source[content]);
+                    text.push_str(&source[dest.end..slot.source.end]);
+                }
+                return Ok(EditResult { edits: vec![edit(span, text)],
+                    selection: DocumentSelection::caret(base + caret as u64), template_update: None });
+            }
+            TableIntent::MoveColumn { from, to } => {
+                if from == to || from.max(to) >= count { return Err(ControlError::InvalidRange); }
+                let lo = from.min(to);
+                let mut edits = Vec::new();
+                let mut caret = None;
+                let mut growth = 0;
+                // 按源顺序包含分隔行，使对齐设置随列一起移动。稀疏行只补到移动后的最后一个实格。
+                for row in self.rows.iter().take(1).chain([&self.separator]).chain(self.rows.iter().skip(1)) {
+                    let len = row.cells.len();
+                    if lo >= len { continue; }
+                    let hi = if from >= len { len } else { from.max(to) };
+                    let span = row.cells[lo].start..row.cells[hi.min(len - 1)].end;
+                    let suffix = &source[span.end..row.source.end];
+                    let row_range = base + row.source.start as u64..base + row.source.end as u64;
+                    let mut text = String::with_capacity(span.len());
+                    for i in lo..=hi {
+                        let j = moved_source(i, from, to);
+                        let value = row.cells.get(j).map_or("", |range| &source[range.clone()]);
+                        // 无外管道时，空单元格和挪到行首的列表、引用等标记需要显式边界。
+                        if i == 0 && row.source != self.separator.source
+                            && span.start == row_content_start(source, row.source.clone(), &prefix)
+                            && needs_leading_pipe(value) {
+                            text.push('|');
+                        }
+                        if i == to && (caret.is_none() || row_range.contains(&selection.head_byte)) {
+                            caret = Some(span.start + growth + text.len());
+                        }
+                        // 原来的填充与分隔符留在原位，只移动实际内容。
+                        let gap = if i == hi { suffix }
+                            else if i + 1 < len { &source[row.cells[i].end..row.cells[i + 1].start] }
+                            else { " | " };
+                        text.push_str(value);
+                        if gap.starts_with('|') && value.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+                            text.push(' ');
+                        }
+                        if i < hi { text.push_str(gap); }
+                        else if value.is_empty() && suffix.trim().is_empty() { text.push('|'); }
+                    }
+                    if source[span.clone()] != text {
+                        growth += text.len() - span.len();
+                        if growth > super::host::MAX_WINDOW_BYTES {
+                            return Err(ControlError::NeedsContext("移动列需补齐的空单元格超过局部编辑预算".into()));
+                        }
+                        edits.push(edit(span, text));
+                    }
+                }
+                return Ok(EditResult { edits,
+                    selection: DocumentSelection::caret(base + caret.ok_or(ControlError::InvalidRange)? as u64), template_update: None });
+            }
             TableIntent::InsertRowBefore { row } => {
                 let target = self.rows.get(row).ok_or(ControlError::InvalidRange)?;
                 let eol = line_ending(source, target.source.start);
@@ -541,6 +626,21 @@ impl Table {
         })
     }
 }
+/// `to` 是松手后所在的索引。只在起止位置之间调用，其余槽位不变。
+pub(super) fn moved_source(slot: usize, from: usize, to: usize) -> usize {
+    if slot == to { from } else if from < to { slot + 1 } else { slot - 1 }
+}
+fn needs_leading_pipe(text: &str) -> bool {
+    let marker_end = |tail: &str| tail.is_empty() || tail.starts_with([' ', '\t']);
+    if text.is_empty() || text.starts_with(['>', '<']) || text.starts_with("```")
+        || text.starts_with("~~~") || text.starts_with("$$") || text.starts_with('[') && text.contains("]:") {
+        return true;
+    }
+    if text.starts_with(['+', '-', '*']) { return marker_end(&text[1..]); }
+    if text.starts_with('#') { return marker_end(text.trim_start_matches('#')); }
+    let rest = text.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    rest.len() < text.len() && rest.starts_with(['.', ')']) && marker_end(&rest[1..])
+}
 fn cell_html(parsed: &ParsedWindow, cell: Range<usize>, cursor: &mut usize) -> Result<String, ControlError> {
     use super::{html_table::{self, InlineAtom}, table_inline};
     use pulldown_cmark::{Event, Tag, TagEnd};
@@ -717,10 +817,13 @@ mod tests {
     use super::*;
     use crate::nomo_mark::parse::fixture;
     fn run(source: &str, intent: TableIntent) -> String {
+        run_at(source, 0, intent).0
+    }
+    fn run_at(source: &str, at: usize, intent: TableIntent) -> (String, usize) {
         let parsed = fixture(source);
-        let table = Table::at(&parsed, 0).unwrap();
+        let table = Table::at(&parsed, at).unwrap();
         let result = table
-            .edit(&parsed, DocumentSelection::caret(100), intent)
+            .edit(&parsed, DocumentSelection::caret(100 + at as u64), intent)
             .unwrap();
         let mut output = source.to_owned();
         for edit in result.edits.into_iter().rev() {
@@ -729,7 +832,74 @@ mod tests {
                 &edit.inserted_text,
             );
         }
-        output
+        (output, (result.selection.head_byte - 100) as usize)
+    }
+    #[test]
+    fn move_rows_keeps_header_quote_crlf_and_unterminated_last_line() {
+        let source = "> | A | B |\r\n> | --- | --- |\r\n> | 一 | a\\|b |\r\n> | 二 | **加粗** |\r\n> | 三 | c |";
+        let (out, caret) = run_at(source, source.find('一').unwrap(), TableIntent::MoveRow { from: 1, to: 3 });
+        assert_eq!(out, "> | A | B |\r\n> | --- | --- |\r\n> | 二 | **加粗** |\r\n> | 三 | c |\r\n> | 一 | a\\|b |");
+        assert!(out[caret..].starts_with('一'));
+        assert_eq!(run_at(&out, caret, TableIntent::MoveRow { from: 3, to: 1 }).0, source);
+    }
+    #[test]
+    fn move_columns_carries_alignment_keeps_spacing_and_follows_current_row() {
+        let source = "| A  | B | C |\r\n| :--- | ---: | :---: |\r\n| a\\|b | **中** | xyz |\r\n";
+        let (out, caret) = run_at(source, source.find('中').unwrap(), TableIntent::MoveColumn { from: 2, to: 0 });
+        assert_eq!(out, "| C  | A | B |\r\n| :---: | :--- | ---: |\r\n| xyz | a\\|b | **中** |\r\n");
+        assert!(out[caret..].starts_with("xyz"));
+        assert_eq!(run(&out, TableIntent::MoveColumn { from: 0, to: 2 }), source);
+    }
+    #[test]
+    fn move_columns_handles_short_rows_and_empty_borderless_cells() {
+        let source = "| A | B | C |\n| --- | --- | --- |\n| 短 |\n| x | y | z |";
+        let (out, caret) = run_at(source, source.find('x').unwrap(), TableIntent::MoveColumn { from: 0, to: 2 });
+        assert_eq!(out, "| B | C | A |\n| --- | --- | --- |\n|  |  | 短 |\n| y | z | x |");
+        assert!(out[caret..].starts_with('x'));
+        let source = "A | B | C\n--- | --- | ---\nx |  | z\n";
+        let out = run(source, TableIntent::MoveColumn { from: 1, to: 0 });
+        let table = Table::at(&fixture(&out), 0).unwrap();
+        let cells = &table.rows[1].cells;
+        assert_eq!(cells.len(), 3);
+        assert!(cells[0].is_empty());
+        assert_eq!(&out[cells[1].clone()], "x");
+        assert_eq!(&out[cells[2].clone()], "z");
+        let source = "A|B\n---|---\nx|a\\\ny|- list\nz|**bold**\n";
+        let out = run(source, TableIntent::MoveColumn { from: 1, to: 0 });
+        assert_eq!(out, "B|A\n---|---\na\\ |x\n|- list|y\n**bold**|z\n");
+        assert_eq!(Table::at(&fixture(&out), 0).unwrap().rows.len(), 4);
+    }
+    #[test]
+    fn move_rejects_header_same_slot_and_out_of_bounds() {
+        let parsed = fixture("| A | B |\n| --- | --- |\n| x | y |\n");
+        let table = Table::at(&parsed, 0).unwrap();
+        for intent in [
+            TableIntent::MoveRow { from: 0, to: 1 },
+            TableIntent::MoveRow { from: 1, to: 0 },
+            TableIntent::MoveRow { from: 1, to: 1 },
+            TableIntent::MoveRow { from: usize::MAX, to: 1 },
+            TableIntent::MoveColumn { from: 0, to: 0 },
+            TableIntent::MoveColumn { from: 0, to: usize::MAX },
+        ] {
+            assert!(matches!(table.edit(&parsed, DocumentSelection::caret(100), intent), Err(ControlError::InvalidRange)));
+        }
+    }
+    #[test]
+    fn move_rows_only_between_complete_body_rows_on_continuation_pages() {
+        let source = "| 一 | A |\r\n| 二 | B |\r\n| 三 |";
+        let mut parsed = fixture(source);
+        parsed.context.table_slice = Some(crate::text_document::TableSlice {
+            html: false, nested: false, preceding_bytes: 123, header_bytes: 20, first_body_row: 8,
+            continues: true, header_hash: 0, column_offset: None, sample_hash: 0,
+        });
+        let table = Table::from_rows(source, 0..source.len(), "", Some(2)).unwrap();
+        let intent = TableIntent::MoveRow { from: 0, to: 1 };
+        let result = table.edit(&parsed, DocumentSelection::caret(100), intent).unwrap();
+        assert_eq!(result.edits[0].inserted_text, "| 二 | B |\r\n| 一 | A |\r\n");
+        assert!(!table.can_edit_slice_row(&parsed, TableIntent::MoveRow { from: 1, to: 2 }));
+        assert!(!table.can_edit_slice_row(&parsed, TableIntent::MoveColumn { from: 0, to: 1 }));
+        parsed.context.table_slice.as_mut().unwrap().column_offset = Some(1);
+        assert!(!table.can_edit_slice_row(&parsed, intent));
     }
     #[test]
     fn edits_preserve_escaped_cells_and_crlf() {

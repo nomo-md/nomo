@@ -48,6 +48,10 @@ mod smart_tab_tests;
 mod quick_insert_view;
 #[path = "table_controls.rs"]
 mod table_controls;
+#[path = "table_handles.rs"]
+mod table_handles;
+#[path = "table_motion.rs"]
+mod table_motion;
 #[path = "table_clipboard.rs"]
 mod table_clipboard;
 #[path = "node_controls.rs"]
@@ -97,6 +101,7 @@ pub struct NomoMark {
     line_numbers: Option<super::line_numbers::Numbers>,
     pub(super) line_origin: super::line_numbers::Origin,
     pub(super) table_scrolls: std::rc::Rc<super::table_widths::TableScrolls>,
+    table_ui: Option<Box<table_handles::TableUi>>,
     table_size_picker: bool,
     table_size_hover: Option<(usize, usize)>,
     code_language: Option<code_ui::LanguagePicker>,
@@ -196,6 +201,7 @@ impl NomoMark {
             line_numbers: None,
             line_origin: Default::default(),
             table_scrolls: Default::default(),
+            table_ui: None,
             table_size_picker: false,
             table_size_hover: None,
             code_language: None,
@@ -295,6 +301,7 @@ impl NomoMark {
         }
         if self.mode != mode { self.end_drag(); }
         self.mode = mode;
+        self.table_ui = None;
         self.blink.reset();
         self.cell_selection = None;
         self.implicit_cell = None;
@@ -317,6 +324,7 @@ impl NomoMark {
         cx: &mut Context<Self>,
     ) -> Result<(), ControlError> {
         self.host.replace_window(window, generation, context)?;
+        self.table_ui = None;
         self.blink.reset();
         self.heading_indicator = Default::default();
         self.context_menu = None;
@@ -553,6 +561,7 @@ impl NomoMark {
         } else {
             self.host.queue_template_edit(result.edits, result.selection, group, result.template_update)?;
         }
+        self.table_ui = None;
         self.table_size_picker = false;
         self.code_language = None;
         self.code_copy = None;
@@ -595,6 +604,7 @@ impl NomoMark {
     pub fn command(&mut self, intent: EditIntent, cx: &mut Context<Self>) {
         if self.host.editing_locked() { return; }
         self.dismiss_quick_insert(cx);
+        if matches!(intent, EditIntent::Delete) && self.delete_selected_axis(cx) { return; }
         let implicit_edit = if let Some(cell) = self.active_implicit_cell() {
             let text = match &intent {
                 EditIntent::Replace(text) if !text.is_empty() => text,
@@ -712,6 +722,7 @@ impl NomoMark {
                 TableIntent::InsertRow { after } => TableIntent::InsertRow { after: after + row_offset },
                 TableIntent::InsertRowBefore { row } => TableIntent::InsertRowBefore { row: row + row_offset },
                 TableIntent::DeleteRow { row } => TableIntent::DeleteRow { row: row + row_offset },
+                TableIntent::MoveRow { from, to } => TableIntent::MoveRow { from: from + row_offset, to: to + row_offset },
                 other => other,
             };
             if intent.would_empty_table(rows, columns) { return Err(ControlError::InvalidRange); }
@@ -1818,6 +1829,7 @@ impl NomoMark {
     }
     pub(super) fn end_drag(&mut self) {
         if self.host.interaction.dragging { self.blink.reset(); }
+        if let Some(ui) = &mut self.table_ui { ui.drag = None; }
         self.gutter_drag = None;
         self.selection_drag = None;
         self.table_drag_anchor = None;
@@ -3280,7 +3292,7 @@ impl Render for NomoMark {
                 )
             }))
             .on_action(cx.listener(|v, _: &Dismiss, window, cx| {
-                if v.dragging_selection() { v.end_drag(); cx.notify(); return; }
+                if v.dragging_selection() || v.table_handle_pressed() { v.end_drag(); cx.notify(); return; }
                 if v.finish_external_composition(false, cx) { return; }
                 if v.object.is_some() {
                     if v.close_viewer(window, cx) { return; }
@@ -3289,6 +3301,9 @@ impl Render for NomoMark {
                     v.dismiss_context_menu(window, cx);
                 } else if v.code_language.is_some() || v.block_menu_open || v.table_size_picker || v.context_form.is_some() {
                     v.code_language = None; v.block_menu_open = false; v.table_size_picker = false; v.context_form = None; cx.notify();
+                } else if v.cell_selection.as_ref().is_some_and(|s| s.axis.is_some()) {
+                    v.cell_selection = None;
+                    cx.notify();
                 } else if v.quick_insert.is_some() {
                     v.dismiss_quick_insert(cx);
                 } else if v.menu_open {
@@ -3412,7 +3427,7 @@ impl Render for NomoMark {
                 control: cx.entity(),
             })
             .when(self.menu_open, |view| view.child(menu))
-            .children(self.table_controls(cx))
+            .children(self.table_controls(window, cx))
             .children(self.node_controls(cx))
             .children(self.code_language_controls(cx))
             .children(self.code_header_controls(cx))
@@ -3556,6 +3571,7 @@ impl Element for ControlElement {
                 }
             }
             v.prepare_heading_indicator(bounds, window, cx);
+            if v.table_ui.is_some() { v.update_table_hover(window.mouse_position(), window, cx); }
             v.update_visible_matches(cx);
             v.report_geometry(window, cx);
         });
@@ -3605,6 +3621,9 @@ impl Element for ControlElement {
                 view.update(cx, |view, cx| view.mouse_up(event, window, cx));
             }
         });
+        if control.table_ui.is_some() {
+            control.watch_table_pointer(self.control.downgrade(), window);
+        }
         if control.host.presentation == Presentation::Editable {
             window.handle_input(
                 &control.focus,
@@ -3616,7 +3635,7 @@ impl Element for ControlElement {
         for (hitbox, cursor) in cursors {
             window.set_cursor_style(*cursor, hitbox);
         }
-        if control.horizontal_drag.is_some() || control.code_scroll_drag.is_some() { window.set_window_cursor_style(CursorStyle::ClosedHand); }
+        if control.horizontal_drag.is_some() || control.code_scroll_drag.is_some() || control.table_handle_pressed() { window.set_window_cursor_style(CursorStyle::ClosedHand); }
         else if control.dragging_selection() { window.set_window_cursor_style(control.selection_drag_cursor()); }
         if control.open_profile.is_some() && control.host.presentation != Presentation::Preparing {
             let bytes = control.host.parsed.source.len();

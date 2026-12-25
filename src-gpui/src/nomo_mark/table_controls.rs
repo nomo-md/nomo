@@ -1,5 +1,7 @@
 //! 表格内的操作入口复用当前窗口、表格事务和历史，不挂载另一个编辑器。
 use super::*;
+use super::table_handles::{Area, Hit, Zone};
+use super::table_motion::Target;
 use crate::nomo_mark::table::{Alignment, TableIntent};
 use crate::ui::components::{icon, tooltip, IconName};
 use crate::ui::motion::{self, ScalarMotion};
@@ -10,20 +12,20 @@ use crate::ui::popup::PopupPlacement;
 use super::node_controls::block_popup;
 use std::{cell::Cell, time::Duration};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Axis { Row, Column }
+
 #[derive(Clone, Copy)]
 enum Action { Edit(TableIntent), Size, Delete }
 
-const HEADER_INSERT_SIZE: f32 = 24.0;
-
 #[derive(Clone, Copy)]
-enum ButtonPosition { Toolbar(usize), Edge, HeaderInsert }
+enum ButtonPosition { Toolbar(usize), Edge }
 
 /// 动效状态仅属于已挂载的按钮，隐藏表格或回收窗口时由 GPUI 一起释放。
 #[derive(IntoElement)]
 struct TableEdgeButton {
     id: String,
     hitbox: gpui::Stateful<gpui::Div>,
-    delete: bool,
     zoom: f32,
     font: gpui::SharedString,
 }
@@ -42,19 +44,18 @@ impl RenderOnce for TableEdgeButton {
         if animation.running() { window.request_animation_frame(); }
         let progress = animation.value();
         let theme = cx.global::<Theme>();
-        let foreground = if self.delete { theme.danger } else { motion::color(theme.muted, theme.accent_strong, progress) };
-        let border = if self.delete { theme.danger } else { motion::color(theme.table_border.opacity(0.86), theme.accent, progress) };
+        let foreground = motion::color(theme.muted, theme.accent_strong, progress);
+        let border = motion::color(theme.table_border.opacity(0.86), theme.accent, progress);
         let zoom = self.zoom;
-        let visual = div().flex_none().w(px(if self.delete { 24.0 } else { 20.0 } * zoom))
-            .h(px(if self.delete { 22.0 } else { 20.0 } * zoom))
+        let visual = div().flex_none().size(px(20.0 * zoom))
             .flex().items_center().justify_center().border(px(zoom)).border_color(border)
-            .rounded(px(if self.delete { 5.0 } else { 10.0 } * zoom)).bg(theme.surface)
+            .rounded(px(10.0 * zoom)).bg(theme.surface)
             .font_family(self.font)
-            .font_weight(gpui::FontWeight::BOLD).text_size(px(if self.delete { 11.0 } else { 13.0 } * zoom))
+            .font_weight(gpui::FontWeight::BOLD).text_size(px(13.0 * zoom))
             .line_height(relative(1.0)).text_color(foreground).opacity(progress)
             .shadow(vec![BoxShadow { color: gpui::rgba(0x0f172a14).into(), offset: point(px(0.0), px(1.0 * zoom)),
                 blur_radius: px(3.0 * zoom), spread_radius: px(0.0), inset: false }])
-            .child(if self.delete { "−" } else { "+" });
+            .child("+");
         self.hitbox.child(visual).on_hover(move |hovered, window, cx| {
             let mut animation = state.get();
             animation.set(*hovered, crate::ui::popup::reduced_motion(cx), Duration::from_millis(150));
@@ -65,28 +66,79 @@ impl RenderOnce for TableEdgeButton {
 }
 
 impl NomoMark {
-    pub(super) fn table_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.effective_mode() != ViewMode::Semantic || self.host.presentation != Presentation::Editable || self.host.interaction.protected() || self.object.is_some() { return None; }
-        let (_, column) = self.active_cell()?;
-        let at = self.local_cursor();
+    pub(super) fn table_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let parsed = &self.host.parsed;
-        let (source, rows, columns, header) = if let Some(table) = parsed.html_tables.iter().find(|t| t.source.contains(&at)) {
-            (table.source.clone(), table.rows, table.columns, table.cells.iter().filter(|c| c.row == 0).all(|c| c.header))
+        if self.effective_mode() != ViewMode::Semantic || self.host.editing_locked()
+            || !(self.host.presentation == Presentation::Editable || self.workspace_hosted && self.host.presentation == Presentation::ReadOnly)
+            || self.host.interaction.protected() || self.object.is_some() || self.auxiliary_input
+            || (parsed.html_tables.is_empty() && !parsed.nodes.iter().any(|n| n.kind == "table")) {
+            self.table_ui = None;
+            return None;
+        }
+        let ui = self.table_ui.get_or_insert_with(Default::default);
+        ui.area = None;
+        let hover = ui.hover;
+        let active = (self.host.presentation == Presentation::Editable
+            && self.host.selection.head_byte >= parsed.identity.from_byte
+            && self.host.selection.head_byte < parsed.identity.from_byte + parsed.source.len() as u64)
+            .then(|| self.active_cell()).flatten();
+        let Some(at) = hover.map(|h| h.table).or_else(|| active.map(|_| self.local_cursor())) else {
+            self.table_ui.as_mut()?.motion = Default::default();
+            return None;
+        };
+        let (source, rows, columns, header, movable) = if let Some(table) = parsed.html_tables.iter().find(|t| t.source.contains(&at)) {
+            (table.source.clone(), table.rows, table.columns, table.cells.iter().filter(|c| c.row == 0).all(|c| c.header), table.can_reorder())
         } else {
             let table = crate::nomo_mark::table::Table::at(parsed, at)?;
-            (table.source, table.rows.len(), table.separator.cells.len(), true)
+            let slice = parsed.context.table_slice.as_ref();
+            (table.source, table.rows.len(), table.separator.cells.len(), slice.is_none_or(|s| s.preceding_bytes == 0),
+                slice.is_none_or(|s| s.column_offset.is_none()))
         };
-        let layout = self.layout.as_ref()?;
-        let geometry = layout.table_cells(source.start);
-        let mut points = geometry.iter().map(|c| (c.0, c.1, c.4, c.5, c.7)).collect::<Vec<_>>();
-        if points.is_empty() { return None; }
-        points.sort_by_key(|p| (p.0, p.1));
-        let left = points.iter().map(|p| p.2).fold(f32::INFINITY, f32::min);
-        let top = points.iter().map(|p| p.3).fold(f32::INFINITY, f32::min);
-        let bottom = points.iter().map(|p| p.3 + p.4).fold(0.0, f32::max);
+        if rows == 0 || columns == 0 { return None; }
+        let active = active.filter(|_| source.contains(&self.local_cursor()));
+        let selected = self.selected_axis(source.start);
+        let cell = hover.map(|h| (h.row, h.column)).or(active).unwrap_or((0, 0));
+        let column = match selected {
+            Some((Axis::Column, index)) => index,
+            _ => active.map_or(cell.1, |c| c.1),
+        };
+        let geometry = self.layout.as_ref()?.table_cells(source.start);
+        if geometry.is_empty() { return None; }
+        let left = geometry.iter().map(|c| c.4).fold(f32::INFINITY, f32::min);
+        let top = geometry.iter().map(|c| c.5).fold(f32::INFINITY, f32::min);
+        let bottom = geometry.iter().map(|c| c.5 + c.7).fold(0.0, f32::max);
         let right = geometry.iter().map(|c| c.4 + c.6).fold(0.0, f32::max);
         let theme = cx.global::<Theme>().clone();
         let zoom = cx.global::<Settings>().metrics().zoom;
+        // 一次建立可见行列的范围。遇到合并格时优先采用跨度最小的格子。
+        let bands = |count: usize, axis: Axis| {
+            let mut spans = vec![usize::MAX; count];
+            let mut bands = vec![0.0..0.0; count];
+            for c in &geometry {
+                let (start, span, pos, length) = match axis {
+                    Axis::Row => (c.0, c.2, c.5, c.7),
+                    Axis::Column => (c.1, c.3, c.4, c.6),
+                };
+                for i in start..(start+span).min(count) {
+                    if spans[i] <= span { continue; }
+                    spans[i] = span;
+                    let a = pos + length * (i-start) as f32 / span as f32;
+                    bands[i] = a..a + length / span as f32;
+                }
+            }
+            bands
+        };
+        let ui = self.table_ui.as_mut()?;
+        let zone = if self.table_size_picker { Zone::Toolbar } else { hover.map_or(Zone::Body, |h| h.zone) };
+        let available = (f32::from(self.bounds?.size.width) - left).max(0.0);
+        let area = ui.area.insert(Area { source: source.clone(), rows: bands(rows, Axis::Row), columns: bands(columns, Axis::Column),
+            left, right, top, bottom, zoom, header, movable, selected,
+            available, hit: Hit { table: source.start, row: cell.0, column: cell.1, zone } });
+        if let Some(press) = ui.drag.as_ref().filter(|p| p.moving) {
+            return Some(area.drag_overlay(press, &theme).into_any_element());
+        }
+        let reduced = crate::ui::popup::reduced_motion(cx);
+        let expansion = ui.motion.toolbar(source.start, zoom, !area.compact(), reduced);
         let mono = crate::theme::font_for(Family::Mono, true, false).family;
         let locale = ToolbarLocale::current(cx);
         let identity = parsed.identity.clone();
@@ -138,7 +190,8 @@ impl NomoMark {
                 .tooltip(tooltip(label))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                    if view.host.parsed.identity != identity || view.host.interaction.protected() || !source.contains(&view.local_cursor()) { return; }
+                    if view.host.parsed.identity != identity || !view.table_ready(source.start) { return; }
+                    if active.is_none() && !view.focus_table(&source, cell, cx) { return; }
                     match action {
                         Action::Edit(intent) => {
                             let intent = if view.host.parsed.context.table_slice.is_some() {
@@ -162,23 +215,26 @@ impl NomoMark {
                 }));
             if let Some(index) = utility {
                 hitbox.group("table-utility").w(px(if index < 4 { 32.0 } else { 34.0 } * zoom)).h(px(30.0 * zoom))
+                    .when(index >= 4, |el| el.opacity(expansion))
                     .border(px(zoom)).border_color(gpui::transparent_black()).rounded(px(5.0 * zoom))
                     .hover(|s| if index == 9 { s.bg(theme.danger.opacity(0.1)).border_color(theme.danger) } else { s.bg(theme.accent.opacity(0.1)) })
                     .child(symbol).into_any_element()
+            } else if delete {
+                hitbox.w(px(18.0*zoom)).h(px(16.0*zoom)).rounded(px(4.0*zoom))
+                    .bg(theme.surface).border(px(zoom)).border_color(theme.danger.opacity(0.54))
+                    .hover(|s| s.border_color(theme.danger).bg(theme.danger.opacity(0.10)))
+                    .child(div().w(px(9.0*zoom)).h(px(1.5*zoom)).bg(theme.danger)).into_any_element()
             } else {
-                // 命中区包含原版伪元素的外扩范围，透明时仍能找到按钮。
-                let (width, height) = match position {
-                    ButtonPosition::HeaderInsert => (HEADER_INSERT_SIZE, HEADER_INSERT_SIZE),
-                    _ => (36.0, if delete { 34.0 } else { 36.0 }),
-                };
-                let hitbox = hitbox.w(px(width * zoom)).h(px(height * zoom));
-                TableEdgeButton { id, hitbox, delete, zoom, font: mono.clone() }.into_any_element()
+                // 悬停和点击都填满分隔线上的插入区域，内部圆按钮仍为 20 px。
+                let hitbox = hitbox.size_full();
+                TableEdgeButton { id, hitbox, zoom, font: mono.clone() }.into_any_element()
             }
         };
         let mut overlay = div().id(("table-controls", source.start)).absolute().top_0().left_0().w_full().h(px(0.0));
-        let available = self.bounds.map_or(383.0 * zoom, |bounds| (f32::from(bounds.size.width) - left).max(0.0));
-        let mut bar = div().id("table-toolbar").w(px((383.0 * zoom).min(available))).h(px(38.0 * zoom))
-            .flex().items_center().gap(px(3.0 * zoom)).overflow_x_scroll()
+        // 按钮宽度固定，只改变右侧裁剪边界。收放结束后再启用窄窗口横向滚动。
+        let mut bar = div().id("table-toolbar").w(px(area.bar_width_at(expansion))).h(px(Area::BAR_HEIGHT * zoom))
+            .flex().items_center().gap(px(3.0 * zoom))
+            .when_else(expansion > 0.0 && expansion < 1.0, |el| el.overflow_hidden(), |el| el.overflow_x_scroll())
             .px(px(4.0 * zoom)).py(px(3.0 * zoom)).rounded(px(8.0 * zoom)).border(px(zoom))
             .border_color(theme.table_border.opacity(0.58)).bg(theme.surface.opacity(0.98))
             .shadow(vec![BoxShadow { color: gpui::rgba(0x0f172a14).into(), offset: point(px(0.0), px(3.0 * zoom)),
@@ -195,10 +251,19 @@ impl NomoMark {
             ("resizeTable", Action::Size),
             ("deleteTable", Action::Delete),
         ].into_iter().enumerate() {
-            if index == 4 { bar = bar.child(div().flex_none().mx(px(5.0 * zoom)).w(px(zoom)).h(px(16.0 * zoom)).bg(theme.table_border.opacity(0.54))); }
+            if index == 4 {
+                bar = bar.child(div().flex_none().mx(px(5.0 * zoom)).w(px(zoom)).h(px(16.0 * zoom)).bg(theme.table_border.opacity(0.54)));
+                if expansion <= 0.05 {
+                    bar = bar.child(div().id("table-more-tools").flex_none().flex().items_center().justify_center()
+                        .w(px(26.0*zoom)).h(px(30.0*zoom)).text_color(theme.muted)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(icon(IconName::ChevronRight, 15.0*zoom, theme.muted))
+                        .child(div().ml(px(-8.0*zoom)).child(icon(IconName::ChevronRight, 15.0*zoom, theme.muted))));
+                    break;
+                }
+            }
             bar = bar.child(button(format!("table-util-{index}"), locale.text(label).into(), ButtonPosition::Toolbar(index), action, cx));
         }
-        let reduced = crate::ui::popup::reduced_motion(cx);
         let toolbar = div().absolute().left(px(left)).top(px(top - TABLE_TOOLBAR_SPACE * zoom))
             .child(bar.with_animation("table-toolbar-enter", Animation::new(Duration::from_millis(if reduced { 90 } else { 150 })).with_easing(motion::ease),
                 move |bar, progress| bar.opacity(progress).relative().top(px(if reduced { 0.0 } else { 4.0 * zoom * (1.0 - progress) }))));
@@ -229,39 +294,59 @@ impl NomoMark {
                 .child(div().text_size(px(12.0)).child(format!("{}    {pr} × {pc}", locale.text("resizeTable")))).child(grid);
             overlay = overlay.child(block_popup("table-size-open", left, top, picker, PopupPlacement::BelowLeft, 4, cx));
         }
-        // 与旧版的层次一致：插入、删除、工具条；外扩命中区交叠时删除优先。
+        let insertion = |x, y| {
+            let bounds = area.insertion_bounds(x, y);
+            div().absolute().left(bounds.left()).top(bounds.top()).w(bounds.size.width).h(bounds.size.height)
+        };
         let mut insertions = Vec::new();
-        let mut deletions = Vec::new();
-        for row in 0..rows {
-            let Some(cell) = geometry.iter().filter(|c| c.0 <= row && row < c.0 + c.2).min_by_key(|c| c.2) else { continue; };
-            let y = cell.5 + cell.7 * (row - cell.0) as f32 / cell.2 as f32;
-            let h = cell.7 / cell.2 as f32;
-            let delete = TableIntent::DeleteRow { row };
-            if !delete.would_empty_table(rows, columns) {
-                deletions.push(div().absolute().left(px(left - 38.0 * zoom)).top(px(y + h / 2.0 - 17.0 * zoom))
-                    .child(button(format!("table-row-delete-{row}"), locale.text("deleteTableRow").replace("{index}", &(row + 1).to_string()), ButtonPosition::Edge, Action::Edit(delete), cx)));
-            }
+        for (row, band) in area.rows.iter().enumerate() {
+            if band.is_empty() { continue; }
+            let y = band.start;
             if row > 0 { for (side, x) in [left, right].into_iter().enumerate() {
-                insertions.push(div().absolute().left(px(x - 18.0 * zoom)).top(px(y - 18.0 * zoom))
+                insertions.push(insertion(x, y)
                     .child(button(format!("table-row-add-{row}-{side}"), locale.text("insertRowBetween").replace("{from}", &row.to_string()).replace("{to}", &(row + 1).to_string()), ButtonPosition::Edge, Action::Edit(TableIntent::InsertRowBefore { row }), cx)));
             }}
         }
-        for column in 0..columns {
-            let Some(cell) = geometry.iter().filter(|c| c.1 <= column && column < c.1 + c.3).min_by_key(|c| c.3) else { continue; };
-            let x = cell.4 + cell.6 * (column - cell.1) as f32 / cell.3 as f32;
-            let w = cell.6 / cell.3 as f32;
-            let delete = TableIntent::DeleteColumn { column };
-            if !delete.would_empty_table(rows, columns) {
-                deletions.push(div().absolute().left(px(x + w / 2.0 - 18.0 * zoom)).top(px(bottom + 2.0 * zoom))
-                    .child(button(format!("table-col-delete-{column}"), locale.text("deleteTableColumn").replace("{index}", &(column + 1).to_string()), ButtonPosition::Edge, Action::Edit(delete), cx)));
-            }
+        for (column, band) in area.columns.iter().enumerate() {
+            if band.is_empty() { continue; }
+            let x = band.start;
             if column > 0 { for (side, y) in [top, bottom].into_iter().enumerate() {
-                let (position, radius) = if side == 0 { (ButtonPosition::HeaderInsert, HEADER_INSERT_SIZE / 2.0) } else { (ButtonPosition::Edge, 18.0) };
-                insertions.push(div().absolute().left(px(x - radius * zoom)).top(px(y - radius * zoom))
-                    .child(button(format!("table-col-add-{column}-{side}"), locale.text("insertColumnBetween").replace("{from}", &column.to_string()).replace("{to}", &(column + 1).to_string()), position, Action::Edit(TableIntent::InsertColumn { at: column }), cx)));
+                insertions.push(insertion(x, y)
+                    .child(button(format!("table-col-add-{column}-{side}"), locale.text("insertColumnBetween").replace("{from}", &column.to_string()).replace("{to}", &(column + 1).to_string()), ButtonPosition::Edge, Action::Edit(TableIntent::InsertColumn { at: column }), cx)));
             }}
         }
         // 工具条在预留行内最后绘制，列插入按钮的扩展命中区不能挡住工具条。
-        Some(overlay.children(insertions).children(deletions).child(toolbar).into_any_element())
+        overlay = overlay.children(insertions);
+        let mut target = None;
+        if let Zone::Handle(axis) = zone {
+            let row = axis == Axis::Row;
+            let bands = if row { &area.rows } else { &area.columns };
+            let i = if row { cell.0 } else { cell.1 };
+            let chosen = selected == Some((axis, i));
+            // 矩形选区只覆盖本片。整列或断开的行不能让复制、剪切和删除指向不同范围。
+            let complete = parsed.context.table_slice.as_ref().is_none_or(|s| {
+                if !row { return !s.continues && s.preceding_bytes == 0; }
+                !(i == 0 && s.column_offset.is_some()
+                    || i+1 == rows && s.continues && !parsed.source.ends_with(['\r', '\n']))
+            });
+            if complete && let Some(band) = bands.get(i).filter(|r| !r.is_empty()) {
+                let center = (band.start+band.end)/2.0;
+                let handle = Target { axis, index: i, center };
+                target = Some(handle);
+                overlay = overlay.child(area.handle(handle, cx));
+                if chosen && !axis.delete(i).would_empty_table(rows, columns) {
+                    let (key, x, y) = if row { ("deleteTableRow", left-45.0*zoom, center) }
+                        else { ("deleteTableColumn", area.column_delete_x(i), bottom+19.0*zoom) };
+                    overlay = overlay.child(div().absolute().left(px(x-9.0*zoom)).top(px(y-8.0*zoom))
+                        .child(button(format!("table-delete-{axis:?}-{i}"), locale.text(key).replace("{index}", &(i+1).to_string()),
+                            ButtonPosition::Edge, Action::Edit(axis.delete(i)), cx)));
+                }
+            }
+        }
+        if let Some(visual) = ui.motion.handle(target, reduced || ui.drag.is_some()) {
+            overlay = overlay.child(area.handle_visual(visual, target, &theme));
+        }
+        if ui.motion.running() { window.request_animation_frame(); }
+        Some(overlay.child(toolbar).into_any_element())
     }
 }

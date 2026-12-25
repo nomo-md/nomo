@@ -235,7 +235,57 @@ fn review_menu_is_opt_in_and_leaves_markdown_comments_alone() {
     }
 }
 
+// 手柄在表格外，不能用它的屏幕坐标重新命中正文。格内右键则要确认命中选区，
+// 包括 Markdown 补位格和从选区外跨入的 HTML 合并格。
+fn selected_table_target(parsed: &crate::nomo_mark::parse::ParsedWindow, selection: &table_clipboard::CellSelection,
+    hit: Option<(usize, Option<ImplicitCell>)>) -> Option<Target> {
+    if selection.identity != parsed.identity { return None; }
+    if let Some(table) = parsed.html_tables.iter().find(|t| t.source.start == selection.table) {
+        let (row, column) = if let Some((at, _)) = hit {
+            let cell = table.cell_at(at)?;
+            selection.intersection(cell.row, cell.column, cell.rowspan, cell.colspan)?
+        } else { selection.anchor };
+        return Some(Target::Table { source: table.source.clone(), row, column, rows: table.rows, columns: table.columns,
+            header: table.cells.iter().filter(|c| c.row == 0).all(|c| c.header) });
+    }
+    let table = Table::at(parsed, selection.table).filter(|t| t.source.start == selection.table)?;
+    let (row, column) = if let Some((at, implicit)) = hit {
+        let (r, c) = match implicit {
+            Some(cell) => (table.implicit_row(cell)?, cell.column),
+            None => table.cell_at(at)?,
+        };
+        selection.intersection(r, c, 1, 1)?
+    } else { selection.anchor };
+    Some(Target::Table { source: table.source, row, column, rows: table.rows.len(), columns: table.separator.cells.len(), header: true })
+}
+
+#[test]
+fn table_handle_menu_keeps_selected_column_and_rejects_other_cells() {
+    use crate::nomo_mark::parse::ParsedWindow;
+    let source = "| A | B |\n| --- | --- |\n| x |\n| y | z |";
+    let parsed = ParsedWindow::parse(DocumentWindow { document_id: "grid".into(), revision: 0, from_byte: 0,
+        to_byte: source.len() as u64, text: source.into(), inline_templates: Vec::new() }, "grid", 0, WindowContext::Complete).unwrap();
+    let mut selection = table_clipboard::CellSelection { identity: parsed.identity.clone(), table: 0,
+        axis: Some(table_controls::Axis::Column), anchor: (0, 1), head: (2, 1) };
+    assert!(matches!(selected_table_target(&parsed, &selection, None), Some(Target::Table { row: 0, column: 1, .. })));
+    let hit = |letter| Some((source.find(letter).unwrap(), None));
+    assert!(matches!(selected_table_target(&parsed, &selection, hit('z')), Some(Target::Table { row: 2, column: 1, .. })));
+    assert!(selected_table_target(&parsed, &selection, hit('y')).is_none());
+    let cell = ImplicitCell { row_end: source.find("| y").unwrap(), column: 1 };
+    assert!(matches!(selected_table_target(&parsed, &selection, Some((cell.anchor(source), Some(cell)))),
+        Some(Target::Table { row: 1, column: 1, .. })));
+    selection.identity.revision += 1;
+    assert!(selected_table_target(&parsed, &selection, None).is_none());
+}
+
 impl NomoMark {
+    pub(super) fn open_table_handle_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host.interaction.protected() || self.auxiliary_input { return; }
+        let Some(selection) = self.cell_selection.as_ref().filter(|s| s.axis.is_some()) else { return; };
+        let Some(target) = selected_table_target(&self.host.parsed, selection, None) else { return; };
+        self.show_context_menu(position, self.local_cursor(), target, window, cx);
+    }
+
     pub(crate) fn open_context_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.host.interaction.protected() || self.auxiliary_input { return; }
         let implicit = self.implicit_cell_at(position);
@@ -243,12 +293,22 @@ impl NomoMark {
             .or_else(|| self.content_bounds().and_then(|bounds| self.layout.as_ref()?.object_source_at(
             f32::from(position.x - bounds.left()), f32::from(position.y - bounds.top())))
             ).or_else(|| self.hit(position)).unwrap_or_else(|| self.local_cursor());
+        if let Some(cells) = &self.cell_selection
+            && let Some(target) = selected_table_target(&self.host.parsed, cells, Some((at, implicit)))
+        {
+            self.show_context_menu(position, at, target, window, cx);
+            return;
+        }
         let absolute = self.host.parsed.identity.from_byte + at as u64;
         let selection = self.host.selection.range();
-        if selection.is_empty() || absolute < selection.start || absolute > selection.end {
+        if self.cell_selection.is_some() || selection.is_empty() || absolute < selection.start || absolute > selection.end {
             if let Some(cell) = implicit { self.select_implicit_cell(cell, cx); }
             else { self.move_to(at, false, cx); }
         }
+        self.show_context_menu(position, at, self.context_target(at), window, cx);
+    }
+
+    fn show_context_menu(&mut self, position: Point<Pixels>, at: usize, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_quick_insert(cx);
         self.menu_open = false;
         self.emoji_mode = false;
@@ -256,7 +316,6 @@ impl NomoMark {
         self.block_menu_open = false;
         self.table_size_picker = false;
         self.context_form = None;
-        let target = self.context_target(at);
         let (sample, target_detail) = self.extract_context_sample(&target, self.host.selection, at);
         let locale = ToolbarLocale::current(cx);
         let search_field = cx.new(|cx| {
@@ -507,14 +566,18 @@ impl NomoMark {
             }
             Target::Table { source, row, column, header, rows, columns } => {
                 let table = |key, icon, intent: TableIntent| item(key, icon, MenuAction::Table(intent)).enabled(editable && !intent.would_empty_table(*rows, *columns));
-                let mut items = vec![table("addRowBefore", "table-2", TableIntent::InsertRowBefore { row: *row }),
+                let mut items = Vec::new();
+                if !menu.selection.range().is_empty() || self.cell_selection.as_ref().is_some_and(|s| s.identity == menu.identity && s.table == source.start) {
+                    items.extend([item("cut", "scissors", MenuAction::Cut).enabled(editable), item("copy", "copy", MenuAction::Copy), sep()]);
+                }
+                items.extend([table("addRowBefore", "table-2", TableIntent::InsertRowBefore { row: *row }),
                     table("addRowAfter", "table-2", TableIntent::InsertRow { after: *row }),
                     table("addColumnBefore", "table-2", TableIntent::InsertColumn { at: *column }),
                     table("addColumnAfter", "table-2", TableIntent::InsertColumn { at: *column + 1 }), sep(),
                     table("alignLeft", "align-left", TableIntent::Align { column: *column, alignment: Alignment::Left }),
                     table("alignCenter", "align-center", TableIntent::Align { column: *column, alignment: Alignment::Center }),
                     table("alignRight", "align-right", TableIntent::Align { column: *column, alignment: Alignment::Right }),
-                    table("toggleTableHeader", "table-2", TableIntent::Header { enabled: !header })];
+                    table("toggleTableHeader", "table-2", TableIntent::Header { enabled: !header })]);
                 if self.host.parsed.html_tables.iter().any(|t| t.source == *source) {
                     items.push(item("fitTableWidths", "table-2", MenuAction::FitTableWidths).enabled(editable));
                 }
@@ -682,6 +745,7 @@ impl NomoMark {
                     let wrapper = crate::nomo_mark::image_properties::alignment_wrapper(&self.host.parsed, &range);
                     self.context_replace(wrapper.unwrap_or(range), String::new(), cx);
                 }
+                Target::Table { .. } if self.host.parsed.context.table_slice.is_some() => self.spanning_table_command(None, cx),
                 Target::Block(r, _) | Target::Table { source: r, .. } => self.context_replace(r, String::new(), cx),
                 _ => {}
             },
@@ -721,9 +785,17 @@ impl NomoMark {
         }
     }
 
-    fn context_table_cell(&self, range: &Range<usize>, row: usize, column: usize) -> Option<usize> {
-        self.host.parsed.html_tables.iter().find(|t| t.source == *range).and_then(|t| t.cells.iter().find(|c| c.row == row && c.column == column)).map(|c| c.content.start)
-            .or_else(|| Table::at(&self.host.parsed, range.start).and_then(|t| t.rows.get(row).and_then(|r| r.cells.get(column)).map(|r| r.start)))
+    pub(super) fn context_table_cell(&self, range: &Range<usize>, row: usize, column: usize) -> Option<usize> {
+        let parsed = &self.host.parsed;
+        if let Some(t) = parsed.html_tables.iter().find(|t| t.source == *range) {
+            let cell = t.cells.iter().find(|c| (c.row..c.row + c.rowspan).contains(&row)
+                && (c.column..c.column + c.colspan).contains(&column))?;
+            return Some(cell.runs.first().map_or(cell.content.start, |r| r.source.start));
+        }
+        let t = Table::at(parsed, range.start).filter(|t| t.source == *range)?;
+        let cells = &t.rows.get(row)?.cells;
+        // 补位格没有源码，定位到同行已有格，操作目标仍用逻辑行列号。
+        cells.get(column).or_else(|| cells.last()).or_else(|| t.rows.iter().find_map(|r| r.cells.first())).map(|r| r.start)
     }
     pub(super) fn context_copy_text(&self, text: &str, cx: &mut Context<Self>) {
         if let Err(error) = crate::clipboard::write_text(text, cx) { cx.emit(ControlEvent::Failure(error)); }

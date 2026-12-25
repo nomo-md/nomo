@@ -9,6 +9,7 @@ use crate::nomo_mark::{
 pub(super) struct CellSelection {
     pub identity: WindowIdentity,
     pub table: usize,
+    pub axis: Option<super::table_controls::Axis>,
     pub anchor: (usize, usize),
     pub head: (usize, usize),
 }
@@ -26,10 +27,14 @@ fn grid(parsed: &ParsedWindow, at: usize) -> Option<Grid> {
 }
 impl CellSelection {
     fn includes(&self, cell: &Cell) -> bool {
-        cell.row <= self.anchor.0.max(self.head.0)
-            && cell.row + cell.rowspan > self.anchor.0.min(self.head.0)
-            && cell.column <= self.anchor.1.max(self.head.1)
-            && cell.column + cell.colspan > self.anchor.1.min(self.head.1)
+        self.intersection(cell.row, cell.column, cell.rowspan, cell.colspan).is_some()
+    }
+    // 合并格可能从选区外开始。右键结构命令使用选区内的行列号。
+    pub(super) fn intersection(&self, row: usize, column: usize, rowspan: usize, colspan: usize) -> Option<(usize, usize)> {
+        let r = row.max(self.anchor.0.min(self.head.0));
+        let c = column.max(self.anchor.1.min(self.head.1));
+        (r < row + rowspan && r <= self.anchor.0.max(self.head.0)
+            && c < column + colspan && c <= self.anchor.1.max(self.head.1)).then_some((r, c))
     }
 }
 /// 部分覆盖合并格时只拆开相交格，保留区域外内容；整张表仍提交一个局部补丁。
@@ -450,11 +455,23 @@ mod clipboard_tests {
     }
 
     #[test]
+    fn table_handle_clipboard_copies_one_axis_including_merged_cells() {
+        let parsed = parsed(r#"<table data-nomo-table="semantic"><tbody><tr><td colspan="2"><p>wide</p></td></tr><tr><td><p>x</p></td><td><p>y</p></td></tr></tbody></table>"#);
+        let column = CellSelection { identity: parsed.identity.clone(), table: 0, axis: Some(table_controls::Axis::Column),
+            anchor: (0, 1), head: (1, 1) };
+        assert_eq!(column.intersection(0, 0, 1, 2), Some((0, 1)));
+        assert_eq!(copy_selection(&parsed, &column, false).unwrap().unwrap().text, "wide\ny");
+        let row = CellSelection { axis: Some(table_controls::Axis::Row), anchor: (1, 0), ..column };
+        assert_eq!(row.intersection(0, 0, 1, 2), None);
+        assert_eq!(copy_selection(&parsed, &row, false).unwrap().unwrap().text, "x\ty");
+    }
+
+    #[test]
     fn clipboard_reverse_selection_keeps_markdown_in_another_document() {
         let table = "步骤 | 技能 | 输出\r\n:---- | :---: | ----:\r\n1 | **编辑** | a\\|b\r\n2 | `x*y` | [链接](https://example.com)";
         let original = parsed(&format!("前文\r\n\r\n{table}"));
         let start = original.source.find("步骤").unwrap();
-        let selection = CellSelection { identity: original.identity.clone(), table: start, anchor: (2, 2), head: (0, 0) };
+        let selection = CellSelection { identity: original.identity.clone(), table: start, axis: None, anchor: (2, 2), head: (0, 0) };
         for markdown in [false, true] {
             let copied = copy_selection(&original, &selection, markdown).unwrap().unwrap();
             let pasted = paste_in_body(&copied);
@@ -479,7 +496,7 @@ mod clipboard_tests {
     #[test]
     fn clipboard_partial_table_keeps_selected_alignment_and_empty_cells() {
         let original = parsed("| A | B | C |\n| :--- | :---: | ---: |\n| skip | **中** | a\\|b |\n| skip | last |\n| skip | x | y |");
-        let selection = CellSelection { identity: original.identity.clone(), table: 0, anchor: (1, 1), head: (3, 2) };
+        let selection = CellSelection { identity: original.identity.clone(), table: 0, axis: None, anchor: (1, 1), head: (3, 2) };
         let expected = "| **中** | a\\|b |\n| :---: | ---: |\n| last |  |\n| x | y |";
         let copied = copy_selection(&original, &selection, false).unwrap().unwrap();
         assert_eq!(paste_in_body(&copied), expected);
@@ -493,7 +510,7 @@ mod clipboard_tests {
     #[test]
     fn clipboard_quoted_table_pastes_as_a_standalone_table_or_into_existing_cells() {
         let original = parsed("> | A | B |\r\n> | :--- | ---: |\r\n> | **中** | a\\|b |");
-        let selection = CellSelection { identity: original.identity.clone(), table: 2, anchor: (1, 1), head: (0, 0) };
+        let selection = CellSelection { identity: original.identity.clone(), table: 2, axis: None, anchor: (1, 1), head: (0, 0) };
         let copied = copy_selection(&original, &selection, false).unwrap().unwrap();
         assert_eq!(paste_in_body(&copied), "| A | B |\r\n| :--- | ---: |\r\n| **中** | a\\|b |");
 
@@ -514,7 +531,7 @@ mod clipboard_tests {
     fn clipboard_html_selection_clips_merged_header_and_column_widths() {
         let table = r#"<table data-nomo-table="semantic"><tbody><tr><th colspan="2" data-colwidth="80,120" data-align="center"><p>标题</p></th><th><p>C</p></th></tr><tr><td><p>a</p></td><td><p>b</p></td><td><p>c</p></td></tr></tbody></table>"#;
         let original = parsed(table);
-        let mut selection = CellSelection { identity: original.identity.clone(), table: 0, anchor: (1, 2), head: (0, 0) };
+        let mut selection = CellSelection { identity: original.identity.clone(), table: 0, axis: None, anchor: (1, 2), head: (0, 0) };
         let full = copy_selection(&original, &selection, false).unwrap().unwrap();
         assert_eq!(paste_in_body(&full), table);
         selection.anchor = (1, 1);
@@ -533,7 +550,7 @@ mod clipboard_tests {
     fn clipboard_rectangular_selection_uses_tsv_and_preserves_format() {
         let source = "| A | B |\n| --- | --- |\n| **中** | \x60x*y\x60 |\n| tail | last |";
         let parsed = parsed(source);
-        let selection = CellSelection { identity: parsed.identity.clone(), table: 0, anchor: (1, 0), head: (2, 1) };
+        let selection = CellSelection { identity: parsed.identity.clone(), table: 0, axis: None, anchor: (1, 0), head: (2, 1) };
         let copied = copy_selection(&parsed, &selection, false).unwrap().unwrap();
         assert_eq!(copied.text, "中\tx*y\ntail\tlast");
         assert!(copied.html.contains("<strong>中</strong>"));
@@ -547,7 +564,7 @@ mod clipboard_tests {
     #[test]
     fn clipboard_merged_cells_keep_spans_and_blank_tsv_positions() {
         let parsed = parsed("<table data-nomo-table=\"semantic\"><tbody><tr><td colspan=\"2\"><p>wide</p></td></tr><tr><td><p>x</p></td><td><p>y</p></td></tr></tbody></table>");
-        let selection = CellSelection { identity: parsed.identity.clone(), table: 0, anchor: (0, 0), head: (1, 1) };
+        let selection = CellSelection { identity: parsed.identity.clone(), table: 0, axis: None, anchor: (0, 0), head: (1, 1) };
         let copied = copy_selection(&parsed, &selection, false).unwrap().unwrap();
         assert_eq!(copied.text, "wide\t\nx\ty");
         assert!(copied.html.contains("colspan=\"2\""));

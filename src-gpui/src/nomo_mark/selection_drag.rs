@@ -471,6 +471,7 @@ impl NomoMark {
             self.cell_selection = Some(table_clipboard::CellSelection {
                 identity: id.clone(),
                 table,
+                axis: None,
                 anchor: (row, column),
                 head: (r, c),
             });

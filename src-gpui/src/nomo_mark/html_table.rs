@@ -905,6 +905,63 @@ impl HtmlTable {
             .first()
             .map(|run| run.source.clone())
     }
+
+    /// 解析时已校验各行完整覆盖且不重叠，格数相等即没有跨行或跨列。
+    pub(super) fn can_reorder(&self) -> bool {
+        self.editable_grid && self.rows > 0 && self.columns > 0
+            && self.rows.checked_mul(self.columns) == Some(self.cells.len())
+    }
+
+    fn reorder(
+        &self, source: &str, base: u64, by_row: bool, from: usize, to: usize,
+    ) -> Result<EditResult, ControlError> {
+        if !self.can_reorder() {
+            return Err(ControlError::Unsupported("含合并单元格的表格无法拖动行列".into()));
+        }
+        let (first, last) = (from.min(to), from.max(to));
+        let count = if by_row { self.rows } else { self.columns };
+        if first == last || last >= count
+            || by_row && first == 0 && self.cells[..self.columns].iter().all(|c| c.header)
+        {
+            return Err(ControlError::InvalidRange);
+        }
+
+        // 移行按整行的单元格片段轮换，移列则逐行轮换。直接搬运原始标签和内容，
+        // 保留引号、属性、实体以及片段之间的注释和缩进，不重建整张表。
+        let stride = if by_row { self.columns } else { 1 };
+        let mut edits = Vec::new();
+        let mut caret = None;
+        for group in self.cells.chunks_exact(count * stride) {
+            let slot = |i: usize| group[i * stride].source.start..group[(i + 1) * stride - 1].source.end;
+            let range = slot(first).start..slot(last).end;
+            let mut text = String::with_capacity(range.len());
+            let mut cursor = range.start;
+            for i in first..=last {
+                let old = slot(i);
+                text.push_str(&source[cursor..old.start]);
+                let origin = super::table::moved_source(i, from, to);
+                let moved = slot(origin);
+                if i == to && caret.is_none() {
+                    let cell = &group[origin * stride];
+                    let at = cell.runs.first().map_or(cell.content.start, |run| run.source.start);
+                    caret = Some(base + (range.start + text.len() + (at - moved.start)) as u64);
+                }
+                text.push_str(&source[moved]);
+                cursor = old.end;
+            }
+            edits.push(SourceEdit {
+                from_byte: base + range.start as u64,
+                to_byte: base + range.end as u64,
+                inserted_text: text,
+            });
+        }
+        Ok(EditResult {
+            edits,
+            selection: DocumentSelection::caret(caret.ok_or(ControlError::InvalidRange)?),
+            template_update: None,
+        })
+    }
+
     pub fn edit(
         &self,
         source: &str,
@@ -916,11 +973,10 @@ impl HtmlTable {
         }
         let mut rows = self.rows;
         let mut columns = self.columns;
-        let mut cells: Vec<_> = self
-            .cells
-            .iter()
-            .map(|cell| (cell.clone(), source[cell.content.clone()].to_string()))
-            .collect();
+        let mut cells = Vec::new();
+        if !matches!(intent, HtmlTableIntent::MoveRow { .. } | HtmlTableIntent::MoveColumn { .. }) {
+            cells.extend(self.cells.iter().map(|cell| (cell.clone(), source[cell.content.clone()].to_string())));
+        }
         let empty = |row, column, header| {
             (
                 Cell {
@@ -941,6 +997,8 @@ impl HtmlTable {
             )
         };
         match intent {
+            HtmlTableIntent::MoveRow { from, to } => return self.reorder(source, base, true, from, to),
+            HtmlTableIntent::MoveColumn { from, to } => return self.reorder(source, base, false, from, to),
             HtmlTableIntent::InsertRow { at } => {
                 if at > rows {
                     return Err(ControlError::InvalidRange);
@@ -1143,6 +1201,8 @@ impl HtmlTable {
 }
 #[derive(Clone, Copy)]
 pub enum HtmlTableIntent {
+    MoveRow { from: usize, to: usize },
+    MoveColumn { from: usize, to: usize },
     InsertRow {
         at: usize,
     },
@@ -1309,6 +1369,78 @@ mod tests {
             let parsed = HtmlTable::parse(changed, 0..changed.len()).unwrap();
             assert_eq!((parsed.rows, parsed.columns), expected);
             assert!(changed.contains("中&amp;😀"));
+        }
+    }
+
+    fn reorder(source: &str, intent: HtmlTableIntent) -> (String, usize) {
+        let range = source.find("<table").unwrap()..source.find("</table>").unwrap() + "</table>".len();
+        let table = HtmlTable::parse(source, range.clone()).unwrap();
+        let base = 100;
+        let result = table.edit(source, base, intent).unwrap();
+        let mut text = source.to_owned();
+        for edit in result.edits.iter().rev() {
+            assert_eq!(edit.to_byte - edit.from_byte, edit.inserted_text.len() as u64);
+            text.replace_range((edit.from_byte - base) as usize..(edit.to_byte - base) as usize, &edit.inserted_text);
+        }
+        let moved = HtmlTable::parse(&text, range).unwrap();
+        let caret = (result.selection.head_byte - base) as usize;
+        let cell = moved.cell_at(caret).unwrap();
+        assert_eq!(cell.runs[0].source.start, caret);
+        (text, caret)
+    }
+
+    #[test]
+    fn html_reorder_rows_preserves_surroundings_and_header() {
+        use HtmlTableIntent::MoveRow;
+        let render = |rows: [&str; 3]| format!(
+            "开头\r\n<table data-nomo-table='semantic'><tbody><tr><th><p>标题</p></th></tr>\r\n  {}\r\n</tbody></table>\r\n结尾",
+            rows.join("\r\n  <!-- gap -->\r\n  ")
+        );
+        let a = "<tr><td><p><strong>中文&amp;😀</strong></p></td></tr>";
+        let b = "<tr><td><p>短</p></td></tr>";
+        let c = "<tr><td><p></p></td></tr>";
+        let source = render([a, b, c]);
+        let (moved, caret) = reorder(&source, MoveRow { from: 1, to: 3 });
+        assert_eq!(moved, render([b, c, a]));
+        assert!(moved[caret..].starts_with("中文&amp;😀"));
+        assert_eq!(reorder(&moved, MoveRow { from: 3, to: 1 }).0, source);
+    }
+
+    #[test]
+    fn html_reorder_columns_moves_width_alignment_and_raw_markup() {
+        use HtmlTableIntent::MoveColumn;
+        let headers = ["<th><p>一</p></th>", "<th><p>二</p></th>", "<th data-colwidth='170'><p>位置</p></th>"];
+        let cells = ["<td><p>A</p></td>", "<td><p>B</p></td>", "<td data-align='right'><p>东&amp;西</p></td>"];
+        let render = |order: [usize; 3]| format!(
+            "<table data-nomo-table='semantic'><tbody><tr>{}</tr><tr>{}</tr></tbody></table>",
+            order.map(|i| headers[i]).join("  "), order.map(|i| cells[i]).join("<!-- gap -->")
+        );
+        let source = render([0, 1, 2]);
+        let (moved, caret) = reorder(&source, MoveColumn { from: 2, to: 0 });
+        assert_eq!(moved, render([2, 0, 1]));
+        assert!(moved[caret..].starts_with("位置"));
+        assert_eq!(reorder(&moved, MoveColumn { from: 0, to: 2 }).0, source);
+    }
+
+    #[test]
+    fn html_reorder_rejects_spans_external_grids_and_invalid_targets() {
+        use HtmlTableIntent::{MoveColumn, MoveRow};
+        let plain = "<table data-nomo-table='semantic'><tbody><tr><th><p>A</p></th></tr><tr><td><p>B</p></td></tr></tbody></table>";
+        let table = HtmlTable::parse(plain, 0..plain.len()).unwrap();
+        assert!(table.can_reorder());
+        for intent in [MoveRow { from: 0, to: 1 }, MoveRow { from: 1, to: 0 }, MoveRow { from: 1, to: 1 },
+            MoveColumn { from: 0, to: usize::MAX }] {
+            assert!(table.edit(plain, 0, intent).is_err());
+        }
+        let no_header = plain.replace("th>", "td>");
+        let reversed = "<table data-nomo-table='semantic'><tbody><tr><td><p>B</p></td></tr><tr><td><p>A</p></td></tr></tbody></table>";
+        assert_eq!(reorder(&no_header, MoveRow { from: 0, to: 1 }).0, reversed);
+        let external = plain.replace("data-nomo-table='semantic'", "class='legacy'");
+        for source in [SAMPLE, external.as_str()] {
+            let table = HtmlTable::parse(source, 0..source.len()).unwrap();
+            assert!(!table.can_reorder());
+            assert!(table.edit(source, 0, MoveColumn { from: 0, to: 1 }).is_err());
+            assert!(table.edit(source, 0, MoveRow { from: 0, to: 1 }).is_err());
         }
     }
     #[test]
