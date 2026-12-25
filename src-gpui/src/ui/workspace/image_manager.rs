@@ -1,7 +1,8 @@
-//! 每个工作区按需打开一个独立图片资源管理器窗口；关闭即取消扫描并释放列表。
+//! 每个工作区按需打开一个独立图片资源管理器窗口：随编辑器自动同步，关闭即释放扫描与状态。
 use super::*;
 use crate::ui::text_field::{FieldEvent, TextField};
-use gpui::{Bounds, ScrollHandle, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, size};
+use gpui::{Bounds, Point, ScrollHandle, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, size};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -15,9 +16,6 @@ use scan::{ImageAsset, ImageKind, ImageOccurrence, OpenDocSnapshot, Scope, ScanI
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
     All,
-    Local,
-    Remote,
-    Base64,
     Missing,
     Unused,
 }
@@ -28,6 +26,16 @@ enum ViewMode {
     List,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveMenu {
+    /// 底栏“···”更多菜单
+    More,
+    /// 底栏多引用跳转列表
+    Refs,
+    /// 卡片/行右键菜单（记录窗口坐标）
+    Context(Point<gpui::Pixels>),
+}
+
 pub(super) enum ImageManagerState {
     Opening { _task: Task<()> },
     Ready(WindowHandle<ImageManagerWindow>),
@@ -35,9 +43,11 @@ pub(super) enum ImageManagerState {
 
 pub(super) struct ImageManagerWindow {
     owner: WindowHandle<Workspace>,
+    owner_entity: gpui::WeakEntity<Workspace>,
     focus: FocusHandle,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     caption_focus: crate::ui::window_chrome::CaptionFocus,
+    pinned: bool,
     scope: Scope,
     has_root: bool,
     root: Option<PathBuf>,
@@ -46,16 +56,20 @@ pub(super) struct ImageManagerWindow {
     search: Entity<TextField>,
     rename_field: Option<Entity<TextField>>,
     selected_key: Option<String>,
+    lightbox_open: bool,
+    active_menu: Option<ActiveMenu>,
     assets: Vec<ImageAsset>,
     loading: bool,
     truncated: bool,
     confirm_trash_single: bool,
     confirm_trash_unused: bool,
     busy_action: bool,
-    notice: Option<(String, bool)>,
+    toast: Option<Entity<Toast>>,
     scroll: ScrollHandle,
     cancel: Arc<AtomicBool>,
     scan_task: Option<Task<()>>,
+    sync_task: Option<Task<()>>,
+    last_sync_sig: u64,
     locale: ToolbarLocale,
     _subscriptions: Vec<Subscription>,
 }
@@ -72,12 +86,102 @@ impl Focusable for ImageManagerWindow {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn supports_pin() -> bool {
+    true
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn supports_pin() -> bool {
+    false
+}
+
+fn apply_window_pin(window: &Window, pinned: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
+        };
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return false;
+        };
+        let hwnd = win32.hwnd.get() as HWND;
+        let insert_after = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            ) != 0
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::rc::Retained;
+        use objc2_app_kit::{NSFloatingWindowLevel, NSNormalWindowLevel, NSView};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return false;
+        };
+        let view_ptr = appkit.ns_view.as_ptr().cast::<NSView>();
+        let Some(ns_view) = (unsafe { Retained::retain(view_ptr) }) else {
+            return false;
+        };
+        let Some(ns_window) = ns_view.window() else {
+            return false;
+        };
+        ns_window.setLevel(if pinned {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        });
+        true
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (window, pinned);
+        false
+    }
+}
+
 impl Workspace {
     fn image_manager_root(&self) -> Option<PathBuf> {
         self.tree
             .as_ref()
             .filter(|tree| !tree.inferred_from_file)
             .map(|tree| tree.root.clone())
+    }
+
+    fn image_manager_signature(&self, cx: &App) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.image_manager_root().hash(&mut hasher);
+        self.active.hash(&mut hasher);
+        self.tabs.len().hash(&mut hasher);
+        if let Some(doc) = self.document() {
+            let host = doc.read(cx);
+            let status = host.status();
+            status.document_id.hash(&mut hasher);
+            status.revision.hash(&mut hasher);
+            host.path().hash(&mut hasher);
+        }
+        for tab in &self.tabs {
+            let host = tab.document.read(cx);
+            let status = host.status();
+            status.document_id.hash(&mut hasher);
+            status.revision.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     fn image_manager_snapshots(&self, cx: &App) -> (Option<OpenDocSnapshot>, Vec<OpenDocSnapshot>) {
@@ -114,15 +218,20 @@ impl Workspace {
         if let Some(ImageManagerState::Opening { .. }) = &self.image_manager {
             return;
         }
-        if let Some(ImageManagerState::Ready(handle)) = &self.image_manager
-            && handle
+        if let Some(ImageManagerState::Ready(handle)) = &self.image_manager {
+            // 此时主窗口已在 GPUI 栈上，必须先在当前栈帧采好快照，避免回调内重入读取主窗口。
+            let root = self.image_manager_root();
+            let (active, all) = self.image_manager_snapshots(cx);
+            let sig = self.image_manager_signature(cx);
+            if handle
                 .update(cx, |view, win, cx| {
-                    view.refresh(cx);
+                    view.refresh_with_snapshot(root, active, all, sig, cx);
                     win.activate_window();
                 })
                 .is_ok()
-        {
-            return;
+            {
+                return;
+            }
         }
         let Some(owner) = window.window_handle().downcast::<Self>() else {
             return;
@@ -133,10 +242,10 @@ impl Workspace {
             app_id: Some("com.nomo.desktop".into()),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(880.0), px(600.0)),
+                size(px(820.0), px(580.0)),
                 cx,
             ))),
-            window_min_size: Some(size(px(640.0), px(440.0))),
+            window_min_size: Some(size(px(560.0), px(400.0))),
             #[cfg(target_os = "linux")]
             window_decorations: Some(gpui::WindowDecorations::Client),
             titlebar: Some(TitlebarOptions {
@@ -148,14 +257,22 @@ impl Workspace {
         };
         let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
+                let owner_weak = owner_entity.clone();
                 let owner_entity = owner_entity.upgrade();
-                let root = owner_entity
+                let (root, active_doc, open_docs, sig) = owner_entity
                     .as_ref()
-                    .and_then(|owner| owner.read(cx).image_manager_root());
-                let has_doc = owner_entity
-                    .as_ref()
-                    .is_some_and(|owner| owner.read(cx).document().is_some());
-                let scope = if has_doc {
+                    .map(|owner| {
+                        let ws = owner.read(cx);
+                        let (active, all) = ws.image_manager_snapshots(cx);
+                        (
+                            ws.image_manager_root(),
+                            active,
+                            all,
+                            ws.image_manager_signature(cx),
+                        )
+                    })
+                    .unwrap_or((None, None, Vec::new(), 0));
+                let scope = if active_doc.is_some() {
                     Scope::Document
                 } else if root.is_some() {
                     Scope::Workspace
@@ -170,42 +287,57 @@ impl Workspace {
                 });
                 let mut subscriptions = vec![cx.subscribe(&search, |this: &mut ImageManagerWindow, _, event, cx| {
                     if matches!(event, FieldEvent::Changed) {
+                        this.active_menu = None;
                         this.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
                         cx.notify();
                     }
                 })];
                 if let Some(owner_entity) = &owner_entity {
+                    subscriptions.push(cx.observe(owner_entity, |this: &mut ImageManagerWindow, ws, cx| {
+                        let sig = ws.read(cx).image_manager_signature(cx);
+                        if sig != this.last_sync_sig {
+                            this.last_sync_sig = sig;
+                            this.schedule_auto_refresh(cx);
+                        }
+                    }));
                     subscriptions.push(cx.observe_release_in(owner_entity, window, |_, _, w, _| w.remove_window()));
                 } else {
                     window.remove_window();
                 }
                 let mut view = ImageManagerWindow {
                     owner,
+                    owner_entity: owner_weak,
                     focus: cx.focus_handle(),
                     #[cfg(any(target_os = "windows", target_os = "linux"))]
                     caption_focus: crate::ui::window_chrome::CaptionFocus::new(cx, true),
+                    pinned: false,
                     scope,
                     has_root: root.is_some(),
-                    root,
+                    root: root.clone(),
                     filter: Filter::All,
                     view_mode: ViewMode::Grid,
                     search,
                     rename_field: None,
                     selected_key: None,
+                    lightbox_open: false,
+                    active_menu: None,
                     assets: Vec::new(),
                     loading: false,
                     truncated: false,
                     confirm_trash_single: false,
                     confirm_trash_unused: false,
                     busy_action: false,
-                    notice: None,
+                    toast: None,
                     scroll: ScrollHandle::new(),
                     cancel: Arc::new(AtomicBool::new(false)),
                     scan_task: None,
+                    sync_task: None,
+                    last_sync_sig: sig,
                     locale,
                     _subscriptions: subscriptions,
                 };
-                view.refresh(cx);
+                window.focus(&view.focus, cx);
+                view.refresh_with_snapshot(root, active_doc, open_docs, sig, cx);
                 view
             })
         });
@@ -231,6 +363,42 @@ impl Workspace {
 }
 
 impl ImageManagerWindow {
+    pub(super) fn show_toast(&mut self, message: impl Into<SharedString>, duration: Duration, cx: &mut Context<Self>) {
+        let message = message.into();
+        if let Some(toast) = &self.toast {
+            toast.update(cx, |toast, cx| toast.show(message, duration, cx));
+        } else {
+            self.toast = Some(cx.new(|cx| Toast::new(message, duration, cx)));
+        }
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !supports_pin() {
+            return;
+        }
+        let target = !self.pinned;
+        if apply_window_pin(window, target) {
+            self.pinned = target;
+            cx.notify();
+        }
+    }
+
+    fn schedule_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.rename_field.is_some() || self.busy_action {
+            return;
+        }
+        self.sync_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(280)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_task = None;
+                if view.rename_field.is_none() && !view.busy_action {
+                    view.refresh(cx);
+                }
+            });
+        }));
+    }
+
     fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if scope == Scope::Workspace && !self.has_root {
             return;
@@ -238,6 +406,7 @@ impl ImageManagerWindow {
         if self.scope != scope {
             self.scope = scope;
             self.filter = Filter::All;
+            self.active_menu = None;
             self.confirm_trash_single = false;
             self.confirm_trash_unused = false;
             self.rename_field = None;
@@ -247,21 +416,35 @@ impl ImageManagerWindow {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner_entity.upgrade() else {
+            return;
+        };
+        let (root, active_doc, open_docs, sig) = {
+            let workspace = owner.read(cx);
+            let root = workspace.image_manager_root();
+            let (active, all) = workspace.image_manager_snapshots(cx);
+            let sig = workspace.image_manager_signature(cx);
+            (root, active, all, sig)
+        };
+        self.refresh_with_snapshot(root, active_doc, open_docs, sig, cx);
+    }
+
+    fn refresh_with_snapshot(
+        &mut self,
+        root: Option<PathBuf>,
+        active_doc: Option<OpenDocSnapshot>,
+        open_docs: Vec<OpenDocSnapshot>,
+        sig: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel.store(true, Ordering::Release);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.scan_task = None;
+        self.active_menu = None;
         self.confirm_trash_single = false;
         self.confirm_trash_unused = false;
-        self.rename_field = None;
 
-        let owner = self.owner;
-        let Ok((root, active_doc, open_docs)) = owner.read_with(cx, |workspace, cx| {
-            let root = workspace.image_manager_root();
-            let (active, all) = workspace.image_manager_snapshots(cx);
-            (root, active, all)
-        }) else {
-            return;
-        };
+        self.last_sync_sig = sig;
         self.has_root = root.is_some();
         self.root = root.clone();
         if self.scope == Scope::Workspace && !self.has_root {
@@ -274,8 +457,11 @@ impl ImageManagerWindow {
             open_docs,
         };
         let cancel = self.cancel.clone();
-        self.loading = true;
-        cx.notify();
+        // 首次为空时才显示扫描中，后续自动刷新静默更新避免画面闪烁。
+        if self.assets.is_empty() {
+            self.loading = true;
+            cx.notify();
+        }
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             let worker_cancel = cancel.clone();
             let result = cx
@@ -290,15 +476,18 @@ impl ImageManagerWindow {
                 if let Some(res) = result {
                     view.assets = res.assets;
                     view.truncated = res.truncated;
+                    // 若当前异常筛选已清空，自动回到“全部”。
+                    if (view.filter == Filter::Missing && !view.assets.iter().any(|a| a.is_missing()))
+                        || (view.filter == Filter::Unused && !view.assets.iter().any(|a| a.is_unused()))
+                    {
+                        view.filter = Filter::All;
+                    }
                     if let Some(key) = &view.selected_key
                         && !view.assets.iter().any(|a| &a.key == key)
                     {
                         view.selected_key = None;
+                        view.lightbox_open = false;
                     }
-                    if view.selected_key.is_none() {
-                        view.selected_key = view.assets.first().map(|a| a.key.clone());
-                    }
-                    // 按有界数量异步请求缩略图解码，复用全局 ImageStore 缓存预算。
                     let to_load: Vec<PathBuf> = view
                         .assets
                         .iter()
@@ -321,15 +510,12 @@ impl ImageManagerWindow {
             .iter()
             .enumerate()
             .filter(|(_, asset)| {
-                let kind_ok = match self.filter {
+                let status_ok = match self.filter {
                     Filter::All => true,
-                    Filter::Local => asset.kind == ImageKind::Local,
-                    Filter::Remote => asset.kind == ImageKind::Remote,
-                    Filter::Base64 => asset.kind == ImageKind::Base64,
                     Filter::Missing => asset.is_missing(),
                     Filter::Unused => asset.is_unused(),
                 };
-                if !kind_ok {
+                if !status_ok {
                     return false;
                 }
                 if query.is_empty() {
@@ -351,7 +537,40 @@ impl ImageManagerWindow {
         self.assets.iter().find(|a| a.key == key)
     }
 
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let filtered = self.filtered_assets(cx);
+        if filtered.is_empty() {
+            return;
+        }
+        let current_pos = self
+            .selected_key
+            .as_deref()
+            .and_then(|key| filtered.iter().position(|&idx| self.assets[idx].key == key));
+        let next_pos = match current_pos {
+            Some(pos) => (pos as isize + delta).clamp(0, (filtered.len() - 1) as isize) as usize,
+            None => 0,
+        };
+        self.selected_key = Some(self.assets[filtered[next_pos]].key.clone());
+        self.active_menu = None;
+        self.confirm_trash_single = false;
+        self.rename_field = None;
+        cx.notify();
+    }
+
+    fn activate_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(asset) = self.selected_asset().cloned() else {
+            return;
+        };
+        if let Some(occ) = asset.occurrences.first().cloned() {
+            self.jump_to_occurrence(occ, cx);
+        } else if asset.kind != ImageKind::Base64 && !asset.is_missing() {
+            self.insert_selected(cx);
+        }
+    }
+
     fn jump_to_occurrence(&mut self, occ: ImageOccurrence, cx: &mut Context<Self>) {
+        self.active_menu = None;
+        self.lightbox_open = false;
         let owner = self.owner;
         let byte = occ.byte;
         let doc_id = occ.doc_id.clone();
@@ -386,6 +605,7 @@ impl ImageManagerWindow {
     }
 
     fn insert_selected(&mut self, cx: &mut Context<Self>) {
+        self.active_menu = None;
         let Some(asset) = self.selected_asset().cloned() else {
             return;
         };
@@ -418,15 +638,16 @@ impl ImageManagerWindow {
             })
             .unwrap_or(false);
         if ok {
-            self.notice = Some((locale.app_text("imageManager.inserted").to_owned(), false));
+            self.show_toast(locale.app_text("imageManager.inserted"), Duration::from_millis(1800), cx);
             self.refresh(cx);
         } else {
-            self.notice = Some((locale.app_text("imageManager.noActiveDoc").to_owned(), true));
+            self.show_toast(locale.app_text("imageManager.noActiveDoc"), Duration::from_millis(2800), cx);
         }
-        cx.notify();
     }
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_menu = None;
+        self.lightbox_open = false;
         let Some(asset) = self.selected_asset() else {
             return;
         };
@@ -469,11 +690,7 @@ impl ImageManagerWindow {
             self.rename_field = None;
             return;
         };
-        let old_srcs: Vec<String> = asset
-            .occurrences
-            .iter()
-            .map(|o| o.raw_src.clone())
-            .collect();
+        let old_srcs: Vec<String> = asset.occurrences.iter().map(|o| o.raw_src.clone()).collect();
         self.busy_action = true;
         self.rename_field = None;
         cx.notify();
@@ -488,7 +705,6 @@ impl ImageManagerWindow {
                 view.busy_action = false;
                 match renamed {
                     Ok(new_path) => {
-                        // 同步更新当前打开文档中的对应相对路径引用（单次可撤销事务）。
                         if !old_srcs.is_empty() {
                             let _ = owner.update(cx, |workspace, _, cx| {
                                 for tab in &workspace.tabs {
@@ -497,28 +713,28 @@ impl ImageManagerWindow {
                                         .read(cx)
                                         .path()
                                         .and_then(|p| p.parent().map(Path::to_owned));
-                                    let new_rel =
-                                        scan::relative_markdown_path(doc_dir.as_deref(), &new_path);
+                                    let new_rel = scan::relative_markdown_path(doc_dir.as_deref(), &new_path);
                                     tab.document.update(cx, |host, cx| {
                                         host.replace_image_src_refs(&old_srcs, &new_rel, cx);
                                     });
                                 }
                             });
                         }
-                        view.notice = Some((locale.app_text("imageManager.renamed").to_owned(), false));
+                        view.show_toast(locale.app_text("imageManager.renamed"), Duration::from_millis(2000), cx);
                         view.refresh(cx);
                     }
                     Err(err) => {
-                        view.notice = Some((err, true));
+                        view.show_toast(err, Duration::from_millis(3200), cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
     fn trash_selected(&mut self, cx: &mut Context<Self>) {
+        self.active_menu = None;
+        self.lightbox_open = false;
         let Some(asset) = self.selected_asset().cloned() else {
             return;
         };
@@ -538,18 +754,18 @@ impl ImageManagerWindow {
                 view.busy_action = false;
                 match res {
                     Ok(()) => {
-                        view.notice = Some((locale.app_text("imageManager.trashedOne").to_owned(), false));
+                        view.show_toast(locale.app_text("imageManager.trashedOne"), Duration::from_millis(1800), cx);
                         view.refresh(cx);
                     }
-                    Err(err) => view.notice = Some((err, true)),
+                    Err(err) => view.show_toast(err, Duration::from_millis(3200), cx),
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
     fn trash_all_unused(&mut self, cx: &mut Context<Self>) {
+        self.active_menu = None;
         let paths: Vec<PathBuf> = self
             .assets
             .iter()
@@ -582,32 +798,33 @@ impl ImageManagerWindow {
             let _ = this.update(cx, |view, cx| {
                 view.busy_action = false;
                 if failed == 0 {
-                    view.notice = Some((
+                    view.show_toast(
                         locale.app_format("imageManager.trashedMany", &[("count", &moved.to_string())]),
-                        false,
-                    ));
+                        Duration::from_millis(2200),
+                        cx,
+                    );
                 } else {
-                    view.notice = Some((
+                    view.show_toast(
                         locale.app_format(
                             "imageManager.trashedPartial",
                             &[("moved", &moved.to_string()), ("failed", &failed.to_string())],
                         ),
-                        true,
-                    ));
+                        Duration::from_millis(3200),
+                        cx,
+                    );
                 }
                 view.refresh(cx);
-                cx.notify();
             });
         })
         .detach();
     }
 
     fn copy_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.active_menu = None;
         let locale = ToolbarLocale::current(cx);
         match crate::clipboard::write_text(text, cx) {
-            Ok(()) => self.notice = Some((locale.app_text("imageManager.copied").to_owned(), false)),
-            Err(err) => self.notice = Some((err, true)),
+            Ok(()) => self.show_toast(locale.app_text("imageManager.copied"), Duration::from_millis(1600), cx),
+            Err(err) => self.show_toast(err, Duration::from_millis(3200), cx),
         }
-        cx.notify();
     }
 }
