@@ -64,6 +64,7 @@ pub(super) struct OpenRequests {
     /// 仅当前打开意图的目标可以换根，组合标签的另一侧和失败后的回退项不能代替它。
     pub external_target: Option<PathBuf>,
     pub awaiting_window: bool,
+    pub(super) layout_prompt_pending: bool,
     pub checking_record: Option<Task<()>>,
 }
 
@@ -249,6 +250,14 @@ impl Workspace {
             self.load_saved_item(item, window, cx);
         }
         self.finish_startup(cx);
+        // 先恢复原来的标签与编辑焦点，避免弹窗结束后把焦点还给空工作区。
+        if self.open_requests.layout_prompt_pending && self.startup == Startup::Ready
+            && self.opening.is_empty() && self.open_requests.pending.is_empty()
+            && self.pending_document_transition.is_none() && !self.tab_interaction_busy(window)
+        {
+            self.open_requests.layout_prompt_pending = false;
+            self.choose_initial_layout(window, cx);
+        }
     }
 
     fn check_record_access(&mut self, kind: home::EntryKind, path: PathBuf, generation: u64, window: &mut Window, cx: &mut Context<Self>) {

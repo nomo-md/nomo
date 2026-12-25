@@ -67,6 +67,54 @@ impl Startup {
 }
 
 impl Workspace {
+    pub(crate) fn request_interface_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_requests.layout_prompt_pending = true;
+        self.drain_open_requests(window, cx);
+    }
+
+    pub(super) fn choose_initial_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 预览只刷新首窗。全局设置会让其他窗口也切换，并可能在主页创建真实的空白文档。
+        let preview = cx.listener(|workspace, compact: &bool, _, cx| {
+            workspace.layout_preview = Some(*compact);
+            cx.notify();
+        });
+        let choice = crate::ui::dialogs::choose_interface_layout(Box::new(preview), window, cx);
+        // 此时首窗已实际弹出选择框。和用户是否改过 compactMode、应用版本无关。
+        Settings::set(cx, crate::settings::INTERFACE_LAYOUT_PROMPT_SHOWN, true.into());
+        cx.spawn_in(window, async move |this, cx| {
+            let selection = choice.await;
+            let _ = this.update_in(cx, |workspace, window, cx| {
+                workspace.layout_preview = None;
+                if let Some(compact) = selection {
+                    Settings::set(cx, "compactMode", compact.into());
+                }
+                if selection == Some(false) && !workspace.home_visible && workspace.can_preview_home(cx)
+                    && workspace.open_requests.pending.is_empty() && workspace.opening.is_empty()
+                {
+                    workspace.start_blank = false;
+                    workspace.show_home(window, cx);
+                }
+                // 弹窗期间收到的外部文件请求继续按原顺序处理。
+                workspace.drain_open_requests(window, cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    // 自动补的白纸可能还在等待创建，也可能已有文档宿主。普通标签、草稿和文件夹始终原地预览。
+    fn can_preview_home(&self, cx: &App) -> bool {
+        self.tree.is_none() && ((self.comparison.items.is_empty() && self.tabs.is_empty()) || self.is_blank_page(cx))
+    }
+
+    pub(super) fn displayed_page(&self, cx: &App) -> WorkspacePage {
+        let page = self.startup.page(self.home_visible, self.tab().map(|tab| tab.mode));
+        match self.layout_preview {
+            Some(true) if page == WorkspacePage::Home => WorkspacePage::Empty,
+            Some(false) if self.can_preview_home(cx) => WorkspacePage::Home,
+            _ => page,
+        }
+    }
+
     /// 只等打开队列实际请求的文档，布局里尚未选中的标签继续按需加载。
     pub(super) fn finish_startup(&mut self, cx: &mut Context<Self>) {
         if self.startup != Startup::Opening { return; }

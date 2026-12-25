@@ -75,7 +75,7 @@ fn split_heights(height: f32, ratio: f32) -> (f32, f32) {
 
 impl Workspace {
     pub(super) fn standalone_sidebar(&self, settings: &Settings) -> bool {
-        settings.compact_mode && self.tree.is_none() && !self.mini.active()
+        self.compact_layout(settings) && self.tree.is_none() && !self.mini.active()
     }
 
     pub(super) fn tree_panel_visible(&self, settings: &Settings) -> bool {
@@ -245,7 +245,7 @@ impl Workspace {
                 });
             }).absolute().size_full()
         };
-        let compact = settings.compact_mode && !self.home_visible;
+        let compact = self.compact_layout(&settings) && !self.rendered_home_visible;
         let home = (!compact).then(|| {
             let home = crate::ui::home::nav_home_row(false, theme, cx)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| workspace.show_home(window, cx)));

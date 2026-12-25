@@ -79,7 +79,7 @@ impl Workspace {
             Some(tree) => (tree.root_name(), tree.root.clone(), tree.loading(&tree.root), tree.rows()),
             None => {
                 let locale = ToolbarLocale::current(cx);
-                if cx.global::<Settings>().compact_mode {
+                if self.compact_layout(cx.global::<Settings>()) {
                     return div().id("tree-viewport").relative().w(px(width)).h_full().min_h(px(0.0)).flex_none()
                         .bg(theme.rail_bg).flex().flex_col().items_center().justify_center().pb(px(48.0))
                         .child(div().id("compact-open-folder").group("compact-open-folder")

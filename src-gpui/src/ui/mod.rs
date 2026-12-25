@@ -11,6 +11,8 @@ pub(crate) mod path_drag;
 pub(crate) mod tree_drag;
 pub(crate) mod home;
 pub mod icon_assets;
+mod interface_layout;
+mod layout_preview;
 pub mod motion;
 pub(crate) mod mini;
 pub(crate) mod popup;

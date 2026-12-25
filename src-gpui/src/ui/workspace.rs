@@ -266,6 +266,7 @@ pub struct Workspace {
     focus: FocusHandle,
     home_visible: bool,
     rendered_home_visible: bool,
+    layout_preview: Option<bool>,
     sidebar_motion: Option<(motion::Spring<1>, Instant)>,
     focus_mode: focus_mode::FocusMode,
     home_slide: Option<home::SidebarSlide>,
@@ -476,6 +477,7 @@ impl Workspace {
             home_visible, home, library, link_modifier: false,
             quick_open: None, start_blank,
             rendered_home_visible: home_visible,
+            layout_preview: None,
             sidebar_motion: None,
             focus_mode: Default::default(),
             home_slide: None,
@@ -1801,10 +1803,23 @@ impl Workspace {
             PopupPlacement::BelowRight, menu, reduced)).with_priority(5).into_any_element())
     }
 
+    fn preview_blank(&self) -> bool {
+        // 从主页切入精简才会新建白纸。已经打开的空文件夹沿用原工作区的空页。
+        self.layout_preview == Some(true) && (self.home_visible || self.start_blank)
+    }
+
+    fn compact_layout(&self, settings: &Settings) -> bool {
+        self.layout_preview.unwrap_or(settings.compact_mode)
+    }
+
+    fn preparing_blank(&self) -> bool {
+        self.preview_blank() || (self.layout_preview.is_none() && self.start_blank) || !self.opening.is_empty()
+    }
+
     fn render_tabs(&mut self, theme: &Theme, page_title_opacity: f32, layout: TabRailLayout, cx: &mut Context<Self>) -> impl IntoElement {
         let bar = self.tab_rail(layout, cx);
         // 异步创建白纸的第一帧还没有文档，避免先单独闪出一个加号。
-        let starting_blank = self.comparison.items.is_empty() && (self.start_blank || !self.opening.is_empty());
+        let starting_blank = self.comparison.items.is_empty() && self.preparing_blank();
         if starting_blank || self.awaiting_first_title(cx).is_some() {
             // 只去掉标签、加号和凸起轮廓，保留正文位置与精简模式的窗口拖动区。
             self.surface.clear();
@@ -2126,7 +2141,7 @@ impl Workspace {
 
     fn sidebar_frame(&mut self, visible: bool, full_width: f32, window: &Window) -> motion::SidebarFrame {
         let now = Instant::now();
-        if self.home_visible {
+        if self.rendered_home_visible {
             let slide = self.home_slide.get_or_insert_with(|| home::SidebarSlide::new(visible, now));
             let frame = slide.advance(visible, full_width, self.explorer.reduce_motion, now);
             if frame.progress != f32::from(visible) { window.request_animation_frame(); }
@@ -2146,7 +2161,7 @@ impl Workspace {
             spring.step(elapsed.as_secs_f32());
         }
         // 编辑区一旦占满目标宽度就停止，不再为裁剪区外的回弹重画正文。
-        if reduced || (!visible && spring.p[0] <= 0.0) || (!self.home_visible && visible && spring.p[0] >= 1.0) {
+        if reduced || (!visible && spring.p[0] <= 0.0) || (visible && spring.p[0] >= 1.0) {
             spring.snap();
         }
         if spring.running() {
@@ -2211,7 +2226,7 @@ fn insert_code_block(buffer: &mut DocumentHost, cx: &mut Context<DocumentHost>) 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::frame_profile::frame_begin();
-        self.sync_compact_workspace(window, cx);
+        if self.layout_preview.is_none() { self.sync_compact_workspace(window, cx); }
         match crate::frame_profile::autoscroll_step() {
             Some(true) => window.on_next_frame(|window, cx| {
                 crate::frame_profile::input();
@@ -2237,9 +2252,12 @@ impl Render for Workspace {
             }
         }
         let reduced = self.explorer.reduce_motion;
+        let page = self.displayed_page(cx);
+        let show_home = page == WorkspacePage::Home;
         // 页面已经切换才开始淡入；不保留旧视图，也不参与打开、焦点或正文绘制。
-        if self.rendered_home_visible != self.home_visible {
-            self.rendered_home_visible = self.home_visible;
+        if self.rendered_home_visible != show_home {
+            self.rendered_home_visible = show_home;
+            self.home.update(cx, |home, cx| home.set_active(show_home, cx));
             self.page_title_started = (!reduced).then(Instant::now);
             // 切页按当前显隐和完整宽度绘制，不续播上一页的侧栏收放。
             self.sidebar_motion = None;
@@ -2264,10 +2282,10 @@ impl Render for Workspace {
             || self.tabs.iter().any(|tab| tab.hover.running() || tab.close_hover.running()
                 || tab.active_color.running() || tab.hidden_hover.running());
         let theme = Theme::ui(cx);
-        let settings = cx.global::<Settings>().clone();
+        let mut settings = cx.global::<Settings>().clone();
+        settings.compact_mode = self.compact_layout(&settings);
         let locale = crate::ui::toolbar_i18n::ToolbarLocale::current(cx);
         let ui_font = Some(settings.string("uiFontFamily")).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| crate::theme::ui_font_family().into());
-        let page = self.startup.page(self.home_visible, self.tab().map(|tab| tab.mode));
         let mode = if let WorkspacePage::Document(mode) = page { Some(mode) } else { None };
         let waiting = page == WorkspacePage::Waiting;
         let focus = self.focus_frame(&settings, window, cx);
@@ -2295,20 +2313,23 @@ impl Render for Workspace {
         self.sync_navigation(window, cx);
         let outline_visible = self.outline_visible(cx);
         let status=self.document().map(|document|document.read(cx).status().clone());
-        let compact_doc = !self.home_visible && !mini && settings.compact_mode;
-        let sidebar_visible = if self.home_visible {
+        let compact_doc = !show_home && !mini && settings.compact_mode;
+        let sidebar_visible = if show_home {
             settings.show_home_sidebar
         } else {
             self.explorer.sidebar_visible(&settings)
         };
         let mut view_menu = ViewMenuState::from_settings(&settings);
         view_menu.sidebar_visible = sidebar_visible;
-        view_menu.mode = mode;
+        let chrome_mode = mode.or_else(|| self.preview_blank().then_some(settings.default_mode));
+        view_menu.mode = chrome_mode;
         view_menu.editing_locked = status.as_ref().is_some_and(|status| status.editing_locked);
         view_menu.split_available = self.active_pair().is_none();
         view_menu.outline_visible = outline_visible;
         #[cfg(target_os = "macos")]
-        if cx.try_global::<crate::LastActiveWorkspace>().is_some_and(|active| active.0 == window.window_handle()) {
+        if self.layout_preview.is_none()
+            && cx.try_global::<crate::LastActiveWorkspace>().is_some_and(|active| active.0 == window.window_handle())
+        {
             view_menu.sync_native(cx);
         }
         // 精简模式将文档标签和顶栏按钮排在同一行，保留连体圆角卡片。
@@ -2364,7 +2385,7 @@ impl Render for Workspace {
         });
         let tab_layout = if compact_doc {
             let left_inset = (Chrome::compact_left_width(compact_sidebar_width, window) - compact_sidebar_width).max(0.0);
-            let right_width = Chrome::compact_right_width(update_state.is_some(), mode.is_some(), window);
+            let right_width = Chrome::compact_right_width(update_state.is_some(), chrome_mode.is_some(), window);
             TabRailLayout {
                 height: tab_rail_height,
                 left_pad: left_inset + 18.0,
@@ -2416,7 +2437,7 @@ impl Render for Workspace {
                 });
                 self.home.clone().into_any_element()
             }
-            WorkspacePage::Empty if self.quick_open.is_some() || self.start_blank || !self.opening.is_empty() => {
+            WorkspacePage::Empty if self.quick_open.is_some() || self.preparing_blank() => {
                 div().size_full().into_any_element()
             }
             WorkspacePage::Empty => self.render_empty(&theme, page_title_opacity, cx).into_any_element(),

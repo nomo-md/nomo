@@ -737,6 +737,14 @@ impl SettingsWindow {
 
     fn render_item(&mut self, item: &'static Item, theme: &Theme, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
         if matches!(item.control, Control::ThemePicker) { return self.render_theme_picker(theme, viewport, cx); }
+        if item.key == "compactMode" {
+            let available = (card_inner_width(viewport) - 2.0).max(0.0);
+            let current = cx.global::<Settings>().compact_mode;
+            let choices = super::interface_layout::choices(current, available, theme, cx, move |compact, _, cx| {
+                Settings::set(cx, item.key, Value::Bool(compact));
+            });
+            return div().flex_none().flex().justify_center().p(px(16.0)).child(choices).into_any_element();
+        }
         let locale = ToolbarLocale::current(cx);
         let compact = f32::from(viewport.width) <= COMPACT_WIDTH || item.key == "documentNavigationLayout";
         let note = match &item.support {
@@ -845,6 +853,7 @@ impl SettingsWindow {
             || group_title.to_lowercase().contains(query)
             || item.key.to_lowercase().contains(query)
             || locale.app_text(item.label).to_lowercase().contains(query)
+            || (item.key == "compactMode" && locale.app_text("menu.compactMode").to_lowercase().contains(query))
             || (!item.description.is_empty() && locale.app_text(item.description).to_lowercase().contains(query))
         {
             return true;
@@ -1262,5 +1271,30 @@ impl Render for SettingsWindow {
         #[cfg(target_os = "linux")]
         { root = root.children(window_chrome::resize_edges(window)); }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_layout_search_finds_both_choices_and_the_menu_name() {
+        let locale = ToolbarLocale::fallback();
+        let Page::Groups(general) = CATEGORIES[0].page else { panic!("expected general settings") };
+        assert_eq!(general[0].title, "settings.interfaceLayout.label");
+        assert_eq!(general[0].items.len(), 1);
+        assert_eq!(general[1].title, "settings.group.basics");
+        assert_eq!(general[1].items[0].key, "restoreSessionOnStartup");
+        let layout = &general[0].items[0];
+        assert_eq!(layout.key, "compactMode");
+        for query in ["界面布局", "经典界面", "精简界面", "精简模式"] {
+            assert!(SettingsWindow::item_matches(layout, locale.app_text(general[0].title), "", query, locale), "{query}");
+        }
+
+        let Page::Groups(editor) = CATEGORIES[1].page else { panic!("expected editor settings") };
+        let writing = editor.iter().find(|group| group.title == "settings.group.writingModes").unwrap();
+        assert!(writing.items.iter().any(|item| item.key == "focusMode"));
+        assert!(!editor.iter().flat_map(|group| group.items).any(|item| item.key == "compactMode"));
     }
 }

@@ -58,10 +58,17 @@ const fn group(title: &'static str, items: &'static [Item]) -> Group {
     Group { title, badge: "", items }
 }
 
+pub(super) const INTERFACE_LAYOUTS: &[(bool, &str); 2] = &[
+    (false, "settings.interfaceLayout.classic"),
+    (true, "settings.interfaceLayout.compact"),
+];
+
 pub const CATEGORIES: &[Category] = &[
     Category {
         title: "settings.category.general", icon: IconName::Settings2,
-        page: Page::Groups(&[group("settings.group.basics", &[
+        page: Page::Groups(&[group("settings.interfaceLayout.label", &[
+            item("compactMode", "settings.interfaceLayout.label", "", Control::BoolSegments(INTERFACE_LAYOUTS), Support::Full),
+        ]), group("settings.group.basics", &[
             item("restoreSessionOnStartup", "settings.restoreSessionOnStartup.label", "settings.restoreSessionOnStartup.description", Control::BoolSegments(&[
                 (false, "settings.restoreSessionOnStartup.choice.home"),
                 (true, "settings.restoreSessionOnStartup.choice.restore"),
@@ -81,7 +88,6 @@ pub const CATEGORIES: &[Category] = &[
                 item("typographyEnabled", "settings.typographyEnabled.label", "settings.typographyEnabled.description", Control::Toggle, Support::Full),
             ]),
             group("settings.group.writingModes", &[
-                item("compactMode", "settings.compactMode.label", "settings.compactMode.description", Control::Toggle, Support::Full),
                 item("focusMode", "settings.focusMode.label", "settings.focusMode.description", Control::Toggle, Support::Full),
             ]),
             group("settings.group.editor", &[

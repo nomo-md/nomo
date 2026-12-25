@@ -1,5 +1,5 @@
 //! 原生确认框；只持有提示文字，通过 GPUI PromptHandle 返回选择并恢复焦点。
-use super::{components::{IconName, icon, tooltip}, motion, popup::reduced_motion, toolbar_i18n::{ToolbarLocale, UiMessage}};
+use super::{components::{ButtonKind, IconName, button, icon, tooltip}, motion, popup::reduced_motion, toolbar_i18n::{ToolbarLocale, UiMessage}};
 use crate::{settings::Settings, theme::Theme};
 use gpui::{
     App, AppContext, Context, EventEmitter, FocusHandle, Focusable, Global,
@@ -22,7 +22,10 @@ pub(crate) enum SaveChoice { Save, Discard, Cancel }
 #[derive(Clone, Copy)]
 pub(crate) enum DeleteChoice { Delete, SaveCopies, Cancel }
 
+type LayoutPreview = Box<dyn Fn(&bool, &mut Window, &mut App)>;
+
 enum DialogKind {
+    InterfaceLayout(LayoutPreview),
     Unsaved(UiMessage),
     Delete { path: SharedString, directory: bool, dirty: Vec<String> },
     Message { keys: Vec<char>, destructive: bool },
@@ -32,6 +35,7 @@ enum DialogKind {
 impl DialogKind {
     fn mnemonic(&self, index: usize) -> Option<char> {
         match self {
+            Self::InterfaceLayout(_) => None,
             Self::Unsaved(_) => ['s', 'd', 'c'].get(index).copied(),
             Self::Delete { dirty, .. } if dirty.is_empty() => ['d', 'c'].get(index).copied(),
             Self::Delete { .. } => ['d', 's', 'c'].get(index).copied(),
@@ -70,6 +74,23 @@ pub(crate) fn init(cx: &mut App) {
         let view = cx.new(|cx| Confirmation::new(kind, level, title, message, actions, cx));
         handle.with_view(view, window, cx)
     });
+}
+
+pub(super) fn choose_interface_layout(preview: LayoutPreview, window: &mut Window, cx: &mut App)
+    -> impl Future<Output = Option<bool>> + use<>
+{
+    let response = if window.has_active_prompt() { None } else {
+        let locale = ToolbarLocale::current(cx);
+        let mut buttons = super::settings_schema::INTERFACE_LAYOUTS.map(|(_, key)| PromptButton::new(locale.app_text(key))).to_vec();
+        // Esc 独立于两种选择，取消时不写入任何界面偏好。
+        buttons.push(PromptButton::cancel(locale.text("cancel")));
+        cx.global_mut::<NextPrompt>().0 = Some(DialogKind::InterfaceLayout(preview));
+        Some(window.prompt(PromptLevel::Info, locale.app_text("interfaceLayout.title"), None, &buttons, cx))
+    };
+    async move {
+        let index = response?.await.ok()?;
+        super::settings_schema::INTERFACE_LAYOUTS.get(index).map(|&(compact, _)| compact)
+    }
 }
 
 pub(super) fn message<const N: usize>(
@@ -194,6 +215,7 @@ impl Confirmation {
         let release_notes=match &kind {DialogKind::Secondary(dialog)=>dialog.notes.as_deref().map(secondary::parse_notes).unwrap_or_default(),_=>Vec::new()};
         let keyboard_choice = Some(match &kind {
             DialogKind::Secondary(dialog) => dialog.default_control(),
+            DialogKind::InterfaceLayout(_) => usize::from(cx.global::<Settings>().compact_mode),
             DialogKind::Delete { .. } => actions.iter().position(PromptButton::is_cancel).unwrap_or(0),
             _ => 0,
         });
@@ -283,6 +305,7 @@ impl Confirmation {
                 order
             }
             DialogKind::Secondary(dialog) => self.secondary_controls(dialog),
+            DialogKind::InterfaceLayout(_) => (0..super::settings_schema::INTERFACE_LAYOUTS.len()).collect(),
             DialogKind::Message { .. } => (0..self.actions.len()).collect(),
         }
     }
@@ -343,7 +366,7 @@ impl Confirmation {
                             None => 0,
                         };
                         self.show_focus = true;
-                        self.keyboard_choice = Some(order[next]);
+                        self.highlight(order[next], window, cx);
                         self.reveal_secondary_focus();
                         cx.notify();
                         // PromptHandle 中的独立提示视图需同时使窗口失效，空闲时 Tab 也要立即显示焦点。
@@ -362,6 +385,45 @@ impl Confirmation {
         // 提示框独占键盘，快捷键和普通字符都不能继续送往背后的编辑器。
         window.prevent_default();
         cx.stop_propagation();
+    }
+
+    fn highlight(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keyboard_choice == Some(index) { return; }
+        self.keyboard_choice = Some(index);
+        if let DialogKind::InterfaceLayout(preview) = &self.kind {
+            preview(&super::settings_schema::INTERFACE_LAYOUTS[index].0, window, cx);
+        }
+    }
+
+    fn interface_panel(&self, theme: &Theme, available: f32, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let locale = ToolbarLocale::current(cx);
+        let width = (available - 54.0).clamp(0.0, super::interface_layout::WIDTH);
+        // 鼠标和方向键共用预览，只有确认才结束弹窗。
+        let select = cx.listener(|dialog, compact: &bool, window, cx| {
+            if dialog.closing.is_some() { return; }
+            dialog.highlight(usize::from(*compact), window, cx);
+            window.refresh();
+            cx.notify();
+        });
+        let start = button("interface-layout-start", locale.app_text("interfaceLayout.start"), None, ButtonKind::Primary, theme)
+            .flex_none().min_w(px(96.)).h(px(34.)).justify_center()
+            .on_click(cx.listener(|dialog, _, window, cx| {
+                cx.stop_propagation();
+                if let Some(index) = dialog.keyboard_choice { dialog.select(index, window, cx); }
+            }));
+        div().id("interface-layout-panel").w(px(width + 54.0)).flex().flex_col().items_center()
+            .px(px(26.0)).pt(px(25.0)).pb(px(20.0)).gap(px(20.0))
+            .bg(theme.surface).rounded(px(16.0)).border_1().border_color(theme.border)
+            .shadow(vec![theme.floating_shadow.clone()]).overflow_y_scroll()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(div().flex_none().text_size(px(20.0)).line_height(px(28.0))
+                .text_color(theme.heading).font_weight(gpui::FontWeight::SEMIBOLD).child(self.title.clone()))
+            .child(super::interface_layout::choices(self.keyboard_choice == Some(1), width, theme, cx,
+                move |compact, window, cx| select(&compact, window, cx)))
+            .child(div().flex_none().flex().w_full().items_center().justify_between().gap(px(12.0))
+                .child(div().min_w_0().text_size(px(12.0)).line_height(px(19.0)).text_color(theme.muted)
+                    .child(locale.app_text("interfaceLayout.hint")))
+                .child(start))
     }
 
     fn basic_panel(&self, theme: &Theme, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -418,7 +480,7 @@ impl Confirmation {
                     footer = footer.child(self.basic_action(index, role, theme, cx));
                 }
             }
-            DialogKind::Secondary(_) => unreachable!(),
+            DialogKind::InterfaceLayout(_) | DialogKind::Secondary(_) => unreachable!(),
         }
         panel.child(footer)
     }
@@ -487,6 +549,7 @@ impl Render for Confirmation {
         let ui_font = cx.global::<Settings>().string("uiFontFamily");
         let ui_font = if ui_font.trim().is_empty() { crate::theme::ui_font_family().to_owned() } else { ui_font };
         let panel = match &self.kind {
+            DialogKind::InterfaceLayout(_) => self.interface_panel(&theme, available_width.into(), cx),
             DialogKind::Secondary(dialog) => self.secondary_panel(dialog, &theme, viewport, cx),
             _ => self.basic_panel(&theme, cx),
         }.max_w(available_width)
@@ -500,7 +563,10 @@ impl Render for Confirmation {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|dialog, _, window, cx| { dialog.dismiss(window, cx); cx.stop_propagation(); }))
+            .on_click(cx.listener(|dialog, _, window, cx| {
+                if !matches!(dialog.kind, DialogKind::InterfaceLayout(_)) { dialog.dismiss(window, cx); }
+                cx.stop_propagation();
+            }))
             .child(panel)
     }
 }
@@ -546,6 +612,91 @@ mod tests {
         let delete_dirty = DialogKind::Delete { path: "draft.md".into(), directory: false, dirty: vec!["draft.md".into()] };
         assert_eq!([0, 1, 2].map(|index| delete_dirty.mnemonic(index)), [Some('d'), Some('s'), Some('c')]);
         assert_eq!(mnemonic_label("放弃修改", save.mnemonic(1)).as_ref(), "放弃修改 (D)");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn interface_layout_cards_wait_for_confirmation_and_escape_discards_the_preview() {
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+        let mut app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(Theme::light());
+            cx.set_global(Settings::default());
+            cx.set_global(motion::MotionPreference { reduced: true });
+            init(cx);
+        });
+        let (_, cx) = app.add_window_view(|_, _| Host);
+        for (saved, clicks, input, expected) in [
+            (false, &[true][..], "start", Some(true)),
+            (false, &[true, false], "start", Some(false)),
+            (true, &[false, true, false], "start", Some(false)),
+            (true, &[false], "escape", None),
+            (false, &[true], "escape", None),
+            (true, &[false], "enter", Some(false)),
+            (false, &[], "right enter", Some(true)),
+            (true, &[], "left enter", Some(false)),
+            (true, &[], "enter", Some(true)),
+            (false, &[], "enter", Some(false)),
+        ] {
+            let choice = std::rc::Rc::new(std::cell::Cell::new(None));
+            let size = cx.update(|window, cx| {
+                Settings::set_with(cx, "compactMode", saved.into(), false);
+                let response = choose_interface_layout(Box::new(|_, _, _| {}), window, cx);
+                let result = choice.clone();
+                cx.spawn(async move |_| result.set(Some(response.await))).detach();
+                window.viewport_size()
+            });
+            cx.run_until_parked();
+            cx.simulate_click(gpui::point(px(3.), px(3.)), Default::default());
+            assert!(cx.update(|window, _| window.has_active_prompt()));
+            if clicks.is_empty() && input == "enter" {
+                // 检查两张缩略图底部的提示背景，忽略弹窗淡入带来的透明度变化。
+                let center = size.width / 2.0;
+                let visible_hints = |window: &mut Window, cx: &mut App| {
+                    let hint_bg = Theme::ui(cx).heading;
+                    let quads = window.painted_quads();
+                    [-133., 133.].map(|dx| {
+                        let at = gpui::point(center + px(dx), size.height / 2.0 + px(32.)).scale(window.scale_factor());
+                        quads.iter().any(|q| q.bounds.contains(&at) && q.content_mask.bounds.contains(&at)
+                            && q.background.as_solid().is_some_and(|bg| bg.a > 0. && bg == hint_bg.opacity(bg.a)))
+                    })
+                };
+                assert_eq!(cx.update(visible_hints), [false, false]);
+                let x = center + px(if saved { -133. } else { 133. });
+                cx.simulate_mouse_move(gpui::point(x, size.height / 2.0), None, Default::default());
+                cx.run_until_parked();
+                assert_eq!(cx.update(visible_hints), [saved, !saved]);
+                cx.simulate_mouse_move(gpui::point(px(3.), px(3.)), None, Default::default());
+                cx.run_until_parked();
+                assert_eq!(cx.update(visible_hints), [false, false]);
+                assert_eq!(choice.get(), None);
+            }
+            for &compact in clicks {
+                let x = size.width / 2.0 + px(if compact { 133. } else { -133. });
+                cx.simulate_click(gpui::point(x, size.height / 2.0), Default::default());
+                cx.run_until_parked();
+                // 等过弹窗退出动画，防止把已经开始关闭的弹窗误判为仍可切换。
+                cx.executor().advance_clock(Duration::from_millis(200));
+                cx.run_until_parked();
+                assert!(cx.update(|window, cx| window.has_active_prompt() && cx.global::<Settings>().compact_mode == saved));
+                assert_eq!(choice.get(), None);
+            }
+            if input == "start" {
+                cx.simulate_click(gpui::point(size.width / 2.0 + px(209.), size.height / 2.0 + px(125.)), Default::default());
+            } else {
+                cx.simulate_keystrokes(input);
+            }
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            assert_eq!(choice.get(), Some(expected), "{clicks:?} {input}");
+            assert!(!cx.update(|window, _| window.has_active_prompt()));
+        }
     }
 
     #[cfg(any(windows, target_os = "macos"))]

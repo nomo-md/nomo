@@ -50,6 +50,7 @@ pub enum StatsMetric {
 
 pub(crate) const HOME_VIEW: &str = "homeView";
 pub(crate) const HOME_FOLDER_ROWS: &str = "homeFolderRows";
+pub(crate) const INTERFACE_LAYOUT_PROMPT_SHOWN: &str = "interfaceLayoutPromptShown";
 
 // 旧版分页面保存。时间精度只有秒，时间相同时优先用主页的选择。
 fn legacy_home_view(stored: &serde_json::Map<String, Value>) -> Option<Value> {
@@ -96,6 +97,7 @@ pub fn default_value(key: &str) -> Value {
         "homeSidebarHidden" | "sidebarHidden" => json!(false),
         "toolbarHidden" => json!(false),
         "compactMode" => json!(false),
+        INTERFACE_LAYOUT_PROMPT_SHOWN => json!(false),
         "focusMode" => json!(false),
         "outlineVisible" => json!(false),
         "documentNavigationLayout" => json!("right-outline"),
@@ -634,12 +636,49 @@ mod startup_tests {
     }
 
     #[test]
+    fn interface_layout_prompt_is_independent_of_existing_preferences() {
+        let new = Settings::from_config(None);
+        assert!(!new.bool(INTERFACE_LAYOUT_PROMPT_SHOWN));
+        assert!(!new.values.contains_key("compactMode"));
+        for existing in [None, Some(false), Some(true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let load = || Settings::from_config(Some(serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()));
+            write_setting_at(path.clone(), "fontSize", &json!(18), true).unwrap();
+            if let Some(compact) = existing {
+                write_setting_at(path.clone(), "compactMode", &json!(compact), true).unwrap();
+            }
+            assert!(!load().bool(INTERFACE_LAYOUT_PROMPT_SHOWN));
+            write_setting_at(path.clone(), INTERFACE_LAYOUT_PROMPT_SHOWN, &json!(true), true).unwrap();
+            let shown = load();
+            assert!(shown.bool(INTERFACE_LAYOUT_PROMPT_SHOWN));
+            assert_eq!(shown.values.get("compactMode").and_then(Value::as_bool), existing);
+            assert_eq!(shown.number("fontSize"), 18.);
+            write_setting_at(path.clone(), "compactMode", &json!(!shown.compact_mode), true).unwrap();
+            assert!(load().bool(INTERFACE_LAYOUT_PROMPT_SHOWN));
+        }
+    }
+
+    #[test]
+    fn interface_layout_saves_both_choices_in_the_existing_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for compact in [false, true, false] {
+            write_setting_at(path.clone(), "compactMode", &json!(compact), true).unwrap();
+            let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(config["app"]["settings"]["compactMode"]["value_json"], compact.to_string());
+            assert_eq!(Settings::from_config(Some(config)).compact_mode, compact);
+        }
+    }
+
+    #[test]
     fn startup_segments_preserve_boolean_preferences() {
         use crate::ui::settings_schema::{CATEGORIES, Control, Page};
 
         let Page::Groups(groups) = CATEGORIES[0].page else { panic!("expected general settings") };
-        let item = &groups[0].items[0];
         assert_eq!(CATEGORIES[0].title, "settings.category.general");
+        assert_eq!(groups[1].title, "settings.group.basics");
+        let item = &groups[1].items[0];
         assert_eq!(item.key, "restoreSessionOnStartup");
         let Control::BoolSegments(options) = item.control else { panic!("expected two startup buttons") };
         assert_eq!(options, &[

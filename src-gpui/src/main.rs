@@ -336,13 +336,18 @@ fn main() {
         }).detach();
         let mut paths = paths;
         paths.append(&mut open_state.borrow_mut().1);
+        // 只给直接启动的首窗安排提示。打开指定文件或目录时，留到下次直接启动。
+        let choose_layout = paths.is_empty() && !cx.global::<settings::Settings>().bool(settings::INTERFACE_LAYOUT_PROMPT_SHOWN);
         let opening = try_open_workspace(paths, cx);
         cx.spawn(async move |cx| {
-            if let Err(error) = opening.await {
-                app_data::show_error(&format!("打开窗口失败：{error}"));
-                cx.update(|cx| cx.quit());
-                return;
-            }
+            let handle = match opening.await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    app_data::show_error(&format!("打开窗口失败：{error}"));
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
             cx.update(|cx| {
                 #[cfg(windows)]
                 if let Err(error) = ui::tray::windows::install(cx) {
@@ -351,7 +356,11 @@ fn main() {
                 // 等待首窗时收到的系统请求仍交给首窗处理。
                 open_state.borrow_mut().0 = Some(cx.to_async());
                 let pending = std::mem::take(&mut open_state.borrow_mut().1);
-                if !pending.is_empty() { open_paths(pending, cx); }
+                if !pending.is_empty() {
+                    open_paths(pending, cx);
+                } else if choose_layout {
+                    let _ = handle.update(cx, Workspace::request_interface_layout);
+                }
                 #[cfg(windows)]
                 if let Some(mut instance)=instance {
                     let mut receiver=instance.receiver.take().expect("instance receiver");

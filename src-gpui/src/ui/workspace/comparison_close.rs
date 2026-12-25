@@ -570,6 +570,132 @@ mod tests {
         });
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn interface_layout_previews_home_and_paper_without_opening_a_document() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        app.update(|cx| {
+            dialogs::init(cx);
+            Settings::set_with(cx, "restoreSessionOnStartup", false.into(), false);
+        });
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        let path = crate::settings::config_path().unwrap();
+        for saved in [false, true] {
+            // 第二轮从已创建的精简白纸开始，检查专注模式只影响写作页。
+            cx.update(|_, cx| Settings::set_with(cx, "focusMode", saved.into(), false));
+            for confirm in [false, true] {
+                let original = view.update(cx, |w, _| w.document());
+                let size = cx.update(|win, cx| {
+                    view.update(cx, |w, cx| w.request_interface_layout(win, cx));
+                    win.viewport_size()
+                });
+                cx.run_until_parked();
+                let config = std::fs::read(&path).unwrap();
+                for compact in [!saved, saved, !saved] {
+                    let x = size.width / 2.0 + px(if compact { 133. } else { -133. });
+                    cx.simulate_click(gpui::point(x, size.height / 2.0), Default::default());
+                    cx.run_until_parked();
+                    cx.update(|window, cx| view.update(cx, |w, cx| {
+                        assert!(window.has_active_prompt());
+                        assert_eq!(w.rendered_home_visible, !compact);
+                        assert_eq!(w.home_visible, !saved);
+                        assert_eq!(w.document(), original);
+                        assert_eq!(w.tabs.len(), usize::from(saved));
+                        let settings = cx.global::<Settings>().clone();
+                        assert_eq!(settings.compact_mode, saved);
+                        assert_eq!(w.focus_frame(&settings, window, cx).active, compact && settings.focus_mode);
+                    }));
+                    assert_eq!(std::fs::read(&path).unwrap(), config);
+                }
+                if confirm {
+                    cx.simulate_click(gpui::point(size.width / 2.0 + px(209.), size.height / 2.0 + px(125.)), Default::default());
+                } else {
+                    cx.simulate_keystrokes("escape");
+                }
+                cx.run_until_parked();
+                cx.executor().advance_clock(Duration::from_millis(200));
+                cx.run_until_parked();
+                assert!(!cx.update(|window, _| window.has_active_prompt()));
+                let compact = if confirm { !saved } else { saved };
+                view.update(cx, |w, cx| {
+                    assert_eq!(w.layout_preview, None);
+                    assert_eq!(w.home_visible, !compact);
+                    assert_eq!(w.rendered_home_visible, !compact);
+                    assert_eq!(cx.global::<Settings>().compact_mode, compact);
+                    if compact { assert!(w.is_blank_page(cx)); }
+                    if !confirm { assert_eq!(w.document(), original); }
+                });
+                if !confirm { assert_eq!(std::fs::read(&path).unwrap(), config); }
+                assert_eq!(Settings::load().compact_mode, compact);
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn interface_layout_preserves_an_empty_folder_during_preview_and_confirmation() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        app.update(dialogs::init);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(vec![path.clone()]), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|win, cx| view.update(cx, |w, cx| w.request_interface_layout(win, cx)));
+        cx.run_until_parked();
+        for key in ["right", "enter"] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            view.update(cx, |w, cx| {
+                assert_eq!(w.tree.as_ref().unwrap().root, path);
+                assert_eq!(w.displayed_page(cx), WorkspacePage::Empty);
+                assert!(w.tabs.is_empty() && !w.preparing_blank());
+                assert!(w.compact_layout(cx.global::<Settings>()));
+                assert_eq!(cx.global::<Settings>().compact_mode, key == "enter");
+            });
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn interface_layout_previews_the_same_draft_and_restores_its_position_on_escape() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        app.update(|cx| {
+            dialogs::init(cx);
+            Settings::set_with(cx, "compactMode", true.into(), false);
+            Settings::set_with(cx, "restoreSessionOnStartup", false.into(), false);
+        });
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.simulate_keystrokes("a");
+        let (draft, top) = view.update(cx, |w, _| (w.document().unwrap(), w.outline_ui.bounds.get().unwrap().top()));
+        cx.update(|win, cx| view.update(cx, |w, cx| w.request_interface_layout(win, cx)));
+        cx.run_until_parked();
+        for (key, compact) in [("left", false), ("right", true), ("left", false), ("escape", true)] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            view.update(cx, |w, cx| {
+                assert!(!w.rendered_home_visible);
+                assert_eq!(w.document().unwrap(), draft);
+                assert_eq!(draft.read(cx).status().byte_length, 1);
+                assert!(cx.global::<Settings>().compact_mode);
+                let y = w.outline_ui.bounds.get().unwrap().top();
+                if compact { assert_eq!(y, top); } else { assert!(y > top); }
+            });
+        }
+        cx.simulate_keystrokes("b");
+        view.update(cx, |_, cx| assert_eq!(draft.read(cx).status().byte_length, 2));
+    }
+
     #[test]
     fn compact_start_without_restore_waits_for_the_first_paragraph() {
         let Some(mut app) = isolated_workspace_app() else { return; };
