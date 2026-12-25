@@ -10,6 +10,8 @@ const FADE: Duration = Duration::from_millis(90);
 #[derive(Default)]
 pub(super) struct TableMotion {
     anchor: Option<(usize, f32)>,
+    visibility: ScalarMotion,
+    edges: ScalarMotion,
     expansion: ScalarMotion,
     grip: Option<Grip>,
 }
@@ -48,6 +50,21 @@ impl Grip {
 }
 
 impl TableMotion {
+    // 只有从隐藏变成可见时才播放入场。表格在原文中的字节位置不是入场标志。
+    pub fn visibility(&mut self, visible: bool, paused: bool, reduced: bool) -> (f32, f32) {
+        if reduced {
+            self.visibility = ScalarMotion::settled(visible);
+        } else {
+            self.visibility.set(visible, false, if visible { Duration::from_millis(150) } else { FADE });
+        }
+        if paused && !reduced {
+            self.edges.set(false, false, FADE);
+        } else {
+            self.edges = ScalarMotion::settled(!paused);
+        }
+        (self.visibility.value(), self.edges.value())
+    }
+
     pub fn toolbar(&mut self, table: usize, zoom: f32, expanded: bool, reduced: bool) -> f32 {
         if self.anchor != Some((table, zoom)) || reduced {
             self.anchor = Some((table, zoom));
@@ -84,7 +101,7 @@ impl TableMotion {
     }
 
     pub fn running(&self) -> bool {
-        self.expansion.running() || self.grip.as_ref().is_some_and(|g|
+        self.visibility.running() || self.edges.running() || self.expansion.running() || self.grip.as_ref().is_some_and(|g|
             g.visibility.running() || g.start != g.target.center && g.since.elapsed() < SLIDE)
     }
 }
@@ -114,6 +131,19 @@ mod tests {
         assert_eq!(g.position(mid + SLIDE), 20.0);
         g.retarget(row(3), mid, true);
         assert_eq!(g.position(mid), 140.0);
+    }
+
+    #[test]
+    fn table_toolbar_does_not_reenter_when_a_source_offset_changes() {
+        let mut m = TableMotion::default();
+        m.toolbar(10, 1.0, false, false);
+        assert_eq!(m.visibility(true, false, true), (1.0, 1.0));
+        m.toolbar(11, 1.0, false, false);
+        assert_eq!(m.visibility(true, false, false), (1.0, 1.0));
+        assert!(!m.running());
+        assert_eq!(m.visibility(true, true, true), (1.0, 0.0));
+        assert_eq!(m.visibility(false, true, true), (0.0, 0.0));
+        assert!(!m.running());
     }
 
     #[test]

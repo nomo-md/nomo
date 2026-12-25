@@ -34,6 +34,49 @@ fn assert_position(view: &Entity<NomoMark>, cx: &mut VisualTestContext, at: usiz
 }
 
 #[test]
+fn table_controls_follow_the_caret_while_typing_and_composing() {
+    let source = "pre\n\n| A | B |\n| --- | --- |\n| one | two |\n\nend";
+    let table = source.find('|').unwrap();
+    for (at, in_cell) in [(3, false), (source.find("one").unwrap()+1, true), (source.len(), false)] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, source, at);
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            // 在渲染回调外检查每一步的最终状态，禁止向不存在的绘制帧申请动画。
+            cx.set_global(crate::ui::motion::MotionPreference { reduced: true });
+            v.bounds = Some(Bounds::new(point(px(0.), px(0.)), size(px(720.), px(600.))));
+            v.prepare_layout(720., window, cx);
+            v.table_ui.get_or_insert_with(Default::default).hover = Some(table_handles::Hit {
+                table, row: 1, column: 0, zone: table_handles::Zone::Handle(table_controls::Axis::Row),
+            });
+            assert!(v.table_controls(window, cx).is_some());
+            assert!(v.table_ready(table));
+            let check = |v: &mut NomoMark, window: &mut Window, cx: &mut Context<NomoMark>| {
+                v.prepare_layout(720., window, cx);
+                assert_eq!(v.table_controls(window, cx).is_some(), in_cell);
+                v.update_table_hover(window.mouse_position(), window, cx);
+                let ui = v.table_ui.as_ref().unwrap();
+                assert!(ui.paused() && ui.hover.is_none());
+                assert_eq!(ui.area.is_some(), in_cell);
+                if let Some(area) = &ui.area { assert_eq!(area.hit.zone, table_handles::Zone::Body); }
+            };
+            v.replace_text_in_range(None, "7", window, cx);
+            check(v, window, cx);
+            v.command(EditIntent::Backspace, cx);
+            check(v, window, cx);
+            assert_eq!(v.host.parsed.source.as_ref(), source);
+            v.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            assert!(v.host.interaction.composing);
+            check(v, window, cx);
+            assert!(!v.table_ready(table));
+            v.replace_text_in_range(None, "你", window, cx);
+            assert!(!v.host.interaction.composing);
+            check(v, window, cx);
+            assert_eq!(v.table_ready(table), in_cell);
+        }));
+    }
+}
+
+#[test]
 fn table_typing_spaces_survive_each_layout() {
     for (prefix, suffix, text) in [
         ("|", "  | B |\n| --- | --- |\n|  |  |\n", "A B C"),

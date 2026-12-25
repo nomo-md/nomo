@@ -12,6 +12,28 @@ pub(super) struct TableUi {
     pub area: Option<Area>,
     pub drag: Option<Press>,
     pub motion: TableMotion,
+    // 淡出期间只保留上一帧的几何，不让旧表格参与命中或编辑。
+    pub fading: Option<Box<Area>>,
+    paused_at: Option<Point<Pixels>>,
+}
+
+impl TableUi {
+    pub fn pause(&mut self, position: Point<Pixels>) {
+        if self.drag.is_none() {
+            self.paused_at = Some(position);
+            self.hover = None;
+        }
+    }
+
+    pub fn paused(&self) -> bool { self.paused_at.is_some() }
+
+    // 只有真实移动能恢复悬停。排版、滚动和同坐标的鼠标事件都不能解除。
+    fn resume_on_move(&mut self, position: Point<Pixels>) -> bool {
+        if self.paused_at.is_none_or(|at| at == position) { return false; }
+        self.paused_at = None;
+        self.fading = None;
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -250,9 +272,9 @@ impl Area {
             .tooltip(tooltip(label)).on_hover(|_, window, _| window.refresh())
             .cursor(if movable { CursorStyle::OpenHand } else { CursorStyle::PointingHand })
             .on_mouse_down(MouseButton::Left, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                if !view.table_ready(table) || view.table_ui.as_ref().is_some_and(|ui| ui.paused()) { return; }
                 cx.stop_propagation();
                 window.prevent_default();
-                if !view.table_ready(table) { return; }
                 window.focus(&view.focus, cx);
                 let identity = view.host.parsed.identity.clone();
                 if let Some(ui) = &mut view.table_ui {
@@ -261,9 +283,10 @@ impl Area {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                if !view.table_ready(table) || view.table_ui.as_ref().is_some_and(|ui| ui.paused()) { return; }
                 cx.stop_propagation();
                 window.prevent_default();
-                if view.table_ready(table) && view.select_table_axis(axis, index, false, cx) {
+                if view.select_table_axis(axis, index, false, cx) {
                     view.open_table_handle_menu(event.position, window, cx);
                 }
             }))
@@ -321,6 +344,9 @@ impl NomoMark {
                     v.track_table_drag(event.position, cx);
                     cx.stop_propagation();
                 } else if event.pressed_button.is_none() {
+                    if v.table_ui.as_mut().is_some_and(|ui| ui.resume_on_move(event.position)) {
+                        cx.notify();
+                    }
                     v.update_table_hover(event.position, window, cx);
                 }
             });
@@ -343,7 +369,7 @@ impl NomoMark {
             if !window.is_window_active() { self.end_drag(); cx.notify(); }
             return;
         }
-        if self.table_size_picker || self.context_menu.is_some() { return; }
+        if ui.paused() || self.table_size_picker || self.context_menu.is_some() { return; }
         let hit = self.content_bounds().and_then(|bounds| {
             if !window.is_window_hovered() || !window.is_window_active() { return None; }
             let x = f32::from(position.x - bounds.left());
@@ -457,6 +483,20 @@ mod tests {
             zoom: 1.0, available: 500.0, header: true, movable: true, selected: None,
             hit: Hit { table: 10, row: 2, column: 1, zone: Zone::Body },
         }
+    }
+
+    #[test]
+    fn table_hover_waits_for_a_real_pointer_move_after_typing() {
+        let pointer = point(px(110.0), px(120.0));
+        let mut ui = TableUi { hover: Some(area().hit), ..Default::default() };
+        ui.pause(pointer);
+        assert!(ui.hover.is_none());
+        assert!(ui.paused());
+        ui.pause(pointer);
+        assert!(!ui.resume_on_move(pointer));
+        assert!(ui.paused());
+        assert!(ui.resume_on_move(pointer + point(px(1.0), px(0.0))));
+        assert!(!ui.paused());
     }
 
     #[test]

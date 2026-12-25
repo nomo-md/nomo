@@ -561,7 +561,11 @@ impl NomoMark {
         } else {
             self.host.queue_template_edit(result.edits, result.selection, group, result.template_update)?;
         }
-        self.table_ui = None;
+        // 编辑后重算目标。保留键入时的悬停抑制和动画，避免退格逐次重播。
+        if let Some(ui) = &mut self.table_ui {
+            ui.hover = None;
+            ui.drag = None;
+        }
         self.table_size_picker = false;
         self.code_language = None;
         self.code_copy = None;
@@ -2800,11 +2804,12 @@ impl EntityInputHandler for NomoMark {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         #[cfg(feature = "automation")]
         crate::frame_profile::input();
+        if let Some(ui) = &mut self.table_ui { ui.pause(window.mouse_position()); }
         self.replace_ime(range, text, None, false, cx);
     }
     fn replace_and_mark_text_in_range(
@@ -2812,11 +2817,12 @@ impl EntityInputHandler for NomoMark {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         #[cfg(feature = "automation")]
         crate::frame_profile::input();
+        if let Some(ui) = &mut self.table_ui { ui.pause(window.mouse_position()); }
         self.replace_ime(range, text, selected, true, cx);
     }
     fn bounds_for_range(
