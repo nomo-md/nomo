@@ -659,8 +659,8 @@ mod platform {
         let lower = word.to_lowercase();
         let chars: Vec<char> = lower.chars().collect();
         let mut out = Vec::new();
-        let mut try_push = |cand: String| {
-            if dict.words.contains(&cand) && !out.contains(&cand) {
+        let try_push = |out: &mut Vec<String>, cand: String| {
+            if out.len() < limit && dict.words.contains(&cand) && !out.contains(&cand) {
                 out.push(cand);
             }
         };
@@ -672,11 +672,11 @@ mod platform {
                     s.push(c);
                 }
             }
-            try_push(s);
+            try_push(&mut out, s);
             if i + 1 < chars.len() {
                 let mut t = chars.clone();
                 t.swap(i, i + 1);
-                try_push(t.into_iter().collect());
+                try_push(&mut out, t.into_iter().collect());
             }
             if out.len() >= limit {
                 return out;
@@ -690,7 +690,7 @@ mod platform {
                 }
                 let mut t = chars.clone();
                 t[i] = c;
-                try_push(t.into_iter().collect());
+                try_push(&mut out, t.into_iter().collect());
                 if out.len() >= limit {
                     return out;
                 }
