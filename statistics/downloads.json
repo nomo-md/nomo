@@ -1,24 +1,24 @@
 {
   "github": {
-    "count": 16635,
-    "observedAt": "2026-12-25T18:52:22Z",
+    "count": 16783,
+    "observedAt": "2026-12-26T06:18:01Z",
     "platforms": {
-      "windows": 14234,
-      "macos": 1676,
-      "linux": 725,
+      "windows": 14365,
+      "macos": 1684,
+      "linux": 734,
       "other": 0
     },
     "releaseCount": 40,
     "assetCount": 192
   },
   "atomgit": {
-    "repositoryCount": 0,
-    "observedAt": "2026-12-25T18:52:23Z",
+    "repositoryCount": 357,
+    "observedAt": "2026-12-26T06:18:03Z",
     "dataThrough": "2026-12-25"
   },
   "statuses": {
     "github": "ok",
     "atomgit": "ok"
   },
-  "updatedAt": "2026-12-25T18:52:23Z"
+  "updatedAt": "2026-12-26T06:18:03Z"
 }
