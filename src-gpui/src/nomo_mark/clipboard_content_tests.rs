@@ -329,3 +329,25 @@ fn paste_autolink_recognizes_bare_urls_in_share_text_without_breaking_markdown()
     assert_eq!(single_url("  https://b23.tv/AbCdEfG  "), Some("https://b23.tv/AbCdEfG"));
     assert_eq!(single_url(bilibili), None);
 }
+
+#[test]
+fn web_paste_code_keeps_literal_html_but_removes_highlighting() {
+    let highlighted = r#"<pre><code><span style="color:red">if</span> a &lt; b:<br>    print("&lt;span&gt;&amp;&lt;/span&gt;")</code></pre>"#;
+    let plain = "if a < b:\n    print(\"<span>&</span>\")";
+    assert_eq!(from_rich_clipboard(plain, highlighted), format!("```\n{plain}\n```"));
+    assert_eq!(from_html("<p>执行 <code><span>git</span> status</code></p>"), "执行 `git status`");
+    assert_eq!(from_html("<pre><code>```\n</code></pre>"), "````\n```\n````");
+}
+
+#[test]
+fn web_paste_list_code_stays_in_the_same_step() {
+    let input = concat!(
+        r#"<ol start="10"><li><p>安装依赖</p><pre><code><span>pip</span> install requests"#,
+        "\n    # test\n</code></pre><p>确认版本</p></li><li>运行示例</li></ol>"
+    );
+    let md = from_html(input);
+    assert_eq!(md, "10. 安装依赖\n\n    ```\n    pip install requests\n        # test\n    ```\n\n    确认版本\n11. 运行示例");
+    assert_eq!(html(&md), input.replace("<span>pip</span>", "pip").replace("<li>运行示例", "<li><p>运行示例</p>"));
+    assert_eq!(from_html("<ul><li><pre>one<br>two</pre></li><li>end</li></ul>"),
+        "- ```\n  one\n  two\n  ```\n- end");
+}

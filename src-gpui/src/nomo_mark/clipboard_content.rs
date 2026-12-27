@@ -484,6 +484,24 @@ struct HtmlList {
     item_para_closed: bool,
 }
 
+// 输入已经过 sanitize_html。先去掉高亮标签，再解码一次，避免误删代码里的 &lt;span&gt;。
+fn code_text(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        if let Some(tag) = super::nomo_syntax::html_tag(raw, at) {
+            if tag.name == "br" && !tag.closing { text.push('\n'); }
+            at = tag.end;
+        } else {
+            let step = raw[at..].chars().next().unwrap().len_utf8();
+            let end = raw[at + step..].find('<').map_or(raw.len(), |n| at + step + n);
+            text.push_str(&html_escape::decode_html_entities(&raw[at..end]));
+            at = end;
+        }
+    }
+    text
+}
+
 pub(super) fn from_html(input: &str) -> String {
     let input = sanitize_html(input);
     let mut output = String::new(); let mut at = 0; let mut links = Vec::new();
@@ -644,21 +662,39 @@ pub(super) fn from_html(input: &str) -> String {
                 }
                 "pre" if !tag.closing => {
                     if let Some(length) = input[at..].find("</pre>") {
-                        let raw = &input[at..at + length];
-                        let raw = if let Some(inner_tag) = super::nomo_syntax::html_tag(raw, 0).filter(|t| !t.closing && t.name == "code") {
-                            raw[inner_tag.end..].strip_suffix("</code>").unwrap_or(raw)
-                        } else { raw };
-                        let text = html_escape::decode_html_entities(raw);
+                        let text = code_text(&input[at..at + length]);
                         let fence = "`".repeat((text.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1).max(3));
-                        let tail = if text.ends_with('\n') { "" } else { "\n" };
-                        output.push_str(&format!("\n\n{fence}\n{text}{tail}{fence}\n\n"));
+                        let item = lists.last_mut().filter(|list| list.in_item);
+                        let indent = item.as_ref().map_or_else(String::new, |list| " ".repeat(list.content_indent));
+                        if let Some(list) = item {
+                            if list.item_started {
+                                if !output.ends_with('\n') { output.push('\n'); }
+                                output.push('\n');
+                                output.push_str(&indent);
+                            }
+                            list.item_started = true;
+                            list.item_para_closed = true;
+                        } else if !output.is_empty() && !output.ends_with("\n\n") {
+                            if !output.ends_with('\n') { output.push('\n'); }
+                            output.push('\n');
+                        }
+                        output.push_str(&fence);
+                        output.push('\n');
+                        for line in text.split_inclusive('\n') {
+                            output.push_str(&indent);
+                            output.push_str(line);
+                        }
+                        if !text.ends_with('\n') { output.push('\n'); }
+                        output.push_str(&indent);
+                        output.push_str(&fence);
+                        if indent.is_empty() { output.push_str("\n\n"); }
                         at += length + 6;
                     }
                 }
                 "code" if !tag.closing => {
                     if let Some(length) = input[at..].find("</code>") {
                         ensure_item_content(&mut lists, &mut output);
-                        let text = html_escape::decode_html_entities(&input[at..at + length]);
+                        let text = code_text(&input[at..at + length]);
                         output.push_str(&inline_code(&text));
                         at += length + 7;
                     }
