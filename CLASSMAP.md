@@ -33,7 +33,7 @@
 | 块索引测试文档 | `src-gpui/src/document/mod.rs`、`markdown/blocks.rs` | 仅在测试构建中提供内存文档夹具，保留增量结构编辑的既有验证 |
 | Markdown 渲染 | `src-gpui/src/markdown/` | 块结构、行内标记、当前窗口代码布局 |
 | 跨行代码高亮 | `src-gpui/src/markdown/code_highlight.rs`、`highlight.rs`、`nomo_mark/source_view.rs` | syntect／two-face 的 Oniguruma 后端，代码卡片与源码视图共用；按需语法库、8 MiB／120 项 LRU 和局部解析预算 |
-| 表格宽度与内容适配 | `src-gpui/src/nomo_mark/table_widths.rs`、`src-gpui/src/markdown/table_layout.rs`、`layout.rs`、`kp.rs` | 编辑与重开共用按内容分配。短列按需、长列均分；删除停手后收窄、组字时稳住列线。各列最低可读宽度放不下才表内滚动；HTML 显式列宽、跨格、图片和公式按最终空间排版 |
+| 表格宽度与内容适配 | `src-gpui/src/nomo_mark/table_widths.rs`、`src-gpui/src/markdown/table_layout.rs`、`layout.rs`、`kp.rs` | 编辑与重开共用按内容分配。短列按需、长列均分，余量充足时自动留白。删除停手后收窄，预编辑放不下时只给当前自动列临时借宽。各列最低可读宽度放不下才表内滚动；HTML 显式列宽、跨格、图片和公式按最终空间排版 |
 | 代码块原位编辑与语言选择 | `src-gpui/src/nomo_mark/code_blocks.rs`、`code_ui.rs`、`code_projection.rs`、`code_viewport_ui.rs`、`src-gpui/src/markdown/code_layout.rs`、`src-gpui/src/text_document/markdown_session/code_view.rs` | 主会话局部输入与围栏保护；按同一围栏合并分片显示、可配置预览行数，固定原始行号、块内滚动、头部复制／按实际限高展开／自动换行／语言选择；换行与展开只改显示，会话内按不可变片段保存有界状态并同步双栏，历史切换后恢复，无代码草稿或独立历史 |
 | 文档审阅批注 | `src-gpui/src/reviews.rs`、`reviews/markdown.rs`、`review_action.rs`、`text_document/markdown_session/review.rs`、`nomo_mark/review_host.rs`、`ui/workspace/reviews.rs`、`ui/workspace/review_popup.rs`、`ui/workspace/review_list.rs`、`ui/text_field/multiline.rs`、`document_export/pdf_reviews.rs` | 编辑器设置 `reviewsEnabled` 默认关闭，隐藏批注界面，保留已有批注。文末用 Markdown 链接引用定义保存意见和定位摘要，不另存原文，选区随会话修订、撤销、保存和恢复。段旁气泡按可见片段绘制，和可拖动收起的批注列表共用草稿。点击外部确认，Esc 放弃。工具栏按当前文档显示批注入口，视图菜单按状态浏览。文件菜单可导出无批注 Markdown，导出 PDF 时仅勾选“包含批注”才写入原生便签与高亮 |
 | 行内注释标签与原位编辑 | `src-gpui/src/nomo_mark/comments.rs`、`object_ui.rs` | 跟随主题主色的完整注释，按正文或单元格宽度折行，支持原位输入；局部草稿按会话确认，IME 收尾后提交，关闭释放输入控件 |

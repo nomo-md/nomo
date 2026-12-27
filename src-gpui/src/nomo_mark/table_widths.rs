@@ -45,8 +45,17 @@ struct MeasuredColumns {
     used: bool,
 }
 
+// 一个编辑视图只有一处正在组字。临时宽度与稳定列宽分离，退格时不反复伸缩。
+struct PreeditWidths {
+    base: Arc<[f32]>,
+    column: usize,
+    display: Arc<[f32]>,
+    exhausted: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct TableWidths {
+    preedit: Option<PreeditWidths>,
     tables: Vec<MeasuredColumns>,
     edited: Option<Range<u64>>,
     deletion: bool,
@@ -71,10 +80,10 @@ impl TableWidths {
         if table.key != key { return None; }
         table.source = source.clone();
         let now = Instant::now();
+        let composing = composition.is_some_and(|at| source.contains(&at));
         if self.edited.as_ref().is_some_and(|e| e.start <= source.end && source.start <= e.end) {
-            table.hold_until = self.deletion.then(|| now + Duration::from_millis(180));
+            table.hold_until = (self.deletion && !composing).then(|| now + Duration::from_millis(180));
         }
-        let composing = composition.is_some_and(|at| source.start <= at && at <= source.end);
         if composing || table.hold_until.is_some_and(|until| until > now)
             || (table.hold_until.is_none() && table.revision == revision) {
             table.used = true;
@@ -102,6 +111,34 @@ impl TableWidths {
         widths
     }
 
+    /// 仅当预编辑文字放不下时，按 6em 一档借用表格右侧空白，不挤占其他列。
+    pub(crate) fn for_preedit(
+        &mut self, base: Arc<[f32]>, column: usize, required: f32, available: f32, em: f32,
+    ) -> Arc<[f32]> {
+        let Some(&width) = base.get(column) else { return base };
+        if let Some(held) = &self.preedit
+            && held.column == column && Arc::ptr_eq(&held.base, &base)
+            && (held.exhausted || required <= held.display[column])
+        {
+            return held.display.clone();
+        }
+        if required <= width { return base; }
+        let spare = available - base.iter().sum::<f32>();
+        if spare <= 0.005 { return base; }
+        let step = 6.0 * em;
+        let extra = ((required - width) / step).ceil() * step;
+        let mut display = base.clone();
+        Arc::make_mut(&mut display)[column] += extra.min(spare);
+        self.preedit = Some(PreeditWidths { base, column, display: display.clone(), exhausted: extra >= spare });
+        display
+    }
+
+    pub(super) fn end_preedit(&mut self) {
+        self.preedit = None;
+        // 取消组字也是删除事务。窗口尺寸改变后可能已按拼音重测，不能再延迟收窄。
+        self.deletion = false;
+    }
+
     pub fn reset(&mut self, anchor: u64) {
         if let Ok(i) = self.tables.binary_search_by_key(&anchor, |table| table.anchor) {
             self.tables.remove(i);
@@ -124,6 +161,7 @@ impl TableWidths {
     pub fn estimated_bytes(&self) -> usize {
         self.tables.capacity() * std::mem::size_of::<MeasuredColumns>()
             + self.intrinsic.capacity() * std::mem::size_of::<Option<(u64, f32)>>()
+            + self.preedit.as_ref().map_or(0, |p| std::mem::size_of_val(&*p.display) + 2 * std::mem::size_of::<usize>())
             + self.tables.iter().map(|t| std::mem::size_of_val(&*t.widths) + 2 * std::mem::size_of::<usize>()).sum::<usize>()
     }
 
@@ -344,6 +382,24 @@ mod tests {
             table.cell(i, 1, width, std::iter::empty());
         }
         table.allocate(available, 14.0, 23.0)
+    }
+
+    #[test]
+    fn preedit_only_grows_the_active_column_in_steps_and_never_forces_scroll() {
+        let mut tables = TableWidths::default();
+        let base: Arc<[f32]> = Arc::from([98.0; 3]);
+        let mut preview = |needed| tables.for_preedit(base.clone(), 1, needed, 400.0, 14.0);
+        assert!(Arc::ptr_eq(&preview(98.0), &base));
+        let expanded = preview(99.0);
+        assert_eq!(&*expanded, &[98.0, 182.0, 98.0]);
+        assert!(Arc::ptr_eq(&expanded, &preview(170.0)));
+        let capped = preview(190.0);
+        assert_eq!(&*capped, &[98.0, 204.0, 98.0]);
+        assert!(Arc::ptr_eq(&capped, &preview(500.0)));
+        assert!(Arc::ptr_eq(&capped, &preview(60.0)));
+        tables.end_preedit();
+        assert!(Arc::ptr_eq(&base, &tables.for_preedit(base.clone(), 1, 130.0, 294.0, 14.0)));
+        assert_eq!(&*base, &[98.0; 3]);
     }
 
     #[test]

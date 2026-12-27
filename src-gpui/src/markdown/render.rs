@@ -1606,6 +1606,15 @@ struct TableData {
     rows: Vec<(bool, usize, Vec<ParaBuilder>)>,
 }
 
+impl TableData {
+    fn cell_at_source(&self, at: usize) -> Option<(bool, usize, &ParaBuilder)> {
+        let row = self.rows.partition_point(|(_, end, _)| *end <= at);
+        let (header, _, cells) = self.rows.get(row)?;
+        let column = cells.iter().position(|cell| cell.map.iter().any(|m| m.source <= at && at < m.source_end))?;
+        Some((*header, column, &cells[column]))
+    }
+}
+
 fn push_comment(para: &mut ParaBuilder, content: &str, range: Range<usize>, font_size: f32, env: &RenderEnv, window: &Window) {
     let edit = env.comment_edit.as_ref().filter(|(target, _)| *target == range);
     let content = edit.map_or(content, |(_, text)| *text);
@@ -2754,6 +2763,11 @@ impl Builder<'_> {
         let mut tables = self.env.table_widths.borrow_mut();
         let source = anchor..self.env.source_base + table.source.end as u64;
         let held = tables.cached(anchor, key, self.env.table_measure_revision, &source, self.env.table_composition);
+        // 分片表格各页必须沿用同一列宽样本。普通表格只重测正在组字的段落。
+        let marked = self.env.table_composition
+            .filter(|at| held.is_some() && self.html_page.is_none() && source.contains(at))
+            .map(|at| (at - self.env.source_base) as usize);
+        let mut preedit = None;
         let mut prepared=Vec::new();
         let mut measures = ColumnMeasures::new(if held.is_none() { table.columns } else { 0 });
         let mut inline=InlineState::default();let mut inline_cursor=table.source.start;
@@ -2795,8 +2809,12 @@ impl Builder<'_> {
             for para in paragraphs {
                 let spec = ParaSpec { text:para.text, spans:para.spans, base:base.clone(), family:Family::Text,
                     font_size, line_height:font_size*1.55, wrap:Wrap::TableCell, objects:para.objects };
-                if measure_cell {
-                    natural = natural.max(table_layout::measure(&spec, &para.map, revealed, &para.table_images, self.env, self.window, &mut tables));
+                let composing = marked.is_some_and(|at| cell.colspan == 1 && cell.content.contains(&at)
+                    && para.map.iter().any(|m| m.source <= at && at < m.source_end));
+                if measure_cell || composing {
+                    let width = table_layout::measure(&spec, &para.map, revealed, &para.table_images, self.env, self.window, &mut tables);
+                    if composing { preedit = Some((cell.column, width)); }
+                    natural = natural.max(width);
                 }
                 specs.push((spec, para.map));
             }
@@ -2813,6 +2831,14 @@ impl Builder<'_> {
             }
         }
         let widths = held.unwrap_or_else(|| tables.record(anchor, key, self.env.table_measure_revision, source, measures.allocate(key.available, em, pad_x * 2.0 + border)));
+        let widths = if let Some((column, width)) = preedit
+            // 定宽可来自表头或其他行中跨过当前列的单元格。
+            && !table.cells.iter().any(|cell| {
+                column.checked_sub(cell.column).and_then(|i| cell.widths.get(i)).is_some_and(|&w| w > 0)
+            })
+        {
+            tables.for_preedit(widths, column, width + pad_x * 2.0 + border, key.available, em)
+        } else { widths };
         drop(tables);
         let mut xs=vec![self.indent+border];for width in widths.iter(){xs.push(xs.last().unwrap()+width);}
         let mut row_heights=vec![line_height+pad_y*2.0;table.rows];let mut laid=Vec::new();
@@ -2901,7 +2927,13 @@ impl Builder<'_> {
             let mut tables = self.env.table_widths.borrow_mut();
             let source = self.env.source_base + table.source.start as u64..self.env.source_base + table.source.end as u64;
             if let Some(held) = tables.cached(anchor, key, self.env.table_measure_revision, &source, self.env.table_composition) {
-                held
+                if let Some(at) = self.env.table_composition.filter(|at| source.contains(at))
+                    && let Some((header, column, cell)) = table.cell_at_source((at - self.env.source_base) as usize)
+                {
+                    let natural = table_layout::measure(&spec_for(cell, header), &cell.map, revealed,
+                        &cell.table_images, self.env, self.window, &mut tables);
+                    tables.for_preedit(held, column, natural + pad_x * 2.0 + border, available, font_size)
+                } else { held }
             } else {
                 let mut measures = ColumnMeasures::new(columns);
                 for (header, _, cells) in &table.rows {

@@ -77,6 +77,89 @@ fn table_controls_follow_the_caret_while_typing_and_composing() {
 }
 
 #[test]
+fn table_ime_preedit_uses_spare_width_until_commit_or_cancel() {
+    let markdown = "| 符号 | 含义 | 理解 |\n| --- | --- | --- |\n| Q | 观测查询矩阵 | 例 |\n";
+    let html = "<table><tr><th>符号</th><th>含义</th><th>理解</th></tr><tr><td>Q</td><td>观测查询矩阵</td><td>例</td></tr></table>";
+    // 宽度只写在表头，输入发生在同列没有宽度属性的正文格。
+    let fixed_html = html.replace("<th>理解", "<th width=\"60\">理解");
+    for (source, fixed) in [(markdown, false), (html, false), (fixed_html.as_str(), true)] {
+        let at = source.find('例').unwrap() + '例'.len_utf8();
+        // 同时覆盖 Windows 的空文本提交和清空 marked text 两种取消路径。
+        for committed in [Some("你"), Some(""), None] {
+            let mut app = TestAppContext::single();
+            let (view, cx) = editor(&mut app, ViewMode::Semantic, source, at);
+            cx.update(|window, cx| view.update(cx, |v, cx| {
+                v.bounds = Some(Bounds::new(point(px(0.), px(0.)), size(px(720.), px(600.))));
+                let geometry = |v: &NomoMark| {
+                    let cells = v.layout.as_ref().unwrap().table_cells(0);
+                    let (_, _, _, _, x, _, w, h, _) = cells.iter()
+                        .find(|(r, c, ..)| (*r, *c) == (1, 2)).unwrap();
+                    (*x, *w, *h)
+                };
+                v.prepare_layout(720., window, cx);
+                let original = geometry(v);
+                if fixed { assert_eq!(original.1, 60.); }
+                let caret = v.caret_bounds(v.host.selection.head_byte).unwrap().1;
+                let mut widest = original.1;
+                for text in ["cong", "cong'you'kan", "cong'you'kan'shu'ru", "cong'you", "cong"] {
+                    v.replace_and_mark_text_in_range(None, text, Some(text.len()..text.len()), window, cx);
+                    v.prepare_layout(720., window, cx);
+                    assert!(v.host.interaction.composing);
+                    let (x, w, h) = geometry(v);
+                    if fixed {
+                        assert_eq!((x, w), (original.0, original.1));
+                        continue;
+                    }
+                    let marked = v.caret_bounds(v.host.selection.head_byte).unwrap().1;
+                    assert_eq!((x, h), (original.0, original.2), "{text}");
+                    assert_eq!(marked.top(), caret.top(), "{text}");
+                    assert!(marked.left() > caret.left() && marked.left() < px(x + w));
+                    assert!(w >= widest && x + w <= 720., "{text}");
+                    widest = w;
+                }
+                if !fixed { assert!(widest > original.1); }
+                if let Some(text) = committed {
+                    v.replace_text_in_range(None, text, window, cx);
+                } else {
+                    v.replace_and_mark_text_in_range(None, "", None, window, cx);
+                }
+                v.prepare_layout(720., window, cx);
+                assert!(!v.host.interaction.composing);
+                assert_eq!(geometry(v), original);
+                let mut expected = source.to_string();
+                expected.insert_str(at, committed.unwrap_or_default());
+                assert_eq!(&*v.host.parsed.source, expected);
+            }));
+        }
+    }
+}
+
+#[test]
+fn empty_table_cell_cancelling_after_resize_drops_the_preedit_width() {
+    let source = "| A | B | C |\n| --- | --- | --- |\n| Q |  | K |\n";
+    let at = source.find("  | K").unwrap();
+    let mut app = TestAppContext::single();
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, source, at);
+    cx.update(|window, cx| view.update(cx, |v, cx| {
+        let widths = |v: &NomoMark| v.layout.as_ref().unwrap().table_cells(0).into_iter()
+            .filter(|cell| cell.0 == 1).map(|cell| cell.6).collect::<Vec<_>>();
+        v.prepare_layout(720., window, cx);
+        let original = widths(v);
+        v.replace_and_mark_text_in_range(None, "cong'you'kan'shu'ru", None, window, cx);
+        v.prepare_layout(720., window, cx);
+        let active = widths(v);
+        assert_eq!(active[0], original[0]);
+        assert!(active[1] > original[1]);
+        assert_eq!(active[2], original[2]);
+        v.prepare_layout(640., window, cx);
+        v.replace_text_in_range(None, "", window, cx);
+        v.prepare_layout(640., window, cx);
+        assert_eq!(widths(v), original);
+        assert_eq!(&*v.host.parsed.source, source);
+    }));
+}
+
+#[test]
 fn table_typing_spaces_survive_each_layout() {
     for (prefix, suffix, text) in [
         ("|", "  | B |\n| --- | --- |\n|  |  |\n", "A B C"),
