@@ -277,20 +277,42 @@ impl ColumnMeasures {
             }
         }
         // 合并标题用完整跨度排版。先满足独立单元格，只有整表有余量时才为标题扩宽。
-        let base = distribute(&columns, available);
-        if self.spans.is_empty() || base.iter().sum::<f32>() >= available - 0.005 { return base; }
-        for (col, width) in columns.iter_mut().zip(base) {
-            col.minimum = width;
-            col.preferred = width;
-        }
-        for (span, natural) in self.spans {
-            let group = &mut columns[span];
-            let missing = fit(natural) - group.iter().map(|c| c.preferred).sum::<f32>();
-            if missing > 0.0 && let Some(col) = group.iter_mut().rfind(|c| !c.fixed) {
-                col.preferred += missing;
+        let mut widths = distribute(&columns, available);
+        if widths.iter().sum::<f32>() >= available - 0.005 { return widths; }
+        if !self.spans.is_empty() {
+            for (col, &width) in columns.iter_mut().zip(&widths) {
+                col.minimum = width;
+                col.preferred = width;
             }
+            for (span, natural) in self.spans {
+                let group = &mut columns[span];
+                let missing = fit(natural) - group.iter().map(|c| c.preferred).sum::<f32>();
+                if missing > 0.0 && let Some(col) = group.iter_mut().rfind(|c| !c.fixed) {
+                    col.preferred += missing;
+                }
+            }
+            widths = distribute(&columns, available);
         }
-        distribute(&columns, available)
+        add_column_spacing(&columns, &mut widths, available, em);
+        widths
+    }
+}
+
+/// 先排内容与合并格，最后才分配留白，避免增加换行或横向滚动。
+fn add_column_spacing(columns: &[Column], widths: &mut [f32], available: f32, em: f32) {
+    let spare = available - widths.iter().sum::<f32>();
+    if spare <= 0.0 { return; }
+
+    // 短列期望达到 7em（含边框与内边距），其余列期望增加 2em。
+    // 最多使用一半剩余空间。空间变小时按比例收回，不改变显式列宽。
+    let extra = |col: &Column, width: f32| {
+        if col.fixed || width <= 0.0 { 0.0 } else { (7.0 * em - width).max(2.0 * em) }
+    };
+    let wanted: f32 = columns.iter().zip(widths.iter()).map(|(col, &w)| extra(col, w)).sum();
+    if wanted <= 0.0 { return; }
+    let scale = (0.5 * spare / wanted).min(1.0);
+    for (col, width) in columns.iter().zip(widths) {
+        *width += extra(col, *width) * scale;
     }
 }
 
@@ -316,29 +338,68 @@ fn distribute(columns: &[Column], available: f32) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn auto_width_policy_keeps_short_tables_compact_and_preserves_content_minima() {
-        let layout = |natural: &[f32], available: f32| {
-            let mut table = ColumnMeasures::new(natural.len());
-            for (i, &width) in natural.iter().enumerate() { table.cell(i, 1, width, std::iter::empty()); }
-            table.allocate(available, 14.0, 23.0)
-        };
-        for n in [2, 6] {
-            let cells = vec![28.0; n];
-            assert_eq!(layout(&cells, 800.0), vec![51.0; n]);
-            assert_eq!(layout(&cells, 20.0), vec![51.0; n]);
+    fn layout(natural: &[f32], available: f32) -> Vec<f32> {
+        let mut table = ColumnMeasures::new(natural.len());
+        for (i, &width) in natural.iter().enumerate() {
+            table.cell(i, 1, width, std::iter::empty());
         }
-        assert_eq!(layout(&[0.0, 0.0], 800.0), vec![37.0, 37.0]);
-        assert_eq!(layout(&[180.0, 52.0], 1200.0), vec![203.0, 75.0]);
+        table.allocate(available, 14.0, 23.0)
+    }
+
+    #[test]
+    fn short_columns_get_a_soft_floor_and_longer_columns_keep_their_proportions() {
+        assert_eq!(layout(&[0.0, 0.0], 800.0), vec![98.0; 2]);
+        assert_eq!(layout(&[28.0; 3], 800.0), vec![98.0; 3]);
+        assert_eq!(layout(&[28.0; 3], 1600.0), vec![98.0; 3]);
+        assert_eq!(layout(&[180.0, 52.0], 1200.0), vec![231.0, 103.0]);
+        assert_eq!(layout(&[28.0; 3], 300.0), vec![75.5; 3]);
+        let mut table = ColumnMeasures::new(2);
+        table.cell(0, 1, 56.0, std::iter::empty());
+        table.cell(1, 1, 360.0, std::iter::empty());
+        assert_eq!(table.allocate(1600.0, 28.0, 46.0), vec![196.0, 462.0]);
+    }
+
+    #[test]
+    fn dense_tables_preserve_content_minima_and_current_wrapping() {
+        assert!(layout(&[], 800.0).is_empty());
+        for n in [2, 6] {
+            assert_eq!(layout(&vec![28.0; n], 20.0), vec![51.0; n]);
+        }
         assert_eq!(layout(&[14.0, 1600.0], 800.0), vec![37.0, 763.0]);
         assert_eq!(layout(&[10_000.0, 500.0, 28.0], 551.0), vec![250.0, 250.0, 51.0]);
         assert_eq!(layout(&[10_000.0, 500.0, 28.0], 180.0), vec![79.0, 79.0, 51.0]);
+    }
 
-        let mut table = ColumnMeasures::new(3);
-        table.cell(0, 1, 980.0, [120.0].into_iter());
-        table.cell(1, 1, 28.0, std::iter::empty());
-        table.cell(2, 1, 28.0, std::iter::empty());
-        table.cell(1, 2, 280.0, std::iter::empty());
-        assert_eq!(table.allocate(800.0, 14.0, 23.0), vec![120.0, 51.0, 252.0]);
+    #[test]
+    fn spacing_is_bounded_and_continuous_as_the_viewport_grows() {
+        let natural = [14.0, 28.0, 84.0, 168.0];
+        let base = [37.0, 51.0, 107.0, 191.0];
+        let used = base.iter().sum::<f32>();
+        let mut last = base.to_vec();
+        for delta in 0..=700 {
+            let widths = layout(&natural, used + delta as f32);
+            assert!(widths.iter().sum::<f32>() <= used + delta as f32 * 0.5 + 0.001);
+            for (w, prev) in widths.iter().zip(&last) {
+                assert!(*w >= *prev && w - prev <= 0.501);
+            }
+            last = widths;
+        }
+    }
+
+    #[test]
+    fn fixed_columns_and_merged_headers_take_priority_over_spacing() {
+        let layout = |available| {
+            let mut table = ColumnMeasures::new(3);
+            table.cell(0, 1, 980.0, [120.0].into_iter());
+            table.cell(1, 1, 28.0, std::iter::empty());
+            table.cell(2, 1, 28.0, std::iter::empty());
+            table.cell(1, 2, 280.0, std::iter::empty());
+            table.allocate(available, 14.0, 23.0)
+        };
+        assert_eq!(layout(423.0), vec![120.0, 51.0, 252.0]);
+        assert_eq!(layout(800.0), vec![120.0, 98.0, 280.0]);
+        let mut fixed = ColumnMeasures::new(2);
+        fixed.cell(0, 2, 90.0, [64.0, 120.0].into_iter());
+        assert_eq!(fixed.allocate(800.0, 14.0, 23.0), vec![64.0, 120.0]);
     }
 }
