@@ -296,7 +296,20 @@ fn html_list_paste_keeps_bullet_inline_with_paragraph_and_preserves_nesting() {
         "- **要点**：第一项\n- 第二项\n  - 子项一\n  - 子项二"
     );
     let ordered = "<ol>\n<li><p>第一步</p></li>\n<li><p>第二步</p><p>补充说明</p></li>\n</ol>";
-    assert_eq!(from_html(ordered), "1. 第一步\n2. 第二步\n\n  补充说明");
+    assert_eq!(from_html(ordered), "1. 第一步\n2. 第二步\n\n   补充说明");
+}
+
+#[test]
+fn html_list_paste_aligns_children_and_paragraphs_with_each_ordered_marker() {
+    let original = concat!(
+        r#"<ol start="9"><li><p>甲</p><p>补充</p></li>"#,
+        "<li><p>乙</p><ul><li>子项</li></ul><p>尾注</p></li></ol>"
+    );
+    let markdown = from_html(original);
+    assert_eq!(markdown, "9. 甲\n\n   补充\n10. 乙\n    - 子项\n\n    尾注");
+    assert_eq!(html(&markdown), original);
+    assert_eq!(from_html("<ul><li>甲<ol><li>乙<ul><li>丙</li></ul>丁</li></ol></li></ul>"),
+        "- 甲\n  1. 乙\n     - 丙\n\n     丁");
 }
 
 #[test]

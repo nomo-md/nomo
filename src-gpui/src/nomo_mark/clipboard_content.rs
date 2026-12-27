@@ -478,14 +478,10 @@ pub(super) fn literal_paragraphs(text: &str) -> String {
 struct HtmlList {
     ordered: bool,
     next_index: usize,
+    content_indent: usize,
     in_item: bool,
     item_started: bool,
     item_para_closed: bool,
-}
-
-fn html_list_indent(lists: &[HtmlList], continuation: bool) -> String {
-    let depth = if continuation { lists.len() } else { lists.len().saturating_sub(1) };
-    "  ".repeat(depth)
 }
 
 pub(super) fn from_html(input: &str) -> String {
@@ -497,12 +493,11 @@ pub(super) fn from_html(input: &str) -> String {
     let mut preserved: Option<(String, usize, bool)> = None;
     let mut overflow = 0usize;
     let ensure_item_content = |lists: &mut [HtmlList], output: &mut String| {
-        let depth = lists.len();
         if let Some(list) = lists.last_mut().filter(|l| l.in_item) {
             if list.item_para_closed {
                 if !output.ends_with('\n') { output.push('\n'); }
                 output.push('\n');
-                output.push_str(&"  ".repeat(depth));
+                output.push_str(&" ".repeat(list.content_indent));
                 list.item_para_closed = false;
             }
             list.item_started = true;
@@ -586,6 +581,7 @@ pub(super) fn from_html(input: &str) -> String {
                         lists.push(HtmlList {
                             ordered: tag.name == "ol",
                             next_index: start_index,
+                            content_indent: 0,
                             in_item: false,
                             item_started: false,
                             item_para_closed: false,
@@ -608,11 +604,11 @@ pub(super) fn from_html(input: &str) -> String {
                         if let Some(list) = lists.last_mut() && list.item_started {
                             list.item_para_closed = true;
                         }
-                    } else if lists.last().is_some_and(|l| l.item_started) {
+                    } else if let Some(list) = lists.last_mut().filter(|l| l.item_started) {
                         if !output.ends_with('\n') { output.push('\n'); }
                         output.push('\n');
-                        output.push_str(&html_list_indent(&lists, true));
-                        if let Some(list) = lists.last_mut() { list.item_para_closed = false; }
+                        output.push_str(&" ".repeat(list.content_indent));
+                        list.item_para_closed = false;
                     }
                 }
                 "p" | "div" | "section" | "article" | "header" | "footer" | "blockquote" | "dt" | "dd" => {
@@ -678,14 +674,19 @@ pub(super) fn from_html(input: &str) -> String {
                         if !output.ends_with('\n') { output.push('\n'); }
                     } else {
                         if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
-                        let indent = html_list_indent(&lists, false);
-                        if let Some(list) = lists.last_mut() {
+                        if let Some((list, parents)) = lists.split_last_mut() {
+                            let line_start = output.len();
+                            if let Some(parent) = parents.last() {
+                                output.push_str(&" ".repeat(parent.content_indent));
+                            }
                             if list.ordered {
-                                output.push_str(&format!("{indent}{}. ", list.next_index));
+                                output.push_str(&format!("{}. ", list.next_index));
                                 list.next_index += 1;
                             } else {
-                                output.push_str(&format!("{indent}- "));
+                                output.push_str("- ");
                             }
+                            // 子列表和续段都要对齐当前项正文，编号从 9 到 10 时宽度也会变化。
+                            list.content_indent = output.len() - line_start;
                             list.in_item = true;
                             list.item_started = false;
                             list.item_para_closed = false;
