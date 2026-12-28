@@ -1,6 +1,6 @@
 cask "nomo" do
-  version "0.8.2"
-  sha256 "6c7724af9eb917508eb4ee74cb91c539ee2e98fd459eee09237212b6b1d9cc84"
+  version "0.8.3"
+  sha256 "6bfd690aa8f229aa542badb25baed488366895922c2042ef5e75c23ae5e1a80f"
 
   url "https://github.com/nomo-md/nomo/releases/download/v#{version}/Nomo_#{version}_aarch64.dmg"
   name "Nomo"
