@@ -28,11 +28,23 @@ impl WindowHostAdapter {
         generation: u64,
         context: WindowContext,
     ) -> Result<Self, ControlError> {
-        let parsed = Arc::new(ParsedWindow::parse(window, window_id, generation, context)?);
-        Ok(Self {
+        Ok(Self::from_parsed(ParsedWindow::parse(window, window_id, generation, context)?))
+    }
+
+    /// 只复用已确认的片段，不把旧栏的布局、输入队列或交互状态带入新栏。
+    pub(super) fn for_split(&self, window_id: String) -> Self {
+        let mut parsed = self.parsed.as_ref().clone();
+        parsed.identity.window_id = window_id;
+        parsed.identity.view_generation = 0;
+        parsed.identity.projection_generation = 0;
+        Self::from_parsed(parsed)
+    }
+
+    fn from_parsed(parsed: ParsedWindow) -> Self {
+        Self {
             selection: DocumentSelection::caret(parsed.identity.from_byte),
             committed_revision: parsed.identity.revision,
-            parsed,
+            parsed: Arc::new(parsed),
             interaction: EditorInteraction::default(),
             presentation: Presentation::Preparing,
             pending: VecDeque::new(),
@@ -44,7 +56,7 @@ impl WindowHostAdapter {
             editing_locked: false,
             layout: None,
             last_ack: None,
-        })
+        }
     }
     pub fn pending_count(&self) -> usize {
         self.pending.len()
@@ -531,7 +543,7 @@ impl WindowHostAdapter {
         if !parsed.context.reference_keys.is_empty() {
             // 引用定义可能在活动窗变化；沿用原查询任务补齐，等待期间禁用旧目标。
             parsed.context.pending_references = true;
-            for (event, range) in &parsed.events {
+            for (event, range) in &parsed.content.events {
                 if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { link_type, .. } | pulldown_cmark::Tag::Image { link_type, .. }) = event {
                     if !matches!(link_type, pulldown_cmark::LinkType::Inline | pulldown_cmark::LinkType::Autolink | pulldown_cmark::LinkType::Email | pulldown_cmark::LinkType::WikiLink { .. }) {
                         parsed.context.unresolved_references.push(range.clone());

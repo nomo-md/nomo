@@ -34,21 +34,33 @@ pub struct SemanticNode {
 
 #[derive(Clone)]
 pub struct ParsedWindow {
-    image_leases: Vec<Arc<crate::embedded_images::Lease>>,
-    pub image_bodies: Vec<crate::embedded_images::Body>,
     pub identity: WindowIdentity,
     pub source: Arc<str>,
+    pub context: ParseContext,
+    pub(super) content: Arc<ParsedContent>,
+}
+
+/// 两栏可以共用相同源码的局部解析结果。窗口身份和可重定位的上下文各自维护。
+#[derive(Default)]
+pub struct ParsedContent {
+    image_leases: Vec<Arc<crate::embedded_images::Lease>>,
+    pub image_bodies: Vec<crate::embedded_images::Body>,
     pub events: Vec<(Event<'static>, Range<usize>)>,
     pub inline: Vec<InlineSpan>,
     pub(super) styles: super::style_boundaries::StyleBoundaries,
     pub nodes: Vec<SemanticNode>,
-    pub context: ParseContext,
     pub details: Vec<super::dialect::DetailsBlock>,
     pub html_tables: Vec<super::html_table::HtmlTable>,
     pub html_fragments: Vec<super::html_table::HtmlFragment>,
     /// 原文中额外空行对应的可编辑空段落锚点；普通块间分隔换行不额外占行。
     pub blank_paragraphs: Vec<usize>,
 }
+
+impl std::ops::Deref for ParsedWindow {
+    type Target = ParsedContent;
+    fn deref(&self) -> &Self::Target { &self.content }
+}
+
 /// Whole-object parsing runs on the document worker. Moving a ready window onto the UI
 /// thread only assigns the actual view identity, so stale jobs cannot replace a new revision.
 #[derive(Clone)]
@@ -128,11 +140,7 @@ impl ParsedWindow {
     ) -> Self {
         context.unresolved_references.clear();
         if context.source_only {
-            return Self {
-                image_leases: Vec::new(), image_bodies: Vec::new(), identity, source, context,
-                events: Vec::new(), inline: Vec::new(), styles: Default::default(), nodes: Vec::new(),
-                details: Vec::new(), html_tables: Vec::new(), html_fragments: Vec::new(), blank_paragraphs: Vec::new(),
-            };
+            return Self { identity, source, context, content: Default::default() };
         }
         // 宿主索引与局部定义沿用同一大小写及空白折叠，避免已补齐的目标仍无法解析。
         context.references = std::mem::take(&mut context.references).into_iter()
@@ -364,21 +372,19 @@ impl ParsedWindow {
         inline.sort_by_key(|span| (span.open.start, std::cmp::Reverse(span.close.end)));
         let styles = styles.finish();
         let blank_paragraphs = blank_paragraphs(&source, &events, &styles, context.has_following_block);
-        Self {
+        let content = Arc::new(ParsedContent {
             image_leases: crate::embedded_images::leases(&source, &events),
             image_bodies: crate::embedded_images::bodies(&source, &events),
-            identity,
-            source,
             events,
             inline,
             styles,
             nodes,
-            context,
             details,
             html_tables,
             html_fragments,
             blank_paragraphs,
-        }
+        });
+        Self { identity, source, context, content }
     }
 
     pub fn html_cells(&self) -> impl Iterator<Item = &super::html_table::Cell> {
@@ -391,7 +397,7 @@ impl ParsedWindow {
     }
 
     pub fn estimated_bytes(&self) -> usize {
-        self.source.len() + self.context.table_header.len() + std::mem::size_of_val(self.context.table_sample_widths.as_ref())
+        std::mem::size_of::<ParsedContent>() + self.source.len() + self.context.table_header.len() + std::mem::size_of_val(self.context.table_sample_widths.as_ref())
             + std::mem::size_of_val(self.context.table_fixed_widths.as_ref())
             + self.context.code_slice.as_ref().map_or(0, |s| s.language.capacity())
             + self.html_fragments.iter().map(super::html_table::HtmlFragment::estimated_bytes).sum::<usize>()

@@ -3357,9 +3357,9 @@ mod tests {
             let parsed = crate::nomo_mark::parse::fixture(source);
             let mut containers = Vec::new();
             let mut gaps = Vec::new();
-            for (event, _) in parsed.events {
+            for (event, _) in &parsed.events {
                 match event {
-                    Event::Start(Tag::List(number)) => containers.push(Container::List { next: number, depth: 0 }),
+                    Event::Start(Tag::List(number)) => containers.push(Container::List { next: *number, depth: 0 }),
                     Event::Start(Tag::Item) => {
                         gaps.push(0.0);
                         containers.push(Container::Item { marker_pending: true, number: None, depth: 0, task: None });

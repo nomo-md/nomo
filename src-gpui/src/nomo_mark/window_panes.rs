@@ -22,6 +22,46 @@ fn paper_padding_only_adds_scroll_space_for_full_pages() {
     assert_eq!(paper_bottom_padding(padding, px(536.0), px(600.0)), px(300.0));
 }
 
+#[test]
+fn split_large_embedded_png_keeps_the_loaded_image_and_selection() {
+    use image::{ImageEncoder, codecs::png::{CompressionType, FilterType, PngEncoder}};
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Uncompressed, FilterType::NoFilter)
+        .write_image(&vec![127; 512 * 400 * 4], 512, 400, image::ExtendedColorType::Rgba8).unwrap();
+    let url = crate::embedded_images::encode(&png).unwrap();
+    let source = format!("![图]({url})");
+    let dir = tempfile::tempdir().unwrap();
+    let port = NativeWindowPort::open(dir.path().into(), "split-image".into(), None, Some(source.clone())).unwrap();
+    let status = port.status().unwrap();
+    let loaded = port.load_initial_group(status.revision, &Default::default()).unwrap();
+    let mut adapter = WindowHostAdapter::new(loaded.input, "original", 0, loaded.context).unwrap();
+    assert!(adapter.parsed.context.embedded_line && adapter.parsed.source.len() > 1024 * 1024);
+    let end = DocumentSelection::caret(status.byte_length);
+    adapter.selection = end;
+    gpui::TestAppContext::single().update(|cx| {
+        cx.set_global(Settings::default());
+        cx.set_global(Theme::light());
+        cx.set_global(crate::images::ImageStore::default());
+        cx.set_global(crate::embeds::EmbedStore::default());
+        let host = cx.new(|cx| DocumentHost::workspace(port, adapter, status, ViewMode::Semantic, None, cx));
+        host.update(cx, |doc, cx| {
+            doc.change_mode(EditorMode::Split, cx).unwrap();
+            let first = &doc.panes[0].control.read(cx).host;
+            let second = &doc.panes[1].control.read(cx).host;
+            assert_ne!(first.parsed.identity.window_id, second.parsed.identity.window_id);
+            assert_eq!(first.parsed.identity.revision, second.parsed.identity.revision);
+            assert_eq!(second.selection, end);
+            assert_eq!(second.parsed.image_bodies.len(), 1);
+            assert!(second.parsed.source.as_ref() == source);
+            assert!(std::sync::Arc::ptr_eq(&first.parsed.source, &second.parsed.source));
+            assert!(std::sync::Arc::ptr_eq(&first.parsed.content, &second.parsed.content));
+            doc.change_mode(EditorMode::Semantic, cx).unwrap();
+            assert_eq!(doc.selection(cx), end);
+            doc.close_document(true, cx).unwrap();
+        });
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum OutlineLayout {
     Visible { shift_fraction: f32 },
@@ -898,17 +938,19 @@ impl DocumentHost {
             let other_mode=if existing_mode==ViewMode::Source {ViewMode::Semantic}else{ViewMode::Source};
             // 从阅读锚点所在的已挂载片段创建新栏；活动光标可能仍在远处的旧片段。
             let revision=self.control.read(cx).host.parsed.identity.revision;
+            if self.port.status()?.revision != revision { return Err(ControlError::Stale); }
             let seed=anchor.and_then(|anchor| self.panes[self.active_pane].viewport.mounts.iter().find(|mount| {
                 let id=&mount.view.read(cx).host.parsed.identity;
                 id.revision==revision && id.from_byte<=anchor.byte && (anchor.byte<id.to_byte || anchor.byte==self.total_bytes && anchor.byte==id.to_byte)
             })).map(|mount| &mount.view).unwrap_or(&self.control);
             let view=seed.read(cx);
-            let identity=&view.host.parsed.identity;
-            let input=self.port.read_window(identity.revision,identity.from_byte..identity.to_byte)?;
-            let context=WindowContext::Resolved(view.host.parsed.context.clone());
+            // 内嵌图片可能超过单次读取上限。直接复用已挂载的解析结果，避免在 UI 线程重读大图。
             static NEXT_WINDOW:AtomicU64=AtomicU64::new(1);
-            let window_id=format!("split-{}-{}",identity.window_id,NEXT_WINDOW.fetch_add(1,Ordering::Relaxed));
-            let mut adapter=WindowHostAdapter::new(input,window_id,0,context)?;
+            let split = |view: &NomoMark| {
+                let serial = NEXT_WINDOW.fetch_add(1, Ordering::Relaxed);
+                view.host.for_split(format!("split-{serial}"))
+            };
+            let mut adapter=split(view);
             adapter.set_editing_locked(self.editing_locked());
             let base_dir=view.base_dir.clone();
             let selected=self.control.read(cx).host.selection;
@@ -931,11 +973,7 @@ impl DocumentHost {
                         let view=mount.view.read(cx);
                         let id=&view.host.parsed.identity;
                         if id.revision!=revision {continue;}
-                        let input=self.port.read_window(revision,id.from_byte..id.to_byte)?;
-                        let bytes=input.text.len();
-                        let context=WindowContext::Resolved(view.host.parsed.context.clone());
-                        let id=format!("split-{}-{}",id.window_id,NEXT_WINDOW.fetch_add(1,Ordering::Relaxed));
-                        neighbors.push((WindowHostAdapter::new(input,id,0,context)?,view.base_dir.clone(),bytes));
+                        neighbors.push((split(view),view.base_dir.clone(),view.host.parsed.source.len()));
                     }
                 }
             }
