@@ -199,6 +199,87 @@ fn smash_preserves_ink_and_changes_only_surrounding_layout() {
 }
 
 #[test]
+fn mathclap_centers_its_body_without_widening_limits() {
+    for style in [MathStyle::Display, MathStyle::Text, MathStyle::Script] {
+        let body = layout("xy", style);
+        let compact = layout(r"\mathclap{xy}", style);
+        assert_eq!(compact.width, Dim::zero());
+        assert_eq!(compact.height, body.height);
+        assert_eq!(compact.depth, body.depth);
+        let BoxContent::HList(parts) = &compact.content else { panic!("expected centered body") };
+        assert_eq!(parts[0].width, -(&body.width / &Dim::from_i64(2)));
+        assert_eq!(parts[1], body);
+        assert_eq!(layout(r"a\mathclap{xy}b", style).width, layout("ab", style).width);
+    }
+    let sum = r"\sum_{\mathclap{1\leq i\leq n}}x_i";
+    let regular = r"\sum_{1\leq i\leq n}x_i";
+    assert!(layout(sum, MathStyle::Display).width < layout(regular, MathStyle::Display).width);
+    assert_eq!(svg(sum, true).matches("<path").count(), svg(regular, true).matches("<path").count());
+    assert!(parse(r"\mathclap").is_err());
+}
+
+#[test]
+fn inline_sums_stack_zero_width_limits_without_changing_the_local_style() {
+    let sum = r"\sum_{\mathclap{1\leq i\leq n}} x_i";
+    let stacked = r"\sum\limits_{\mathclap{1\leq i\leq n}} x_i";
+    let side = r"\sum\nolimits_{\mathclap{1\leq i\leq n}} x_i";
+    for style in [MathStyle::Text, MathStyle::TextCramped, MathStyle::Script, MathStyle::ScriptScript] {
+        let auto = layout(sum, style);
+        assert_eq!(auto, layout(stacked, style), "{style:?}");
+        assert!(auto.depth > layout(side, style).depth, "{style:?}");
+    }
+    for formula in [
+        sum, r"\sum^{\mathclap{n\to\infty}}_{i=1}x_i",
+        r"\sum_{\mathclap{i<j}}^{\mathclap{n\to\infty}} x_i",
+        r"\bm{\sum}_{\mathclap{1\leq i\leq n}} x_i",
+        r"\sum_{\bm{\mathclap{i<j}}}x_i", r"\sum_{\mathchoice{a}{b}{\mathclap{i<j}}{d}}x_i",
+        r"\bm{\theta}^*=\argmin_{\bm{\theta}}\sum_{\mathclap{1\leq i\leq n}}(y_i-\bm{x}_i^\top\bm{\theta})^2",
+    ] {
+        let explicit = formula.replace(r"\sum", r"\sum\limits");
+        for display in [false, true] {
+            assert_eq!(svg(formula, display), svg(&explicit, display), "{formula}");
+        }
+    }
+}
+
+#[test]
+fn inline_sum_placement_respects_explicit_modifiers_and_other_scripts() {
+    for op in [r"\sum", r"\bm{\sum}"] {
+        let script = r"_{\mathclap{1\leq i\leq n}}";
+        let side = format!(r"{op}\nolimits{script}");
+        let by_style = format!(r"{op}\displaylimits{script}");
+        let stacked = format!(r"{op}\limits{script}");
+        assert_eq!(svg(&by_style, false), svg(&side, false));
+        assert_eq!(svg(&by_style, true), svg(&stacked, true));
+        assert_eq!(svg(&format!(r"{op}\limits{script}\nolimits"), false), svg(&side, false));
+        assert_ne!(svg(&side, false), svg(&stacked, false));
+    }
+    for script in [r"_i^n", r"_{i+\mathclap{j}}", r"_{\mathchoice{\mathclap{a}}{b}{i}{j}}"] {
+        assert_eq!(svg(&format!(r"\sum{script}"), false), svg(&format!(r"\sum\nolimits{script}"), false));
+    }
+    for op in [r"\prod", r"\int", r"\argmax", r"\operatorname*{sum}"] {
+        let script = r"_{\mathclap{i<j}}";
+        assert_eq!(svg(&format!("{op}{script}"), false), svg(&format!(r"{op}\nolimits{script}"), false));
+    }
+}
+
+#[test]
+fn math_svg_keeps_overhanging_ink_inside_the_viewport() {
+    for tex in [
+        r"\sum_{\mathclap{1\leq i\leq n}}x_i", r"\mathclap{x}", r"\mathclap{x}+y",
+        r"a+\mathclap{f}", r"\mathclap{\frac{12}{3}}", r"\mathclap{\rule{1em}{1pt}}",
+        r"\bm{AB}", r"\bm{xyzABC}", r"\bm{\sum}", r"\bm{\times}",
+    ] {
+        for display in [false, true] {
+            let tree = resvg::usvg::Tree::from_str(&svg(tex, display), &Default::default()).unwrap();
+            let ink = tree.root().abs_stroke_bounding_box();
+            assert!(ink.left() >= -0.001 && ink.right() <= tree.size().width() + 0.001,
+                "{tex} display={display} {ink:?} {:?}", tree.size());
+        }
+    }
+}
+
+#[test]
 fn middle_and_outer_bars_share_a_height() {
     let tex = r"\left|a\middle|\frac{a}{b}\middle|b\right|";
     let tree = layout(tex, MathStyle::Display);
@@ -324,6 +405,7 @@ fn compound_limits_follow_local_styles_and_keep_the_thin_space() {
     for (cmd, split) in [
         (r"\liminf", r"lim\,inf"), (r"\limsup", r"lim\,sup"),
         (r"\injlim", r"inj\,lim"), (r"\projlim", r"proj\,lim"),
+        (r"\argmax", r"arg\,max"), (r"\argmin", r"arg\,min"),
     ] {
         for display in [true, false] {
             let named = format!(r"\operatorname*{{{split}}}");
@@ -331,7 +413,9 @@ fn compound_limits_follow_local_styles_and_keep_the_thin_space() {
             assert_eq!(svg(&format!("x_{{{cmd}_n}}"), display), svg(&format!("x_{{{named}_n}}"), display));
         }
     }
-    for cmd in [r"\sum", r"\prod", r"\lim", r"\injlim", r"\projlim", r"\liminf", r"\bigodot"] {
+    for cmd in [
+        r"\sum", r"\prod", r"\lim", r"\injlim", r"\projlim", r"\liminf", r"\bigodot", r"\argmax", r"\argmin",
+    ] {
         let automatic = format!("{cmd}_i^n");
         let above = format!(r"{cmd}\limits_i^n");
         let beside = format!(r"{cmd}\nolimits_i^n");
@@ -340,6 +424,7 @@ fn compound_limits_follow_local_styles_and_keep_the_thin_space() {
         assert_eq!(svg(&format!(r"\frac{{{automatic}}}{{x}}"), true), svg(&format!(r"\frac{{{beside}}}{{x}}"), true));
     }
     assert_ne!(svg(r"\injlim", true), svg(r"\operatorname{injlim}", true));
+    assert_ne!(svg(r"\argmax", true), svg(r"\operatorname{argmax}", true));
 }
 
 #[test]
@@ -412,6 +497,50 @@ fn long_braces_and_vectors_cover_their_body_without_repeated_tiles() {
         let count = pieces.iter().filter(|item| matches!(item.content, BoxContent::Rule)).count();
         assert_eq!(count, if cmd.ends_with("brace") { 2 } else { 1 });
         assert!(pieces.len() <= 9);
+    }
+}
+
+#[test]
+fn bm_uses_bold_math_glyphs_and_preserves_scripts() {
+    for display in [false, true] {
+        for body in [r"x_i\alpha", r"\nabla f", "AB123", r"\vec{v}", r"\theta_{\mathrm{in}}"] {
+            let bold = format!(r"\bm{{{body}}}");
+            assert_eq!(svg(&bold, display), svg(&format!(r"\boldsymbol{{{body}}}"), display));
+            assert_ne!(svg(&bold, display), svg(body, display));
+        }
+        assert_ne!(svg(r"\bm{x}", display), svg(r"\mathbf{x}", display));
+    }
+    layout(r"\bm{x_i+\alpha}", MathStyle::Text);
+    assert!(parse(r"\bm").is_err());
+}
+
+#[test]
+fn bm_thickens_symbols_once_and_preserves_operator_spacing() {
+    for symbol in ["+", "=", r"\times", r"\leq", r"\infty", r"\sum"] {
+        let bold = format!(r"\bm{{{symbol}}}");
+        let nested = format!(r"\bm{{{bold}}}");
+        for display in [false, true] {
+            let rendered = svg(&bold, display);
+            assert!(rendered.contains("stroke-width="), "{symbol}");
+            assert_eq!(rendered, svg(&nested, display), "{symbol}");
+            assert_ne!(rendered, svg(symbol, display));
+        }
+        let width = |op: &str| layout(&format!("a{op} b"), MathStyle::Text).width.clone();
+        assert_eq!(width(&bold), width(symbol), "{symbol}");
+    }
+    assert_eq!(svg(r"\bm{x+y}+z", true).matches("stroke-width=").count(), 1);
+    assert_eq!(svg(r"\bm{\mathnormal{xyz}}", true), svg("xyz", true));
+    assert_eq!(svg(r"\bm{\not=}", true), svg(r"\bm{\neq}", true));
+    assert_eq!(svg(r"\bm{\not\in}", true), svg(r"\bm{\notin}", true));
+    assert_ne!(svg(r"\bm{\argmax}_x", true), svg(r"\argmax_x", true));
+    let sum = r"\bm{\sum}_{i=1}^{n}";
+    let stacked = r"\bm{\sum}\limits_{i=1}^{n}";
+    assert_eq!(layout(sum, MathStyle::Display), layout(stacked, MathStyle::Display));
+    assert!(layout(sum, MathStyle::Text).height < layout(stacked, MathStyle::Text).height);
+    for op in [r"\int", r"\sum"] {
+        let plain = layout(&format!(r"{op}\nolimits_0^1"), MathStyle::Display);
+        let bold = layout(&format!(r"\bm{{{op}}}\nolimits_0^1"), MathStyle::Display);
+        assert!(bold.height >= plain.height && bold.depth >= plain.depth, "{op}");
     }
 }
 

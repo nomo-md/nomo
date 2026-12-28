@@ -793,10 +793,13 @@ fn step_scripts(
         parser.bump();
     }
     if let Some(placement) = placement {
-        let nucleus = st
+        let mut nucleus = st
             .nucleus
             .as_deref_mut()
             .ok_or_else(|| internal("script nucleus"))?;
+        while let MathNode::Group(MathGroup::Bold, body) = nucleus {
+            nucleus = body;
+        }
         if let MathNode::Group(MathGroup::Class(AtomKind::Op, mode), _) = nucleus {
             *mode = placement;
         } else {
@@ -1028,6 +1031,8 @@ fn step_cmd(
             OneOut::Node(body) => {
                 let body = if *upright {
                     collapse_text(apply_text_style(body, TextStyle::Rm))
+                } else if *kind == MathGroup::Bold {
+                    collapse_text(apply_text_style(body, TextStyle::Boldsymbol))
                 } else {
                     body
                 };
@@ -1517,6 +1522,7 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
         "mathfrak" | "frak" => font(TextStyle::Frak),
         "mathscr" => font(TextStyle::Scr),
         "boldsymbol" => font(TextStyle::Boldsymbol),
+        "bm" => group(MathGroup::Bold),
         "pmb" => font(TextStyle::Pmb),
         "xrightarrow" => start_xarrow(parser, "longrightarrow"),
         "xleftarrow" => start_xarrow(parser, "longleftarrow"),
@@ -1525,6 +1531,7 @@ fn classify(parser: &mut super::Parser, name: &str) -> Result<Classified, ParseE
         "pmod" => group(MathGroup::Pmod),
         "pod" => group(MathGroup::Pod),
         "mod" => group(MathGroup::Mod),
+        "mathclap" => group(MathGroup::Clap),
         "smash" => match bracket_option(parser)?.as_deref().map(str::trim) {
             None | Some("tb" | "bt") => group(MathGroup::Smash),
             Some("t") => group(MathGroup::SmashTop),

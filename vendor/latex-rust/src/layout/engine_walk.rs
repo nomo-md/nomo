@@ -32,6 +32,7 @@ enum Work<'a> {
         src: Src<'a>,
         style: MathStyle,
         n: usize,
+        bold: bool,
     },
     Align(AlignWalk<'a>),
 }
@@ -69,7 +70,8 @@ impl Engine<'_> {
                 Work::Enter { src, style, depth } => {
                     self.enter(src, style, depth, &mut stack)?;
                 }
-                Work::Exit { src, style, n } => {
+                Work::Exit { src, style, n, bold } => {
+                    self.bold.set(bold);
                     self.exit(src, style, n, &mut results)?;
                 }
                 Work::Align(walk) => {
@@ -121,11 +123,12 @@ impl Engine<'_> {
                 what: format!("tree nests deeper than {} levels", self.max_depth),
             });
         }
+        let bold = self.bold.get();
         match self.classify(src, style, depth)? {
             Step::Align(walk) => stack.push(Work::Align(walk)),
             Step::Kids(jobs) => {
                 let n = jobs.len();
-                stack.push(Work::Exit { src, style, n });
+                stack.push(Work::Exit { src, style, n, bold });
                 for job in jobs.into_iter().rev() {
                     stack.push(Work::Enter {
                         src: job.src,
@@ -406,6 +409,10 @@ impl Engine<'_> {
                 } else {
                     jobs.push(tree(body, style));
                 }
+            }
+            MathNode::Group(kind @ (super::MathGroup::Bold | super::MathGroup::Normal), body) => {
+                self.bold.set(*kind == super::MathGroup::Bold);
+                jobs.push(tree(body, style));
             }
             MathNode::Group(_, body)
             | MathNode::Phantom(_, body)

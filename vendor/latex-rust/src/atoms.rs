@@ -19,7 +19,7 @@ pub fn symbol_atom_kind(name: &str) -> AtomKind {
         "sum" | "prod" | "coprod" | "int" | "iint" | "iiint" | "iiiint" | "idotsint" | "oint"
         | "oiint" | "oiiint" | "liminf" | "limsup" | "injlim" | "projlim" | "bigwedge"
         | "bigvee" | "bigcup" | "bigcap" | "bigsqcup" | "bigoplus" | "bigotimes" | "biguplus"
-        | "bigodot" | "lim" => AtomKind::Op,
+        | "bigodot" | "lim" | "argmax" | "argmin" => AtomKind::Op,
 
         "+" | "-" | "*" | "times" | "div" | "cdot" | "pm" | "mp" | "ast" | "star" | "circ"
         | "bullet" | "cap" | "cup" | "sqcap" | "sqcup" | "vee" | "wedge" | "land" | "lor"

@@ -261,6 +261,7 @@ fn layout_impl(
         numbers: state,
         idx: Cell::new(start),
         has_smash: Cell::new(false),
+        bold: Cell::new(false),
         kids: RefCell::new(Vec::new()),
         kid_i: Cell::new(0),
         arena: RefCell::new(Vec::new()),
@@ -280,6 +281,7 @@ struct Engine<'a> {
     numbers: &'a NumberingState,
     idx: Cell<usize>,
     has_smash: Cell<bool>,
+    bold: Cell<bool>,
     /// Precomputed children for the node currently being assembled.
     kids: RefCell<Vec<Item>>,
     kid_i: Cell<usize>,
@@ -356,7 +358,7 @@ impl Engine<'_> {
     fn item_inner(&self, node: &MathNode, style: MathStyle) -> Result<Item, Error> {
         match node {
             MathNode::Atom(c, k) => {
-                let bx = self.glyph(math_italic(math_char(*c)), style)?;
+                let bx = self.math_symbol(math_italic(math_char(*c)), style)?;
                 Ok(Item {
                     bx,
                     class: Some(*k),
@@ -364,7 +366,7 @@ impl Engine<'_> {
             }
             MathNode::Symbol(name) => {
                 let ch = math_italic(symbol_char(name)?);
-                let bx = self.glyph(ch, style)?;
+                let bx = self.math_symbol(ch, style)?;
                 Ok(Item {
                     bx,
                     class: Some(symbol_class(name)),
@@ -478,6 +480,7 @@ impl Engine<'_> {
                     name,
                     custom: *custom,
                     placement: *placement,
+                    bold: self.bold.get(),
                 },
                 None,
                 None,
@@ -485,7 +488,7 @@ impl Engine<'_> {
             ),
             MathNode::Sum(lo, hi) => self.builtin_operator(
                 "sum",
-                LimitPlacement::Display,
+                sum_placement(lo.as_deref(), hi.as_deref(), style),
                 lo.as_deref(),
                 hi.as_deref(),
                 style,
@@ -601,7 +604,7 @@ impl Engine<'_> {
                 return Ok(MathBox {
                     width: &glyph.advance * &s, height: &glyph.height * &s, depth: &glyph.depth * &s,
                     italic: Dim::zero(), shift: Dim::zero(),
-                    content: BoxContent::Glyph { ch, glyph_id: 0, scale, outline: Some(glyph.outline) },
+                    content: BoxContent::Glyph { ch, glyph_id: 0, scale, outline: Some(glyph.outline), embolden: false },
                 });
             }
             Err(error) => return Err(error),
@@ -657,13 +660,39 @@ impl Engine<'_> {
         }
     }
 
+    // Letters with a real bold face have already become styled text runs.
+    // Stroke remaining symbols once, even inside nested \bm groups.
+    fn math_symbol(&self, ch: char, style: MathStyle) -> Result<MathBox, Error> {
+        let mut bx = self.glyph(ch, style)?;
+        if self.bold.get() {
+            self.embolden_symbol(&mut bx);
+        }
+        Ok(bx)
+    }
+
+    fn embolden_symbol(&self, bx: &mut MathBox) {
+        if let BoxContent::Glyph { scale, embolden, .. } = &mut bx.content {
+            *embolden = true;
+            let pad = super::symbol_bold_padding(scale, &self.root_em_size_pt);
+            bx.height = &bx.height + &pad;
+            bx.depth = &bx.depth + &pad;
+        }
+    }
+
     fn math_group(&self, kind: MathGroup, style: MathStyle) -> Result<Item, Error> {
-        if kind == MathGroup::Normal {
+        if matches!(kind, MathGroup::Normal | MathGroup::Bold) {
             return self.take_item();
         }
         let body = self.take_box()?;
         if let MathGroup::Class(class, _) = kind {
             return Ok(Item { bx: body, class: Some(class) });
+        }
+
+        if kind == MathGroup::Clap {
+            // Center the ink without widening a limit, even in script styles.
+            let offset = -(&body.width / &Dim::from_i64(2));
+            let bx = MathBox::hpack(vec![MathBox::kern(offset.clone()), body, MathBox::kern(offset)]);
+            return Ok(Item { bx, class: Some(AtomKind::Ord) });
         }
 
         if matches!(kind, MathGroup::Smash | MathGroup::SmashTop | MathGroup::SmashBottom) {
@@ -830,6 +859,7 @@ impl Engine<'_> {
                 name,
                 custom: false,
                 placement,
+                bold: self.bold.get(),
             },
             lower,
             upper,
@@ -840,17 +870,20 @@ impl Engine<'_> {
     // amsmath joins two upright words with a thin math space. A literal
     // \operatorname{liminf} must still use the exact user-supplied name.
     fn operator_name(&self, spec: OperatorSpec<'_>, style: MathStyle) -> Result<MathBox, Error> {
+        let face = if spec.bold { TextStyle::Bf } else { TextStyle::Rm };
         let pair = match (spec.custom, spec.name) {
             (false, "injlim") => ("inj", "lim"),
             (false, "projlim") => ("proj", "lim"),
             (false, "liminf") => ("lim", "inf"),
             (false, "limsup") => ("lim", "sup"),
-            _ => return Ok(self.text_run(spec.name, TextStyle::Rm, style)?.bx),
+            (false, "argmax") => ("arg", "max"),
+            (false, "argmin") => ("arg", "min"),
+            _ => return Ok(self.text_run(spec.name, face, style)?.bx),
         };
         Ok(MathBox::hpack(vec![
-            self.text_run(pair.0, TextStyle::Rm, style)?.bx,
+            self.text_run(pair.0, face, style)?.bx,
             MathBox::kern(self.space_dim(&SpaceKind::Thin, style)),
-            self.text_run(pair.1, TextStyle::Rm, style)?.bx,
+            self.text_run(pair.1, face, style)?.bx,
         ]))
     }
 
@@ -895,7 +928,10 @@ impl Engine<'_> {
                 } else {
                     Dim::zero()
                 };
-                let operator = self.sized_glyph(ch, &min_height, style)?;
+                let mut operator = self.sized_glyph(ch, &min_height, style)?;
+                if spec.bold {
+                    self.embolden_symbol(&mut operator);
+                }
                 if spec.name == "idotsint" {
                     self.dotted_integral(operator, style)?
                 } else {
@@ -1149,11 +1185,21 @@ impl Engine<'_> {
         style: MathStyle,
     ) -> Result<Item, Error> {
         let base = selected(base, style);
-        if let Some(op) = base.bare_operator() {
+        let mut nucleus = base;
+        while let MathNode::Group(MathGroup::Bold, body) = nucleus {
+            nucleus = body;
+        }
+        if let Some(mut op) = base.bare_operator() {
+            op.bold |= self.bold.get();
+            // A grouped sum such as \bm{\sum}_i carries its scripts outside
+            // the nucleus. Explicit modifiers use ConfiguredOperator instead.
+            if matches!(nucleus, MathNode::Sum(None, None)) {
+                op.placement = sum_placement(sub, sup, style);
+            }
             return self.operator(op, sub, sup, style);
         }
         let base_it = self.take_item()?;
-        if let MathNode::Group(MathGroup::Class(AtomKind::Op, mode), _) = base {
+        if let MathNode::Group(MathGroup::Class(AtomKind::Op, mode), _) = nucleus {
             if *mode == LimitPlacement::AboveBelow
                 || (*mode == LimitPlacement::Display && style.is_display())
             {
@@ -1799,13 +1845,13 @@ impl Engine<'_> {
                 '∃' => Some('∄'), '≤' => Some('≰'), '≥' => Some('≱'),
                 _ => None,
             };
-            if let Some(bx) = negated.and_then(|c| self.glyph(c, style).ok()) {
+            if let Some(bx) = negated.and_then(|c| self.math_symbol(c, style).ok()) {
                 return Ok(Item { class, bx });
             }
         }
-        let slash = match self.glyph('\u{0338}', style) {
+        let slash = match self.math_symbol('\u{0338}', style) {
             Ok(bx) => bx,
-            Err(_) => self.glyph('/', style)?,
+            Err(_) => self.math_symbol('/', style)?,
         };
         // A combining slash is drawn to the left of its zero-width origin.
         // Use its ink interval for centering and for the enclosing SVG bounds.
@@ -3383,6 +3429,38 @@ fn selected(mut node: &MathNode, style: MathStyle) -> &MathNode {
     node
 }
 
+// A whole \mathclap limit has no horizontal slot. Beside an inline sum
+// it straddles the operator and the following atom. Stack it at the same
+// local size, leaving ordinary scripts and explicit placements alone.
+fn sum_placement(lower: Option<&MathNode>, upper: Option<&MathNode>, style: MathStyle) -> LimitPlacement {
+    fn clapped(mut node: &MathNode, mut style: MathStyle) -> bool {
+        loop {
+            match selected(node, style) {
+                MathNode::Group(MathGroup::Clap, body) => {
+                    return !matches!(&**body, MathNode::Row(items) if items.is_empty());
+                }
+                MathNode::Group(MathGroup::Bold | MathGroup::Normal, body)
+                | MathNode::Color(_, body) | MathNode::TextColor(_, body) => node = body,
+                MathNode::Row(items) => {
+                    let mut atoms = styled_atoms(items, style);
+                    let Some(only) = atoms.next() else { return false };
+                    if atoms.next().is_some() { return false; }
+                    (node, style) = only;
+                }
+                _ => return false,
+            }
+        }
+    }
+    let script = style.into_script();
+    if !style.is_display()
+        && (lower.is_some_and(|n| clapped(n, script.cramp())) || upper.is_some_and(|n| clapped(n, script)))
+    {
+        LimitPlacement::AboveBelow
+    } else {
+        LimitPlacement::Display
+    }
+}
+
 fn class_of(n: &MathNode, style: MathStyle) -> Option<AtomKind> {
     let mut n = n;
     loop {
@@ -3391,9 +3469,11 @@ fn class_of(n: &MathNode, style: MathStyle) -> Option<AtomKind> {
             MathNode::Atom(_, k) => return Some(*k),
             MathNode::Symbol(s) => return Some(symbol_class(s)),
             MathNode::Bmod => return Some(AtomKind::Bin),
-            MathNode::Group(MathGroup::Normal, body) => n = body,
+            MathNode::Group(MathGroup::Normal | MathGroup::Bold, body) => n = body,
             MathNode::Group(MathGroup::Class(class, _), _) => return Some(*class),
-            MathNode::Group(MathGroup::Mod | MathGroup::Smash | MathGroup::SmashTop | MathGroup::SmashBottom, _)
+            MathNode::Group(
+                MathGroup::Mod | MathGroup::Clap | MathGroup::Smash | MathGroup::SmashTop | MathGroup::SmashBottom, _,
+            )
             | MathNode::Rule(_) => return Some(AtomKind::Ord),
             MathNode::Group(MathGroup::Pmod | MathGroup::Pod, _) => return Some(AtomKind::Close),
             MathNode::ConfiguredOperator { .. }

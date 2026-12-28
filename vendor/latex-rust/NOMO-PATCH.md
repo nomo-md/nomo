@@ -75,6 +75,20 @@ Nomo's control space handling (2026-12-28)
 - In math and text, treat escaped whitespace including CRLF and following
   indentation as one control space. Matrix row breaks still use `\\`.
 
+Nomo's optimization operators and math symbols (2026-12-28)
+
+- Lay out `\argmax` and `\argmin` as two upright words separated by a thin
+  space. Use the local math style for limits unless explicitly overridden.
+- Use `\boldsymbol` alphabets for `\bm` letters and digits, and bold upright
+  faces for named operators. For single symbols without a bold face, the
+  SVG backend strokes the original outline once, keeping its spacing class.
+- Center `\mathclap` with zero advance and preserve its vertical dimensions.
+  When an entire sum limit uses `\mathclap`, stack the limits above and
+  below the local-sized sum to avoid overlapping adjacent inline content.
+  Explicit `\limits`, `\nolimits` and `\displaylimits` always take priority.
+- Include horizontal ink overhangs in the SVG viewport during emission.
+  Glyph bounds share the existing per-formula path cache.
+
 The small manifest omits upstream development dependencies, examples and benches;
 production dependency versions and features are unchanged. The root Cargo patch
 pins this copy, and it is excluded from workspace members. Keep the upstream

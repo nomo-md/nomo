@@ -762,6 +762,25 @@ mod tests {
     }
 
     #[test]
+    fn rasterizes_native_math_operators_and_bold_symbols() {
+        let ink = |source: &str, display| {
+            let spec = EmbedSpec { kind: EmbedKind::Math { display }, source: source.into(),
+                em_px: 16.0, device_scale: 1.0, font_family: String::new(), color: [0; 3], dark: false };
+            let (info, raster, _) = render(&spec).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert!(info.depth >= 0.0 && info.depth < info.height, "{source}");
+            let image = raster.single_image().unwrap();
+            image.as_bytes(0).unwrap().chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>()
+        };
+        for display in [false, true] {
+            for symbol in ["x", r"\alpha", "2", "+", "=", r"\times", r"\leq", r"\infty", r"\sum"] {
+                assert!(ink(&format!(r"\bm{{{symbol}}}"), display) > ink(symbol, display), "{symbol}");
+            }
+            assert!(ink(r"\argmax_{\bm{x}\in A}f(\bm{x})", display) > 0);
+            assert!(ink(r"\argmin_{\bm{x}}\sum\limits_{\mathclap{1\leq i\leq n}}x_i", display) > 0);
+        }
+    }
+
+    #[test]
     fn renders_display_math_with_depth() {
         let spec = EmbedSpec { kind: EmbedKind::Math { display: true }, source: r"\frac{a}{b} + \sum_{i=1}^n x_i".into(), em_px: 16.0, device_scale: 2.0, font_family: MERMAID_FONT_FAMILY.into(), color: [0, 0, 0], dark: false };
         let (info, _, bytes) = render(&spec).expect("render");

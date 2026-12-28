@@ -121,10 +121,9 @@ pub fn latex_to_svg(latex: &str, font: &MathFont, options: &SvgOptions) -> Resul
 pub fn render_svg(tree: &MathBox, font: &MathFont, options: &SvgOptions) -> Result<String, Error> {
     let em_pt = options.font_size_pt.clone();
     let fu_pt = &em_pt / &Dim::from_i64(i64::from(font.units_per_em()));
-    let svg_w = &tree.width * &em_pt;
     let svg_h = (&tree.height + &tree.depth) * &em_pt;
     let baseline = &tree.height * &em_pt;
-    let mut cache: HashMap<u16, String> = HashMap::new();
+    let mut bounds = HorizontalBounds { left: Dim::zero(), right: &tree.width * &em_pt };
     let mut body = String::new();
     emit(
         tree,
@@ -134,9 +133,10 @@ pub fn render_svg(tree: &MathBox, font: &MathFont, options: &SvgOptions) -> Resu
         &Dim::zero(),
         &baseline,
         options.color,
-        &mut cache,
+        &mut bounds,
         &mut body,
     )?;
+    let svg_w = &bounds.right - &bounds.left;
     // A formula consisting only of skips has no ink and may have a negative
     // advance. Supply a valid transparent viewport without changing math layout.
     let (svg_w, svg_h) = if body.is_empty() {
@@ -148,9 +148,10 @@ pub fn render_svg(tree: &MathBox, font: &MathFont, options: &SvgOptions) -> Resu
     let mut out = String::from(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     out.push('\n');
     out.push_str(&format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}pt" height="{}pt" viewBox="0 0 {} {}">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}pt" height="{}pt" viewBox="{} 0 {} {}">"#,
         svg_w.to_svg_string(),
         svg_h.to_svg_string(),
+        if bounds.left.is_zero() { "0".into() } else { bounds.left.to_svg_string() },
         svg_w.to_svg_string(),
         svg_h.to_svg_string()
     ));
@@ -161,6 +162,25 @@ pub fn render_svg(tree: &MathBox, font: &MathFont, options: &SvgOptions) -> Resu
     out.push_str(&body);
     out.push_str("</g>\n</svg>\n");
     Ok(out)
+}
+
+// A zero-advance \mathclap can draw past either edge of the formula.
+// Extend only the viewport, leaving all spacing and script positions intact.
+struct HorizontalBounds {
+    left: Dim,
+    right: Dim,
+}
+
+impl HorizontalBounds {
+    fn include(&mut self, left: &Dim, right: &Dim) {
+        self.left = self.left.min(left);
+        self.right = self.right.max(right);
+    }
+}
+
+struct GlyphPath {
+    d: String,
+    ink: Option<(Dim, Dim)>,
 }
 
 enum SvgTask<'a> {
@@ -182,9 +202,10 @@ fn emit(
     origin_x: &Dim,
     parent_baseline: &Dim,
     fill: Color,
-    cache: &mut HashMap<u16, String>,
+    bounds: &mut HorizontalBounds,
     out: &mut String,
 ) -> Result<(), Error> {
+    let mut cache = HashMap::new();
     let mut stack = vec![SvgTask::Draw {
         bx,
         origin_x: origin_x.clone(),
@@ -207,7 +228,8 @@ fn emit(
                 &origin_x,
                 &parent_baseline,
                 fill,
-                cache,
+                &mut cache,
+                bounds,
                 out,
                 &mut stack,
             )?,
@@ -225,7 +247,8 @@ fn emit_one<'a>(
     origin_x: &Dim,
     parent_baseline: &Dim,
     fill: Color,
-    cache: &mut HashMap<u16, String>,
+    cache: &mut HashMap<u16, GlyphPath>,
+    bounds: &mut HorizontalBounds,
     out: &mut String,
     stack: &mut Vec<SvgTask<'a>>,
 ) -> Result<(), Error> {
@@ -237,24 +260,48 @@ fn emit_one<'a>(
             glyph_id,
             scale,
             outline,
+            embolden,
         } => {
-            let d = if let Some(outline) = outline {
-                outline.to_string()
-            } else if let Some(s) = cache.get(glyph_id) {
-                s.clone()
+            let (d, ink) = if let Some(outline) = outline {
+                (outline.as_ref(), None)
             } else {
-                let s = outline::glyph_path_d(font, *glyph_id)?;
-                if s.is_empty() {
-                    return Err(FontError::MissingGlyph { ch: *ch }.into());
-                }
-                cache.insert(*glyph_id, s.clone());
-                s
+                use std::collections::hash_map::Entry;
+                let path = match cache.entry(*glyph_id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let d = outline::glyph_path_d(font, *glyph_id)?;
+                        if d.is_empty() {
+                            return Err(FontError::MissingGlyph { ch: *ch }.into());
+                        }
+                        entry.insert(GlyphPath { d, ink: font.horizontal_ink(*glyph_id) })
+                    }
+                };
+                (path.d.as_str(), path.ink.as_ref())
             };
+            let (mut left, mut right) = if let Some((left, right)) = ink {
+                let em = em_pt * scale;
+                (origin_x + &(left * &em), origin_x + &(right * &em))
+            } else {
+                (origin_x.clone(), origin_x + &(&bx.width * em_pt))
+            };
+            out.push_str("<path ");
+            if *embolden {
+                let radius = crate::layout::symbol_bold_radius();
+                let pad = crate::layout::symbol_bold_padding(scale, em_pt) * em_pt;
+                left = left - &pad;
+                right = right + &pad;
+                let width = radius * Dim::from_i64(2 * i64::from(font.units_per_em()));
+                out.push_str(&format!(
+                    r#"stroke="{}" stroke-width="{}" stroke-linejoin="round" "#,
+                    fill.css_hex(), width.to_svg_string()
+                ));
+            }
+            bounds.include(&left, &right);
             let k = fu_pt * scale;
             let sx = k.to_svg_string();
             let nsx = (-k).to_svg_string();
             out.push_str(&format!(
-                r#"<path d="{d}" transform="translate({} {}) scale({sx} {nsx})"/>"#,
+                r#"d="{d}" transform="translate({} {}) scale({sx} {nsx})"/>"#,
                 origin_x.to_svg_string(),
                 baseline.to_svg_string(),
             ));
@@ -267,6 +314,7 @@ fn emit_one<'a>(
             if w.is_zero() || h_ink.is_zero() {
                 return Ok(());
             }
+            bounds.include(origin_x, &(origin_x + &w));
             let y = &baseline - &(bx.height.clone() * em_pt);
             out.push_str(&format!(
                 r#"<rect x="{}" y="{}" width="{}" height="{}"/>"#,
@@ -345,6 +393,7 @@ fn emit_one<'a>(
         }
         BoxContent::BackColor(c, inner) => {
             let w = &bx.width * em_pt;
+            bounds.include(origin_x, &(origin_x + &w));
             let h_ink = (&bx.height + &bx.depth) * em_pt;
             let y = &baseline - &(bx.height.clone() * em_pt);
             out.push_str(&format!(
@@ -376,6 +425,8 @@ fn emit_one<'a>(
             let x2p = origin_x + &(x2.clone() * em_pt);
             let y2p = &baseline - &(y2.clone() * em_pt);
             let sw = thickness.clone() * em_pt;
+            let half = &sw / &Dim::from_i64(2);
+            bounds.include(&(x1p.min(&x2p) - &half), &(x1p.max(&x2p) + &half));
             out.push_str(&format!(
                 r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}" stroke-width="{}"/>"#,
                 x1p.to_svg_string(),
@@ -403,6 +454,7 @@ fn emit_one<'a>(
             let rh = (&h_ink - &t).max(&Dim::zero());
             let stroke_css = stroke.unwrap_or(fill).css_hex();
             if !rw.is_zero() && !rh.is_zero() {
+                bounds.include(origin_x, &(origin_x + &w));
                 out.push_str(&format!(
                     r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="{}" stroke-width="{}"/>"#,
                     x.to_svg_string(),

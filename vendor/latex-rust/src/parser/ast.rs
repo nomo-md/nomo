@@ -51,6 +51,7 @@ pub(crate) struct OperatorSpec<'a> {
     pub name: &'a str,
     pub custom: bool,
     pub placement: LimitPlacement,
+    pub bold: bool,
 }
 
 /// TeX math atom class (Appendix G).
@@ -415,12 +416,16 @@ impl MathLength {
 pub enum MathGroup {
     /// Restore default math letters, even inside another math alphabet.
     Normal,
+    /// Bold math letters and symbols, retaining the body's spacing class.
+    Bold,
     /// Congruence annotation with "mod" and no parentheses.
     Mod,
     /// Parenthesized congruence annotation with "mod".
     Pmod,
     /// Parenthesized congruence annotation without "mod".
     Pod,
+    /// Center the body on the current position with zero horizontal advance.
+    Clap,
     /// Ignore both vertical extents when spacing surrounding expressions.
     Smash,
     /// Ignore the height above the baseline.
@@ -435,9 +440,11 @@ impl MathGroup {
     fn command(self) -> &'static str {
         match self {
             Self::Normal => "mathnormal",
+            Self::Bold => "bm",
             Self::Mod => "mod",
             Self::Pmod => "pmod",
             Self::Pod => "pod",
+            Self::Clap => "mathclap",
             Self::Smash => "smash",
             Self::SmashTop => "smash[t]",
             Self::SmashBottom => "smash[b]",
@@ -1104,7 +1111,14 @@ impl MathNode {
     }
 
     pub(crate) fn bare_operator(&self) -> Option<OperatorSpec<'_>> {
-        let (name, placement) = match self {
+        // An outer \bm changes the nucleus, not the scripts attached to it.
+        let mut node = self;
+        let mut bold = false;
+        while let Self::Group(MathGroup::Bold, inner) = node {
+            node = inner;
+            bold = true;
+        }
+        let (name, placement) = match node {
             Self::ConfiguredOperator {
                 name,
                 custom,
@@ -1114,6 +1128,7 @@ impl MathNode {
                     name,
                     custom: *custom,
                     placement: *placement,
+                    bold,
                 });
             }
             Self::Operator(name, display) => (name.as_str(), LimitPlacement::default_for(*display)),
@@ -1127,6 +1142,7 @@ impl MathNode {
             name,
             custom: false,
             placement,
+            bold,
         })
     }
 
@@ -3149,7 +3165,7 @@ pub(crate) fn operator_limits(name: &str) -> Option<bool> {
         | "cosh" | "tanh" | "coth" | "log" | "ln" | "lg" | "exp" | "dim" | "ker" | "deg"
         | "arg" => false,
         "limsup" | "liminf" | "injlim" | "projlim" | "sup" | "inf" | "max" | "min"
-        | "det" | "gcd" | "lcm" | "Pr"
+        | "argmax" | "argmin" | "det" | "gcd" | "lcm" | "Pr"
         | "coprod" | "bigcup" | "bigcap" | "bigsqcup" | "bigvee" | "bigwedge" | "bigoplus"
         | "bigotimes" | "bigodot" | "biguplus" => true,
         _ => return None,

@@ -64,6 +64,8 @@ pub enum BoxContent {
         scale: Dim,
         /// Host outline; its scale is converted to the primary font units.
         outline: Option<std::sync::Arc<str>>,
+        /// Synthesized weight for symbols lacking a bold math alphabet glyph.
+        embolden: bool,
     },
     /// Horizontal list. Width is the sum of children.
     HList(Vec<MathBox>),
@@ -130,6 +132,18 @@ pub struct MathBox {
     pub content: BoxContent,
 }
 
+/// Half the extra stroke, in em at the glyph's local math style.
+pub(crate) fn symbol_bold_radius() -> Dim {
+    // At Nomo's 16 px base size this is a one-pixel stroke on the 2x raster.
+    Dim::ratio(1, 64)
+}
+
+/// Leave room for antialiasing on both sides of thin, stroked paths.
+pub(crate) fn symbol_bold_padding(scale: &Dim, em_pt: &Dim) -> Dim {
+    // A raster hairline can cover half a CSS pixel (3/8 pt) past the path.
+    (scale * &symbol_bold_radius()).max(&(Dim::ratio(3, 8) / em_pt))
+}
+
 impl BoxContent {
     /// Glyph content drawn at `scale` times the em (1 for text size).
     #[must_use]
@@ -139,6 +153,7 @@ impl BoxContent {
             glyph_id,
             scale,
             outline: None,
+            embolden: false,
         }
     }
 }
@@ -280,7 +295,10 @@ impl Clone for BoxContent {
                 glyph_id,
                 scale,
                 outline,
-            } => Self::Glyph { ch: *ch, glyph_id: *glyph_id, scale: scale.clone(), outline: outline.clone() },
+                embolden,
+            } => Self::Glyph {
+                ch: *ch, glyph_id: *glyph_id, scale: scale.clone(), outline: outline.clone(), embolden: *embolden,
+            },
             Self::Line {
                 x1,
                 y1,
@@ -476,18 +494,13 @@ fn push_box_task<'a>(bx: &'a MathBox, tasks: &mut Vec<CloneTask<'a>>, done: &mut
             shift,
             content: BoxContent::Kern(w.clone()),
         }),
-        BoxContent::Glyph {
-            ch,
-            glyph_id,
-            scale,
-            outline,
-        } => done.push(MathBox {
+        BoxContent::Glyph { .. } => done.push(MathBox {
             width,
             height,
             depth,
             italic,
             shift,
-            content: BoxContent::Glyph { ch: *ch, glyph_id: *glyph_id, scale: scale.clone(), outline: outline.clone() },
+            content: bx.content.clone(),
         }),
         BoxContent::Line {
             x1,
