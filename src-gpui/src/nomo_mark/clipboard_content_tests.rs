@@ -351,3 +351,31 @@ fn web_paste_list_code_stays_in_the_same_step() {
     assert_eq!(from_html("<ul><li><pre>one<br>two</pre></li><li>end</li></ul>"),
         "- ```\n  one\n  two\n  ```\n- end");
 }
+
+#[test]
+fn web_paste_autolink_preserves_list_and_following_code_blocks() {
+    let input = concat!(
+        "<ul><li><pre>one<br>two</pre></li></ul>",
+        "<pre>curl https://example.com<br>echo done</pre>",
+        "<p>文档 http://localhost:8080/docs</p>"
+    );
+    let plain = "one\ntwo\ncurl https://example.com\necho done\n文档 http://localhost:8080/docs";
+    let inserted = autolink_urls(&from_rich_clipboard(plain, input));
+    assert_eq!(inserted, concat!(
+        "- ```\n  one\n  two\n  ```\n\n",
+        "```\ncurl https://example.com\necho done\n```\n\n",
+        "文档 [http://localhost:8080/docs](http://localhost:8080/docs)"
+    ));
+
+    let nested = r#"<ol start="10"><li>步骤<ul><li><pre>curl https://example.com</pre></li></ul></li></ol>"#;
+    let md = from_rich_clipboard("步骤\ncurl https://example.com", nested);
+    assert_eq!(autolink_urls(&md), "10. 步骤\n    - ```\n      curl https://example.com\n      ```");
+}
+
+#[test]
+fn web_paste_inline_code_folds_each_line_break_without_splitting_the_paragraph() {
+    let input = "<p>执行 <code><span>echo 1</span><br><br>echo 2\r\n# 注释</code> 完成</p>";
+    let md = from_rich_clipboard("执行 echo 1\n\necho 2\r\n# 注释 完成", input);
+    assert_eq!(md, "执行 `echo 1  echo 2 # 注释` 完成");
+    assert_eq!(html(&md), "<p>执行 <code>echo 1  echo 2 # 注释</code> 完成</p>");
+}

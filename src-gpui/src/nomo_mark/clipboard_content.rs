@@ -231,10 +231,16 @@ pub(super) fn plain(parsed: &ParsedWindow, range: &Range<usize>) -> Result<Strin
     Ok(output)
 }
 
+// 行内代码中每个换行折成一个空格，CRLF 算一次。围栏代码保留原始换行。
+fn inline_code_breaks(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\r', '\n']) { return std::borrow::Cow::Borrowed(text); }
+    std::borrow::Cow::Owned(text.replace("\r\n", " ").replace(['\r', '\n'], " "))
+}
+
 fn selected_code_text(source: &str, mut content: Range<usize>, range: &Range<usize>) -> String {
     let raw = &source[content.clone()];
     // CommonMark 的两端配对空格是代码定界填充；全空格内容不去掉任何字符。
-    let normalized = raw.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let normalized = inline_code_breaks(raw);
     if normalized.starts_with(' ') && normalized.ends_with(' ') && normalized.chars().any(|c| c != ' ') {
         content.start += if raw.starts_with("\r\n") { 2 } else { 1 };
         content.end -= if raw.ends_with("\r\n") { 2 } else { 1 };
@@ -242,7 +248,7 @@ fn selected_code_text(source: &str, mut content: Range<usize>, range: &Range<usi
     let start = content.start.max(range.start);
     let end = content.end.min(range.end);
     if start >= end { return String::new(); }
-    source[start..end].replace("\r\n", " ").replace(['\r', '\n'], " ")
+    inline_code_breaks(&source[start..end]).into_owned()
 }
 
 fn inline_code(text: &str) -> String {
@@ -695,7 +701,7 @@ pub(super) fn from_html(input: &str) -> String {
                     if let Some(length) = input[at..].find("</code>") {
                         ensure_item_content(&mut lists, &mut output);
                         let text = code_text(&input[at..at + length]);
-                        output.push_str(&inline_code(&text));
+                        output.push_str(&inline_code(&inline_code_breaks(&text)));
                         at += length + 7;
                     }
                 }
@@ -876,8 +882,22 @@ pub(super) fn autolink_urls(text: &str) -> String {
     }
     let mut output = String::with_capacity(text.len());
     let mut at = 0usize;
-    let mut changed = false;
-    let mut fence: Option<(u8, usize)> = None;
+    // 围栏可以紧跟列表标记，也可能按多层列表缩进。仅含网址和围栏时解析粘贴片段，
+    // 按实际范围跳过代码块，避免把列表里的闭围栏误作下一个代码块的开头。
+    if text.contains("```") || text.contains("~~~") {
+        for (event, range) in Parser::new_ext(text, CLIPBOARD_MARKDOWN).into_offset_iter() {
+            if !matches!(event, Event::Start(Tag::CodeBlock(_))) { continue; }
+            append_autolinked(&mut output, &text[at..range.start]);
+            output.push_str(&text[range.clone()]);
+            at = range.end;
+        }
+    }
+    append_autolinked(&mut output, &text[at..]);
+    output
+}
+
+fn append_autolinked(output: &mut String, text: &str) {
+    let mut at = 0usize;
     let mut inline_ticks: Option<usize> = None;
     let mut line_start = true;
     let bytes = text.as_bytes();
@@ -886,26 +906,7 @@ pub(super) fn autolink_urls(text: &str) -> String {
             let line_end = text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
             let line = &text[at..line_end];
             let indent = line.bytes().take_while(|&b| b == b' ').count();
-            let rest = &line.as_bytes()[indent.min(3)..];
-            if let Some((ch, len)) = fence {
-                let run = rest.iter().take_while(|&&b| b == ch).count();
-                if indent <= 3 && run >= len && rest[run..].iter().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
-                    fence = None;
-                }
-                output.push_str(line);
-                at = line_end;
-                continue;
-            } else if indent <= 3 && rest.first().is_some_and(|&b| b == b'`' || b == b'~') {
-                let ch = rest[0];
-                let run = rest.iter().take_while(|&&b| b == ch).count();
-                if run >= 3 && (ch == b'~' || !rest[run..].contains(&b'`')) {
-                    fence = Some((ch, run));
-                    inline_ticks = None;
-                    output.push_str(line);
-                    at = line_end;
-                    continue;
-                }
-            } else if inline_ticks.is_none() && indent <= 3 && rest.first() == Some(&b'[') {
+            if inline_ticks.is_none() && indent <= 3 && line.as_bytes().get(indent) == Some(&b'[') {
                 // 跳过 Markdown 引用链接定义行（如 `[ref]: https://example.com`）。
                 if let Some(colon) = line.find("]:")
                     && !line[..colon].contains('\n')
@@ -980,7 +981,6 @@ pub(super) fn autolink_urls(text: &str) -> String {
             output.push_str("](");
             output.push_str(&escaped);
             output.push(')');
-            changed = true;
             at = end;
             continue;
         }
@@ -988,7 +988,6 @@ pub(super) fn autolink_urls(text: &str) -> String {
         output.push(ch);
         at += ch.len_utf8();
     }
-    if changed { output } else { text.to_owned() }
 }
 
 fn normalize_table(input: &str) -> String {
