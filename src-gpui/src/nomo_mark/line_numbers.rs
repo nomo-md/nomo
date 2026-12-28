@@ -7,7 +7,7 @@ use gpui::{App, Bounds, Pixels, TextRun, Window, point, px};
 use super::{native_port::NativeWindowPort, protocol::ControlError, session_window::WindowRequest, viewport_model::Group};
 use std::ops::Range;
 
-const GAP: f32 = 19.0;
+pub(super) const GAP: f32 = 19.0;
 const SIZE: f32 = 12.0;
 
 pub(super) fn width(last: u64, zoom: f32) -> f32 {

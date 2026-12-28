@@ -17,6 +17,28 @@ pub(super) struct HeadingIndicator {
     anchor: Option<HeadingAnchor>,
     motion: crate::ui::motion::ScalarMotion,
     visible: bool,
+    // 左侧选段提示在正文之后绘制，只需避开本帧实际画出的角标。
+    painted: std::cell::Cell<Option<Bounds<Pixels>>>,
+}
+
+/// 返回角标的左端和宽度。行号外侧过窄时，改用行号右缘和正文之间的空隙。
+fn heading_label_span(
+    left: Pixels, body: Pixels, gutter: Pixels, width: Pixels, zoom: f32, shift: Pixels,
+) -> (Pixels, Pixels) {
+    let inner = px(super::super::line_numbers::GAP * zoom);
+    let (start, end) = if gutter > px(0.) && body - gutter - left < inner {
+        ((body - inner).max(left), body)
+    } else {
+        (left, body - gutter)
+    };
+    // 先收紧间距和滑动距离，最窄的小窗再等比缩小角标，两侧各保留最多 3px 安全距离。
+    let available = end - start;
+    let padding = (available / 6.).min(px(3.));
+    let width = width.min(available - padding * 2.);
+    let slack = available - width;
+    let gap = (slack / 2.).min(px(14. * zoom));
+    let right = end - gap - shift.min((slack - gap - padding).max(px(0.)));
+    (right - width, width)
 }
 
 /// 以本帧的块内位置为锚点；延后绘制避免被文档滚动区域裁切。
@@ -36,7 +58,7 @@ impl NomoMark {
         if self.effective_mode() != ViewMode::Semantic || self.host.presentation != Presentation::Editable
             || self.auxiliary_input || self.object.is_some()
             || self.layout_key.as_ref().is_none_or(|key| key.0.identity != self.host.parsed.identity)
-            || bounds.left() - window.content_mask().bounds.left() < px(48.0 * zoom + self.line_origin.gutter)
+            || bounds.left() <= window.content_mask().bounds.left()
         {
             self.heading_indicator = Default::default();
             return;
@@ -60,6 +82,7 @@ impl NomoMark {
                 top: top + ((line_height - 18.0 * zoom) / 2.0).max(0.0) })
         }).flatten();
         let indicator = &mut self.heading_indicator;
+        indicator.painted.set(None);
         let reduced = popup::reduced_motion(cx);
         if let Some(anchor) = next {
             if !indicator.visible || indicator.anchor.is_none_or(|old| old.source != anchor.source || old.level != anchor.level) {
@@ -88,7 +111,7 @@ impl NomoMark {
         if indicator.motion.running() { window.request_animation_frame(); }
         let opacity = indicator.motion.value();
         let shift = if popup::reduced_motion(cx) { 0.0 } else {
-            -(if indicator.visible { 6.0 } else { 4.0 }) * (1.0 - opacity) * zoom
+            (if indicator.visible { 6.0 } else { 4.0 }) * (1.0 - opacity) * zoom
         };
         let label = ["H1", "H2", "H3", "H4", "H5", "H6"][usize::from(anchor.level - 1)];
         let font_size = px(10.0 * zoom);
@@ -97,15 +120,29 @@ impl NomoMark {
             color, background_color: None, underline: None, strikethrough: None };
         let line = window.text_system().layout_line(label, font_size, &[run], None);
         let tracking = px(0.5 * zoom);
-        let origin = point(bounds.left() - px(14.0 * zoom + self.line_origin.gutter) - line.width - tracking * 2.0 + px(shift),
-            top + (height - line.ascent - line.descent) / 2.0 + line.ascent);
+        let width = line.width + tracking * 2.0;
+        let (left, fitted) = heading_label_span(clip.left(), bounds.left(), px(self.line_origin.gutter), width, zoom, px(shift));
+        let scale = fitted / width;
+        indicator.painted.set(Some(Bounds::new(point(left, top), size(fitted, height))));
+        let origin = point(left, top + (height + (line.ascent - line.descent) * scale) / 2.0);
         // 两个 ASCII 字符按旧版 0.05em 字距绘制；不注册命中区域，也不参与正文选区。
         for run in &line.runs {
             for glyph in &run.glyphs {
-                let at = origin + glyph.position + point(tracking * glyph.index as f32, px(0.0));
-                let _ = window.paint_glyph(at, run.font_id, glyph.id, font_size, color);
+                let at = origin + (glyph.position + point(tracking * glyph.index as f32, px(0.0))) * scale;
+                let _ = window.paint_glyph(at, run.font_id, glyph.id, font_size * scale, color);
             }
         }
+    }
+
+    pub(in crate::nomo_mark) fn gutter_hover_marker(&self, mut marker: Bounds<Pixels>) -> Bounds<Pixels> {
+        if let Some(label) = self.heading_indicator.painted.get()
+            && label.intersects(&marker) && let Some(body) = self.bounds
+        {
+            let gap = body.left() - label.right();
+            marker.size.width = marker.size.width.min(gap / 2.);
+            marker.origin.x = label.right() + (gap - marker.size.width) / 2.;
+        }
+        marker
     }
 
     pub(super) fn active_code(&self) -> Option<usize> {
@@ -289,5 +326,102 @@ impl NomoMark {
             }
         }
         Some(overlay.into_any_element())
+    }
+}
+
+#[test]
+fn heading_indicator_preserves_wide_spacing_and_limits_motion_to_the_margin() {
+    use crate::nomo_mark::line_numbers;
+    let left = px(420.);
+    for zoom in [0.8, 1., 1.6] {
+        let gap = px(line_numbers::GAP * zoom);
+        for gutter in [px(0.), px(line_numbers::width(10000, zoom))] {
+            for shift in [0., 4., 6.] {
+                let slide = px(shift * zoom);
+                let width = px(12. * zoom);
+                let body = left + gutter + px(100.);
+                let (x, w) = heading_label_span(left, body, gutter, width, zoom, slide);
+                assert_eq!(w, width);
+                assert!((body - gutter - x - w - slide - px(14. * zoom)).abs() < px(0.001));
+                for margin in [18., 24., 30., 32., 40.] {
+                    let body = left + px(margin).max(gutter);
+                    let (x, w) = heading_label_span(left, body, gutter, width, zoom, slide);
+                    assert!(w >= px(9.) && w <= width);
+                    assert!(x > left && x + w < body);
+                    if gutter > px(0.) { assert!(x > body - gap); }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn heading_indicator_fits_narrow_panes_without_reflow() {
+    struct Paper { view: Entity<NomoMark>, margin: f32 }
+    impl Render for Paper {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(360.)).h_full().overflow_hidden().pl(px(self.margin)).child(self.view.clone())
+        }
+    }
+
+    let mut app = gpui::TestAppContext::single();
+    let text = "# hallo\n\n## A longer heading that wraps in a small window\n\nBody";
+    let view = app.update(|cx| {
+        cx.set_global(Settings::default());
+        cx.set_global(Theme::light());
+        cx.set_global(ImageStore::default());
+        cx.set_global(EmbedStore::default());
+        cx.set_global(crate::ui::motion::MotionPreference { reduced: true });
+        let host = WindowHostAdapter::new(DocumentWindow {
+            document_id: "heading".into(), revision: 0, from_byte: 0, to_byte: text.len() as u64,
+            text: text.into(), inline_templates: vec![],
+        }, "test", 0, WindowContext::Complete).unwrap();
+        cx.new(|cx| NomoMark::new(host, cx))
+    });
+    let (paper, cx) = app.add_window_view(|window, cx| {
+        window.focus(&view.focus_handle(cx), cx);
+        Paper { view: view.clone(), margin: 32. }
+    });
+    for (margin, zoom, numbered) in [(32., 1., false), (18., 1.6, false), (32., 1., true), (18., 1.6, true)] {
+        paper.update(cx, |paper, cx| {
+            cx.global_mut::<Settings>().zoom = zoom;
+            let gutter = if numbered { crate::nomo_mark::line_numbers::width(100, zoom) } else { 0. };
+            paper.margin = f32::max(margin, gutter);
+            view.update(cx, |v, cx| {
+                v.line_origin.gutter = gutter;
+                v.line_origin.first = u64::from(numbered);
+                cx.notify();
+            });
+            cx.notify();
+        });
+        let mut body = None;
+        for (at, level) in [(text.len(), None), (2, Some(1)), (text.find("longer").unwrap(), Some(2))] {
+            view.update(cx, |v, cx| {
+                v.host.selection = DocumentSelection::caret(at as u64);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                let bounds = v.content_bounds().unwrap();
+                assert_eq!(v.heading_indicator.anchor.map(|a| a.level), level, "margin={margin}, zoom={zoom}, numbered={numbered}");
+                let lines = v.layout.as_ref().unwrap().items.iter().filter_map(|item| match item {
+                    DisplayItem::Text { x, y, layout, .. } => Some((*x, *y, layout.lines.iter().map(|l| l.end).collect::<Vec<_>>())),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert!(!lines.is_empty());
+                let geometry = (bounds, lines);
+                assert_eq!(body.get_or_insert_with(|| geometry.clone()), &geometry);
+                let painted = v.heading_indicator.painted.get();
+                assert_eq!(painted.is_some(), level.is_some());
+                if let Some(label) = painted {
+                    assert!(label.left() > px(0.) && label.right() < bounds.left());
+                    if numbered { assert!(label.left() > bounds.left() - px(crate::nomo_mark::line_numbers::GAP * zoom)); }
+                    let hover = Bounds::new(point(bounds.left() - px(8. * zoom), label.top()), size(px(2. * zoom), px(16. * zoom)));
+                    let marker = v.gutter_hover_marker(hover);
+                    assert!(!marker.intersects(&label) && marker.right() < bounds.left());
+                }
+            });
+        }
     }
 }

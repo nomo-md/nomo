@@ -1250,6 +1250,7 @@ impl DocumentHost {
                         let marker = gpui::Bounds::new(
                             gpui::point(strip.right() - px(4.0 * zoom), y), gpui::size(px(2.0 * zoom), height),
                         );
+                        let marker = view.read(cx).gutter_hover_marker(marker);
                         crate::layout::paint_box(marker, cx.global::<Theme>().accent, zoom, None, window);
                         window.set_cursor_style(crate::nomo_mark::view::GUTTER_CURSOR, &strip);
                     }
