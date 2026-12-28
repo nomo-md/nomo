@@ -50,6 +50,7 @@ impl EditorInteraction {
         }
     }
     pub fn end_composition(&mut self) {
+        if self.marked.is_some() { self.table_widths.get_mut().end_preedit(); }
         self.composing = false;
         self.marked = None;
         self.composition_anchor = None;
