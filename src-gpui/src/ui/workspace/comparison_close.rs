@@ -545,6 +545,152 @@ mod tests {
     }
 
     #[test]
+    fn file_tree_sort_requeues_a_cached_refresh_when_quickly_switched_back() {
+        use crate::settings::FileTreeSort;
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().to_path_buf();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(vec![root.clone()]), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            let mut settings = cx.global::<Settings>().clone();
+            settings.file_tree_sort = FileTreeSort::ModifiedAscending;
+            w.sync_tree_sort(&settings, cx);
+            std::fs::write(root.join("added.md"), "new").unwrap();
+            settings.file_tree_sort = FileTreeSort::Name;
+            w.sync_tree_sort(&settings, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |w, _| {
+            let tree = w.tree.as_ref().unwrap();
+            assert_eq!(tree.sort(), FileTreeSort::Name);
+            assert_eq!(tree.rows()[0].entry.name, "added.md");
+        });
+    }
+
+    #[test]
+    fn root_menu_time_sort_moves_a_file_without_overwriting_manual_order() {
+        use crate::settings::FileTreeSort;
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("notes");
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        for (name, seconds) in [("a.md", 10u64), ("dest/b.md", 30), ("dest/c.md", 20)] {
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + seconds);
+            std::fs::File::create(root.join(name)).unwrap().set_modified(time).unwrap();
+        }
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(vec![root.clone()]), window.bounds(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let list = view.update(cx, |w, cx| {
+            // 保留普通动画。时间排序换位后，下一次拖动就应命中新行。
+            w.apply_system_motion(false, cx);
+            let root = w.tree.as_ref().unwrap().root.clone();
+            let dest = root.join("dest");
+            let b = dest.join("b.md");
+            let c = dest.join("c.md");
+            let placement = crate::ui::tree_drag::Placement {
+                root, parent: dest.clone(), before: Some(b.clone()), after: None, siblings: vec![b],
+            };
+            w.library.update(cx, |library, cx| library.change(LibraryChange::Place { placement, path: c }, cx));
+            w.toggle_tree_folder(&dest, cx);
+            w.tree_scroll.0.borrow().base_handle.bounds()
+        });
+        cx.run_until_parked();
+        let names = |w: &Workspace| w.tree.as_ref().unwrap().rows().iter()
+            .map(|row| row.entry.name.clone()).collect::<Vec<_>>();
+        view.update(cx, |w, _| assert_eq!(names(w), ["dest", "c.md", "b.md", "a.md"]));
+        let name = gpui::point(list.left() + px(TREE_ROW_PADDING + TREE_ROW_INDENT + 2.), list.top() - px(TREE_ROW_HEIGHT / 2.));
+        cx.simulate_click(name, Default::default());
+        cx.simulate_keystrokes("down down down right down enter");
+        cx.run_until_parked();
+        view.update(cx, |w, _| {
+            assert!(w.explorer.menu.is_none());
+            assert_eq!(w.tree.as_ref().unwrap().sort(), FileTreeSort::ModifiedDescending);
+            assert_eq!(names(w), ["dest", "b.md", "c.md", "a.md"]);
+        });
+        assert_eq!(Settings::load().file_tree_sort, FileTreeSort::ModifiedDescending);
+
+        // 拖到目标目录中央。实际落在目录末尾，不应等待插在 b.md 之前。
+        let row = |n: f32| gpui::point(list.left() + px(80.), list.top() + px((n + 0.5) * TREE_ROW_HEIGHT));
+        cx.simulate_mouse_move(row(3.), None, Default::default());
+        view.update(cx, |w, _| assert_eq!(w.explorer.hovered.as_deref(), Some(w.tree.as_ref().unwrap().root.join("a.md").as_path())));
+        cx.simulate_mouse_down(row(3.), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(row(2.8), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(row(0.), MouseButton::Left, Default::default());
+        view.update(cx, |w, _| {
+            assert!(w.explorer.drag.active());
+            assert!(w.explorer.drag.is_target(&w.tree.as_ref().unwrap().root.join("dest")));
+        });
+        cx.simulate_mouse_up(row(0.), MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        view.update(cx, |w, _| assert!(w.notice.is_none(), "{:?}", w.notice));
+        assert!(!root.join("a.md").exists());
+        assert!(root.join("dest/a.md").exists());
+        view.update(cx, |w, _| {
+            assert!(!w.explorer.drag.active() && !w.explorer.drag.committing);
+            assert!(w.explorer.drag_rows.is_none());
+            assert_eq!(names(w), ["dest", "b.md", "c.md", "a.md"]);
+            assert_eq!(w.tree.as_ref().unwrap().rows()[3].depth, 2);
+        });
+        cx.simulate_click(name, Default::default());
+        cx.simulate_keystrokes("down down down right up enter");
+        cx.run_until_parked();
+        view.update(cx, |w, _| {
+            assert_eq!(w.tree.as_ref().unwrap().sort(), FileTreeSort::Name);
+            assert_eq!(names(w), ["dest", "c.md", "b.md", "a.md"]);
+        });
+    }
+
+    #[test]
+    fn time_sort_quick_folder_drop_uses_the_release_position() {
+        quick_folder_drop(crate::settings::FileTreeSort::ModifiedDescending);
+    }
+
+    #[test]
+    fn default_sort_quick_folder_drop_uses_the_release_position() {
+        quick_folder_drop(crate::settings::FileTreeSort::Name);
+    }
+
+    fn quick_folder_drop(sort: crate::settings::FileTreeSort) {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        app.update(|cx| Settings::set_with(cx, "fileTreeSort", sort.setting_value().into(), false));
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("notes");
+        for name in ["a", "b"] { std::fs::create_dir_all(root.join(name)).unwrap(); }
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(vec![root.clone()]), window.bounds(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let (list, source, dest) = view.update(cx, |w, cx| {
+            w.apply_system_motion(false, cx);
+            let tree = w.tree.as_ref().unwrap();
+            assert_eq!(tree.sort(), sort);
+            let rows = tree.rows();
+            (w.tree_scroll.0.borrow().base_handle.bounds(), rows[0].entry.path.clone(), rows[1].entry.path.clone())
+        });
+        let row = |n: f32| gpui::point(list.left() + px(80.), list.top() + px((n + 0.5) * TREE_ROW_HEIGHT));
+        // 唯一一次移动就跨过了拖动阈值，松手前没有额外的悬停事件。
+        cx.simulate_mouse_move(row(0.), None, Default::default());
+        cx.simulate_mouse_down(row(0.), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(row(1.), MouseButton::Left, Default::default());
+        view.update(cx, |w, _| assert!(w.explorer.drag.active()));
+        cx.simulate_mouse_up(row(1.), MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(dest.join(source.file_name().unwrap()).is_dir());
+        assert!(!source.exists());
+        view.update(cx, |w, _| {
+            assert!(!w.explorer.drag.active() && !w.explorer.drag.committing);
+            assert_eq!(w.tree.as_ref().unwrap().rows()[1].depth, 2);
+        });
+    }
+
+    #[test]
     fn parent_folder_switch_preserves_the_draft_and_reveals_the_first_child() {
         let Some(mut app) = isolated_workspace_app() else { return; };
         app.update(|cx| Settings::set_with(cx, "openDefaultBehavior", "current-window".into(), false));

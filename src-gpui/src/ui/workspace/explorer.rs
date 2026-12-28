@@ -168,12 +168,30 @@ impl Workspace {
         self.explorer.scroll_dragging = false;
         self.tree_scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.0), px(0.0)));
         self.explorer.refresh_task.take();
-        self.tree = Some(FileTree::new(root.clone()));
-        if let Some(tree) = &mut self.tree { tree.set_order(self.library.read(cx).snapshot.order.clone()); }
+        let mut tree = FileTree::new(root.clone());
+        tree.set_sort(cx.global::<Settings>().file_tree_sort);
+        tree.set_order(self.library.read(cx).snapshot.order.clone());
+        self.tree = Some(tree);
         self.tree_animation = None;
         self.sync_tree_selection(false, cx);
         self.queue_tree_scan(root, false, cx);
         self.ensure_tree_refresh_task(cx);
+    }
+
+    pub(super) fn sync_tree_sort(&mut self, settings: &Settings, cx: &mut Context<Self>) {
+        let Some(tree) = &mut self.tree else { return; };
+        if !tree.set_sort(settings.file_tree_sort) { return; }
+        // 已排队的目录启动时读取新模式。已有快照的在途刷新不会显示加载标志，也要在退出后补扫。
+        if let Some(scan) = &self.explorer.scan {
+            scan.cancel.store(true, Ordering::Release);
+            self.explorer.scan_again.insert(scan.path.clone());
+        }
+        self.explorer.drag.end(self.explorer.reduce_motion);
+        self.explorer.drag_rows = None;
+        self.explorer.preview.clear();
+        self.sync_tree_selection(false, cx);
+        self.recompute_tree_search(cx);
+        if self.navigation.tree_visible { self.refresh_tree(cx); }
     }
 
     pub(super) fn reveal_tree_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -349,6 +367,7 @@ impl Workspace {
             self.explorer.scan_again.remove(&path);
         };
         let root = tree.root.clone();
+        let sort = tree.sort();
         let previous = tree.cached_entries(&path);
         let generation = self.explorer.generation;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -356,7 +375,7 @@ impl Workspace {
         let scan_path = path.clone();
         let respect_gitignore = cx.global::<Settings>().bool("respectGitIgnore");
         let task = cx.background_executor().spawn(async move {
-            let mut snapshot = file_tree::scan_directory_message(&root, &scan_path, respect_gitignore, &cancel)?;
+            let mut snapshot = file_tree::scan_directory_sorted(&root, &scan_path, respect_gitignore, sort, &cancel)?;
             snapshot.compare_previous(previous);
             Ok(snapshot)
         });

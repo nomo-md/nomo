@@ -6,6 +6,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, path::{Path, PathBuf}
 
 pub(crate) const ROW_HEIGHT: f32 = 30.0;
 const SLIDE: Duration = Duration::from_millis(180);
+const REFLOW_ARRIVAL: Duration = Duration::from_millis(150);
 
 #[derive(Clone)]
 pub(crate) struct Row {
@@ -68,7 +69,14 @@ impl Position {
     fn running(&self, _: Instant) -> bool { self.spring.running() }
 }
 
-struct RowPosition { motion: Rc<RefCell<ItemMotion>>, frame: u64 }
+#[derive(Default)]
+struct RowPosition {
+    motion: Rc<RefCell<ItemMotion>>,
+    frame: u64,
+    index: usize,
+    time_sorted: bool,
+    arrival: Option<Instant>,
+}
 struct Group {
     path: Arc<Path>, start: usize, end: usize, depth: usize, alpha: motion::ScalarMotion,
     edges: Option<(Position, Position)>,
@@ -81,7 +89,9 @@ pub(crate) struct TreeDrag {
     ends: Vec<usize>,
     parents: Vec<Option<usize>>,
     target: Option<Target>,
+    last_hover: Option<(f32, f32)>,
     workspace_folder: bool,
+    move_only: bool,
     layout: Layout,
     positions: HashMap<Arc<Path>, RowPosition>,
     gap_position: Option<(Position, Position)>,
@@ -99,11 +109,12 @@ impl TreeDrag {
     pub fn active(&self) -> bool { self.item.is_some() }
     pub fn item(&self) -> Option<&PathDrag> { self.item.as_ref() }
     pub fn needs_commit_check(&self, revision: usize) -> bool { self.committing && self.revision != revision }
+    fn stationary_source(&self) -> bool { self.move_only || (self.workspace_folder && !self.committing) }
     pub fn layout(&self) -> Layout {
-        if self.workspace_folder && !self.committing { Layout::default() } else { self.layout.clone() }
+        if self.stationary_source() { Layout::default() } else { self.layout.clone() }
     }
     pub fn dimmed_source(&self, row: usize) -> bool {
-        self.workspace_folder && !self.committing && self.layout.source.as_ref().is_some_and(|source| source.contains(&row))
+        self.stationary_source() && self.layout.source.as_ref().is_some_and(|source| source.contains(&row))
     }
 
     /// 松手后的落位预览仍使用旧快照。源子树占满父行下面的范围时，这次移出会清空它。
@@ -114,8 +125,9 @@ impl TreeDrag {
                 && self.target.as_ref().is_some_and(|target| target.parent != Some(parent))
         })
     }
-    pub fn begin_workspace(&mut self, item: &PathDrag, rows: Vec<Row>, revision: usize, reduced: bool) {
+    pub fn begin_workspace(&mut self, item: &PathDrag, rows: Vec<Row>, revision: usize, reduced: bool, move_only: bool) {
         self.workspace_folder = item.directory;
+        self.move_only = move_only;
         self.begin(item, rows, revision, reduced);
     }
     pub fn landing_index(&self) -> Option<usize> { self.layout.source.as_ref().filter(|_| self.committing).map(|source| source.start) }
@@ -137,9 +149,10 @@ impl TreeDrag {
         self.layout.source = source.map(|index| index..self.ends[index]);
         self.layout.gap = None;
         self.target = None;
+        self.last_hover = None;
         self.item = Some(item.clone());
         self.committing = false;
-        if let Some(index) = source.filter(|_| !self.workspace_folder) {
+        if let Some(index) = source.filter(|_| !self.stationary_source()) {
             self.set_target(Some(Target::between(self.parents[index], index)), reduced);
         }
     }
@@ -175,7 +188,8 @@ impl TreeDrag {
 
     pub fn hover(&mut self, x: f32, y: f32, reduced: bool) -> bool {
         if self.committing || self.rows.is_empty() { return false; }
-        let count = self.layout.len(self.rows.len());
+        // 手动排序会让邻行移到指针下。相同坐标松手时沿用已经显示的插槽。
+        if self.last_hover.replace((x, y)) == Some((x, y)) { return false; }
         let physical = (y.max(0.0) / ROW_HEIGHT).floor() as usize;
         let part = y.max(0.0) % ROW_HEIGHT / ROW_HEIGHT;
         if self.workspace_folder {
@@ -192,14 +206,16 @@ impl TreeDrag {
             };
             return self.set_target(target, reduced);
         }
+        let layout = self.layout();
+        let count = layout.len(self.rows.len());
         let display = physical;
         let candidate = if display >= count {
             // 文件夹最后一个子项以下的空白仍属于该文件夹。
-            let last = count.checked_sub(1).and_then(|index| self.layout.original(index)
-                .or_else(|| index.checked_sub(1).and_then(|previous| self.layout.original(previous))));
+            let last = count.checked_sub(1).and_then(|index| layout.original(index)
+                .or_else(|| index.checked_sub(1).and_then(|previous| layout.original(previous))));
             last.map(|index| Target::between(if self.rows[index].folder && x >= self.row_indent(self.rows[index].depth) { Some(index) } else { self.parents[index] }, self.ends[index]))
-        } else if let Some(index) = self.layout.original(display) {
-            let previous_folder = display.checked_sub(1).and_then(|previous| self.layout.original(previous))
+        } else if let Some(index) = layout.original(display) {
+            let previous_folder = display.checked_sub(1).and_then(|previous| layout.original(previous))
                 .and_then(|previous| if self.rows[previous].folder { Some(previous) } else { self.parents[previous] })
                 .filter(|previous| part < 0.25 && self.ends[*previous] == index
                     && x >= self.row_indent(self.rows[*previous].depth));
@@ -235,11 +251,15 @@ impl TreeDrag {
 
     pub fn leave(&mut self, reduced: bool) -> bool {
         if self.committing { return false; }
+        self.last_hover = None;
         self.set_target(None, reduced)
     }
 
     fn allowed(&self, target: &Target) -> bool {
         let Some(item) = &self.item else { return false; };
+        if self.move_only && target.parent.is_none_or(|index| item.path.parent() == Some(self.rows[index].path.as_ref())) {
+            return false;
+        }
         if item.directory {
             let Some(source) = &self.layout.source else { return false; };
             let same_parent = self.parents[source.start] == target.parent;
@@ -256,10 +276,12 @@ impl TreeDrag {
     }
 
     fn set_target(&mut self, target: Option<Target>, reduced: bool) -> bool {
+        // 保留目录行中央和边缘的命中规则，时间排序只标出接收目录，不预告行间插入位置。
+        let target = if self.move_only { target.and_then(|target| target.parent.map(Target::inside)) } else { target };
         let target = target.filter(|target| self.allowed(target));
         if self.target == target { return false; }
         self.target = target;
-        self.layout.gap = self.target.as_ref().map(|target| target.boundary);
+        self.layout.gap = self.target.as_ref().filter(|_| !self.move_only).map(|target| target.boundary);
         let parent = self.target.as_ref().and_then(|target| target.parent)
             .filter(|_| self.item.as_ref().is_some_and(|item| !item.directory));
         let path = parent.map(|index| self.rows[index].path.clone());
@@ -283,7 +305,17 @@ impl TreeDrag {
         })
     }
 
+    /// 自动排序的移动没有手动落位。松手后直接展示目录快照，折叠或忽略的新路径也无需等待。
+    pub fn take_move_destination(&mut self, reduced: bool) -> Option<(PathBuf, PathBuf)> {
+        if !self.move_only { return None; }
+        let folder = &self.rows[self.target.as_ref()?.parent?];
+        let destination = (folder.root.to_path_buf(), folder.path.to_path_buf());
+        self.end(reduced);
+        Some(destination)
+    }
+
     pub fn placement(&self) -> Option<Placement> {
+        if self.move_only { return None; }
         let target = self.target.as_ref()?;
         if self.layout.source.as_ref().is_some_and(|source| self.parents[source.start] == target.parent
             && target.boundary >= source.start && target.boundary <= source.end) { return None; }
@@ -313,7 +345,9 @@ impl TreeDrag {
         }
         self.item = None;
         self.workspace_folder = false;
+        self.move_only = false;
         self.target = None;
+        self.last_hover = None;
         self.layout = Layout::default();
         self.gap_position = None;
         self.committing = false;
@@ -328,7 +362,7 @@ impl TreeDrag {
         pose.settled = true;
         let pose = *pose;
         drop(visual);
-        let position = self.positions.entry(item.path.as_path().into()).or_insert_with(|| RowPosition { motion: Default::default(), frame: self.frame });
+        let position = self.positions.entry(item.path.as_path().into()).or_default();
         position.frame = self.frame;
         position.motion.borrow_mut().seed(pose, landed);
     }
@@ -356,9 +390,10 @@ impl TreeDrag {
             x.retarget(left, now, reduced);
         } else { self.gap_position = None; }
         if self.active() {
+            let layout = self.layout();
             for group in &mut self.groups {
-                let top = self.layout.boundary(group.start, false) as f32 * ROW_HEIGHT;
-                let bottom = self.layout.boundary(group.end, true) as f32 * ROW_HEIGHT;
+                let top = layout.boundary(group.start, false) as f32 * ROW_HEIGHT;
+                let bottom = layout.boundary(group.end, true) as f32 * ROW_HEIGHT;
                 let initial_top = self.positions.get(group.path.as_ref()).map_or(top, |position| position.motion.borrow().y());
                 let initial_bottom = group.end.checked_sub(1).and_then(|index| self.rows.get(index))
                     .and_then(|row| self.positions.get(row.path.as_ref())).map_or(bottom, |position| position.motion.borrow().y() + ROW_HEIGHT);
@@ -370,16 +405,32 @@ impl TreeDrag {
     }
 
     /// 占位块、组边界与可见行取同一帧的时间，连续换位不重新从旧端点起跳。
-    pub fn animate_row(&mut self, path: &Path, index: usize, child: AnyElement, reduced: bool, theme: &Theme) -> AnyElement {
+    pub fn animate_row(&mut self, path: &Path, index: usize, child: AnyElement, reduced: bool, time_sorted: bool, theme: &Theme) -> AnyElement {
         let now = self.frame_time.unwrap_or_else(Instant::now);
-        let position = self.positions.entry(path.into()).or_insert_with(|| RowPosition { motion: Default::default(), frame: self.frame });
+        let target = [0.0, index as f32 * ROW_HEIGHT];
+        let animate = !reduced && !self.active();
+        let position = self.positions.entry(path.into()).or_default();
+        // 移入文件也会改变父目录的时间。换位行在新位置淡入，避免整棵子树滑过新行。
+        // 切换模式时，行号没变的条目也可能还在做上一次展开动画。
+        let reflow = time_sorted != position.time_sorted || (time_sorted && index != position.index);
+        if animate && reflow && position.motion.borrow_mut().snap_distant_reflow(target, [0.5; 2]) {
+            position.arrival = Some(now);
+        }
         position.frame = self.frame;
-        ItemMotion::draw(position.motion.clone(), [0.0, index as f32 * ROW_HEIGHT], child, true, now, reduced, theme)
+        position.index = index;
+        position.time_sorted = time_sorted;
+        position.arrival = position.arrival.filter(|start| animate && now.duration_since(*start) < REFLOW_ARRIVAL);
+        let child = if let Some(start) = position.arrival {
+            let progress = motion::ease(now.duration_since(start).as_secs_f32() / REFLOW_ARRIVAL.as_secs_f32());
+            div().size_full().opacity(0.65 + 0.35 * progress).child(child).into_any_element()
+        } else { child };
+        ItemMotion::draw(position.motion.clone(), target, child, true, now, reduced, theme)
     }
 
     pub fn running(&self) -> bool {
         let now = Instant::now();
-        self.positions.iter().any(|(path, position)| (self.committing || self.item.as_ref().is_none_or(|item| item.path.as_path() != path.as_ref())) && position.motion.borrow().running())
+        self.positions.iter().any(|(path, position)| position.arrival.is_some()
+            || (self.committing || self.item.as_ref().is_none_or(|item| item.path.as_path() != path.as_ref())) && position.motion.borrow().running())
             || self.gap_position.as_ref().is_some_and(|(y, x)| y.running(now) || x.running(now))
             || self.groups.iter().any(|group| group.alpha.running() || group.edges.as_ref().is_some_and(|(start, end)| start.running(now) || end.running(now)))
     }

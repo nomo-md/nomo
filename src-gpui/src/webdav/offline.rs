@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{LazyLock, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 type Mounts = BTreeMap<PathBuf, PathBuf>;
@@ -91,6 +91,10 @@ pub(super) fn db() -> io::Result<Connection> {
     fs::create_dir_all(path.parent().unwrap())?;
     let db = Connection::open(path).map_err(sql)?;
     db.busy_timeout(Duration::from_secs(10)).map_err(sql)?;
+    init_schema(&db)?;
+    Ok(db)
+}
+fn init_schema(db: &Connection) -> io::Result<()> {
     db.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mounts(root TEXT PRIMARY KEY, folder TEXT NOT NULL UNIQUE);
@@ -100,8 +104,7 @@ pub(super) fn db() -> io::Result<Connection> {
         CREATE TABLE IF NOT EXISTS listing(root TEXT, rel TEXT, parent TEXT NOT NULL, name TEXT NOT NULL, dir INTEGER NOT NULL, PRIMARY KEY(root,rel));
         CREATE INDEX IF NOT EXISTS listing_parent ON listing(root,parent);
         CREATE TABLE IF NOT EXISTS conflicts(root TEXT, rel TEXT, digest TEXT NOT NULL, copy TEXT NOT NULL, PRIMARY KEY(root,rel));
-        CREATE TABLE IF NOT EXISTS dirty(root TEXT, rel TEXT, PRIMARY KEY(root,rel));").map_err(sql)?;
-    Ok(db)
+        CREATE TABLE IF NOT EXISTS dirty(root TEXT, rel TEXT, PRIMARY KEY(root,rel));").map_err(sql)
 }
 fn base_of(db: &Connection) -> io::Result<PathBuf> {
     db.query_row("SELECT value FROM settings WHERE key='base'", [], |r| {
@@ -444,6 +447,31 @@ pub(crate) fn publish(
 pub(super) fn internal(name: &str) -> bool {
     name == MARKER || name.starts_with(TEMP_PREFIX)
 }
+// 同步记录中的文件长度和修改时间只用于排序。外部编辑可能尚未进入 dirty 队列。
+fn synced_modified(stamp: &str, modified: &str, len: u64, local: SystemTime) -> Option<SystemTime> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stamp {
+        physical_len: u64,
+        modified_nanos: u64,
+    }
+    let stamp: Stamp = serde_json::from_str(stamp).ok()?;
+    if stamp.physical_len != len
+        || local.duration_since(UNIX_EPOCH).ok()?.as_nanos() != u128::from(stamp.modified_nanos)
+    {
+        return None;
+    }
+    let seconds = chrono::DateTime::parse_from_rfc2822(modified)
+        .ok()?
+        .timestamp();
+    let span = Duration::from_secs(seconds.unsigned_abs());
+    if seconds < 0 {
+        UNIX_EPOCH.checked_sub(span)
+    } else {
+        UNIX_EPOCH.checked_add(span)
+    }
+}
+
 pub(crate) struct Offline {
     pub root: PathBuf,
 }
@@ -460,28 +488,87 @@ impl Offline {
     pub fn list(&self, path: &Path, _children: bool) -> io::Result<Vec<Entry>> {
         let _loc = LOCATION.read().unwrap();
         let dir = physical(&self.root, path)?;
+        let parent = relative(&self.root, path)?;
+        let entries = self.list_directory(&db()?, &dir, &parent, |entry, _| entry)?;
+        Ok(entries.into_values().collect())
+    }
+
+    /// 只使用离线索引和本机元数据，未下载且没有时间记录的条目保留未知时间。
+    pub fn list_with_modified(&self, path: &Path) -> io::Result<Vec<(Entry, Option<SystemTime>)>> {
+        let _loc = LOCATION.read().unwrap();
+        let dir = physical(&self.root, path)?;
+        self.list_with_modified_at(&db()?, &dir, &relative(&self.root, path)?)
+    }
+
+    fn list_with_modified_at(
+        &self,
+        d: &Connection,
+        dir: &Path,
+        parent: &str,
+    ) -> io::Result<Vec<(Entry, Option<SystemTime>)>> {
+        let mut entries = self.list_directory(d, dir, parent, |entry, meta| {
+            (entry, meta.and_then(|m| m.modified().ok()), meta.map_or(0, fs::Metadata::len))
+        })?;
+
+        // 仅无 ETag 的文件会缓存服务器时间。按当前目录一次查询，避免逐文件打开或读取正文。
+        let mut stmt = d.prepare(
+            "SELECT l.name,b.stamp,c.modified FROM listing l
+             JOIN baseline b USING(root,rel) JOIN remote_checks c USING(root,rel)
+             WHERE l.root=?1 AND l.parent=?2 AND l.dir=0 AND c.modified IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM dirty d WHERE d.root=l.root AND d.rel=l.rel)"
+        ).map_err(sql)?;
+        let mut rows = stmt
+            .query(params![self.root.to_string_lossy(), parent])
+            .map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let name: String = row.get(0).map_err(sql)?;
+            let Some((entry, Some(local), len)) = entries.get_mut(&name) else {
+                continue;
+            };
+            if entry.directory {
+                continue;
+            }
+            let stamp: String = row.get(1).map_err(sql)?;
+            let modified: String = row.get(2).map_err(sql)?;
+            if let Some(server) = synced_modified(&stamp, &modified, *len, *local) {
+                *local = server;
+            }
+        }
+        Ok(entries
+            .into_values()
+            .map(|(entry, modified, _)| (entry, modified))
+            .collect())
+    }
+
+    fn list_directory<T>(
+        &self,
+        d: &Connection,
+        dir: &Path,
+        parent: &str,
+        map: impl Fn(Entry, Option<&fs::Metadata>) -> T,
+    ) -> io::Result<BTreeMap<String, T>> {
         let mut entries = BTreeMap::new();
-        let d = db()?;
+        let mut insert = |name: String, directory, meta: Option<&fs::Metadata>| {
+            let entry = Entry {
+                name: name.clone(),
+                directory,
+                pending: meta.is_none(),
+                etag: None,
+                modified: None,
+                length: None,
+            };
+            entries.insert(name, map(entry, meta));
+        };
         let mut stmt=d.prepare("SELECT name,dir FROM listing WHERE root=?1 AND parent=?2 AND NOT EXISTS(SELECT 1 FROM baseline b WHERE b.root=listing.root AND b.rel=listing.rel)").map_err(sql)?;
         let rows = stmt
             .query_map(
-                params![self.root.to_string_lossy(), relative(&self.root, path)?],
+                params![self.root.to_string_lossy(), parent],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
             )
             .map_err(sql)?;
         for row in rows {
             let (name, directory) = row.map_err(sql)?;
-            entries.insert(
-                name.clone(),
-                Entry {
-                    name,
-                    directory,
-                    pending: true,
-                    etag: None,
-                    modified: None,
-                    length: None,
-                },
-            );
+            insert(name, directory, None);
         }
         if dir.try_exists()? {
             for child in fs::read_dir(dir)? {
@@ -496,20 +583,10 @@ impl Offline {
                 let Some(meta) = plain(&child.path())? else {
                     continue;
                 };
-                entries.insert(
-                    name.clone(),
-                    Entry {
-                        name,
-                        directory: meta.is_dir(),
-                        pending: false,
-                        etag: None,
-                        modified: None,
-                        length: None,
-                    },
-                );
+                insert(name, meta.is_dir(), Some(&meta));
             }
         }
-        Ok(entries.into_values().collect())
+        Ok(entries)
     }
     pub fn directory_entry(&self, path: &Path) -> io::Result<Entry> {
         let name = path.file_name().ok_or_else(|| invalid("无文件名"))?;
@@ -865,4 +942,54 @@ pub(crate) fn migrate(destination: &Path) -> io::Result<()> {
     }
     fs::remove_file(journal_path()?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod sort_time_tests {
+    use super::*;
+
+    #[test]
+    fn offline_sort_uses_cached_server_time_only_while_local_copy_is_unchanged() {
+        let db = Connection::open_in_memory().unwrap();
+        init_schema(&db).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let offline = Offline { root: "vault".into() };
+        let file = dir.join("note.md");
+        fs::write(&file, b"first").unwrap();
+        fs::write(dir.join("local.md"), b"new").unwrap();
+        fs::create_dir(dir.join("folder")).unwrap();
+        let local = fs::metadata(&file).unwrap().modified().unwrap();
+        let stamp = crate::text_document::local_file_stamp(&file).unwrap();
+        db.execute_batch(
+            "INSERT INTO listing VALUES
+                ('vault','docs/note.md','docs','note.md',0),
+                ('vault','docs/pending.md','docs','pending.md',0);
+             INSERT INTO remote_checks VALUES
+                ('vault','docs/note.md','Sun, 06 Nov 1994 08:49:37 GMT',5,0);"
+        ).unwrap();
+        db.execute(
+            "INSERT INTO baseline VALUES('vault','docs/note.md','digest',NULL,?1)",
+            [stamp],
+        )
+        .unwrap();
+
+        let times = || offline.list_with_modified_at(&db, dir, "docs").unwrap();
+        let entries = times();
+        let plain = offline.list_directory(&db, dir, "docs", |e, _| e).unwrap();
+        let details = |entry: &Entry| (entry.name.clone(), entry.directory, entry.pending);
+        assert!(entries.iter().map(|(e, _)| details(e)).eq(plain.values().map(details)));
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].1, fs::metadata(dir.join("folder")).unwrap().modified().ok());
+        assert_eq!(entries[1].1, fs::metadata(dir.join("local.md")).unwrap().modified().ok());
+        assert_eq!(entries[2].1, Some(UNIX_EPOCH + Duration::from_secs(784_111_777)));
+        assert!(entries[3].0.pending);
+        assert_eq!(entries[3].1, None);
+
+        db.execute("INSERT INTO dirty VALUES('vault','docs/note.md')", []).unwrap();
+        assert_eq!(times()[2].1, Some(local));
+        db.execute("DELETE FROM dirty WHERE root='vault' AND rel='docs/note.md'", []).unwrap();
+        fs::write(&file, b"edited offline").unwrap();
+        assert_eq!(times()[2].1, fs::metadata(&file).unwrap().modified().ok());
+    }
 }

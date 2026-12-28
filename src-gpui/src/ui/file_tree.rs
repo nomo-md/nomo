@@ -1,5 +1,6 @@
 //! 侧栏目录快照：后台按需读取，保留展开状态并限制目录缓存的总字节数。
 
+use crate::settings::FileTreeSort;
 use crate::ui::toolbar_i18n::UiMessage;
 use icu_collator::options::{CollatorOptions, Strength};
 use icu_collator::CollatorBorrowed;
@@ -10,6 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
 /// 缓存估算包含路径、名称、搜索键、Arc 和两份可见行索引；刷新时最多并存一份新快照。
@@ -56,18 +58,24 @@ pub struct Row {
 }
 
 struct CachedDirectory {
-    entries: Arc<[Arc<Entry>]>,
-    bytes: usize,
+    snapshot: DirectorySnapshot,
     touched: u64,
 }
 
 pub struct DirectorySnapshot {
     entries: Arc<[Arc<Entry>]>,
+    // 只有时间模式另存名称索引，供目录二分查找和恢复手动顺序。两份索引共享条目。
+    by_name: Option<Arc<[Arc<Entry>]>>,
+    sort: FileTreeSort,
     bytes: usize,
     unchanged_from: Option<Arc<[Arc<Entry>]>>,
 }
 
 impl DirectorySnapshot {
+    fn named_entries(&self) -> &[Arc<Entry>] {
+        self.by_name.as_deref().unwrap_or(&self.entries)
+    }
+
     pub(crate) fn into_entries(self) -> (Arc<[Arc<Entry>]>, usize) {
         (self.entries, self.bytes)
     }
@@ -96,6 +104,7 @@ pub struct FileTree {
     loading: HashSet<PathBuf>,
     rows: Arc<[Row]>,
     order: Arc<super::home::library::TreeOrder>,
+    sort: FileTreeSort,
 }
 
 impl FileTree {
@@ -113,6 +122,7 @@ impl FileTree {
             loading: HashSet::new(),
             rows: Arc::from([]),
             order: Arc::default(),
+            sort: FileTreeSort::Name,
         }
     }
 
@@ -131,18 +141,40 @@ impl FileTree {
     pub(crate) fn set_order(&mut self, order: Arc<super::home::library::TreeOrder>) {
         if Arc::ptr_eq(&order, &self.order) { return; }
         self.order = order;
-        self.rebuild();
+        if self.sort == FileTreeSort::Name { self.rebuild(); }
+    }
+
+    pub(crate) fn sort(&self) -> FileTreeSort { self.sort }
+
+    /// 切换到时间排序时保留可见行，待后台逐目录替换。切回名称可直接复用索引。
+    pub(crate) fn set_sort(&mut self, sort: FileTreeSort) -> bool {
+        if self.sort == sort { return false; }
+        self.sort = sort;
+        if sort == FileTreeSort::Name {
+            for directory in self.children.values_mut() {
+                let snapshot = &mut directory.snapshot;
+                if let Some(entries) = snapshot.by_name.take() {
+                    let extra = std::mem::size_of_val(entries.as_ref());
+                    snapshot.bytes -= extra;
+                    self.cache_bytes -= extra;
+                    snapshot.entries = entries;
+                    snapshot.sort = sort;
+                }
+            }
+            self.rebuild();
+        }
+        true
     }
 
     pub fn cached_entries(&self, path: &Path) -> Option<Arc<[Arc<Entry>]>> {
-        self.children.get(path).map(|directory| directory.entries.clone())
+        self.children.get(path).filter(|dir| dir.snapshot.sort == self.sort).map(|dir| dir.snapshot.entries.clone())
     }
 
     pub(crate) fn cached_folder(&self, path: &Path) -> Option<&Entry> {
-        let directory = self.children.get(path.parent()?)?;
+        let entries = self.children.get(path.parent()?)?.snapshot.named_entries();
         let name = path.file_name()?.to_string_lossy();
-        let index = directory.entries.binary_search_by(|entry| entry.cmp_sibling(true, &name, path)).ok()?;
-        Some(&directory.entries[index])
+        let index = entries.binary_search_by(|entry| entry.cmp_sibling(true, &name, path)).ok()?;
+        Some(&entries[index])
     }
 
     pub fn root_expanded(&self) -> bool {
@@ -215,7 +247,7 @@ impl FileTree {
         }
         let cached: Vec<_> = self.children.keys().filter(|path| path.starts_with(old)).cloned().collect();
         for path in cached {
-            if let Some(directory) = self.children.remove(&path) { self.cache_bytes = self.cache_bytes.saturating_sub(directory.bytes); }
+            if let Some(directory) = self.children.remove(&path) { self.cache_bytes = self.cache_bytes.saturating_sub(directory.snapshot.bytes); }
         }
         if let Some(root) = next_root { self.root = root; }
         self.rebuild();
@@ -236,11 +268,15 @@ impl FileTree {
     }
 
     pub fn needs_load(&self, path: &Path) -> bool {
-        self.is_visible_directory(path) && !self.children.contains_key(path) && !self.loading.contains(path)
+        !self.loading.contains(path)
+            && self.children.get(path).is_none_or(|dir| dir.snapshot.sort != self.sort)
+            && self.is_visible_directory(path)
     }
 
     pub fn begin_load(&mut self, path: &Path, force: bool) -> bool {
-        if !self.is_visible_directory(path) || self.loading.contains(path) || (!force && self.children.contains_key(path)) {
+        if self.loading.contains(path)
+            || (!force && self.children.get(path).is_some_and(|dir| dir.snapshot.sort == self.sort))
+            || !self.is_visible_directory(path) {
             return false;
         }
         self.loading.insert(path.to_path_buf());
@@ -280,20 +316,20 @@ impl FileTree {
         self.complete_load_message(path, snapshot).map_err(String::from)
     }
 
-    pub(crate) fn complete_load_message(&mut self, path: &Path, snapshot: DirectorySnapshot) -> Result<(), UiMessage> {
+    pub(crate) fn complete_load_message(&mut self, path: &Path, mut snapshot: DirectorySnapshot) -> Result<(), UiMessage> {
         self.loading.remove(path);
-        if !self.is_visible_directory(path) {
+        if snapshot.sort != self.sort || !self.is_visible_directory(path) {
             self.rebuild();
             return Ok(());
         }
-        if snapshot.unchanged_from.as_ref().is_some_and(|previous| {
-            self.children.get(path).is_some_and(|cached| Arc::ptr_eq(&cached.entries, previous))
+        if snapshot.unchanged_from.take().is_some_and(|previous| {
+            self.children.get(path).is_some_and(|cached| Arc::ptr_eq(&cached.snapshot.entries, &previous))
         }) {
             self.clock = self.clock.wrapping_add(1);
             if let Some(cached) = self.children.get_mut(path) { cached.touched = self.clock; }
             return Ok(());
         }
-        let old = self.children.get(path).map_or(0, |entry| entry.bytes);
+        let old = self.children.get(path).map_or(0, |entry| entry.snapshot.bytes);
         while self.cache_bytes.saturating_sub(old).saturating_add(snapshot.bytes) > TREE_CACHE_BYTES {
             let victim = self.children.iter()
                 .filter(|(candidate, _)| candidate.as_path() != path && !self.is_visible_directory(candidate))
@@ -304,19 +340,15 @@ impl FileTree {
                 return Err(UiMessage::new("tree.cacheBudget").arg("size", "32 MiB"));
             };
             if let Some(entry) = self.children.remove(&victim) {
-                self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
+                self.cache_bytes = self.cache_bytes.saturating_sub(entry.snapshot.bytes);
             }
         }
         if let Some(previous) = self.children.remove(path) {
-            self.cache_bytes = self.cache_bytes.saturating_sub(previous.bytes);
+            self.cache_bytes = self.cache_bytes.saturating_sub(previous.snapshot.bytes);
         }
         self.clock = self.clock.wrapping_add(1);
         self.cache_bytes = self.cache_bytes.saturating_add(snapshot.bytes);
-        self.children.insert(path.to_path_buf(), CachedDirectory {
-            entries: snapshot.entries,
-            bytes: snapshot.bytes,
-            touched: self.clock,
-        });
+        self.children.insert(path.to_path_buf(), CachedDirectory { snapshot, touched: self.clock });
         self.rebuild();
         Ok(())
     }
@@ -332,16 +364,16 @@ impl FileTree {
     fn walk(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
         let Some(children) = self.children.get(dir) else { return; };
         let mut ordered;
-        let entries = if self.order.0.contains_key(dir) {
-            ordered = children.entries.to_vec();
+        let entries = if self.sort == FileTreeSort::Name && self.order.0.contains_key(dir) {
+            ordered = children.snapshot.entries.to_vec();
             self.order.sort(dir, &mut ordered, |entry| &entry.path);
             ordered.as_slice()
-        } else { children.entries.as_ref() };
+        } else { children.snapshot.entries.as_ref() };
         for entry in entries {
             let expanded = entry.is_dir && self.expanded.contains(&entry.path);
             // 展开目录以自己的子项快照为准；首次读取完成前保留收起入口。
             let can_expand = if expanded {
-                self.children.get(&entry.path).is_none_or(|children| !children.entries.is_empty())
+                self.children.get(&entry.path).is_none_or(|children| !children.snapshot.entries.is_empty())
             } else {
                 entry.has_children
             };
@@ -376,24 +408,64 @@ pub fn scan_directory(root: &Path, dir: &Path, cancel: &AtomicBool) -> Result<Di
 }
 
 pub(crate) fn scan_directory_message(root: &Path, dir: &Path, respect_gitignore: bool, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError<UiMessage>> {
+    scan_directory_sorted(root, dir, respect_gitignore, FileTreeSort::Name, cancel)
+}
+
+struct ScannedEntry {
+    entry: Entry,
+    cyclic: bool,
+    modified: Option<SystemTime>,
+}
+
+// 时间仅在本次后台扫描内使用。先排名称，再稳定地按时间排序，同一时间或时间未知时保留拼音顺序。
+fn sorted_snapshot(mut items: Vec<ScannedEntry>, bytes: usize, sort: FileTreeSort) -> DirectorySnapshot {
+    items.sort_by(|a, b| a.entry.cmp_sibling(b.entry.is_dir, &b.entry.name, &b.entry.path));
+    if sort == FileTreeSort::Name {
+        let entries = items.into_iter().map(|item| Arc::new(item.entry)).collect();
+        return DirectorySnapshot { entries, by_name: None, sort, bytes, unchanged_from: None };
+    }
+
+    let mut timed: Vec<_> = items.into_iter().map(|item| (Arc::new(item.entry), item.modified)).collect();
+    let by_name = timed.iter().map(|(entry, _)| entry.clone()).collect();
+    timed.sort_by(|(a, left), (b, right)| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| match (left, right) {
+            (Some(l), Some(r)) if sort == FileTreeSort::ModifiedDescending => r.cmp(l),
+            (Some(l), Some(r)) => l.cmp(r),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+    });
+    let entries = timed.into_iter().map(|(entry, _)| entry).collect();
+    DirectorySnapshot { entries, by_name: Some(by_name), sort, bytes, unchanged_from: None }
+}
+
+pub(crate) fn scan_directory_sorted(root: &Path, dir: &Path, respect_gitignore: bool, sort: FileTreeSort, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError<UiMessage>> {
     check_cancel(cancel)?;
+    let timed = sort != FileTreeSort::Name;
+    let index_bytes = if timed { std::mem::size_of::<Arc<Entry>>() } else { 0 };
     if crate::webdav::is_remote(root) {
-        let list = crate::webdav::offline::Offline::for_path(dir).and_then(|dav| dav.list(dir, true))
-            .map_err(|cause| ScanError::Failed(UiMessage::raw(cause)))?;
+        let failed = |cause| ScanError::Failed(UiMessage::raw(cause));
+        let dav = crate::webdav::offline::Offline::for_path(dir).map_err(failed)?;
+        let list: Box<dyn Iterator<Item = (crate::webdav::Entry, Option<SystemTime>)>> = if timed {
+            Box::new(dav.list_with_modified(dir).map_err(failed)?.into_iter())
+        } else {
+            Box::new(dav.list(dir, true).map_err(failed)?.into_iter().map(|item| (item, None)))
+        };
         let mut entries = Vec::new();
         let mut bytes = path_cost(dir);
-        for item in list {
+        for (item, modified) in list {
             check_cancel(cancel)?;
             let path = dir.join(&item.name);
             if !item.directory && !supported_document(&path) { continue; }
             let name = item.name;
             let search_name = name.to_lowercase().nfc().collect::<String>();
-            bytes += path_cost(&path) + name.len() + search_name.len() + std::mem::size_of::<Entry>() + 128;
+            bytes += path_cost(&path) + name.len() + search_name.len() + std::mem::size_of::<Entry>() + index_bytes + 128;
             if bytes > DIRECTORY_SNAPSHOT_BYTES { return Err(ScanError::Failed(UiMessage::new("tree.snapshotBudget").arg("size", "16 MiB"))); }
-            entries.push(Arc::new(Entry { path, resolved_path: None, name, search_name, is_dir: item.directory, has_children: item.directory, pending_download: item.pending }));
+            let entry = Entry { path, resolved_path: None, name, search_name, is_dir: item.directory, has_children: item.directory, pending_download: item.pending };
+            entries.push(ScannedEntry { entry, cyclic: false, modified });
         }
-        entries.sort_by(|a,b| a.cmp_sibling(b.is_dir, &b.name, &b.path));
-        return Ok(DirectorySnapshot { entries: entries.into(), bytes, unchanged_from: None });
+        return Ok(sorted_snapshot(entries, bytes, sort));
     }
     let iter = std::fs::read_dir(dir).map_err(|error| ScanError::DirectoryUnavailable(UiMessage::new("tree.readDirectory").arg("error", error)))?;
     let rules = IgnoreRules::load(root, dir, respect_gitignore)?;
@@ -428,19 +500,23 @@ pub(crate) fn scan_directory_message(root: &Path, dir: &Path, respect_gitignore:
             .saturating_add(resolved_path.as_deref().map_or(0, path_cost))
             .saturating_add(name.len())
             .saturating_add(search_name.len())
-            .saturating_add(std::mem::size_of::<Entry>() + 2 * std::mem::size_of::<Row>() + 64);
+            .saturating_add(std::mem::size_of::<Entry>() + 2 * std::mem::size_of::<Row>() + index_bytes + 64);
         if bytes > DIRECTORY_SNAPSHOT_BYTES {
             return Err(ScanError::Failed(UiMessage::new("tree.snapshotBudget").arg("size", "16 MiB")));
         }
-        entries.push((Entry { path, resolved_path, name, search_name, is_dir, has_children: false, pending_download:false }, cyclic));
+        let modified = if timed {
+            let metadata = if linked { metadata } else { item.metadata().ok() };
+            metadata.and_then(|meta| meta.modified().ok())
+        } else { None };
+        let entry = Entry { path, resolved_path, name, search_name, is_dir, has_children: false, pending_download: false };
+        entries.push(ScannedEntry { entry, cyclic, modified });
     }
     // 先释放父目录迭代器，再探测子目录，避免长时间占用目录句柄。
-    for (entry, cyclic) in &mut entries {
+    for ScannedEntry { entry, cyclic, .. } in &mut entries {
         if entry.is_dir && !*cyclic { entry.has_children = has_visible_children(root, &entry.path, &rules, cancel)?; }
     }
-    entries.sort_by(|(a, _), (b, _)| a.cmp_sibling(b.is_dir, &b.name, &b.path));
     check_cancel(cancel)?;
-    Ok(DirectorySnapshot { entries: entries.into_iter().map(|(entry, _)| Arc::new(entry)).collect::<Vec<_>>().into(), bytes, unchanged_from: None })
+    Ok(sorted_snapshot(entries, bytes, sort))
 }
 
 fn has_visible_children(root: &Path, dir: &Path, rules: &IgnoreRules, cancel: &AtomicBool) -> Result<bool, ScanError<UiMessage>> {
@@ -567,6 +643,86 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(tree: &FileTree) -> Vec<String> {
+        tree.rows().iter().map(|row| row.entry.name.clone()).collect()
+    }
+
+    #[test]
+    fn time_sort_breaks_ties_by_name_and_keeps_unknown_times_last() {
+        let entry = |name: &str, is_dir, seconds: Option<u64>| ScannedEntry {
+            entry: Entry {
+                path: name.into(), resolved_path: None, name: name.into(), search_name: name.into(),
+                is_dir, has_children: false, pending_download: seconds.is_none(),
+            },
+            cyclic: false,
+            modified: seconds.map(|s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s)),
+        };
+        for (sort, expected) in [
+            (FileTreeSort::ModifiedDescending, ["folder", "new.md", "阿.md", "中.md", "a.md"]),
+            (FileTreeSort::ModifiedAscending, ["folder", "阿.md", "中.md", "new.md", "a.md"]),
+        ] {
+            let snapshot = sorted_snapshot(vec![
+                entry("中.md", false, Some(1)), entry("a.md", false, None),
+                entry("阿.md", false, Some(1)), entry("folder", true, None), entry("new.md", false, Some(2)),
+            ], 1024, sort);
+            assert_eq!(snapshot.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn time_sort_refreshes_changed_rows_preserves_lookup_and_rejects_stale_results() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let folder = root.join("z");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(root.join("a")).unwrap();
+        // 只重扫文件时间可控的子目录，避免两个新建目录本身的时间影响行复用断言。
+        let set_time = |file: &str, seconds: u64| {
+            let path = folder.join(file);
+            let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000 + seconds);
+            std::fs::File::options().create(true).write(true).truncate(false).open(path).unwrap().set_modified(time).unwrap();
+        };
+        set_time("inside.md", 50);
+        set_time("a.md", 10);
+        set_time("b.md", 20);
+        let scan = |dir: &Path, sort| scan_directory_sorted(root, dir, false, sort, &AtomicBool::new(false)).unwrap();
+        let mut tree = FileTree::new(root.to_owned());
+        let desc = FileTreeSort::ModifiedDescending;
+        assert!(tree.set_sort(desc));
+        tree.complete_load_message(root, scan(root, desc)).unwrap();
+        assert!(tree.cached_folder(&folder).is_some());
+        tree.expand(&folder).unwrap();
+        tree.complete_load_message(&folder, scan(&folder, desc)).unwrap();
+        let files = |tree: &FileTree| names(tree).into_iter().filter(|s| s.ends_with(".md")).collect::<Vec<_>>();
+        assert_eq!(files(&tree), ["inside.md", "b.md", "a.md"]);
+        let previous = tree.rows();
+        let refresh = |tree: &mut FileTree| {
+            let mut snapshot = scan(&folder, desc);
+            snapshot.compare_previous(tree.cached_entries(&folder));
+            tree.complete_load_message(&folder, snapshot).unwrap();
+        };
+        set_time("b.md", 30);
+        refresh(&mut tree);
+        assert!(Arc::ptr_eq(&previous, &tree.rows()), "时间变动但顺序不变时复用行");
+        set_time("a.md", 40);
+        refresh(&mut tree);
+        assert_eq!(files(&tree), ["inside.md", "a.md", "b.md"]);
+
+        tree.toggle(&folder).unwrap();
+        tree.set_sort(FileTreeSort::ModifiedAscending);
+        tree.complete_load_message(root, scan(root, tree.sort())).unwrap();
+        tree.expand(&folder).unwrap();
+        assert!(tree.needs_load(&folder), "折叠时跳过的目录应按新模式补扫");
+        assert!(tree.begin_load(&folder, false));
+        let late = scan(&folder, tree.sort());
+        tree.set_sort(FileTreeSort::Name);
+        tree.complete_load_message(&folder, late).unwrap();
+        assert_eq!(names(&tree), ["a", "z", "a.md", "b.md", "inside.md"]);
+        assert!(tree.children.values().all(|dir| dir.snapshot.by_name.is_none()));
+        assert_eq!(tree.cache_bytes, tree.children.values().map(|dir| dir.snapshot.bytes).sum::<usize>());
+        assert!(!tree.set_sort(FileTreeSort::Name));
+    }
 
     #[test]
     fn gitignore_preference_controls_local_directory_scan() {

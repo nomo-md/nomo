@@ -40,8 +40,16 @@ impl Workspace {
         if let Some(tree) = &self.tree {
             self.explorer.drag_rows = Some(tree.rows());
             let revision = std::sync::Arc::as_ptr(&tree.rows()) as *const () as usize;
-            self.explorer.drag.begin_workspace(item, self.explorer_drag_rows(), revision, self.explorer.reduce_motion);
+            let move_only = tree.sort() != crate::settings::FileTreeSort::Name;
+            self.explorer.drag.begin_workspace(item, self.explorer_drag_rows(), revision, self.explorer.reduce_motion, move_only);
         }
+    }
+
+    fn hover_explorer_drag(&mut self, position: gpui::Point<gpui::Pixels>) -> bool {
+        let handle = self.tree_scroll.0.borrow().base_handle.clone();
+        let y = tree_drag_y(f32::from(position.y - handle.bounds().top()), f32::from(handle.offset().y));
+        let x = f32::from(position.x - handle.bounds().left()) - TREE_ROW_PADDING;
+        self.explorer.drag.hover(x, y, self.explorer.reduce_motion)
     }
 
     pub(super) fn render_workspace_sidebar(
@@ -111,6 +119,7 @@ impl Workspace {
         }
         if !self.explorer.drag.active() { self.explorer.drag_rows = None; }
         let rows = self.explorer.drag_rows.clone().unwrap_or(rows);
+        let time_sorted = self.tree.as_ref().is_some_and(|tree| tree.sort() != crate::settings::FileTreeSort::Name);
         self.explorer.drag.begin_frame(self.explorer.reduce_motion);
         self.sync_tree_preview(&rows, cx);
         let drag_layout = self.explorer.drag.layout();
@@ -298,7 +307,7 @@ impl Workspace {
                         }));
                     let row = div().relative().size_full().when(workspace.explorer.drag.dimmed_source(index), |el| el.opacity(0.42)).child(button)
                         .children(marker.map(|marker| div().absolute().left(px(-8.0)).top(px(-1.0)).size_full().child(marker))).into_any_element();
-                    let row = workspace.explorer.drag.animate_row(&animated_path, display_index, row, reduce_motion, &theme);
+                    let row = workspace.explorer.drag.animate_row(&animated_path, display_index, row, reduce_motion, time_sorted, &theme);
                     div().w_full().h(px(TREE_ROW_HEIGHT)).px(px(TREE_ROW_PADDING)).flex().items_center()
                         .child(div().w_full().h(px(TREE_ROW_CONTENT_HEIGHT)).child(row)).into_any_element()
                 }).collect();
@@ -401,15 +410,17 @@ impl Workspace {
                 let item = event.drag(cx).clone();
                 if event.bounds.contains(&event.event.position) {
                     workspace.begin_explorer_drag(&item);
-                    let handle = workspace.tree_scroll.0.borrow().base_handle.clone();
-                    let y = tree_drag_y(f32::from(event.event.position.y - handle.bounds().top()), f32::from(handle.offset().y));
-                    let x = f32::from(event.event.position.x - event.bounds.left()) - TREE_ROW_PADDING;
-                    if workspace.explorer.drag.hover(x, y, workspace.explorer.reduce_motion) { cx.notify(); }
+                    if workspace.hover_explorer_drag(event.event.position) { cx.notify(); }
                 } else if workspace.explorer.drag.leave(workspace.explorer.reduce_motion) { cx.notify(); }
             }))
-            .on_drop(cx.listener(|workspace, item: &PathDrag, _, cx| {
+            .on_drop(cx.listener(|workspace, item: &PathDrag, window, cx| {
                 if workspace.explorer.edit.is_some() || !workspace.explorer.mutating.is_empty() || workspace.explorer.drag.committing { return; }
-                if let Some(placement) = workspace.explorer.drag.placement() {
+                // 快速拖放可能只有启动手势的一次移动，松手前没有额外的悬停事件。
+                workspace.hover_explorer_drag(window.mouse_position());
+                if let Some((root, destination)) = workspace.explorer.drag.take_move_destination(workspace.explorer.reduce_motion) {
+                    workspace.move_tree_entry(item.clone(), root, destination, None, cx);
+                    cx.notify();
+                } else if let Some(placement) = workspace.explorer.drag.placement() {
                     workspace.explorer.drag.commit(workspace.explorer.reduce_motion);
                     workspace.place_tree_entry(item.clone(), placement, cx); cx.notify();
                 }
@@ -551,6 +562,66 @@ mod tests {
     }
 
     #[test]
+    fn time_sort_drag_rejects_reordering_and_moves_without_a_manual_slot() {
+        let root = Path::new("root");
+        let rows: Vec<_> = [
+            ("root", 0, true), ("root/dest", 1, true), ("root/dest/new.md", 2, false),
+            ("root/old.md", 1, false), ("root/other.md", 1, false),
+        ].into_iter().map(|(path, depth, folder)| tree_drag::Row {
+            path: Path::new(path).into(), root: root.into(), depth, folder,
+        }).collect();
+        let item = PathDrag { path: "root/old.md".into(), root: root.into(), directory: false, title: "old.md".into(), visual: Default::default() };
+        let mut drag = tree_drag::TreeDrag::default();
+        drag.begin_workspace(&item, rows.clone(), 1, true, true);
+        assert!(drag.dimmed_source(3));
+        assert_eq!(drag.layout().len(rows.len()), rows.len());
+        assert_eq!(drag.layout().gap(), None);
+        drag.hover(50.0, TREE_ROW_HEIGHT * 4.8, true);
+        assert!(drag.take_move_destination(true).is_none());
+        assert!(drag.placement().is_none());
+
+        // 旧文件会排在 new.md 后，松手不应等待它出现在第一行，也不写目标目录的手动顺序。
+        drag.hover(50.0, TREE_ROW_HEIGHT * 1.5, true);
+        assert!(drag.is_target(Path::new("root/dest")));
+        assert_eq!(drag.layout().gap(), None);
+        assert!(drag.placement().is_none());
+        assert_eq!(drag.take_move_destination(true), Some((root.into(), "root/dest".into())));
+        assert!(!drag.active());
+        assert!(!drag.committing);
+
+        drag.begin_workspace(&item, rows, 2, true, false);
+        drag.hover(50.0, TREE_ROW_HEIGHT * 4.8, true);
+        assert!(drag.take_move_destination(true).is_none());
+        let placement = drag.placement().unwrap();
+        assert_eq!(placement.parent, root);
+        assert!(placement.before.is_none());
+    }
+
+    #[test]
+    fn time_sort_folder_drag_rejects_descendants_and_finishes_for_collapsed_target() {
+        let root = Path::new("root");
+        let rows = [("root", 0), ("root/a", 1), ("root/a/sub", 2), ("root/b", 1)]
+            .into_iter().map(|(path, depth)| tree_drag::Row {
+                path: Path::new(path).into(), root: root.into(), depth, folder: true,
+            }).collect();
+        let item = PathDrag { path: "root/a".into(), root: root.into(), directory: true, title: "a".into(), visual: Default::default() };
+        let mut drag = tree_drag::TreeDrag::default();
+        drag.begin_workspace(&item, rows, 1, true, true);
+        for row in 0..=2 {
+            drag.hover(50.0, TREE_ROW_HEIGHT * (row as f32 + 0.5), true);
+            assert!(drag.take_move_destination(true).is_none());
+        }
+        // 同级目录的下边缘原本用于重排，不能误移动进该目录。
+        drag.hover(50.0, TREE_ROW_HEIGHT * 3.9, true);
+        assert!(drag.take_move_destination(true).is_none());
+        drag.hover(50.0, TREE_ROW_HEIGHT * 3.5, true);
+        assert!(drag.is_target(Path::new("root/b")));
+        assert!(drag.placement().is_none());
+        assert_eq!(drag.take_move_destination(true), Some((root.into(), "root/b".into())));
+        assert!(!drag.active());
+    }
+
+    #[test]
     fn scrolled_tree_drop_distinguishes_root_from_first_visible_folder() {
         let root = Path::new("root");
         let rows = [("root", 0, true), ("root/a", 1, true), ("root/a/n.md", 2, false), ("root/b", 1, true)]
@@ -559,7 +630,7 @@ mod tests {
             }).collect();
         let item = PathDrag { path: "root/a/n.md".into(), root: root.into(), directory: false, title: "n.md".into(), visual: Default::default() };
         let mut drag = tree_drag::TreeDrag::default();
-        drag.begin_workspace(&item, rows, 1, true);
+        drag.begin_workspace(&item, rows, 1, true, false);
         let scroll = -2.0 * TREE_ROW_HEIGHT;
         drag.hover(50.0, tree_drag_y(-1.0, scroll), true);
         assert!(drag.is_target(root));

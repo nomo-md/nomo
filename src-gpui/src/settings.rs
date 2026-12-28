@@ -32,6 +32,25 @@ pub enum DocumentNavigationLayout {
     LeftSplit,
 }
 
+/// 工作区左侧文件树同级排序。名称模式沿用已保存的手动顺序。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FileTreeSort {
+    #[default]
+    Name,
+    ModifiedDescending,
+    ModifiedAscending,
+}
+
+impl FileTreeSort {
+    pub(crate) fn setting_value(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::ModifiedDescending => "modified-desc",
+            Self::ModifiedAscending => "modified-asc",
+        }
+    }
+}
+
 /// 主题模式：默认跟随系统外观（与 Web 版 `themeMode: 'system'` 一致）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeMode {
@@ -102,6 +121,7 @@ pub fn default_value(key: &str) -> Value {
         "outlineVisible" => json!(false),
         "documentNavigationLayout" => json!("right-outline"),
         "documentNavigationTab" => json!("files"),
+        "fileTreeSort" => json!(FileTreeSort::Name.setting_value()),
         "documentNavigationSplitRatio" => json!(0.55),
         "documentNavigationFilesCollapsed" | "documentNavigationOutlineCollapsed" => json!(false),
         "documentSidebarWidth" => json!("auto"),
@@ -158,6 +178,7 @@ pub struct Settings {
     pub right_outline_open: bool,
     pub(crate) outline_panel_width: Option<f32>,
     pub document_navigation_layout: DocumentNavigationLayout,
+    pub file_tree_sort: FileTreeSort,
     pub show_home_sidebar: bool,
     pub show_sidebar: bool,
     pub show_toolbar: bool,
@@ -209,6 +230,7 @@ impl Default for Settings {
             right_outline_open: false,
             outline_panel_width: None,
             document_navigation_layout: DocumentNavigationLayout::RightOutline,
+            file_tree_sort: FileTreeSort::Name,
             show_home_sidebar: true,
             show_sidebar: true,
             show_toolbar: true,
@@ -422,6 +444,11 @@ impl Settings {
             "left-split" => DocumentNavigationLayout::LeftSplit,
             _ => DocumentNavigationLayout::RightOutline,
         };
+        self.file_tree_sort = match self.string("fileTreeSort").as_str() {
+            "modified-desc" => FileTreeSort::ModifiedDescending,
+            "modified-asc" => FileTreeSort::ModifiedAscending,
+            _ => FileTreeSort::Name,
+        };
         self.show_home_sidebar = !self.bool("homeSidebarHidden");
         self.show_sidebar = !self.bool("sidebarHidden");
         self.show_toolbar = !self.bool("toolbarHidden");
@@ -609,6 +636,20 @@ mod startup_tests {
         settings.values.remove("documentLineNumbersVisible");
         settings.derive();
         assert!(!settings.document_line_numbers && !settings.code_line_numbers);
+    }
+
+    #[test]
+    fn file_tree_sort_persists_and_falls_back_to_name() {
+        assert_eq!(Settings::default().file_tree_sort, FileTreeSort::Name);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = || Settings::from_config(Some(serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()));
+        for sort in [FileTreeSort::ModifiedAscending, FileTreeSort::ModifiedDescending, FileTreeSort::Name] {
+            write_setting_at(path.clone(), "fileTreeSort", &json!(sort.setting_value()), true).unwrap();
+            assert_eq!(load().file_tree_sort, sort);
+        }
+        write_setting_at(path.clone(), "fileTreeSort", &json!("unknown"), true).unwrap();
+        assert_eq!(load().file_tree_sort, FileTreeSort::Name);
     }
 
     #[test]
