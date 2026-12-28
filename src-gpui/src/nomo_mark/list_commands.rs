@@ -20,6 +20,13 @@ struct Item {
     task: bool,
 }
 
+impl Item {
+    fn bare_marker(&self, source: &str) -> bool {
+        !source[..self.marker_end].ends_with([' ', '\t'])
+            && source[self.marker_end..self.end].trim().is_empty()
+    }
+}
+
 fn item(parsed: &ParsedWindow, node: usize) -> Option<Item> {
     let n = &parsed.nodes[node];
     if n.kind != "item" {
@@ -671,6 +678,11 @@ pub fn apply(
                 if let Some((list, node)) = previous {
                     let peers = siblings(parsed, list);
                     let last = peers.last()?;
+                    if last.bare_marker(source) {
+                        // 普通段落回车后再退格，回到原标记末尾，不续出第二个标记。
+                        if !matches!(&source[last.marker_end..range.start], "\n\n" | "\r\n\r\n") { return None; }
+                        return Some(Ok(result(selection, vec![edit(parsed, last.marker_end..range.start, String::new())])));
+                    }
                     let mut prefix = source[last.start..last.marker_end].to_string();
                     if last.task {
                         prefix.push_str("[ ] ");
@@ -701,6 +713,12 @@ pub fn apply(
             return None;
         }
     };
+    // 未补空格的标记仍是可编辑原文。回车、退格交给普通文本命令，Tab 仍可补全。
+    if matches!(intent, EditIntent::ParagraphBreak | EditIntent::Newline | EditIntent::Backspace | EditIntent::Delete)
+        && it.bare_marker(source)
+    {
+        return None;
+    }
     match intent {
         EditIntent::LinePrefix(prefix) if matches!(prefix.as_str(), "- " | "1. " | "- [ ] ") => {
             let peers = siblings(parsed, it.list);
@@ -822,6 +840,10 @@ pub fn apply(
             Some(split_item(parsed, &it, selection, range))
         }
         EditIntent::Backspace if range.is_empty() && range.start == it.body => {
+            // 尚未输入分隔符的空任务显示为方括号，逐字退格。带续段或子项的任务仍按整框处理。
+            if it.task && source[..it.body].ends_with(']') && source[it.body..it.end].trim().is_empty() {
+                return None;
+            }
             let peers = siblings(parsed, it.list);
             let at = peers.iter().position(|p| p.node == it.node).unwrap();
             if at == 0 && let Some(change) = peers.get(1).and_then(|next| delete_empty_ordered_head(parsed, &it, next)) {
@@ -974,6 +996,19 @@ mod tests {
             "> - first\n"
         );
     }
+    #[test]
+    fn issue_254_backspace_only_edits_unfinished_task_markers_as_text() {
+        for (source, expected) in [
+            ("- [ ]", "- [ "), ("- [x]\n\n正文", "- [x\n\n正文"),
+            ("- [ ]\n  子项正文", "- \n  子项正文"), ("- [x]\n  - 子项", "- \n  - 子项"),
+        ] {
+            let parsed = super::super::parse::fixture(source);
+            let at = DocumentSelection::caret(parsed.identity.from_byte + 5);
+            let result = commands::apply_semantic(&parsed, at, EditIntent::Backspace).unwrap();
+            assert_eq!(edited(&parsed, &result), expected, "{source:?}");
+        }
+    }
+
     #[test]
     fn adjacent_list_indent_and_empty_task_recovery_follow_original_commands() {
         assert_eq!(

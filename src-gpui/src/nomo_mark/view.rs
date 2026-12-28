@@ -921,6 +921,15 @@ impl NomoMark {
             self.begin_object(range, super::widgets::ObjectKind::TableSize, window, cx);
         }
     }
+    // 列表键基于当前视图的最新文本计算，和普通输入一样可以排在尚未确认的按键之后。
+    fn apply_list_key(&mut self, result: Result<commands::EditResult, ControlError>, cx: &mut Context<Self>) {
+        if self.host.editing_locked() || self.host.interaction.protected() { return; }
+        self.history_serial += 1;
+        let group = format!("{}:list:{}", self.host.parsed.identity.window_id, self.history_serial);
+        if let Err(error) = result.and_then(|edit| self.queue_result(edit, &group, cx)) {
+            self.error(error, cx);
+        }
+    }
     fn tab(&mut self, backwards: bool, cx: &mut Context<Self>) {
         if self.keyboard_protected() { return; }
         if !self.auxiliary_input && self.cell_selection.is_none() && self.active_implicit_cell().is_none()
@@ -1013,7 +1022,7 @@ impl NomoMark {
         if code || self.effective_mode() == ViewMode::Source {
             self.command(EditIntent::IndentWith { outdent: backwards, unit: cx.global::<Settings>().code_indent.into() }, cx);
         } else if let Some(result) = super::list_commands::tab(parsed, self.host.selection, backwards) {
-            if let Err(error) = result.and_then(|result| self.apply_host_edit(result, cx)) { self.error(error, cx); }
+            self.apply_list_key(result, cx);
         } else if !backwards {
             self.command(EditIntent::Replace("\t".into()), cx);
         } else if self.host.selection.range().is_empty() && at > 0 && parsed.source.as_bytes()[at - 1] == b'\t' {
@@ -3007,7 +3016,7 @@ impl NomoMark {
             && self.effective_mode() == ViewMode::Semantic && !self.auxiliary_input
         {
             if let Some(result) = super::list_commands::complete_prefix(&self.host.parsed, self.host.selection) {
-                if let Err(error) = result.and_then(|result| self.apply_host_edit(result, cx)) { self.error(error, cx); }
+                self.apply_list_key(result, cx);
                 return;
             }
         }

@@ -1319,11 +1319,21 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
                         }
                         _ => (None, 0),
                     };
+                    let empty_item = events.as_slice().first().is_some_and(|(event, _)| matches!(event, Event::End(TagEnd::Item)));
+                    // 空项的解析范围可能包含后续空行及其缩进。标记和光标都只取首行。
+                    let raw = &source[range.clone()];
+                    let raw = if empty_item { raw.split(['\r', '\n']).next().unwrap_or_default() }
+                        else { raw.trim_end_matches(['\r', '\n']) };
+                    // 行尾也能结束 Markdown 列表标记。输入分隔空格前直接排原文，保留每个字符的光标位置。
+                    if builder.controlled && empty_item && raw.ends_with(['-', '+', '*', '.', ')']) {
+                        events.next(); // 与当前空项配对的 End(Item)
+                        builder.begin_paragraph();
+                        builder.para.push(raw, builder.base.clone(), Some((range.start, true)));
+                        builder.end_paragraph();
+                        continue;
+                    }
                     builder.indent += metrics.list_indent();
                     builder.containers.push(Container::Item { marker_pending: true, number, depth, task: None });
-                    let raw=source[range.clone()].trim_end_matches(['\r','\n']);
-                    // 行尾的 "-"、"1." 也会被解析为空列表项，未输入空格时仍须保留行高和光标锚点。
-                    let empty_item = events.as_slice().first().is_some_and(|(event, _)| matches!(event, Event::End(TagEnd::Item)));
                     if builder.controlled && (empty_item || crate::nomo_mark::commands::structural_prefix_len(raw)==Some(raw.len())) {
                         builder.empty_anchor(range.start+raw.len());
                     }
@@ -1578,6 +1588,13 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
             Event::HardBreak => builder.line_break(range),
             Event::Rule => builder.rule(range),
             Event::TaskListMarker(checked) => {
+                // 换行也能触发任务解析，文末却不能。空任务在真正输入分隔符前仍可逐字编辑。
+                if builder.controlled && matches!(source.as_bytes().get(range.end), Some(b'\r' | b'\n'))
+                    && matches!(events.as_slice().first(), Some((Event::End(TagEnd::Item), _)))
+                {
+                    builder.para.push(&source[range.clone()], builder.base.clone(), Some((range.start, true)));
+                    continue;
+                }
                 if let Some(Container::Item { task, .. }) = builder.containers.last_mut() {
                     let at = source[range.clone()].find('[').map_or(range.start, |offset| range.start + offset);
                     *task = Some((checked, at));

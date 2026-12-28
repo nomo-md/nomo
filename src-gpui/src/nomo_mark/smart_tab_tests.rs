@@ -34,6 +34,73 @@ fn assert_position(view: &Entity<NomoMark>, cx: &mut VisualTestContext, at: usiz
 }
 
 #[test]
+fn issue_254_list_prefixes_keep_the_caret_after_each_key() {
+    for (prefix, suffix) in [
+        ("## TEST 1\n\n- 123\n\n", "\n\n\n\n\n## TEST 2"),
+        ("", "\r\n\r\n后文"), ("", "\n"), ("## TEST 2\n\n", ""),
+    ] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, &format!("{prefix}{suffix}"), prefix.len());
+        let mut typed = String::new();
+        for key in ["-", " ", "[", " ", "]", " "] {
+            typed.push_str(key);
+            cx.update(|window, cx| view.update(cx, |v, cx| {
+                v.replace_ime(None, key, None, false, cx);
+                v.prepare_layout(720., window, cx);
+                let source = format!("{prefix}{typed}{suffix}");
+                assert_eq!(&*v.host.parsed.source, source);
+                assert_eq!(v.local_cursor(), prefix.len() + typed.len(), "{source:?}");
+                let items = &v.layout.as_ref().unwrap().items;
+                let checkbox_visible = items.iter().any(|item| matches!(item, DisplayItem::Checkbox {
+                    source, checked: false, .. } if *source == prefix.len() + 2));
+                assert_eq!(checkbox_visible, typed == "- [ ] ", "{source:?}");
+                if typed == "-" || typed == "- [ ]" {
+                    let start = prefix.len() + if typed == "-" { 0 } else { 2 };
+                    assert!(items.iter().any(|item| matches!(item, DisplayItem::Text { layout, map, .. }
+                        if layout.text == source[start..v.local_cursor()] && map.iter().any(|seg|
+                            seg.exact && seg.source == start && seg.source_end == v.local_cursor()))), "{source:?}");
+                }
+            }));
+        }
+        view.update(cx, |v, _| assert_eq!(v.host.pending_count(), 6));
+    }
+}
+
+#[test]
+fn issue_254_tab_completes_a_list_before_acknowledgement() {
+    let mut app = TestAppContext::single();
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, "", 0);
+    cx.update(|window, cx| view.update(cx, |v, cx| {
+        v.replace_ime(None, "-", None, false, cx);
+        v.tab(false, cx);
+        v.prepare_layout(720., window, cx);
+        assert_eq!(&*v.host.parsed.source, "- ");
+        assert_eq!(v.local_cursor(), 2);
+        assert_eq!(v.host.pending_count(), 2);
+    }));
+}
+
+#[test]
+fn issue_254_bare_markers_edit_as_text_until_completed() {
+    for marker in ["-", "*", "+", "12.", "3)"] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, marker, marker.len());
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.prepare_layout(720., window, cx);
+            v.command(EditIntent::ParagraphBreak, cx);
+            v.prepare_layout(720., window, cx);
+            assert_eq!(&*v.host.parsed.source, format!("{marker}\n\n"));
+            v.command(EditIntent::Backspace, cx);
+            v.prepare_layout(720., window, cx);
+            assert_eq!(&*v.host.parsed.source, marker);
+            assert_eq!(v.local_cursor(), marker.len());
+            v.command(EditIntent::Backspace, cx);
+            assert_eq!(&*v.host.parsed.source, &marker[..marker.len() - 1]);
+        }));
+    }
+}
+
+#[test]
 fn table_controls_follow_the_caret_while_typing_and_composing() {
     let source = "pre\n\n| A | B |\n| --- | --- |\n| one | two |\n\nend";
     let table = source.find('|').unwrap();
