@@ -76,33 +76,67 @@ fn visible_caret_only_scrolls_near_viewport_edges() {
     assert_eq!(caret_scroll_delta(572.0, 24.0, 600.0, 16.0), 12.0);
 }
 
-fn search_scroll_delta(rects: &[Bounds<Pixels>], viewport: Bounds<Pixels>, panel: Option<Bounds<Pixels>>, center: bool, min_delta: f32, max_delta: f32) -> f32 {
+fn search_scroll_target(
+    rects: &[Bounds<Pixels>], viewport: Bounds<Pixels>, panel: Option<Bounds<Pixels>>,
+    center: bool, current: Pixels, painted: Pixels, max: Pixels,
+) -> Pixels {
     let top = rects.iter().map(|r| r.top()).min().expect("search geometry");
     let bottom = rects.iter().map(|r| r.bottom()).max().expect("search geometry");
     let panel = panel.map(|p| viewport.intersect(&p)).filter(|p| !p.is_empty());
     if !center && top >= viewport.top() && bottom <= viewport.bottom()
-        && panel.is_none_or(|p| rects.iter().all(|r| p.intersect(r).is_empty())) { return 0.0; }
+        && panel.is_none_or(|p| rects.iter().all(|r| p.intersect(r).is_empty())) { return current; }
 
-    let middle = f32::from(top + bottom) * 0.5;
-    let centered = |start: Pixels, end: Pixels| (middle - f32::from(start + end) * 0.5).clamp(min_delta, max_delta);
+    // 命中矩形已随 GPUI 对齐到设备像素。用同一帧的绘制偏移反算目标，
+    // 否则半像素误差会反复加到逻辑滚动值上，令正文在相邻两行像素间跳动。
+    let middle = (top + bottom) * 0.5;
+    let centered = |start: Pixels, end: Pixels| (painted - (middle - (start + end) * 0.5)).clamp(-max, px(0.0));
     let default = centered(viewport.top(), viewport.bottom());
     let Some(panel) = panel else { return default };
-    let clear = |delta: f32| rects.iter().all(|r| {
+    let clear = |target: Pixels| rects.iter().all(|r| {
         let mut moved = *r;
-        moved.origin.y -= px(delta);
+        moved.origin.y += target - painted;
         moved.intersect(&panel).is_empty()
     });
     if clear(default) { return default; }
     // 面板可以拖到正文中央；优先选择放得下命中、且受文首文尾限制后仍无遮挡的一侧。
     let spaces = [(viewport.top(), panel.top()), (panel.bottom(), viewport.bottom())];
     spaces.into_iter().filter(|(a, b)| *b - *a >= bottom - top)
-        .filter_map(|(a, b)| { let delta = centered(a, b); clear(delta).then_some((b - a, delta)) })
-        .max_by_key(|(height, _)| *height).map_or(default, |(_, delta)| delta)
+        .filter_map(|(a, b)| { let target = centered(a, b); clear(target).then_some((b - a, target)) })
+        .max_by_key(|(height, _)| *height).map_or(default, |(_, target)| target)
+}
+
+#[test]
+fn search_scroll_target_stays_stable_after_pixel_snapping() {
+    use gpui::{point, size};
+    let viewport = Bounds::new(point(px(0.), px(116.)), size(px(1000.), px(705.)));
+    // 同一命中分别落在中心线上下。包含 100%、200% 以及 150% 缩放下的大偏移。
+    for (current, painted, middle, expected) in [
+        (-2_000_000.5, -2_000_000., 469., -2_000_000.5),
+        (-2_000_001., -2_000_001., 468., -2_000_000.5),
+        (-4_194_304.5, -4_194_304., 469., -4_194_304.5),
+        (-4_194_305., -4_194_304.5, 469.25, -4_194_305.),
+    ] {
+        let hit = Bounds::new(point(px(80.), px(middle - 14.)), size(px(32.), px(28.)));
+        let target = search_scroll_target(&[hit], viewport, None, true, px(current), px(painted), px(8_000_000.));
+        assert_eq!(target, px(expected));
+    }
+}
+
+#[test]
+fn search_scroll_target_preserves_visible_hits_and_avoids_panel_within_limits() {
+    use gpui::{point, size};
+    let rect = |top, height| Bounds::new(point(px(0.), px(top)), size(px(100.), px(height)));
+    let target = |top, panel| search_scroll_target(&[rect(top, 20.)], rect(0., 600.), panel,
+        false, px(-400.5), px(-400.), px(500.));
+    assert_eq!(target(50., None), px(-400.5));
+    assert_eq!(target(290., Some(rect(240., 100.))), px(-230.));
+    assert_eq!(target(-200., None), px(0.));
+    assert_eq!(target(900., None), px(-500.));
 }
 
 impl DocumentHost {
     /// 仅在滚动容器及其子控件 prepaint 完成后运行；此时 clamp 和光标几何属于同一帧。
-    pub(super) fn reveal_pane(&mut self, pane: usize, cx: &mut Context<Self>) {
+    pub(super) fn reveal_pane(&mut self, pane: usize, window: &Window, cx: &mut Context<Self>) {
         if !self.panes[pane].reveal_selection || self.hidden || self.navigating { return; }
         if self.reveal_code_slice(pane,cx) { return; }
         let view = self.panes[pane].control.read(cx);
@@ -114,11 +148,11 @@ impl DocumentHost {
         let selection = view.host.selection;
         let search = self.queries.search.hit == Some((view.host.parsed.identity.revision, selection));
         let actual = view.caret_bounds(selection.head_byte);
-        let (delta, geometry_ready) = if view.editing_embed() {
+        let (target, geometry_ready) = if view.editing_embed() {
             // 外层选区可能仍在图表下方。优先保留顶部的输入区，空间足够时一并显示预览。
             let Some((y, panel_height)) = view.block_editor_vertical_bounds() else { return; };
             let visible = panel_height.min((height - 32.0).max(1.0));
-            (caret_scroll_delta(y - f32::from(bounds.top()), visible, height, 16.0), true)
+            (before.y - px(caret_scroll_delta(y - f32::from(bounds.top()), visible, height, 16.0)), true)
         } else if search {
             let mut rects = view.search_hit_rects(selection);
             if selection.anchor_byte < view.host.parsed.identity.from_byte {
@@ -137,10 +171,13 @@ impl DocumentHost {
                 let Some((_, caret)) = actual else { return };
                 rects.push(caret);
             }
-            let delta = search_scroll_delta(&rects, bounds, self.queries.search.panel_bounds,
-                self.queries.search.center_hit, f32::from(before.y), f32::from(before.y + max));
-            if delta.abs() >= 0.5 { self.queries.search.center_hit = true; }
-            (delta, true)
+            // 子元素预绘制结束后，偏移栈已退回到滚动容器的父级。
+            let parent = window.element_offset().y;
+            let painted = window.pixel_snap(parent + before.y) - parent;
+            let target = search_scroll_target(&rects, bounds, self.queries.search.panel_bounds,
+                self.queries.search.center_hit, before.y, painted, max);
+            if (target - before.y).abs() >= px(0.5) { self.queries.search.center_hit = true; }
+            (target, true)
         } else {
             let Some((identity, caret_y, caret_height)) = view.caret_line(selection.head_byte) else { return; };
             let group_top = if self.panes[pane].viewport.groups.is_empty() { 0.0 } else {
@@ -153,10 +190,11 @@ impl DocumentHost {
                 |(_, caret)| f32::from(caret.origin.y - bounds.origin.y),
             );
             let in_table = view.host.interaction.table_widths.borrow().contains(selection.head_byte);
-            (caret_scroll_delta(caret_top, caret_height, height, if in_table { 0.0 } else { 16.0 }), actual.is_some())
+            let delta = caret_scroll_delta(caret_top, caret_height, height, if in_table { 0.0 } else { 16.0 });
+            (before.y - px(delta), actual.is_some())
         };
-        if !delta.is_finite() { return; }
-        let requested = (before.y - px(delta)).clamp(-max, px(0.0));
+        if !f32::from(target).is_finite() { return; }
+        let requested = target.clamp(-max, px(0.0));
         if (requested - before.y).abs() < px(0.5) {
             // 输入确认后还会重取结构和邻窗；它们完成前不能把临时占位布局当作最终位置。
             if geometry_ready && view.host.pending_count() == 0 && view.table_settle.is_none() && view.measured_height().is_some()

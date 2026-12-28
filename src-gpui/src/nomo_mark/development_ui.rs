@@ -275,8 +275,8 @@ impl DocumentHost {
             )
             .child(div().relative().flex_1().min_h_0().child(
                 div()
-                    .on_children_prepainted(move |_, _, cx| {
-                        let _ = host.update(cx, |host, cx| host.reveal_pane(host.active_pane,cx));
+                    .on_children_prepainted(move |_, window, cx| {
+                        let _ = host.update(cx, |host, cx| host.reveal_pane(host.active_pane,window,cx));
                     })
                     .id("control-scroll")
                     .size_full()

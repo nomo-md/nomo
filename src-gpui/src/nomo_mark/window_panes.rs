@@ -1088,7 +1088,7 @@ impl DocumentHost {
         // 滚轮和滚动条以当前帧的正文阅读位置为准，编辑动作恢复光标跟随。
         if self.outline_follows_reading(self.panes[pane].id) { self.follow_outline(cx); }
         // 输入法与拖选只暂停跨栏跟随；活动输入区仍须保持候选位置/光标可见。
-        if pane==self.active_pane {self.reveal_pane(pane,cx);}
+        if pane==self.active_pane {self.reveal_pane(pane,window,cx);}
         let interaction=&self.control.read(cx).host.interaction;
         if self.split_dragging || interaction.composing || interaction.draft || interaction.dragging {
             self.cancel_pane_animation(pane);
