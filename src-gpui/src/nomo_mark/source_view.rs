@@ -25,9 +25,15 @@ pub fn lines(parsed: &ParsedWindow) -> Vec<SourceLine<'_>> {
         _ => LineContext::Normal,
     };
     let mut blocks = Vec::new();
+    let mut headings = Vec::new();
     let mut inline = Vec::new();
     for (event, range) in &parsed.events {
         match event {
+            Event::Start(Tag::Heading { .. }) => {
+                if let Some(underline) = parsed.setext_underline(range) {
+                    headings.push((range.start, underline));
+                }
+            }
             Event::Start(Tag::CodeBlock(kind)) => blocks.push((
                 range.clone(),
                 LineContext::Code,
@@ -56,6 +62,7 @@ pub fn lines(parsed: &ParsedWindow) -> Vec<SourceLine<'_>> {
     let mut result = Vec::new();
     let mut at = 0;
     let mut block_index = 0;
+    let mut headings = headings.into_iter().peekable();
     let mut inline = inline.into_iter().peekable();
     for raw in parsed.source.split('\n') {
         let text = raw.strip_suffix('\r').unwrap_or(raw);
@@ -65,7 +72,7 @@ pub fn lines(parsed: &ParsedWindow) -> Vec<SourceLine<'_>> {
         {
             block_index += 1;
         }
-        let (context, language) = blocks
+        let (mut context, language) = blocks
             .get(block_index)
             // 引用、列表和缩进会让第一个标记落在物理行首之后。
             .filter(|(range, ..)| range.start <= at + text.len() && at < range.end)
@@ -88,9 +95,16 @@ pub fn lines(parsed: &ParsedWindow) -> Vec<SourceLine<'_>> {
                 },
             );
         let end = at + text.len();
+        // 标题正文可能包含独占一行的公式，保留这些行已有的专用高亮。
+        while headings.peek().is_some_and(|(_, underline)| underline.end <= at) { headings.next(); }
+        if context == LineContext::Normal && let Some((start, underline)) = headings.peek()
+            && *start < end
+        {
+            context = if at == underline.start { LineContext::SetextUnderline } else { LineContext::SetextHeading };
+        }
         let mut inline_mono = Vec::new();
         while let Some(span) = inline.peek().filter(|span| span.start < end) {
-            if context == LineContext::Normal && span.end > at && at < end {
+            if context.is_prose() && span.end > at && at < end {
                 inline_mono.push(span.start.max(at)..span.end.min(end));
             }
             if span.end > end { break; }
@@ -105,7 +119,7 @@ pub fn lines(parsed: &ParsedWindow) -> Vec<SourceLine<'_>> {
 impl SourceLine<'_> {
     /// 只用于文档源码及分屏源码。对象内部的输入框有自己的字号和行高。
     pub fn document_spec(&self, text: &str, mut spans: Spans, projection: Option<&[MapSeg]>, metrics: Metrics) -> ParaSpec {
-        let family = if self.context == LineContext::Normal { Family::Text } else { Family::Mono };
+        let family = if self.context.is_prose() { Family::Text } else { Family::Mono };
         if self.context == LineContext::Table {
             // 行内代码背景会缩字并插入左右留白，破坏手排表格的列宽。保留原有着色。
             for (_, style) in &mut spans { style.code_bg = false; }
@@ -239,6 +253,27 @@ mod tests {
     }
 
     const DEFAULT: Metrics = Metrics { font_size: 16.0, line_height: 1.75, zoom: 1.0 };
+
+    #[test]
+    fn setext_uses_heading_styles_only_for_parsed_headings() {
+        use crate::layout::ColorRole;
+        for source in ["hallo\n- \nasd", "hallo\r\n-\r\nasd", "hallo\n--- ", "> hallo\n> - ", "标题\n==="] {
+            let rows = document_specs(&fixture(source), DEFAULT);
+            assert!(rows[0].spans.iter().any(|(_, s)| s.bold && s.color == ColorRole::Heading), "{source:?}");
+            assert_eq!(rows[1].family, Family::Text);
+            assert_eq!(rows[1].spans.len(), 1);
+            assert_eq!(rows[1].spans[0].1.color, ColorRole::Marker);
+            if let Some(body) = rows.get(2) { assert!(body.spans.is_empty()); }
+        }
+        for source in ["hallo\n\n- ", "hallo\n- asd", "## hallo\n- "] {
+            let rows = document_specs(&fixture(source), DEFAULT);
+            assert!(rows.last().unwrap().spans.iter().any(|(_, s)| s.color == ColorRole::Accent), "{source:?}");
+        }
+        let rows = document_specs(&fixture("hallo\n`code`\n- "), DEFAULT);
+        assert!(rows[1].spans.iter().any(|(_, s)| s.mono && s.bold));
+        let parsed = fixture("正文\n$$x$$\n- ");
+        assert_eq!(lines(&parsed)[1].context, LineContext::Math);
+    }
 
     #[test]
     fn prose_and_structured_lines_share_body_metrics_at_any_zoom() {

@@ -7,6 +7,8 @@ use std::ops::Range;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LineContext {
     Normal,
+    SetextHeading,
+    SetextUnderline,
     /// 围栏代码的首尾标记行。
     FenceMarker,
     /// 围栏代码内部，附带语言供词法着色。
@@ -14,6 +16,12 @@ pub enum LineContext {
     Math,
     FrontMatter,
     Table,
+}
+
+impl LineContext {
+    pub(crate) fn is_prose(self) -> bool {
+        matches!(self, Self::Normal | Self::SetextHeading | Self::SetextUnderline)
+    }
 }
 
 pub type Spans = Vec<(Range<usize>, InlineStyle)>;
@@ -41,7 +49,8 @@ pub fn markdown_line(line: &str, context: LineContext, lang: &str) -> Spans {
         }
         LineContext::Math => return vec![(0..line.len(), InlineStyle { mono: true, ..style(ColorRole::Accent) })],
         LineContext::FrontMatter => return vec![(0..line.len(), InlineStyle { mono: true, ..style(ColorRole::Muted) })],
-        LineContext::Normal | LineContext::Table => {}
+        LineContext::SetextUnderline => return vec![(0..line.len(), style(ColorRole::Marker))],
+        LineContext::Normal | LineContext::SetextHeading | LineContext::Table => {}
     }
     let mut spans = Spans::new();
     let indent = line.len() - line.trim_start().len();
@@ -50,18 +59,7 @@ pub fn markdown_line(line: &str, context: LineContext, lang: &str) -> Spans {
     if let Some(level) = super::blocks::atx_level(line) {
         let hashes = indent + level as usize;
         spans.push((0..hashes, style(ColorRole::Marker)));
-        let mut body = inline_spans(&line[hashes..], hashes);
-        for (_, style) in &mut body {
-            style.bold = true;
-            if style.color == ColorRole::Fg {
-                style.color = ColorRole::Heading;
-            }
-        }
-        if body.is_empty() && hashes < line.len() {
-            body.push((hashes..line.len(), InlineStyle { bold: true, ..style(ColorRole::Heading) }));
-        }
-        fill_gaps(&mut body, hashes..line.len(), InlineStyle { bold: true, ..style(ColorRole::Heading) });
-        spans.extend(body);
+        spans.extend(heading_body(line, hashes));
         return spans;
     }
     let mut at = indent;
@@ -89,12 +87,28 @@ pub fn markdown_line(line: &str, context: LineContext, lang: &str) -> Spans {
             }
         }
     }
+    if context == LineContext::SetextHeading {
+        spans.extend(heading_body(line, at));
+        return spans;
+    }
     if super::blocks::is_table_delimiter(cursor) {
         spans.push((at..line.len(), style(ColorRole::Marker)));
         return spans;
     }
     spans.extend(inline_spans(cursor, at));
     spans
+}
+
+fn heading_body(line: &str, start: usize) -> Spans {
+    let mut body = inline_spans(&line[start..], start);
+    for (_, style) in &mut body {
+        style.bold = true;
+        if style.color == ColorRole::Fg {
+            style.color = ColorRole::Heading;
+        }
+    }
+    fill_gaps(&mut body, start..line.len(), InlineStyle { bold: true, ..style(ColorRole::Heading) });
+    body
 }
 
 fn list_marker_len(text: &str) -> usize {

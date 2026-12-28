@@ -72,6 +72,13 @@ impl PartialEq for PreparedWindow { fn eq(&self, other: &Self) -> bool { Arc::pt
 impl Eq for PreparedWindow {}
 
 impl ParsedWindow {
+    /// 已解析的标题中，只有 Setext 会跨物理行。末行包含引用前缀、缩进和尾部空格。
+    pub(super) fn setext_underline(&self, heading: &Range<usize>) -> Option<Range<usize>> {
+        let raw = self.source[heading.clone()].trim_end_matches(['\r', '\n']);
+        let start = raw.rfind('\n')? + 1;
+        Some(heading.start + start..heading.start + raw.len())
+    }
+
     pub fn parse(
         window: DocumentWindow,
         window_id: impl Into<String>,

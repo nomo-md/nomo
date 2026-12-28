@@ -865,6 +865,16 @@ pub fn apply(
                 let caret = cut.start + text.len();
                 return Ok(replace(cut, text, caret));
             }
+            // 标题下划线 "- " 不是空列表项。源码回车保留原文，只延续缩进和引用前缀。
+            if matches!(intent, EditIntent::Newline)
+                && let Some((outer, tail)) = before.split_once('-') && tail.starts_with(' ')
+                && parsed.nodes.iter().any(|node| node.kind == "heading" && node.source.start < start
+                    && range.start <= node.source.end
+                    && parsed.setext_underline(&node.source).is_some_and(|line| line.start == start))
+            {
+                let caret = range.start + ending.len() + outer.len();
+                return Ok(replace(range, format!("{ending}{outer}"), caret));
+            }
             let prefix = if literal {
                 before[..before.len() - before.trim_start_matches([' ', '\t']).len()].into()
             } else {
@@ -2101,6 +2111,40 @@ mod tests {
             assert!(output.ends_with("正文\r\n"));
         }
     }
+    #[test]
+    fn setext_source_enter_preserves_the_underline_and_exits_real_empty_lists() {
+        for eol in ["\n", "\r\n"] {
+            for (first, marker, prefix) in [
+                ("hallo", "- ", ""), ("hallo", "-", ""), ("hallo", "--- ", ""),
+                ("hallo", "  -   ", "  "), ("> hallo", "> - ", "> "), ("标题", "= ", ""),
+                ("> > hallo", "> > - ", "> > "),
+            ] {
+                for tail in ["", "asd"] {
+                    let head = format!("{first}{eol}{marker}");
+                    let rest = if tail.is_empty() { String::new() } else { format!("{eol}{tail}") };
+                    let parsed = fixture(&format!("{head}{rest}"));
+                    let at = parsed.identity.from_byte + head.len() as u64;
+                    let result = apply(&parsed, DocumentSelection::caret(at), EditIntent::Newline).unwrap();
+                    assert_eq!(edited(&parsed, &result.edits), format!("{head}{eol}{prefix}{rest}"));
+                    assert_eq!(result.selection, DocumentSelection::caret(at + (eol.len() + prefix.len()) as u64));
+                }
+            }
+            let head = format!("hallo{eol}- ");
+            let parsed = fixture(&format!("{head}{eol}asd"));
+            let selection = DocumentSelection {
+                anchor_byte: parsed.identity.to_byte,
+                head_byte: parsed.identity.from_byte + head.len() as u64,
+            };
+            let result = apply(&parsed, selection, EditIntent::Newline).unwrap();
+            assert_eq!(edited(&parsed, &result.edits), format!("{head}{eol}"));
+
+            let paragraph = format!("hallo{eol}{eol}");
+            let parsed = fixture(&format!("{paragraph}- "));
+            let result = apply(&parsed, DocumentSelection::caret(parsed.identity.to_byte), EditIntent::Newline).unwrap();
+            assert_eq!(edited(&parsed, &result.edits), paragraph);
+        }
+    }
+
     #[test]
     fn list_conversion_skips_paragraph_separators_before_numbering() {
         let source = "甲\n\n乙\n\n丙";
