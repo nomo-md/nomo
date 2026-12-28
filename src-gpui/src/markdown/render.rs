@@ -1524,8 +1524,8 @@ fn layout_events<'a>(parsed: &ParsedWindow, width: f32, env: &RenderEnv, window:
             }
             Event::InlineMath(tex) => {
                 if !push_math_input(&mut builder.para, &range, builder.font_size, builder.width - builder.indent, env) {
-                    let delimiter = if source[range.clone()].starts_with(r"\(") { 2 } else { 1 };
-                    builder.inline_math(&tex, range.start + delimiter);
+                    // 行内公式整体占一个位置，前后光标都应落在分隔符外。
+                    builder.inline_math(&tex, range.start);
                     if let Some(map) = builder.para.map.last_mut() { map.source_end = range.end; }
                 }
             }

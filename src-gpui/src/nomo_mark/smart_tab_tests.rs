@@ -518,6 +518,26 @@ fn source_selection_and_blocks_keep_their_normal_indentation() {
 }
 
 #[test]
+fn document_start_then_enter_keeps_inline_math_intact() {
+    for source in ["$x^3$", r"\(x^3\)"] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, source, source.len());
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.prepare_layout(720., window, cx);
+            assert!(v.host.parsed.events.iter().any(|(event, range)|
+                matches!(event, pulldown_cmark::Event::InlineMath(_)) && *range == (0..source.len())));
+        }));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-up" } else { "ctrl-home" });
+        assert_position(&view, cx, 0);
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |v, _| {
+            assert_eq!(v.host.parsed.source.as_ref(), format!("\n\n{source}"));
+            assert_eq!(v.local_cursor(), 2);
+        });
+    }
+}
+
+#[test]
 fn tab_exits_the_inline_math_editor_and_returns_focus_to_the_parent() {
     let source = "前 $x+y$ 后";
     let range = source.find('$').unwrap()..source.rfind('$').unwrap() + 1;

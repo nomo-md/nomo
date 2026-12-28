@@ -5,6 +5,20 @@ use crate::nomo_mark::resources::ResourceRequest;
 use crate::nomo_mark::{image_gallery::ImageList, session_window::WindowRequest};
 use gpui::Subscription;
 
+fn inline_math_preview_origin(input: Bounds<Pixels>, preview: gpui::Size<Pixels>, pane: Bounds<Pixels>) -> Point<Pixels> {
+    let gap = px(4.0);
+    let below = pane.bottom() - input.bottom() - gap;
+    let above = input.top() - pane.top() - gap;
+    // 两侧都放不下时让编辑栏裁剪预览，不能把预览推回输入框。
+    let top = if preview.height > below && above > below {
+        input.top() - gap - preview.height
+    } else {
+        input.bottom() + gap
+    };
+    let left = input.left().min(pane.right() - preview.width).max(pane.left());
+    point(left, top)
+}
+
 enum PreviewMedia {
     Diagram(std::sync::Arc<crate::embeds::EmbedRaster>),
     Image(PathBuf),
@@ -1349,12 +1363,17 @@ impl NomoMark {
                     crate::embeds::EmbedState::Failed(message) => preview = preview.child(message.to_string()),
                     _ => preview = preview.child(locale.app_text("preview.generating")),
                 }
-                let top = self.visible_bounds.zip(self.bounds).map_or(y + h + 4.0, |(visible, bounds)| {
-                    if y + h + 130.0 * zoom > f32::from(visible.bottom() - bounds.top()) { (y - 130.0 * zoom).max(0.0) } else { y + h + 4.0 }
-                });
-                let right = self.bounds.map_or(x + 360.0 * zoom, |bounds| f32::from(bounds.size.width));
-                overlay = overlay.child(div().absolute().left(px(x.min((right - 360.0 * zoom).max(0.0)))).top(px(top))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(preview));
+                // 短文的正文边界可能仅一行。用本帧编辑栏的裁剪范围和预览实际尺寸决定上下位置。
+                overlay = overlay.child(gpui::canvas(move |input, window, cx| {
+                    let pane = window.content_mask().bounds;
+                    if !pane.intersects(&input) { return None; }
+                    let mut preview = preview.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).into_any_element();
+                    let measured = preview.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
+                    preview.prepaint_at(inline_math_preview_origin(input, measured, pane), window, cx);
+                    Some(preview)
+                }, |_, preview, window, cx| {
+                    if let Some(mut preview) = preview { preview.paint(window, cx); }
+                }).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)));
             }
             return Some(overlay.into_any_element());
         }
@@ -1455,5 +1474,31 @@ impl NomoMark {
                         ),
                 ).into_any_element(),
         )
+    }
+}
+
+#[test]
+fn inline_math_preview_prefers_space_below_the_first_line_and_flips_near_the_bottom() {
+    let pane = Bounds::new(point(px(250.), px(110.)), size(px(600.), px(500.)));
+    let preview = size(px(80.), px(40.));
+    let input = |x, y| Bounds::new(point(px(x), px(y)), size(px(72.), px(24.)));
+    for y in [150., 350., 542.] {
+        let line = input(457., y);
+        assert_eq!(inline_math_preview_origin(line, preview, pane), point(line.left(), line.bottom() + px(4.)));
+    }
+    let last = input(778., 570.);
+    let origin = inline_math_preview_origin(last, preview, pane);
+    assert_eq!(origin.y + preview.height, last.top() - px(4.));
+    assert_eq!(origin.x + preview.width, pane.right());
+}
+
+#[test]
+fn inline_math_preview_never_covers_input_in_a_short_pane() {
+    let pane = Bounds::new(point(px(0.), px(100.)), size(px(200.), px(80.)));
+    let preview = size(px(120.), px(100.));
+    for y in [100., 128., 156.] {
+        let input = Bounds::new(point(px(0.), px(y)), size(px(72.), px(24.)));
+        let origin = inline_math_preview_origin(input, preview, pane);
+        assert!(!Bounds::new(origin, preview).intersects(&input));
     }
 }
