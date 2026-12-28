@@ -160,6 +160,48 @@ fn empty_table_cell_cancelling_after_resize_drops_the_preedit_width() {
 }
 
 #[test]
+fn table_ime_resize_uses_the_unmarked_table_for_neighbor_widths() {
+    let markdown = "| 项目 | 备注 | 状态 |\n| --- | --- | --- |\n| 编辑 |  | 通过 |\n";
+    let html = "<table><tr><th>项目</th><th>备注</th><th>状态</th></tr><tr><td>编辑</td><td></td><td>通过</td></tr></table>";
+    let filled_md = markdown.replace("|  |", "| 交付前复核 |");
+    let filled_html = html.replace("<td></td>", "<td>交付前复核</td>");
+    for (source, anchor) in [
+        (markdown, "  | 通过"), (html, "</td><td>通过"),
+        (filled_md.as_str(), "前复核"), (filled_html.as_str(), "前复核"),
+    ] {
+        let at = source.find(anchor).unwrap();
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, source, at);
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            let layout = |v: &mut NomoMark, width: f32, window: &Window, cx: &mut Context<NomoMark>| {
+                v.bounds = Some(Bounds::new(point(px(0.), px(0.)), size(px(width), px(440.))));
+                v.prepare_layout(width, window, cx);
+                v.layout.as_ref().unwrap().table_cells(0).into_iter()
+                    .filter(|cell| cell.0 == 1).map(|cell| cell.6).collect::<Vec<_>>()
+            };
+            // 先取未组字时在各宽度的排版，避免将拼音误算为列的正文需求。
+            let sizes = [296., 297., 288., 204., 360., 296.];
+            let stable = sizes.map(|width| layout(v, width, window, cx));
+            v.replace_and_mark_text_in_range(None, "zhong'wen'shu'ru'fa", None, window, cx);
+            for (width, expected) in sizes.into_iter().zip(stable.iter()) {
+                let active = layout(v, width, window, cx);
+                assert!(v.host.interaction.composing);
+                // HTML 单元格宽度由左右坐标相减得到，允许浮点舍入误差。
+                for col in [0, 2] {
+                    assert!((active[col] - expected[col]).abs() < 0.001, "{source} {width}: {active:?} vs {expected:?}");
+                }
+                assert!(active[1] + 0.001 >= expected[1]);
+                assert!(active.iter().sum::<f32>() <= (width - 1.).max(expected.iter().sum::<f32>()) + 0.01);
+                if width == 296. { assert!(active[1] > expected[1]); }
+            }
+            v.replace_text_in_range(None, "", window, cx);
+            assert_eq!(layout(v, sizes[0], window, cx), stable[0]);
+            assert_eq!(&*v.host.parsed.source, source);
+        }));
+    }
+}
+
+#[test]
 fn table_typing_spaces_survive_each_layout() {
     for (prefix, suffix, text) in [
         ("|", "  | B |\n| --- | --- |\n|  |  |\n", "A B C"),

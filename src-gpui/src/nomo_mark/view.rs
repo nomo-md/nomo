@@ -2560,7 +2560,7 @@ impl NomoMark {
                 text_layouts: Some(&reuse),
                 table_widths: &self.host.interaction.table_widths,
                 table_spaces,
-                table_composition: self.host.interaction.marked.as_ref().map(|r| base + r.start as u64),
+                table_composition: self.host.interaction.marked.clone(),
                 table_measure_revision: measure_revision.finish(),
                 wide_width: width,
                 code_line_numbers: settings.code_line_numbers,

@@ -740,7 +740,8 @@ pub struct RenderEnv<'a> {
     pub image_failure: &'a dyn Fn(&Path) -> Option<&'static str>,
     pub text_layouts: Option<&'a std::cell::RefCell<crate::layout::TextLayoutReuse>>,
     pub(crate) table_widths: &'a std::cell::RefCell<TableWidths>,
-    pub(crate) table_composition: Option<u64>,
+    /// 与表格源码映射相同的窗口内字节范围。
+    pub(crate) table_composition: Option<Range<usize>>,
     pub(crate) table_spaces: Option<Range<usize>>,
     pub(crate) table_measure_revision: u64,
     /// 宽内容（表格）可用的最大宽度：从正文左缘到编辑区右缘，允许超出正文宽度。
@@ -2762,11 +2763,10 @@ impl Builder<'_> {
         let anchor = self.env.source_base + table.source.start as u64;
         let mut tables = self.env.table_widths.borrow_mut();
         let source = anchor..self.env.source_base + table.source.end as u64;
-        let held = tables.cached(anchor, key, self.env.table_measure_revision, &source, self.env.table_composition);
+        let marked = self.env.table_composition.as_ref().filter(|r| table.source.contains(&r.start));
+        let held = tables.cached(anchor, key, self.env.table_measure_revision, &source, marked.is_some());
         // 分片表格各页必须沿用同一列宽样本。普通表格只重测正在组字的段落。
-        let marked = self.env.table_composition
-            .filter(|at| held.is_some() && self.html_page.is_none() && source.contains(at))
-            .map(|at| (at - self.env.source_base) as usize);
+        let marked = marked.filter(|_| self.html_page.is_none());
         let mut preedit = None;
         let mut prepared=Vec::new();
         let mut measures = ColumnMeasures::new(if held.is_none() { table.columns } else { 0 });
@@ -2809,12 +2809,15 @@ impl Builder<'_> {
             for para in paragraphs {
                 let spec = ParaSpec { text:para.text, spans:para.spans, base:base.clone(), family:Family::Text,
                     font_size, line_height:font_size*1.55, wrap:Wrap::TableCell, objects:para.objects };
-                let composing = marked.is_some_and(|at| cell.colspan == 1 && cell.content.contains(&at)
-                    && para.map.iter().any(|m| m.source <= at && at < m.source_end));
-                if measure_cell || composing {
-                    let width = table_layout::measure(&spec, &para.map, revealed, &para.table_images, self.env, self.window, &mut tables);
-                    if composing { preedit = Some((cell.column, width)); }
+                let composing = marked.filter(|r| cell.colspan == 1 && cell.content.contains(&r.start)
+                    && para.map.iter().any(|m| m.source <= r.start && r.start < m.source_end));
+                if measure_cell {
+                    let width = table_layout::measure(&spec, &para.map, revealed, composing, &para.table_images, self.env, self.window, &mut tables);
                     natural = natural.max(width);
+                }
+                if composing.is_some() {
+                    let width = table_layout::measure(&spec, &para.map, revealed, None, &para.table_images, self.env, self.window, &mut tables);
+                    preedit = Some((cell.column, width));
                 }
                 specs.push((spec, para.map));
             }
@@ -2926,26 +2929,26 @@ impl Builder<'_> {
             let key = self.table_layout_key(columns, available, None);
             let mut tables = self.env.table_widths.borrow_mut();
             let source = self.env.source_base + table.source.start as u64..self.env.source_base + table.source.end as u64;
-            if let Some(held) = tables.cached(anchor, key, self.env.table_measure_revision, &source, self.env.table_composition) {
-                if let Some(at) = self.env.table_composition.filter(|at| source.contains(at))
-                    && let Some((header, column, cell)) = table.cell_at_source((at - self.env.source_base) as usize)
-                {
-                    let natural = table_layout::measure(&spec_for(cell, header), &cell.map, revealed,
-                        &cell.table_images, self.env, self.window, &mut tables);
-                    tables.for_preedit(held, column, natural + pad_x * 2.0 + border, available, font_size)
-                } else { held }
+            let marked = self.env.table_composition.as_ref().filter(|r| table.source.contains(&r.start));
+            let widths = if let Some(held) = tables.cached(anchor, key, self.env.table_measure_revision, &source, marked.is_some()) {
+                held
             } else {
                 let mut measures = ColumnMeasures::new(columns);
                 for (header, _, cells) in &table.rows {
                     for (column, cell) in cells.iter().enumerate() {
-                        let natural = table_layout::measure(&spec_for(cell, *header), &cell.map, revealed,
+                        let natural = table_layout::measure(&spec_for(cell, *header), &cell.map, revealed, marked,
                             &cell.table_images, self.env, self.window, &mut tables);
                         measures.cell(column, 1, natural, std::iter::empty());
                     }
                 }
                 let widths = measures.allocate(available, font_size, pad_x * 2.0 + border);
                 tables.record(anchor, key, self.env.table_measure_revision, source, widths)
-            }
+            };
+            if let Some((header, column, cell)) = marked.and_then(|r| table.cell_at_source(r.start)) {
+                let natural = table_layout::measure(&spec_for(cell, header), &cell.map, revealed, None,
+                    &cell.table_images, self.env, self.window, &mut tables);
+                tables.for_preedit(widths, column, natural + pad_x * 2.0 + border, available, font_size)
+            } else { widths }
         } else {
             let mut natural = vec![40.0f32; columns];
             for (header, _, cells) in &table.rows {

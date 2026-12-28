@@ -74,13 +74,12 @@ impl TableWidths {
         width
     }
 
-    pub fn cached(&mut self, anchor: u64, key: LayoutKey, revision: u64, source: &Range<u64>, composition: Option<u64>) -> Option<Arc<[f32]>> {
+    pub fn cached(&mut self, anchor: u64, key: LayoutKey, revision: u64, source: &Range<u64>, composing: bool) -> Option<Arc<[f32]>> {
         let index = self.tables.binary_search_by_key(&anchor, |t| t.anchor).ok()?;
         let table = &mut self.tables[index];
         if table.key != key { return None; }
         table.source = source.clone();
         let now = Instant::now();
-        let composing = composition.is_some_and(|at| source.contains(&at));
         if self.edited.as_ref().is_some_and(|e| e.start <= source.end && source.start <= e.end) {
             table.hold_until = (self.deletion && !composing).then(|| now + Duration::from_millis(180));
         }
@@ -135,7 +134,7 @@ impl TableWidths {
 
     pub(super) fn end_preedit(&mut self) {
         self.preedit = None;
-        // 取消组字也是删除事务。窗口尺寸改变后可能已按拼音重测，不能再延迟收窄。
+        // 取消组字也是删除事务，不能延迟恢复正式列宽。
         self.deletion = false;
     }
 

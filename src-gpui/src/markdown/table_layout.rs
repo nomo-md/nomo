@@ -30,6 +30,7 @@ pub(super) fn measure(
     spec: &ParaSpec,
     map: &[MapSeg],
     revealed: &[Range<usize>],
+    exclude_marked: Option<&Range<usize>>,
     images: &[ImageMetric],
     env: &RenderEnv,
     window: &Window,
@@ -43,6 +44,19 @@ pub(super) fn measure(
             && super::is_revealed(revealed, segment.source..segment.source_end))
         .map(|segment| (segment.text.clone(), None))
         .collect();
+    // 组字时改变窗口宽度会重算基础列宽。只在测量时略过预编辑串，
+    // 保留同一文本片段内的正文；实体等非线性映射只能整段排除。
+    if let Some(marked) = exclude_marked {
+        for segment in map {
+            if segment.source_end <= marked.start || segment.source >= marked.end || segment.text.is_empty() { continue; }
+            if !segment.exact && (marked.start > segment.source || marked.end < segment.source_end) { continue; }
+            let mapping = segment.mapping();
+            let range = mapping.to_display(marked.start, false)..mapping.to_display(marked.end, true);
+            if !range.is_empty() && spec.text.get(range.clone()).is_some() {
+                replacements.push((range, None));
+            }
+        }
+    }
     replacements.extend(images.iter().filter(|image| !image.text.is_empty())
         .map(|image| (image.text.clone(), Some(image.width.unwrap_or(12.0 * spec.font_size)))));
     if replacements.is_empty() {
@@ -85,11 +99,13 @@ fn append_semantic(spec: &ParaSpec, semantic: &mut ParaSpec, range: Range<usize>
     semantic.text.push_str(&spec.text[range.clone()]);
     let first = spec.spans.partition_point(|(span, _)| span.end <= range.start);
     for (span, style) in spec.spans[first..].iter().take_while(|(span, _)| span.start < range.end) {
-        semantic.spans.push((
-            start + span.start.max(range.start) - range.start
-                ..start + span.end.min(range.end) - range.start,
-            style.clone(),
-        ));
+        let from = start + span.start.max(range.start) - range.start;
+        let to = start + span.end.min(range.end) - range.start;
+        // 拼音落在同一段文字中间时，恢复原先连续的样式与字距。
+        match semantic.spans.last_mut() {
+            Some((prev, last)) if prev.end == from && last == style => prev.end = to,
+            _ => semantic.spans.push((from..to, style.clone())),
+        }
     }
     let first = spec.objects.partition_point(|object| object.at < range.start);
     for object in spec.objects[first..].iter().take_while(|object| object.at < range.end) {
