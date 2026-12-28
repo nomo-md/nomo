@@ -296,7 +296,20 @@ fn html_list_paste_keeps_bullet_inline_with_paragraph_and_preserves_nesting() {
         "- **要点**：第一项\n- 第二项\n  - 子项一\n  - 子项二"
     );
     let ordered = "<ol>\n<li><p>第一步</p></li>\n<li><p>第二步</p><p>补充说明</p></li>\n</ol>";
-    assert_eq!(from_html(ordered), "1. 第一步\n2. 第二步\n\n  补充说明");
+    assert_eq!(from_html(ordered), "1. 第一步\n2. 第二步\n\n   补充说明");
+}
+
+#[test]
+fn html_list_paste_aligns_children_and_paragraphs_with_each_ordered_marker() {
+    let original = concat!(
+        r#"<ol start="9"><li><p>甲</p><p>补充</p></li>"#,
+        "<li><p>乙</p><ul><li>子项</li></ul><p>尾注</p></li></ol>"
+    );
+    let markdown = from_html(original);
+    assert_eq!(markdown, "9. 甲\n\n   补充\n10. 乙\n    - 子项\n\n    尾注");
+    assert_eq!(html(&markdown), original);
+    assert_eq!(from_html("<ul><li>甲<ol><li>乙<ul><li>丙</li></ul>丁</li></ol></li></ul>"),
+        "- 甲\n  1. 乙\n     - 丙\n\n     丁");
 }
 
 #[test]
@@ -315,4 +328,54 @@ fn paste_autolink_recognizes_bare_urls_in_share_text_without_breaking_markdown()
     assert_eq!(autolink_urls(existing), existing);
     assert_eq!(single_url("  https://b23.tv/AbCdEfG  "), Some("https://b23.tv/AbCdEfG"));
     assert_eq!(single_url(bilibili), None);
+}
+
+#[test]
+fn web_paste_code_keeps_literal_html_but_removes_highlighting() {
+    let highlighted = r#"<pre><code><span style="color:red">if</span> a &lt; b:<br>    print("&lt;span&gt;&amp;&lt;/span&gt;")</code></pre>"#;
+    let plain = "if a < b:\n    print(\"<span>&</span>\")";
+    assert_eq!(from_rich_clipboard(plain, highlighted), format!("```\n{plain}\n```"));
+    assert_eq!(from_html("<p>执行 <code><span>git</span> status</code></p>"), "执行 `git status`");
+    assert_eq!(from_html("<pre><code>```\n</code></pre>"), "````\n```\n````");
+}
+
+#[test]
+fn web_paste_list_code_stays_in_the_same_step() {
+    let input = concat!(
+        r#"<ol start="10"><li><p>安装依赖</p><pre><code><span>pip</span> install requests"#,
+        "\n    # test\n</code></pre><p>确认版本</p></li><li>运行示例</li></ol>"
+    );
+    let md = from_html(input);
+    assert_eq!(md, "10. 安装依赖\n\n    ```\n    pip install requests\n        # test\n    ```\n\n    确认版本\n11. 运行示例");
+    assert_eq!(html(&md), input.replace("<span>pip</span>", "pip").replace("<li>运行示例", "<li><p>运行示例</p>"));
+    assert_eq!(from_html("<ul><li><pre>one<br>two</pre></li><li>end</li></ul>"),
+        "- ```\n  one\n  two\n  ```\n- end");
+}
+
+#[test]
+fn web_paste_autolink_preserves_list_and_following_code_blocks() {
+    let input = concat!(
+        "<ul><li><pre>one<br>two</pre></li></ul>",
+        "<pre>curl https://example.com<br>echo done</pre>",
+        "<p>文档 http://localhost:8080/docs</p>"
+    );
+    let plain = "one\ntwo\ncurl https://example.com\necho done\n文档 http://localhost:8080/docs";
+    let inserted = autolink_urls(&from_rich_clipboard(plain, input));
+    assert_eq!(inserted, concat!(
+        "- ```\n  one\n  two\n  ```\n\n",
+        "```\ncurl https://example.com\necho done\n```\n\n",
+        "文档 [http://localhost:8080/docs](http://localhost:8080/docs)"
+    ));
+
+    let nested = r#"<ol start="10"><li>步骤<ul><li><pre>curl https://example.com</pre></li></ul></li></ol>"#;
+    let md = from_rich_clipboard("步骤\ncurl https://example.com", nested);
+    assert_eq!(autolink_urls(&md), "10. 步骤\n    - ```\n      curl https://example.com\n      ```");
+}
+
+#[test]
+fn web_paste_inline_code_folds_each_line_break_without_splitting_the_paragraph() {
+    let input = "<p>执行 <code><span>echo 1</span><br><br>echo 2\r\n# 注释</code> 完成</p>";
+    let md = from_rich_clipboard("执行 echo 1\n\necho 2\r\n# 注释 完成", input);
+    assert_eq!(md, "执行 `echo 1  echo 2 # 注释` 完成");
+    assert_eq!(html(&md), "<p>执行 <code>echo 1  echo 2 # 注释</code> 完成</p>");
 }
