@@ -7,6 +7,7 @@
 //! through a callback.
 
 use super::ast::{MathNode, TextItem, TextRun, TextStyle};
+use super::preproc::is_control_space;
 use crate::error::ParseError;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,11 +30,6 @@ enum Ctl {
     Math,
 }
 
-/// Whitespace in text (spec 2.1 `space`).
-fn is_text_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}')
-}
-
 fn char_at(raw: &str, i: usize) -> Option<char> {
     raw.get(i..).and_then(|s| s.chars().next())
 }
@@ -54,13 +50,9 @@ pub(crate) fn lex_body(
 
     while let Some(ch) = char_at(raw, i) {
         match ch {
-            c if is_text_space(c) => {
-                let mut j = i;
-                while let Some(c) = char_at(raw, j).filter(|c| is_text_space(*c)) {
-                    j += c.len_utf8();
-                }
+            c if is_control_space(c) => {
                 f.cur().push(TextItem::Space);
-                i = j;
+                i = raw.len() - raw[i..].trim_start_matches(is_control_space).len();
             }
             '%' => {
                 while let Some(c) = char_at(raw, i) {
@@ -242,7 +234,10 @@ fn control(raw: &str, at: usize) -> Result<(Ctl, usize), ParseError> {
         let next = start + first.len_utf8();
         return match first {
             '{' | '}' | '$' | '%' | '&' | '#' | '_' => Ok((Ctl::Char(first), next)),
-            c if is_text_space(c) => Ok((Ctl::Item(TextItem::ControlSpace), next)),
+            c if is_control_space(c) => {
+                let end = raw.len() - raw[start..].trim_start_matches(is_control_space).len();
+                Ok((Ctl::Item(TextItem::ControlSpace), end))
+            }
             '\\' => Err(ParseError::Malformed("line break in text".into())),
             '(' => Ok((Ctl::Math, next)),
             ')' => Err(ParseError::Malformed("unmatched math shift in text".into())),

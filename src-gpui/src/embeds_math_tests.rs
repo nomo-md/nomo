@@ -21,6 +21,17 @@ fn layout(tex: &str, style: MathStyle) -> MathBox {
 }
 
 #[test]
+fn math_control_space_normalizes_indentation_without_changing_matrix_rows() {
+    for space in [" ", "\t", "\n", "\r\n", "\r", "\n  ", "\u{b}", "\u{c}"] {
+        assert_eq!(parse(&format!("x\\{space}y")).unwrap(), parse(r"x\ y").unwrap());
+        assert_eq!(parse(&format!("\\text{{x\\{space}y}}")).unwrap(), parse(r"\text{x\ y}").unwrap());
+    }
+    assert!(parse("x\\").is_err());
+    assert_eq!(parse("\\begin{matrix}a&b\\\\\n c&d\\end{matrix}").unwrap(),
+        parse(r"\begin{matrix}a&b\\c&d\end{matrix}").unwrap());
+}
+
+#[test]
 fn modular_arithmetic_keeps_script_spacing_and_math_arguments() {
     let original = r"c_t=[m_t+K_{t\bmod N}]_{26},\qquad m_t=[c_t-K_{t\bmod N}]_{26}.";
     let spaced = r"c_t=[m_t+K_{t\;\mathrm{mod}\;N}]_{26},\qquad m_t=[c_t-K_{t\;\mathrm{mod}\;N}]_{26}.";

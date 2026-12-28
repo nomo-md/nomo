@@ -73,7 +73,7 @@ pub use layout::{
     NumberStyle, NumberingConfig, NumberingState, FallbackGlyph, GlyphFallback,
 };
 pub use parser::{
-    format_tokens, parse, parse_with_colors, parse_with_options, preprocess, tokenize, AccentKind,
+    format_tokens, parse, parse_with_colors, parse_with_options, preprocess, tokenize, trim_math, AccentKind,
     AtomKind, ColSpec, DelimSize, Delimiter, EnvRow, EqNumber, FracStyle, GenfracSpec, IntegralKind,
     LimitPlacement, MathGroup, MathLength, MathNode, MatrixStyle, ParseOptions, PhantomKind, SpaceKind, TextItem, TextRun,
     TextStyle, Token, DEFAULT_MAX_NESTING_DEPTH,

@@ -558,6 +558,32 @@ mod tests {
     }
 
     #[test]
+    fn math_control_space_in_markdown_preserves_source_and_spacing() {
+        let expected = crate::embeds::math_svg(r"x\ y", true, [0; 3]).unwrap();
+        for space in ["\n", "\r\n", "\r", "\t", " ", "\r\n       "] {
+            let source = format!("$$\nx\\{space}y\n$$\n");
+            let parsed = crate::nomo_mark::parse::fixture(&source);
+            assert_eq!(parsed.source.as_ref(), source);
+            let tex = parsed.events.iter().find_map(|(event, _)| match event {
+                Event::DisplayMath(tex) => Some(tex.as_ref()), _ => None,
+            }).unwrap();
+            let actual = crate::embeds::math_svg(tex, true, [0; 3]).unwrap_or_else(|e| panic!("{tex:?}: {e}"));
+            assert_eq!(actual, expected, "{space:?}");
+        }
+    }
+
+    #[test]
+    fn math_control_space_before_closing_delimiters() {
+        for source in ["$$\nx\\\n$$\n", "$$\r\nx\\\r\n$$\r\n", "$$\nx\\ \n$$\n", r"\(x\ \)", "\\[\nx\\\n\\]\n"] {
+            let parsed = crate::nomo_mark::parse::fixture(source);
+            let tex = parsed.events.iter().find_map(|(event, _)| match event {
+                Event::InlineMath(tex) | Event::DisplayMath(tex) => Some(tex.as_ref()), _ => None,
+            }).unwrap_or_else(|| panic!("no formula in {source:?}"));
+            assert!(crate::embeds::math_svg(tex, true, [0; 3]).is_ok(), "{source:?}: {tex:?}");
+        }
+    }
+
+    #[test]
     fn math_projection_preserves_heading_inside_pending_reference_label() {
         let source = "[text][$$\nx\n=\ny\n$$]\n";
         let context = ParseContext {

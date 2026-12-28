@@ -91,8 +91,11 @@ impl EmbedSpec {
             self.font_family.hash(&mut hasher);
             self.device_scale.to_bits().hash(&mut hasher);
         }
-        // 围栏解析和局部草稿保留的首尾换行不同，但它们使用同一份渲染结果。
-        self.source.trim().hash(&mut hasher);
+        // 和 TeX 解析器保持一致，不能把末尾的控制空格与悬空反斜杠共用一个键。
+        match self.kind {
+            EmbedKind::Math { .. } => latex_rust::trim_math(&self.source),
+            _ => self.source.trim(),
+        }.hash(&mut hasher);
         self.em_px.to_bits().hash(&mut hasher);
         self.color.hash(&mut hasher);
         self.dark.hash(&mut hasher);
@@ -476,14 +479,14 @@ fn spawn_render(key: u64, request: u64, spec: EmbedSpec, cx: &mut App) {
 
 fn render(spec: &EmbedSpec) -> Result<(EmbedInfo, EmbedRaster, usize), String> {
     let scale_to_em = spec.em_px / BASE_EM_PX;
-    let source = spec.source.trim();
     match spec.kind {
         EmbedKind::Math { display } => {
-            let (svg, depth_ratio) = native::math_svg_for_document(source, display, spec.color)?;
+            let (svg, depth_ratio) = native::math_svg_for_document(&spec.source, display, spec.color)?;
             let (image, width, height, bytes) = rasterize(&svg, scale_to_em, None)?;
             Ok((EmbedInfo { width, height, depth: height * depth_ratio }, EmbedRaster::single(image), bytes))
         }
         EmbedKind::Mermaid | EmbedKind::MermaidThemed(_) => {
+            let source = spec.source.trim();
             let palette = if let EmbedKind::MermaidThemed(palette) = spec.kind { Some(palette) } else { None };
             let svg = mermaid_svg_with_palette(source, spec.dark, palette, &spec.font_family, merman::OperationControl::new())?;
             let (image, width, height, bytes) = rasterize_mermaid(&svg, scale_to_em, &spec.font_family, spec.device_scale)?;
@@ -738,6 +741,24 @@ mod tests {
         store.complete(1, request, decoded());
         assert_eq!((store.bytes, store.spec_bytes, store.entries.len()), (0, 0, 0));
         assert_eq!(store.generation, generation);
+    }
+
+    #[test]
+    fn math_control_space_survives_rendering_and_cache_keys() {
+        let mut spec = EmbedSpec { kind: EmbedKind::Math { display: false }, source: "x\\".into(),
+            em_px: 16.0, device_scale: 1.0, font_family: String::new(), color: [0; 3], dark: false };
+        let invalid = spec.key();
+        assert!(render(&spec).is_err());
+        for space in [" ", "\t", "\n", "\r\n", "\r", "\n   "] {
+            spec.source = format!("x\\{space}");
+            let (info, _, _) = render(&spec).unwrap_or_else(|e| panic!("{space:?}: {e}"));
+            assert!(info.width > 0.0 && info.height > 0.0);
+            assert_ne!(spec.key(), invalid);
+        }
+        spec.source = " x\\  \n".into();
+        let key = spec.key();
+        spec.source = "x\\ ".into();
+        assert_eq!(key, spec.key());
     }
 
     #[test]

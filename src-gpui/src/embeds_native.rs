@@ -21,7 +21,7 @@ pub(crate) fn math_svg(source: &str, display: bool, color: [u8; 3]) -> Result<(S
 
 pub(crate) fn math_svg_for_document(source: &str, display: bool, color: [u8; 3]) -> Result<(String, f32), String> {
     let font = math_font()?;
-    let ast = latex_rust::parse(source.trim()).map_err(|error| format!("公式解析失败：{error}"))?;
+    let ast = latex_rust::parse(source).map_err(|error| format!("公式解析失败：{error}"))?;
     let style = if display { latex_rust::MathStyle::Display } else { latex_rust::MathStyle::Text };
     let em = latex_rust::Dim::from_i64(12);
     let fallback = math_fallback::MathFallback::default();

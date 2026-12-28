@@ -67,6 +67,14 @@ Nomo's math styles and extensible symbol changes (2026-12-24)
 - Keep array rules continuous with room for ascenders and descenders. Center
   negation marks by their ink bounds and leave clearance at the radical hook.
 
+Nomo's control space handling (2026-12-28)
+
+- Share `trim_math` with the host's formula cache. Preserve the first ASCII
+  whitespace after an odd run of trailing backslashes and keep a genuinely
+  dangling backslash invalid.
+- In math and text, treat escaped whitespace including CRLF and following
+  indentation as one control space. Matrix row breaks still use `\\`.
+
 The small manifest omits upstream development dependencies, examples and benches;
 production dependency versions and features are unchanged. The root Cargo patch
 pins this copy, and it is excluded from workspace members. Keep the upstream

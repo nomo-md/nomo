@@ -23,28 +23,23 @@ pub fn preprocess(raw_input: &str) -> String {
     trim_math(raw_input).to_string()
 }
 
-/// Drop surrounding whitespace, but keep the ASCII space of a trailing
-/// control space.
+/// Trim outer whitespace without removing a final TeX control space.
 ///
-/// A control space is an odd-length run of backslashes followed by one
-/// space (`\ `, `\\\ `, …). [`str::trim`] deletes that space and leaves a
-/// stray `\`, which the tokenizer reports as a trailing backslash. Extra
-/// whitespace after that space is still dropped. An even run (`\\ `) is a
-/// control symbol plus an ordinary space, so the space goes.
-fn trim_math(input: &str) -> &str {
-    let start = input.len() - input.trim_start().len();
-    let body = &input[start..];
+/// After an odd run of backslashes, the first ASCII whitespace character
+/// completes a command. After an even run the row break is already complete.
+#[must_use]
+pub fn trim_math(input: &str) -> &str {
+    let body = input.trim_start();
     let kept = body.trim_end();
-    if kept.len() == body.len() || !ends_with_odd_backslash(kept) {
-        return &input[start..start + kept.len()];
-    }
-    // The first discarded character is the control space only when it is an
-    // ASCII space. A trailing newline after `\` is not a control space.
-    if body.as_bytes().get(kept.len()) == Some(&b' ') {
-        &input[start..start + kept.len() + 1]
+    if body[kept.len()..].starts_with(is_control_space) && ends_with_odd_backslash(kept) {
+        &body[..kept.len() + 1]
     } else {
-        &input[start..start + kept.len()]
+        kept
     }
+}
+
+pub(super) fn is_control_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}')
 }
 
 fn ends_with_odd_backslash(s: &str) -> bool {
