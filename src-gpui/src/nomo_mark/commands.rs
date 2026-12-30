@@ -1875,6 +1875,31 @@ mod tests {
     }
 
     #[test]
+    fn backspace_removes_only_the_adjacent_rule_in_semantic_mode() {
+        use EditIntent::{Backspace, ParagraphBreak as Enter, Replace, ToggleRule};
+        for (before, after) in [
+            ("---|", "|"), ("前文\n\n---\n|", "前文\n\n|"),
+            ("前文\r\n\r\n***\r\n\r\n|", "前文\r\n\r\n|"),
+            ("___|\n\n后文", "|\n\n后文"),
+            ("前文\n\n---\n\n|\n\n后文", "前文\n\n|\n\n后文"),
+            ("***\n\n- - -\n\n|", "***\n\n|"),
+            ("***\n\n\n\n|", "***\n\n|"),
+            ("> ---|", "> |"),
+            ("前文---|", "前文--|"), ("标题\n---|", "标题\n--|"),
+            ("~~~\n---|\n~~~", "~~~\n--|\n~~~"),
+            ("前文\n\n---\n\n|后文", "前文\n\n---\n|后文"),
+        ] {
+            assert_eq!(semantic_keys(before, vec![Backspace]), after, "{before:?}");
+        }
+        assert!(semantic_keys("---\ntitle: 文档\n---\n\n|", vec![Backspace]).starts_with("---\ntitle: 文档\n---"));
+        assert_eq!(semantic_keys("前文\n\n---|", vec![Enter, Backspace, Replace("继续".into())]), "前文\n\n继续|");
+        assert_eq!(semantic_keys("前文|", vec![ToggleRule, Backspace]), "前文\n\n|");
+        let parsed = fixture("---");
+        let raw = apply(&parsed, DocumentSelection::caret(parsed.identity.to_byte), Backspace).unwrap();
+        assert_eq!(edited(&parsed, &raw.edits), "--");
+    }
+
+    #[test]
     fn semantic_keys_delete_empty_heading_in_one_backspace() {
         for level in 1..=6 {
             assert_eq!(semantic_keys("上文\r\n\r\n|", vec![EditIntent::Heading(level), EditIntent::Backspace]), "上文|");

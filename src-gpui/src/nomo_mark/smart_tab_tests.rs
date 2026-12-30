@@ -342,6 +342,32 @@ fn table_caret_after_word_space_or_left_padding_reuses_layout() {
 }
 
 #[test]
+fn backspace_removes_a_typed_rule_before_and_after_enter() {
+    for enter in [false, true] {
+        let mut app = TestAppContext::single();
+        let prefix = "正文\r\n\r\n";
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, prefix, prefix.len());
+        for _ in 0..3 {
+            cx.update(|window, cx| view.update(cx, |v, cx| {
+                v.replace_ime(None, "-", None, false, cx);
+                v.prepare_layout(720., window, cx);
+            }));
+        }
+        view.update(cx, |v, _| assert!(v.layout.as_ref().unwrap().items.iter()
+            .any(|item| matches!(item, DisplayItem::BlockControls { kind: "rule", .. }))));
+        if enter {
+            cx.simulate_keystrokes("enter");
+            view.update(cx, |v, _| assert_eq!(v.host.parsed.source.as_ref(), format!("{prefix}---\r\n\r\n")));
+        }
+        cx.simulate_keystrokes("backspace");
+        view.update(cx, |v, _| {
+            assert_eq!(v.host.parsed.source.as_ref(), prefix, "enter={enter}");
+            assert_eq!(v.local_cursor(), prefix.len());
+        });
+    }
+}
+
+#[test]
 fn issue_208_backspace_reaches_the_image_row_even_at_a_shared_end_byte() {
     let image = "![图](photo.png)";
     for suffix in ["", "\n", "\n\n", "\n\n\n\n后文"] {

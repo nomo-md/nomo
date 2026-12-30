@@ -150,6 +150,23 @@ fn move_to(parsed: &ParsedWindow, at: usize) -> EditResult {
     EditResult { edits: Vec::new(), selection: DocumentSelection::caret(parsed.identity.from_byte + at as u64), template_update: None }
 }
 
+/// 分隔线后的虚拟落点和回车落实的首个空段都允许退格，不能跨过额外空段。
+fn delete_adjacent_rule(parsed: &ParsedWindow, at: usize) -> Option<EditResult> {
+    let source = &*parsed.source;
+    let before = source[..at].trim_end_matches(['\r', '\n']);
+    if !before.trim_end_matches([' ', '\t']).ends_with(['-', '*', '_']) { return None; }
+    let end = before.len();
+    if end != at {
+        let eof = at == source.len() && !parsed.context.has_following_block;
+        if !eof && parsed.blank_paragraphs.binary_search(&at).is_err() { return None; }
+        if source[end..at].bytes().filter(|&b| b == b'\n').nth(2).is_some() { return None; }
+    }
+    // Rule 的范围可能包含行末换行。只删到光标，保留后文的段落分隔。
+    let (_, span) = parsed.events.iter().rfind(|(event, span)| matches!(event, pulldown_cmark::Event::Rule)
+        && span.start < end && span.start + source[span.clone()].trim_end_matches(['\r', '\n']).len() == end)?;
+    Some(replace(parsed, span.start..at, String::new(), span.start))
+}
+
 fn empty_heading(parsed: &ParsedWindow, at: usize) -> Option<(&super::parse::SemanticNode, usize)> {
     let source = &*parsed.source;
     if !source[..at].ends_with(['#', ' ', '\t']) && !source[at..].starts_with(['#', ' ', '\t']) { return None; }
@@ -344,6 +361,7 @@ pub(super) fn semantic(parsed: &ParsedWindow, selection: DocumentSelection, inte
     let at = range.start;
     let source = &*parsed.source;
     if matches!(intent, EditIntent::Backspace) {
+        if let Some(result) = delete_adjacent_rule(parsed, at) { return Some(result); }
         if let Some(end) = image_before_empty_paragraph(parsed, at) {
             return Some(move_to(parsed, end));
         }
