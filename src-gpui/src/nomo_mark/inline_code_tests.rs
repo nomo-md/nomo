@@ -87,6 +87,34 @@ fn table_code_pipe_keeps_visible_text_on_copy_and_format_changes() {
 }
 
 #[test]
+fn table_code_pipe_rich_paste_into_empty_cell_preserves_literal_backslashes() {
+    use crate::nomo_mark::{clipboard_fragment, parse::fixture};
+    for count in 1..=4 {
+        let body = format!("`a{}|b`", "\\".repeat(count));
+        let table = |dest: &str| format!("| A | B |\n| --- | --- |\n| {body} | {dest} |\n");
+        let source = table("");
+        let parsed = fixture(&source);
+        let start = source.find('`').unwrap();
+        let dest = DocumentSelection::caret(parsed.identity.from_byte + source.find("|  |").unwrap() as u64 + 2);
+        for trim in [0, 1] {
+            let range = start + trim..start + body.len() - trim;
+            let copied = clipboard_content::selected(&parsed, range, CopyFormat::Readable).unwrap();
+            let rich = clipboard_fragment::encode(&copied.text, &copied.html, &copied.source).unwrap();
+            let fragment = clipboard_content::from_rich_clipboard(&copied.text, &rich);
+            let change = commands::apply_semantic(&parsed, dest, EditIntent::Replace(fragment)).unwrap();
+            assert_eq!(apply_result(&parsed, change).0.source.as_ref(), table(&body), "trim={trim}");
+        }
+    }
+}
+
+#[test]
+fn table_code_pipe_only_adds_an_escape_inside_pasted_code_spans() {
+    use crate::nomo_mark::table_inline::markdown_input;
+    let fragment = r"left\| ``中\|`a`` and `b\\|c` right\| `unclosed\|";
+    assert_eq!(markdown_input("", 0, fragment), r"left\| ``中\\|`a`` and `b\\\|c` right\| `unclosed\|");
+}
+
+#[test]
 fn table_code_pipe_link_selection_has_no_literal_escape() {
     let source = "| A | B |\n| --- | --- |\n| `a\\|b` | keep |\n";
     let parsed = crate::nomo_mark::parse::fixture(source);

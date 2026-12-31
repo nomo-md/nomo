@@ -62,10 +62,22 @@ pub(super) fn trailing_cell_spaces(parsed: &ParsedWindow, selection: &Range<usiz
 /// 语义格内输入允许 Markdown 标记，但管道不能意外成为新的列边界。
 /// 计入插入点之前的反斜杠，避免重复转义已有的管道。
 pub(crate) fn markdown_input(source: &str, start: usize, text: &str) -> String {
+    // 粘贴进单元格的 Markdown 片段可能自带行内代码。代码中的反斜杠是字面内容，
+    // 不能抵消目标表格需要的转义。普通键入无需解析。
+    let mut code = (text.contains('`') && text.contains(r"\|"))
+        .then(|| pulldown_cmark::Parser::new(text).into_offset_iter())
+        .into_iter().flatten()
+        .filter_map(|(event, range)| matches!(event, Event::Code(_)).then_some(range))
+        .peekable();
     let mut slashes = source[..start].bytes().rev().take_while(|byte| *byte == b'\\').count();
     let mut escaped = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '|' && slashes % 2 == 0 { escaped.push('\\'); }
+    for (at, ch) in text.char_indices() {
+        if ch == '|' {
+            while code.next_if(|range| range.end <= at).is_some() {}
+            if slashes % 2 == 0 || code.peek().is_some_and(|range| range.contains(&at)) {
+                escaped.push('\\');
+            }
+        }
         escaped.push(ch);
         slashes = if ch == '\\' { slashes + 1 } else { 0 };
     }
