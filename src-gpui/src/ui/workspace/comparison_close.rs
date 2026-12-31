@@ -986,6 +986,27 @@ mod tests {
     }
 
     #[test]
+    fn backspace_at_document_start_does_not_show_a_notice() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(NewFile);
+        cx.simulate_keystrokes("a backspace");
+        let revision = view.update(cx, |w, cx| {
+            let status = w.tab().unwrap().document.read(cx).status();
+            assert_eq!(status.byte_length, 0);
+            status.revision
+        });
+        cx.simulate_keystrokes("backspace");
+        view.update(cx, |w, cx| {
+            assert_eq!(w.tab().unwrap().document.read(cx).status().revision, revision);
+            assert!(w.failure_notice.is_none() && w.toast.is_none(), "{:?}", w.last_notice);
+        });
+    }
+
+    #[test]
     fn issue239_restores_old_draft_titles_before_loading_background_tabs() {
         let Some(mut app) = isolated_workspace_app() else { return; };
         let root = std::path::PathBuf::from(std::env::var_os("NOMO_DATA_DIR").unwrap());

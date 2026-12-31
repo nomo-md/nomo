@@ -938,6 +938,9 @@ pub fn apply(
             if cut.is_empty() {
                 if backward {
                     if cut.start == 0 {
+                        if base == 0 {
+                            return Ok(EditResult { edits: Vec::new(), selection, template_update: None });
+                        }
                         return Err(ControlError::NeedsContext("需要前一窗口以继续删除".into()));
                     }
                     let start = line_start(source, cut.start);
@@ -1496,6 +1499,16 @@ mod tests {
         }
         source.insert(at, '|');
         source
+    }
+
+    #[test]
+    fn backspace_at_document_start_is_silent_but_later_windows_need_context() {
+        for (input, expected) in [("|", "|"), ("|正文", "|正文"), ("文|", "|")] {
+            assert_eq!(semantic_keys(input, vec![EditIntent::Backspace, EditIntent::Backspace]), expected);
+        }
+        let later = fixture("正文");
+        let start = DocumentSelection::caret(later.identity.from_byte);
+        assert!(matches!(apply(&later, start, EditIntent::Backspace), Err(ControlError::NeedsContext(_))));
     }
 
     #[test]
