@@ -1424,6 +1424,7 @@ mod tests {
         use crate::nomo_mark::{native_port::NativeWindowPort, session_window::WindowRequest};
         for image in [
             "![图](photo.png)",
+            "![图](./My Image.assets/示例 (1).png \"标题\"){width=50%}",
             "![图](data:image/png;base64,YWJj){width=30% align=right}",
             "<p align=\"center\">\n  <img src=\"photo.png\" alt=\"图\">\n</p>",
         ] {

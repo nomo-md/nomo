@@ -78,17 +78,6 @@ pub(super) struct ScanResult {
     pub truncated: bool,
 }
 
-pub(super) fn is_image_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "ico"
-            )
-        })
-}
-
 fn is_markdown_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -231,12 +220,15 @@ pub(super) fn extract_markdown_images(source: &str) -> Vec<(u64, u64, String)> {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH;
-    let parser = Parser::new_ext(&source[fm_end..], options);
+    let body = &source[fm_end..];
+    let images = crate::nomo_mark::image_paths::project(body, body, options);
+    let parser = Parser::new_ext(&images.text, options);
     let mut out = Vec::new();
     let mut in_comment = false;
     let mut raw_element: Option<String> = None;
     let mut img_depth = 0usize;
-    for (event, rel_range) in parser.into_offset_iter() {
+    for (event, range) in parser.into_offset_iter() {
+        let rel_range = images.original(range);
         let range = rel_range.start + fm_end..rel_range.end + fm_end;
         match event {
             Event::Start(Tag::Image { dest_url, .. }) => {
@@ -512,7 +504,7 @@ fn walk_workspace(
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file() {
-                if is_image_extension(&path) {
+                if crate::images::is_image_extension(&path) {
                     if images.len() < MAX_ASSETS {
                         images.push(path);
                     } else {
@@ -755,4 +747,100 @@ pub(super) fn rename_local_file(old_path: &Path, raw_new_name: &str) -> Result<P
     }
     fs::rename(old_path, &new_path).map_err(|e| format!("重命名失败：{e}"))?;
     Ok(new_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_265_scan_and_editor_agree_on_destinations_and_offsets() {
+        use crate::nomo_mark::{image_properties::ImageProperties, parse::fixture};
+
+        for (target, path, title) in [
+            ("my photo.png", "my photo.png", ""),
+            ("  my photo.png\t\"标题\"  ", "my photo.png", "标题"),
+            ("图 片/第一  张 (2).jpg \"第 (一) 张\"", "图 片/第一  张 (2).jpg", "第 (一) 张"),
+            ("../a b/shot(v1 (2)).png '标题'", "../a b/shot(v1 (2)).png", "标题"),
+            ("./a b.png (说明)", "./a b.png", "说明"),
+            (r"./a b/图\(1\).png", "./a b/图(1).png", ""),
+            (r"./a\ b/my\ photo\ 1.png", "./a b/my photo 1.png", ""),
+            ("./A &amp; B/图.png", "./A & B/图.png", ""),
+            ("./a%20b.png \"原题\"", "./a%20b.png", "原题"),
+            ("<a b.png> '原题'", "a b.png", "原题"),
+            ("a.png (原题)", "a.png", "原题"),
+        ] {
+            let image = format!("![图]({target})");
+            let raw = format!("{image}{{width=75%}}");
+            let source = format!("首行\r\n\r\n前{raw}后 ![二](b.png)");
+            let start = source.find('!').unwrap();
+            let second = source.rfind('!').unwrap();
+            let parsed = fixture(&source);
+            assert_eq!(&*parsed.source, source);
+            let nodes: Vec<_> = parsed.nodes.iter().filter(|n| n.kind == "image")
+                .map(|n| &source[n.source.clone()]).collect();
+            assert_eq!(nodes, [image.as_str(), "![二](b.png)"]);
+            let range = start..start + raw.len();
+            let props = crate::nomo_mark::table_inline::image_properties(&parsed, &range)
+                .unwrap_or_else(|| panic!("missing image at {range:?} in {source}"));
+            assert_eq!((&*props.src, &*props.title, &*props.alt, &*props.width), (path, title, "图", "75%"));
+            assert_eq!(ImageProperties::read(&raw).as_ref(), Some(&props));
+            assert_eq!(props.write(&raw, true, "\r\n").unwrap(), raw);
+            assert_eq!(extract_markdown_images(&source), [
+                (start as u64, 3, path.to_owned()), (second as u64, 3, "b.png".to_owned())
+            ], "{source}");
+        }
+    }
+
+    #[test]
+    fn issue_265_preserves_code_links_and_literal_text() {
+        use crate::nomo_mark::parse::fixture;
+
+        let literal = "![图](my photo.png)";
+        let source = format!(
+            "```md\n{literal}\n```\n\n    {literal}\n\n`{literal}` \\{literal} [链接](my photo.png) \
+             [原链接](doc.md \"标题\") ![远程](https://example.org/my photo.png) ![未完](a b.png\n\n\
+             [![真图](real photo.png)](index.md)"
+        );
+        let parsed = fixture(&source);
+        let start = source.find("![真图]").unwrap();
+        assert_eq!(extract_markdown_images(&source), [(start as u64, 9, "real photo.png".into())]);
+        let images: Vec<_> = parsed.nodes.iter().filter(|n| n.kind == "image")
+            .map(|n| &source[n.source.clone()]).collect();
+        assert_eq!(images, ["![真图](real photo.png)"]);
+        assert!(parsed.events.iter().any(|(e, _)| matches!(e, Event::Code(t) if t.as_ref() == literal)));
+        assert_eq!(parsed.events.iter().filter(|(e, _)| matches!(e, Event::Text(t) if t.trim() == literal)).count(), 2);
+        let links: Vec<_> = parsed.events.iter().filter_map(|(event, _)| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.as_ref()),
+            _ => None,
+        }).collect();
+        assert_eq!(links, ["doc.md", "index.md"]);
+    }
+
+    #[test]
+    fn issue_265_workspace_counts_each_spelling_of_the_same_local_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("My Image.assets");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("image-20260820230216064.png");
+        image::RgbaImage::new(2, 2).save(&path).unwrap();
+        for dest in [
+            "./My%20Image.assets/image-20260820230216064.png",
+            "<./My Image.assets/image-20260820230216064.png>",
+            "./My Image.assets/image-20260820230216064.png",
+        ] {
+            let source = format!("![image-20260820230216064]({dest})");
+            fs::write(root.join("note.md"), &source).unwrap();
+            let result = run_scan(ScanInput {
+                scope: Scope::Workspace, root: Some(root.to_owned()), active_doc: None, open_docs: vec![],
+            }, &AtomicBool::new(false)).unwrap();
+            assert!(!result.truncated);
+            assert_eq!(result.assets.len(), 1, "{source}");
+            let asset = &result.assets[0];
+            assert_eq!(asset.local_path.as_ref(), Some(&path));
+            assert_eq!(asset.occurrences.len(), 1, "{source} unused={}", asset.is_unused());
+            assert!(!asset.is_unused() && !asset.is_missing());
+        }
+    }
 }

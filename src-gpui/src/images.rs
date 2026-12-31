@@ -636,6 +636,16 @@ pub(crate) fn nested_image_url(source: &str) -> Option<url::Url> {
         && url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
+/// 资源管理的磁盘扫描和含空格的本地 Markdown 图片共用同一组扩展名。
+pub(crate) fn is_image_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "ico"
+        )
+    })
+}
+
 pub(crate) fn resolve_source(source: &str, base: Option<&Path>) -> Option<PathBuf> {
     if crate::embedded_images::is_data(source) { return Some(crate::embedded_images::key(source)); }
     if source.contains('\0') { return None; }
@@ -832,6 +842,32 @@ fn decode_svg(encoded: &[u8]) -> Result<Decoded, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_265_editor_resolves_and_decodes_local_image_with_spaces() {
+        use crate::nomo_mark::parse::fixture;
+        use pulldown_cmark::{Event, Tag};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = "./My Image.assets/image-20260820230216064.png";
+        let path = dir.path().join(src);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        image::RgbaImage::new(3, 2).save(&path).unwrap();
+        let source = format!("![image-20260820230216064]({src})");
+        let parsed = fixture(&source);
+        assert_eq!(&*parsed.source, source);
+        let events = parsed.display_events(&[]);
+        let (dest, range) = events.iter().find_map(|(event, range)| match event {
+            Event::Start(Tag::Image { dest_url, .. }) => Some((dest_url.as_ref(), range.clone())),
+            _ => None,
+        }).expect("missing image in editor");
+        assert_eq!(range, 0..source.len());
+        assert_eq!(dest, src);
+        let resolved = resolve_source(dest, Some(dir.path())).unwrap();
+        assert_eq!(resolved, path);
+        let loaded = decode(&resolved).unwrap();
+        assert_eq!((loaded.bitmap.1, loaded.bitmap.2), (3, 2));
+    }
 
     #[test]
     fn nested_remote_destination_resolves_without_changing_markdown() {

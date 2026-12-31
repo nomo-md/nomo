@@ -216,10 +216,12 @@ fn parse_events(
             pending_target(link_type)
                 || context.references.contains_key(&normalize_reference_label(label))
         });
+    let images = super::image_paths::project(math.as_ref(), &projected, options);
     let parser =
-        Parser::new_with_broken_link_callback(math.as_ref(), options, Some(&mut resolve));
+        Parser::new_with_broken_link_callback(&images.text, options, Some(&mut resolve));
     let mut skip: Option<Range<usize>> = None;
     for (mut event, range) in parser.into_offset_iter() {
+        let range = images.original(range);
         let range = from + range.start..from + range.end;
         event = nomo_syntax::restore_inline_comment(source, math.restore(event), &range);
         if skip

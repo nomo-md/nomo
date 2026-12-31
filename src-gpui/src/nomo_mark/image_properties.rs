@@ -1,6 +1,6 @@
 //! 图片属性的局部往返。未修改时返回原字节；标题/表格保持单行 Markdown 属性写法。
 use super::{html_table::{Cell, InlineAtom}, nomo_syntax::{HtmlTag, html_tag}, parse::ParsedWindow, protocol::ControlError};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::ops::Range;
 
 /// 单击选图和右键菜单使用键盘删除的对象边界，包含已识别的 Markdown 图片属性。
@@ -126,7 +126,8 @@ impl ImageProperties {
                 align,
             });
         }
-        let mut events = Parser::new(raw).into_offset_iter();
+        let images = super::image_paths::project(raw, raw, Options::empty());
+        let mut events = Parser::new(&images.text).into_offset_iter();
         while let Some((event, range)) = events.next() {
             if let Event::Start(Tag::Image {
                 dest_url, title, ..
@@ -142,7 +143,7 @@ impl ImageProperties {
                 }
                 let mut width = String::new();
                 let mut align = String::new();
-                if let Some(attrs) = raw[range.end..]
+                if let Some(attrs) = raw[images.original(range).end..]
                     .strip_prefix('{')
                     .and_then(|r| r.split_once('}').map(|(s, _)| s))
                 {
