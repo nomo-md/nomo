@@ -75,7 +75,7 @@ pub(super) fn selected(parsed: &ParsedWindow, mut range: Range<usize>, format: C
     for span in parsed.inline.iter().filter(|s| s.content.start < range.end && range.start < s.content.end) {
         if span.format == super::parse::InlineFormat::Code && span.content.start <= range.start && range.end <= span.content.end
             && parsed.source[span.open.clone()].starts_with('`') {
-            code_fragment = Some(inline_code(&selected_code_text(&parsed.source, span.content.clone(), &range)));
+            code_fragment = Some(inline_code(&selected_code_text(parsed, span.content.clone(), &range)));
             continue;
         }
         if span.open.start < range.start && range.start <= span.content.end {
@@ -86,7 +86,25 @@ pub(super) fn selected(parsed: &ParsedWindow, mut range: Range<usize>, format: C
         }
     }
     let mut fragment: String = before.into_values().collect();
-    fragment.push_str(code_fragment.as_deref().unwrap_or(raw));
+    if let Some(code) = code_fragment {
+        fragment.push_str(&code);
+    } else if raw.contains(r"\|") && super::table_inline::markdown_cell(parsed, &range) {
+        // 整格与带格式的局部选区会被当成独立 Markdown 解析。只解开代码中的表格转义，
+        // 复制整行/整表仍使用原文，保留分列所需的反斜杠。
+        let mut at = range.start;
+        for span in parsed.inline.iter().filter(|span| span.format == super::parse::InlineFormat::Code
+            && parsed.source[span.open.clone()].starts_with('`')) {
+            let start = span.content.start.max(range.start);
+            let end = span.content.end.min(range.end);
+            if start >= end { continue; }
+            fragment.push_str(&parsed.source[at..start]);
+            fragment.push_str(&parsed.source[start..end].replace(r"\|", "|"));
+            at = end;
+        }
+        fragment.push_str(&parsed.source[at..range.end]);
+    } else {
+        fragment.push_str(raw);
+    }
     fragment.extend(after.into_values().rev());
     // 代码正文里的星号、反斜线等都是内容，不能重新按普通 Markdown 解释。
     if let Some(node) = parsed.nodes.iter().find(|n| n.kind == "code"
@@ -165,7 +183,7 @@ pub(super) fn plain(parsed: &ParsedWindow, range: &Range<usize>) -> Result<Strin
             }
             Event::Code(text) => {
                 if let Some(content) = parsed.inline.iter().find(|s| s.open.start == span.start && s.close.end == span.end).map(|s| s.content.clone()) {
-                    output.push_str(&selected_code_text(&parsed.source, content, range));
+                    output.push_str(&selected_code_text(parsed, content, range));
                 } else { output.push_str(text); }
             }
             Event::InlineMath(text) | Event::DisplayMath(text) => {
@@ -237,8 +255,8 @@ fn inline_code_breaks(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(text.replace("\r\n", " ").replace(['\r', '\n'], " "))
 }
 
-fn selected_code_text(source: &str, mut content: Range<usize>, range: &Range<usize>) -> String {
-    let raw = &source[content.clone()];
+pub(super) fn selected_code_text(parsed: &ParsedWindow, mut content: Range<usize>, range: &Range<usize>) -> String {
+    let raw = &parsed.source[content.clone()];
     // CommonMark 的两端配对空格是代码定界填充；全空格内容不去掉任何字符。
     let normalized = inline_code_breaks(raw);
     if normalized.starts_with(' ') && normalized.ends_with(' ') && normalized.chars().any(|c| c != ' ') {
@@ -248,7 +266,8 @@ fn selected_code_text(source: &str, mut content: Range<usize>, range: &Range<usi
     let start = content.start.max(range.start);
     let end = content.end.min(range.end);
     if start >= end { return String::new(); }
-    inline_code_breaks(&source[start..end]).into_owned()
+    let text = super::table_inline::code_text(parsed, start..end);
+    if text.contains(['\r', '\n']) { inline_code_breaks(&text).into_owned() } else { text.into_owned() }
 }
 
 fn inline_code(text: &str) -> String {

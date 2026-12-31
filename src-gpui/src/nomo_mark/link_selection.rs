@@ -123,10 +123,12 @@ fn split_code(parsed: &ParsedWindow, span: &InlineSpan, deleted: Option<&Range<u
     }
     let raw = &parsed.source[span.content.clone()];
     let padded = raw.starts_with(' ') && raw.ends_with(' ') && raw.len() > 2 && raw.chars().any(|ch| ch != ' ');
+    let table = raw.contains(r"\|") && table_inline::markdown_cell(parsed, &span.content);
     for (offset, ch) in raw.char_indices() {
         let at = span.content.start + offset;
         if deleted.is_some_and(|range| range.contains(&at)) { continue; }
-        let text = if padded && (offset == 0 || offset + 1 == raw.len()) || ch == '\r' && raw.as_bytes().get(offset + 1) == Some(&b'\n') {
+        let text = if padded && (offset == 0 || offset + 1 == raw.len()) || ch == '\r' && raw.as_bytes().get(offset + 1) == Some(&b'\n')
+            || table && raw[offset..].starts_with(r"\|") {
             String::new()
         } else if ch == '\r' || ch == '\n' { " ".into() }
         else if ch.is_ascii_punctuation() { format!("&#{};", ch as u32) }

@@ -3108,7 +3108,7 @@ impl NomoMark {
                 }
             }
         } else if markdown_cell_input {
-            super::table_inline::markdown_input(&self.host.parsed.source, start, text)
+            super::table_inline::cell_input(&self.host.parsed, &range, text)
         } else if !code_prefix.is_empty() && text.contains('\n') {
             text.replace('\n', &format!("\n{code_prefix}"))
         } else {
@@ -3119,7 +3119,7 @@ impl NomoMark {
             if html_input {
                 html_escape::encode_text(&text[..bytes]).len()
             } else if markdown_cell_input {
-                super::table_inline::markdown_input(&self.host.parsed.source, start, &text[..bytes]).len()
+                super::table_inline::cell_input(&self.host.parsed, &range, &text[..bytes]).len()
             } else {
                 bytes + text[..bytes].bytes().filter(|byte| *byte == b'\n').count() * code_prefix.len()
             }

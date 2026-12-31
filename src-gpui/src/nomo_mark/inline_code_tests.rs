@@ -43,6 +43,65 @@ fn inline_code_toggle_keeps_external_format_and_separating_whitespace() {
 }
 
 #[test]
+fn table_code_pipe_deletes_one_visible_character() {
+    use EditIntent::{Backspace, Delete};
+    for (body, expected) in [
+        (r"`<\|>`", "`<>`"), (r"`\|中文`", "`中文`"),
+        (r"``a\\\|b``", r"``a\\b``"), (r"a\|b", "ab"),
+    ] {
+        let table = |value: &str| format!("| A | B |\r\n| --- | --- |\r\n| {value} | keep |\r\n");
+        let source = table(body);
+        let parsed = crate::nomo_mark::parse::fixture(&source);
+        let at = 100 + source.find(r"\|").unwrap() as u64;
+        for (caret, action) in [(at, Delete), (at + 2, Backspace)] {
+            let result = commands::apply_semantic(&parsed, DocumentSelection::caret(caret), action).unwrap();
+            let (after, selection) = apply_result(&parsed, result);
+            assert_eq!(after.source.as_ref(), table(expected));
+            assert_eq!(selection, DocumentSelection::caret(at));
+        }
+        let raw = commands::apply(&parsed, DocumentSelection::caret(at + 2), Backspace).unwrap();
+        assert_eq!(apply_result(&parsed, raw).0.source.as_ref(), source.replace(r"\|", "\\"));
+    }
+    let parsed = crate::nomo_mark::parse::fixture(r"`a\|b`");
+    let result = commands::apply_semantic(&parsed, DocumentSelection::caret(104), Backspace).unwrap();
+    assert_eq!(apply_result(&parsed, result).0.source.as_ref(), r"`a\b`");
+}
+
+#[test]
+fn table_code_pipe_keeps_visible_text_on_copy_and_format_changes() {
+    let source = "| A | B |\n| --- | --- |\n| `` 中\\|😀\\|b `` | keep |\n";
+    let parsed = crate::nomo_mark::parse::fixture(source);
+    let start = source.find(r"\|").unwrap();
+    let range = start..start + r"\|😀".len();
+    let copied = clipboard_content::selected(&parsed, range.clone(), CopyFormat::Readable).unwrap();
+    assert_eq!(copied.text, "|😀");
+    assert_eq!(copied.source, "`|😀`");
+    assert_eq!(clipboard_content::selected(&parsed, 0..source.len(), CopyFormat::MarkdownOnly).unwrap().text, source);
+    assert_eq!(crate::nomo_mark::semantic_selection::selected_text(&parsed, &range, "\n").unwrap(), "|😀");
+    let selection = DocumentSelection { anchor_byte: 100 + range.start as u64, head_byte: 100 + range.end as u64 };
+    let (after, selected) = toggle(&parsed, selection);
+    assert_eq!(selected_text(&after, selected), "|😀");
+    assert_eq!(visible(&after), visible(&parsed));
+    let (plain, _) = toggle(&parsed, DocumentSelection::caret(selection.head_byte));
+    assert_eq!(visible(&plain), visible(&parsed));
+}
+
+#[test]
+fn table_code_pipe_link_selection_has_no_literal_escape() {
+    let source = "| A | B |\n| --- | --- |\n| `a\\|b` | keep |\n";
+    let parsed = crate::nomo_mark::parse::fixture(source);
+    let at = 100 + source.find(r"\|").unwrap() as u64;
+    let selection = DocumentSelection { anchor_byte: at, head_byte: at + 2 };
+    let draft = crate::nomo_mark::link_edit::LinkDraft::begin(&parsed, selection).unwrap();
+    assert_eq!(draft.text, "|");
+    let result = draft.edit(&parsed, &draft.text, Some("https://example.com")).unwrap();
+    let (after, _) = apply_result(&parsed, result);
+    assert!(after.source.contains("&#124;"));
+    assert!(!after.source.contains("&#92;"));
+    assert_eq!(visible(&after), visible(&parsed));
+}
+
+#[test]
 fn inline_code_toggle_table_join_keeps_pipe_inside_cell() {
     for body in [r"a\|b", r"a\\\|b"] {
         let source = format!("| A | B |\n| --- | --- |\n| `{body}`tail | keep |\n");

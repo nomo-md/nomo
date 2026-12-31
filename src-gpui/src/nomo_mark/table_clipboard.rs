@@ -467,6 +467,18 @@ mod clipboard_tests {
     }
 
     #[test]
+    fn table_code_pipe_in_copied_cells_keeps_only_markdown_escapes() {
+        let table = "| A | B |\n| --- | --- |\n| before `a\\|b` and `\\|` | keep |";
+        let original = parsed(table);
+        let selection = CellSelection { identity: original.identity.clone(), table: 0, axis: None,
+            anchor: (0, 0), head: (1, 1) };
+        let payload = copy_selection(&original, &selection, false).unwrap().unwrap();
+        assert_eq!(payload.text, "A\tB\nbefore a|b and |\tkeep");
+        assert!(payload.html.contains("<code>a|b</code> and <code>|</code>"));
+        assert_eq!(paste_in_body(&payload), table);
+    }
+
+    #[test]
     fn clipboard_reverse_selection_keeps_markdown_in_another_document() {
         let table = "步骤 | 技能 | 输出\r\n:---- | :---: | ----:\r\n1 | **编辑** | a\\|b\r\n2 | `x*y` | [链接](https://example.com)";
         let original = parsed(&format!("前文\r\n\r\n{table}"));

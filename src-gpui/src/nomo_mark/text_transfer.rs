@@ -227,6 +227,9 @@ fn fragment(
 ) -> Result<String, ControlError> {
     let r = local_range(&p.source, p.identity.from_byte, range)?;
     if inside_code(p, r.start) && inside_code(p, r.end) && !p.source[r.clone()].contains('\n') {
+        if crate::nomo_mark::table_inline::in_code_span(p, &r) {
+            return Ok(crate::nomo_mark::table_inline::code_text(p, r).into_owned());
+        }
         return Ok(p.source[r].to_owned());
     }
     if !literal && is_image_source(p, &r) {
@@ -287,6 +290,18 @@ mod tests {
         let (rev, restored) = port.history(rev, true).unwrap();
         assert_eq!(restored, Some(after));
         assert_eq!(port.copy_range(rev, 0..expected.len() as u64).unwrap(), expected);
+    }
+
+    #[test]
+    fn table_code_pipe_drag_preserves_literal_text_inside_and_outside_tables() {
+        let source = "| A |\n| --- |\n| `a\\|b` |\n\n`xy`";
+        run(source, r"\|", source.find("xy").unwrap() + 1, true, false,
+            "| A |\n| --- |\n| `ab` |\n\n`x|y`", "|");
+        run(source, r"\|", source.find("a\\").unwrap(), true, true,
+            "| A |\n| --- |\n| `\\|a\\|b` |\n\n`xy`", r"\|");
+        let source = "| A |\n| --- |\n| `a\\\\|b` |";
+        run(source, r"\\|", source.find("a\\").unwrap(), true, true,
+            "| A |\n| --- |\n| `\\\\|a\\\\|b` |", r"\\|");
     }
 
     #[test]
