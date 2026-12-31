@@ -112,7 +112,7 @@ impl SettingsWindow {
         } else if key.key == "enter" && key.modifiers == gpui::Modifiers::default() {
             self.apply_recording(cx);
         } else if !matches!(key.key.as_str(), "shift" | "control" | "alt" | "cmd" | "fn") {
-            match shortcuts::record(key) {
+            match shortcuts::record(key, cx.keyboard_mapper().as_ref()) {
                 Ok(value) => {
                     let mut values = shortcuts::current_keys(recording.id, cx);
                     if recording.slot < values.len() { values[recording.slot] = value.clone(); } else { values.push(value.clone()); }

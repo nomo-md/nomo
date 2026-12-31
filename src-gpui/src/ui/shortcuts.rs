@@ -1,7 +1,7 @@
 //! 有界命令表；旧字符串保留，平台覆盖值独立保存。仅在提交偏好时重建键表。
 use super::{workspace as action, toolbar_i18n::{ToolbarLocale, UiMessage}};
 use crate::{editor, nomo_mark::view as mark, settings::Settings};
-use gpui::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyContext, Keystroke};
+use gpui::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyContext, Keystroke, PlatformKeyboardMapper};
 use serde_json::{Value, json};
 
 const MACOS: bool = cfg!(target_os = "macos");
@@ -142,7 +142,8 @@ impl Shortcut {
         if self.id == "show-home" && cx.global::<Settings>().compact_mode { "quickOpen.title" } else { self.label }
     }
     pub fn defaults(&self) -> Vec<String> {
-        (if MACOS { self.macos } else { self.windows }).iter().map(|key| normalize(key).expect("内置键位").0).collect()
+        (if MACOS { self.macos } else { self.windows }).iter()
+            .map(|key| normalize(key, &gpui::DummyKeyboardMapper).expect("内置键位").0).collect()
     }
 }
 struct Bindings { values: Vec<Vec<String>>, errors: Vec<UiMessage> }
@@ -180,7 +181,7 @@ pub(crate) fn warnings(cx: &App) -> Option<String> {
     cx.try_global::<Bindings>().filter(|b| !b.errors.is_empty()).map(|b| b.errors.iter().map(|e| e.render(ToolbarLocale::current(cx))).collect::<Vec<_>>().join("\n"))
 }
 
-fn normalize(text: &str) -> Result<(String, String), UiMessage> {
+fn normalize(text: &str, mapper: &dyn PlatformKeyboardMapper) -> Result<(String, String), UiMessage> {
     if text.len() > 40 { return Err(UiMessage::new("shortcuts.maxLength")); }
     let text = text.trim().replace('⌘', "Command+").replace('⌃', "Ctrl+").replace('⌥', "Alt+").replace('⇧', "Shift+");
     let text = if text.ends_with("++") { format!("{}Plus", &text[..text.len()-1]) } else { text };
@@ -195,7 +196,16 @@ fn normalize(text: &str) -> Result<(String, String), UiMessage> {
         };
         if *flag { return Err(UiMessage::new("shortcuts.duplicateModifiers")); } *flag = true;
     }
-    let key = parts.last().unwrap().to_ascii_lowercase();
+    let mut key = parts.last().unwrap().to_ascii_lowercase();
+    // Windows 会把 Shift 和符号键合成字符。仅当当前布局双向确认 ? 与 Shift+/ 等价时还原。
+    if cfg!(windows) && !shift && key == "?" {
+        let question = mapper.map_key_equivalent(Keystroke::parse("?").unwrap(), false);
+        if question.key() == "/" && question.modifiers().shift
+            && question == mapper.map_key_equivalent(Keystroke::parse("shift-/").unwrap(), false) {
+            shift = true;
+            key = "/".into();
+        }
+    }
     let function = key.strip_prefix('f').and_then(|v| v.parse::<u8>().ok()).is_some_and(|v| (1..=12).contains(&v) && key == format!("f{v}"));
     let named = matches!(key.as_str(), "tab" | "enter" | "space" | "backspace" | "delete" | "home" | "end" | "pageup" | "pagedown" | "left" | "right" | "up" | "down" | "plus");
     let literal = key.chars().count() == 1 && !key.chars().any(char::is_whitespace);
@@ -209,7 +219,7 @@ fn normalize(text: &str) -> Result<(String, String), UiMessage> {
     Ok((canonical, binding))
 }
 
-pub(super) fn record(key: &Keystroke) -> Result<String, UiMessage> {
+pub(super) fn record(key: &Keystroke, mapper: &dyn PlatformKeyboardMapper) -> Result<String, UiMessage> {
     if key.modifiers.platform && !MACOS { return Err(UiMessage::new("shortcuts.systemReserved")); }
     let m = key.modifiers;
     if (!MACOS && m.alt && !m.control && key.key == "f4") || (!MACOS && m.control && m.alt && key.key == "delete")
@@ -222,11 +232,11 @@ pub(super) fn record(key: &Keystroke) -> Result<String, UiMessage> {
         if enabled { text.push_str(name); }
     }
     text.push_str(if key.key == "+" { "Plus" } else { &key.key });
-    normalize(&text).map(|v| v.0)
+    normalize(&text, mapper).map(|v| v.0)
 }
 
 fn binding(entry: &Shortcut, value: &str, cx: &App) -> Result<KeyBinding, UiMessage> {
-    let (_, keys) = normalize(value)?;
+    let (_, keys) = normalize(value, cx.keyboard_mapper().as_ref())?;
     let keys = keys.as_str();
     // XKB reports shifted punctuation as the resulting symbol without Shift.
     #[cfg(target_os = "linux")]
@@ -267,7 +277,7 @@ pub(super) fn validate_keys(id: &str, values: &[String], cx: &App) -> Result<Vec
                 return Err(UiMessage::new("shortcuts.conflict").text_arg("label", label));
             }
         }
-        let canonical = normalize(value)?.0;
+        let canonical = normalize(value, cx.keyboard_mapper().as_ref())?.0;
         if normalized.contains(&canonical) { return Err(UiMessage::new("shortcuts.duplicateBinding")); }
         normalized.push(canonical);
     }
@@ -304,7 +314,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
             if entry.id == "toggle-focus" { keys.extend(entry.defaults()); }
             Some(keys)
         } else { Some(entry.defaults()) };
-        let keys = keys.and_then(|keys| keys.iter().map(|v| normalize(v).ok().map(|v| v.0)).collect::<Option<Vec<_>>>());
+        let keys = keys.and_then(|keys| keys.iter()
+            .map(|v| normalize(v, cx.keyboard_mapper().as_ref()).ok().map(|v| v.0)).collect::<Option<Vec<_>>>());
         let custom = platform.is_some() || legacy.is_some();
         let keys = keys.unwrap_or_else(|| { errors.push(UiMessage::new("shortcuts.invalidCombination").context("shortcuts.defaulted").text_arg("label", entry.label)); entry.defaults() });
         pending.push((!custom, index, keys));
@@ -330,6 +341,83 @@ pub(crate) fn bind_keys(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_recording_preserves_symbols_without_a_matching_layout() {
+        let mapper = &gpui::DummyKeyboardMapper;
+        for (stroke, expected) in [
+            ("ctrl-?", "Ctrl+?"), ("ctrl-/", "Ctrl+/"), ("ctrl-shift-/", "Ctrl+Shift+/"),
+            ("ctrl-+", "Ctrl+Plus"), ("ctrl-shift-=", "Ctrl+Shift+="), ("ctrl-!", "Ctrl+!"),
+        ] {
+            assert_eq!(record(&Keystroke::parse(stroke).unwrap(), mapper).unwrap(), expected);
+        }
+        assert_eq!(normalize("Ctrl++", mapper).unwrap(), ("Ctrl+Plus".into(), "ctrl-+".into()));
+        assert_eq!(display("Ctrl+Plus"), if MACOS { "⌃+" } else { "Ctrl++" });
+        assert!(record(&Keystroke::parse("?").unwrap(), mapper).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shift_slash_round_trips_through_shortcut_settings() {
+        // 让两个独立进程共用临时配置，分别验证录入保存和重新启动后的键表。
+        let Ok(phase) = std::env::var("NOMO_SHIFT_SLASH_TEST") else {
+            let exe = std::env::current_exe().unwrap();
+            let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+            for phase in ["save", "load"] {
+                let status = std::process::Command::new(&exe)
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env("NOMO_SHIFT_SLASH_TEST", phase).env("NOMO_DATA_DIR", dir.path())
+                    .status().unwrap();
+                assert!(status.success(), "{phase}");
+                assert!(dir.path().join("config.json").is_file());
+            }
+            return;
+        };
+        // TestAppContext 使用空映射。无界面的 Windows 后端可同时验证真实布局和 GPUI 匹配。
+        let platform = gpui_platform_windows::WindowsPlatform::new(true).unwrap();
+        gpui::Application::with_platform(std::rc::Rc::new(platform)).run(move |cx| {
+            cx.set_global(Settings::load());
+            crate::ui::reload_key_bindings(cx);
+            let mapper = cx.keyboard_mapper().as_ref();
+            let event = Keystroke::parse("ctrl-?").unwrap();
+            let mapped = mapper.map_key_equivalent(event.clone(), false);
+            let slash = mapped.key() == "/" && mapped.modifiers().shift
+                && event.should_match(&mapper.map_key_equivalent(Keystroke::parse("ctrl-shift-/").unwrap(), false));
+            let expected = if slash { "Ctrl+Shift+/" } else { "Ctrl+?" };
+            let id = "block-comment";
+            if phase == "save" {
+                for (stroke, label) in [("ctrl-+", "Ctrl++"), ("ctrl-!", "Ctrl+!")] {
+                    assert_eq!(display(&record(&Keystroke::parse(stroke).unwrap(), mapper).unwrap()), label);
+                }
+                let draft = record(&event, mapper).unwrap();
+                assert_eq!(display(&draft), expected);
+                let keys = validate_keys(id, &[draft], cx).unwrap();
+                save(id, &keys, cx);
+            }
+            assert_eq!(cx.global::<Settings>().value("shortcutPreferences")[PLATFORM_KEY][id], json!([expected]));
+            let check = |cx: &App| {
+                assert_eq!(current(id, cx), expected);
+                let context = [KeyContext::parse("Workspace").unwrap()];
+                let matches = |key| cx.key_bindings().borrow().bindings_for_input(&[key], &context).0
+                    .iter().any(|binding| binding.action().name() == action::BlockComment.name());
+                assert!(matches(event.clone()));
+                assert!(!matches(Keystroke::parse("ctrl-/").unwrap()));
+                assert!(!matches(Keystroke::parse("?").unwrap()));
+                assert_eq!(validate_keys("bold", &["Ctrl+?".into()], cx).unwrap_err().key(), "shortcuts.conflict");
+                if slash {
+                    assert_eq!(validate_keys(id, &["Ctrl+?".into(), "Ctrl+Shift+/".into()], cx).unwrap_err().key(),
+                        "shortcuts.duplicateBinding");
+                }
+            };
+            check(cx);
+            for old in [json!({id: "Ctrl+?"}), json!({PLATFORM_KEY: {id: ["Ctrl+?"]}})] {
+                Settings::set_with(cx, "shortcutPreferences", old.clone(), false);
+                check(cx);
+                assert_eq!(cx.global::<Settings>().value("shortcutPreferences"), old);
+            }
+            cx.quit();
+        });
+    }
 
     #[test]
     fn quick_open_blocks_workspace_commands_behind_the_input() {
@@ -368,7 +456,7 @@ mod tests {
             }
         }
         for entry in [copy, inline, block, review] {
-            for key in entry.defaults() { assert!(normalize(&key).is_ok()); }
+            for key in entry.defaults() { assert!(normalize(&key, &gpui::DummyKeyboardMapper).is_ok()); }
         }
     }
 }
