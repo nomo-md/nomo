@@ -231,6 +231,13 @@ impl Table {
         }
         None
     }
+    /// 刚键入的尾空格有可见光标，但不在去除填充后的单元格范围内。
+    pub(super) fn editing_cell_at(&self, parsed: &ParsedWindow, at: usize) -> Option<(usize, usize)> {
+        self.cell_at(at).or_else(|| {
+            let spaces = super::table_inline::trailing_cell_spaces(parsed, &(at..at))?;
+            self.cell_at(spaces.start)
+        })
+    }
     pub(super) fn implicit_row(&self, cell: ImplicitCell) -> Option<usize> {
         self.rows.iter().position(|row| row.source.end == cell.row_end)
     }
@@ -415,9 +422,8 @@ impl Table {
             TableIntent::DeleteRow { row } => {
                 let removed = self.rows.get(row).ok_or(ControlError::InvalidRange)?;
                 // 优先留在下一行的同一列，删除末行则回到上一行。
-                let column = removed.cells.iter().position(|cell| {
-                    (base + cell.start as u64..=base + cell.end as u64).contains(&selection.head_byte)
-                }).unwrap_or(0);
+                let column = self.editing_cell_at(parsed, selection.head_byte.saturating_sub(base) as usize)
+                    .filter(|(current, _)| *current == row).map_or(0, |(_, column)| column);
                 let target = self.rows.get(row + 1).or_else(|| row.checked_sub(1).and_then(|i| self.rows.get(i)))
                     .ok_or(ControlError::InvalidRange)?;
                 let cell = target.cells.get(column).or_else(|| target.cells.last()).ok_or(ControlError::InvalidRange)?;

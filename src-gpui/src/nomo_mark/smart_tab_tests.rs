@@ -125,6 +125,22 @@ fn delete_table_row_shortcut_uses_the_active_cell() {
 }
 
 #[test]
+fn delete_table_row_shortcut_after_typing_a_trailing_space() {
+    let mut app = TestAppContext::single();
+    let source = "| A | B |\n| --- | --- |\n| x | word  |\n| y | next |";
+    let at = source.find("word").unwrap() + 4;
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, source, at);
+    cx.update(|_, cx| crate::ui::shortcuts::bind_keys(cx));
+    cx.simulate_keystrokes("space");
+    view.update(cx, |v, _| assert_eq!(v.local_cursor(), at + 1));
+    cx.simulate_keystrokes(DELETE_ROW_KEY);
+    view.update(cx, |v, _| {
+        assert_eq!(v.host.parsed.source.as_ref(), "| A | B |\n| --- | --- |\n| y | next |");
+        assert_eq!(v.active_cell(), Some((1, 1)));
+    });
+}
+
+#[test]
 fn delete_table_row_shortcut_ignores_text_source_and_protected_input() {
     let table = "| A | B |\n| --- | --- |\n| x | y |";
     for (mode, source, state) in [

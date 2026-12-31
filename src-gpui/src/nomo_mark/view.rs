@@ -885,7 +885,7 @@ impl NomoMark {
         if let Some(cell) = self.active_implicit_cell() {
             return table.implicit_row(cell).map(|row| (row, cell.column));
         }
-        table.cell_at(self.local_cursor())
+        table.editing_cell_at(&self.host.parsed, self.local_cursor())
     }
     fn delete_table_row(&mut self, cx: &mut Context<Self>) {
         if self.auxiliary_input || self.effective_mode() != ViewMode::Semantic
