@@ -339,6 +339,60 @@ impl ImageManagerWindow {
     }
 }
 
+fn asset_viewport(mode: ViewMode, scroll: &ScrollHandle, rows: impl IntoIterator<Item = impl IntoElement>) -> AnyElement {
+    let (id, padding, gap) = match mode {
+        ViewMode::Grid => ("im-grid", 16.0, 8.0),
+        ViewMode::List => ("im-list", 10.0, 2.0),
+    };
+    div()
+        .id(id)
+        .flex_1()
+        // 只纵向滚动。允许画廊收窄到窗口宽度，避免长文件名或路径撑开整个滚动区域。
+        .min_w_0()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .p(px(padding))
+        .child(div().w_full().flex().flex_col().gap(px(gap)).children(rows))
+        .into_any_element()
+}
+
+#[test]
+fn image_manager_long_names_fit_the_viewport() {
+    struct Gallery { mode: ViewMode, scroll: ScrollHandle }
+    impl Render for Gallery {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let width = f32::from(window.viewport_size().width);
+            let (columns, name) = match self.mode {
+                ViewMode::Grid => (grid_columns(width), "01234567-89ab-cdef-0123-456789abcdef.png"),
+                ViewMode::List => (1, "https://example.org/very/long/path/to/an/image/01234567-89ab-cdef-0123-456789abcdef.png"),
+            };
+            let rows = (0..4).map(|_| {
+                let cells = (0..columns).map(|_| div().flex_1().min_w_0().p(px(6.)).flex().flex_col()
+                    .child(div().truncate().text_size(px(12.5)).child(name)));
+                div().w_full().flex().gap(px(10.)).h(px(118.)).children(cells)
+            });
+            div().size_full().flex().child(asset_viewport(self.mode, &self.scroll, rows))
+        }
+    }
+    for mode in [ViewMode::Grid, ViewMode::List] {
+        let mut app = gpui::TestAppContext::single();
+        let scroll = ScrollHandle::new();
+        let (_view, cx) = app.add_window_view(|_, _| Gallery { mode, scroll: scroll.clone() });
+        for width in [560., 946., 750., 1202.] {
+            cx.simulate_resize(size(px(width), px(240.)));
+            cx.run_until_parked();
+            assert_eq!(scroll.bounds().size.width, px(width));
+            assert_eq!(scroll.max_offset().x, px(0.));
+            assert!(scroll.max_offset().y > px(0.));
+        }
+    }
+}
+
+fn grid_columns(width: f32) -> usize {
+    ((width - 32.0) / 184.0).floor().clamp(1.0, 6.0) as usize
+}
+
 impl Render for ImageManagerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = ToolbarLocale::current(cx);
@@ -661,7 +715,7 @@ impl Render for ImageManagerWindow {
 
         // 全宽纯净画廊（无常驻侧栏）
         let canvas_width = f32::from(viewport.width).max(320.0);
-        let columns = ((canvas_width - 32.0) / 184.0).floor().clamp(1.0, 6.0) as usize;
+        let columns = grid_columns(canvas_width);
         let card_gap = 10.0;
         let thumb_max_w = ((canvas_width - 32.0 - card_gap * (columns.saturating_sub(1)) as f32) / columns as f32
             - 28.0)
@@ -808,15 +862,7 @@ impl Render for ImageManagerWindow {
                 }
                 row
             });
-            div()
-                .id("im-grid")
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .p(px(16.0))
-                .child(div().w_full().flex().flex_col().gap(px(8.0)).children(rows))
-                .into_any_element()
+            asset_viewport(ViewMode::Grid, &self.scroll, rows)
         } else {
             let rows = filtered.iter().map(|&idx| {
                 let asset = &self.assets[idx];
@@ -939,15 +985,7 @@ impl Render for ImageManagerWindow {
                         }),
                     )
             });
-            div()
-                .id("im-list")
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .p(px(10.0))
-                .child(div().w_full().flex().flex_col().gap(px(2.0)).children(rows))
-                .into_any_element()
+            asset_viewport(ViewMode::List, &self.scroll, rows)
         };
 
         // 底部轻量操作条（46px）：仅在选中图片、重命名或确认移入回收站时按需出现。
