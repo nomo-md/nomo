@@ -70,7 +70,7 @@ mod image_controls;
 mod code_ui;
 
 gpui::actions!(nomo_mark, [Dismiss, SoftBreak, DeleteWordRight, SelectPageUp, SelectPageDown, PastePlain, ParagraphBefore, ParagraphAfter,
-    MoveParagraphUp, MoveParagraphDown, SelectParagraphUp, SelectParagraphDown]);
+    MoveParagraphUp, MoveParagraphDown, SelectParagraphUp, SelectParagraphDown, DeleteTableRow]);
 
 #[cfg(target_os = "macos")]
 #[derive(Default)]
@@ -886,6 +886,23 @@ impl NomoMark {
             return table.implicit_row(cell).map(|row| (row, cell.column));
         }
         table.cell_at(self.local_cursor())
+    }
+    fn delete_table_row(&mut self, cx: &mut Context<Self>) {
+        if self.auxiliary_input || self.effective_mode() != ViewMode::Semantic
+            || self.host.presentation != Presentation::Editable || self.host.interaction.protected()
+        { return; }
+        if let Some(selection) = &self.cell_selection {
+            if selection.axis == Some(table_controls::Axis::Row) { self.delete_selected_axis(cx); }
+            return;
+        }
+        let parsed = &self.host.parsed;
+        let Ok(range) = local_range(&parsed.source, parsed.identity.from_byte, self.host.selection.range()) else { return; };
+        // 跨格选区没有唯一的当前单元格，不能按选区方向误删某一行。
+        if !range.is_empty() && !super::table_inline::markdown_cell(parsed, &range)
+            && super::table_inline::html_cell(parsed, &range).is_none() { return; }
+        if let Some((row, _)) = self.active_cell() {
+            self.table_command(super::table::TableIntent::DeleteRow { row }, cx);
+        }
     }
     fn insert_paragraph(&mut self, before: bool, cx: &mut Context<Self>) {
         if self.effective_mode() == ViewMode::Semantic {
@@ -3356,6 +3373,7 @@ impl Render for NomoMark {
                 cx.listener(|v, _: &editor::Delete, _, cx| v.command(EditIntent::Delete, cx)),
             )
             .on_action(cx.listener(|v, _: &editor::Newline, window, cx| v.accept_menu_or_newline(window, cx)))
+            .on_action(cx.listener(|v, _: &DeleteTableRow, _, cx| v.delete_table_row(cx)))
             .on_action(cx.listener(|v, _: &ParagraphBefore, window, cx| {
                 if v.auxiliary_input { cx.propagate(); }
                 else if v.block_editing() { v.finish_block_paragraph(true, window, cx); }

@@ -68,6 +68,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     shortcut!("paste", "menu.paste", "editing", Editor, editor::Paste, &["Ctrl+V"], &["Command+V"]),
     shortcut!("paste-plain", "shortcuts.pastePlain", "editing", Editor, mark::PastePlain, &["Ctrl+Shift+V"], &["Command+Shift+V", "Command+Alt+Shift+V"]),
     shortcut!("select-all", "menu.selectAll", "editing", Editor, editor::SelectAll, &["Ctrl+A"], &["Command+A"]),
+    shortcut!("delete-table-row", "shortcuts.deleteTableRow", "editing", Editor, mark::DeleteTableRow, &["Ctrl+Shift+Backspace"], &["Command+Shift+Backspace"]),
     shortcut!("find", "menu.find", "search", Workspace, action::ToggleFind, &["Ctrl+F"], &["Command+F"]),
     shortcut!("global-find", "globalSearch.title", "search", Workspace, action::GlobalFind, &["Ctrl+Shift+F"], &["Command+Shift+F"]),
     shortcut!("replace", "menu.findReplace", "search", Workspace, action::ToggleReplace, &["Ctrl+H", "Ctrl+Alt+F"], &["Command+Alt+F"]),

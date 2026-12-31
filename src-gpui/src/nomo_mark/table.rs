@@ -413,29 +413,33 @@ impl Table {
                 vec![edit(at..at, text)]
             }
             TableIntent::DeleteRow { row } => {
+                let removed = self.rows.get(row).ok_or(ControlError::InvalidRange)?;
+                // 优先留在下一行的同一列，删除末行则回到上一行。
+                let column = removed.cells.iter().position(|cell| {
+                    (base + cell.start as u64..=base + cell.end as u64).contains(&selection.head_byte)
+                }).unwrap_or(0);
+                let target = self.rows.get(row + 1).or_else(|| row.checked_sub(1).and_then(|i| self.rows.get(i)))
+                    .ok_or(ControlError::InvalidRange)?;
+                let cell = target.cells.get(column).or_else(|| target.cells.last()).ok_or(ControlError::InvalidRange)?;
                 if row == 0 && has_header {
-                    let next = self.rows.get(1).ok_or(ControlError::InvalidRange)?;
-                    let text = format!(
-                        "{}{}",
-                        &source[row_content_start(source, next.source.clone(), &prefix)..next.source.end],
-                        &source[self.separator.source.clone()]
-                    );
+                    if target.cells.len() != count {
+                        return Err(ControlError::Unsupported("下一行与表头列数不一致，无法直接提升为表头。".into()));
+                    }
+                    let start = row_content_start(source, target.source.clone(), &prefix);
+                    let line = &source[start..target.source.end];
+                    let body = line.trim_end_matches(['\r', '\n']);
+                    // 表头与分隔行之间始终有换行，原末行是否换行保持不变。
+                    let separator = source[self.separator.source.clone()].trim_end_matches(['\r', '\n']);
+                    let text = format!("{body}{}{separator}{}", line_ending(source, removed.source.start), &line[body.len()..]);
                     return Ok(EditResult {
                         template_update: None,
-                        edits: vec![edit(self.rows[0].source.start..next.source.end, text)],
-                        selection: DocumentSelection::caret(
-                            base + self.rows[0].source.start as u64 + 1,
-                        ),
+                        edits: vec![edit(removed.source.start..target.source.end, text)],
+                        selection: DocumentSelection::caret(base + (removed.source.start + cell.start.saturating_sub(start)) as u64),
                     });
                 }
-                vec![edit(
-                    self.rows
-                        .get(row)
-                        .ok_or(ControlError::InvalidRange)?
-                        .source
-                        .clone(),
-                    String::new(),
-                )]
+                let edits = vec![edit(removed.source.clone(), String::new())];
+                let selection = map_selection(DocumentSelection::caret(base + cell.start as u64), &edits);
+                return Ok(EditResult { edits, selection, template_update: None });
             }
             TableIntent::InsertColumn { at } => {
                 if at > count {
@@ -834,6 +838,21 @@ mod tests {
         }
         (output, (result.selection.head_byte - 100) as usize)
     }
+    #[test]
+    fn delete_table_row_header_preserves_line_endings_and_a_valid_caret() {
+        for (source, expected) in [
+            ("甲 | 乙\n--- | ---\n丙 | 丁", "丙 | 丁\n--- | ---"),
+            ("> | 甲 | 乙 |\r\n> | :--- | ---: |\r\n> | 丙 | 丁 |\r\n", "> | 丙 | 丁 |\r\n> | :--- | ---: |\r\n"),
+        ] {
+            let (out, caret) = run_at(source, source.find('甲').unwrap(), TableIntent::DeleteRow { row: 0 });
+            assert_eq!(out, expected);
+            assert!(out[caret..].starts_with('丙'));
+        }
+        let sparse = fixture("| A | B |\n| --- | --- |\n| x |\n");
+        let table = Table::at(&sparse, 0).unwrap();
+        assert!(table.edit(&sparse, DocumentSelection::caret(102), TableIntent::DeleteRow { row: 0 }).is_err());
+    }
+
     #[test]
     fn move_rows_keeps_header_quote_crlf_and_unterminated_last_line() {
         let source = "> | A | B |\r\n> | --- | --- |\r\n> | 一 | a\\|b |\r\n> | 二 | **加粗** |\r\n> | 三 | c |";
