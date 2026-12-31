@@ -18,8 +18,18 @@ const CLOSED_WINDOWS: usize = 16;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct CachedDraftTitle {
     revision: u64,
-    // 已查过但尚未换段，后续启动无需再次回放历史。
     title: Option<DraftTitle>,
+    // 旧版本也会把尚未换段的草稿缓存为空。只复用按新规则确认过的空结果。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_visible_text: bool,
+}
+impl CachedDraftTitle {
+    fn new(revision: u64, title: Option<DraftTitle>) -> Self {
+        Self { revision, no_visible_text: title.is_none(), title }
+    }
+    fn valid_for(&self, revision: u64) -> bool {
+        self.revision == revision && (self.title.is_some() || self.no_visible_text)
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -420,9 +430,7 @@ impl Workspace {
             path: doc.path(),
             session: doc.status().document_id.clone(),
             kept_in: None,
-            draft_title: doc.saved_draft_title().map(|title| CachedDraftTitle {
-                revision: doc.status().revision, title: Some(title),
-            }),
+            draft_title: doc.saved_draft_title().map(|title| CachedDraftTitle::new(doc.status().revision, Some(title))),
             mode: self.mini.saved_mode(tab.key, tab.mode),
             dirty: doc.is_dirty(cx),
             placeholder: tab.defer_tab && open_requests::pristine_blank(doc.status()),
@@ -744,7 +752,7 @@ impl Workspace {
             let cached = saved.draft_title.take();
             let Ok(Some(candidate)) = self.layout_recovery_candidate(&saved.session, cx) else { continue; };
             if !candidate.verified || candidate.path.is_some() { continue; }
-            if let Some(current) = cached.filter(|cache| cache.revision == candidate.revision) {
+            if let Some(current) = cached.filter(|cache| cache.valid_for(candidate.revision)) {
                 saved.draft_title = Some(current);
                 continue;
             }
@@ -763,7 +771,7 @@ impl Workspace {
                 let session = candidate.document_id.clone();
                 let Some(cached) = cx.background_executor().spawn(async move {
                     let head = candidate.untitled_prefix(DraftTitle::HEAD_BYTES, &flag)?;
-                    Some(CachedDraftTitle { revision: candidate.revision, title: DraftTitle::from_prefix(&head) })
+                    Some(CachedDraftTitle::new(candidate.revision, DraftTitle::from_prefix(&head)))
                 }).await else { continue; };
                 if cancelled.load(Ordering::Acquire) { return; }
                 if this.update(cx, |workspace, cx| {
@@ -1045,7 +1053,7 @@ impl Workspace {
             return;
         }
         if let Some(saved) = self.comparison.layout.pending.remove(&key)
-            && accepted && let Some(CachedDraftTitle { revision, title: Some(title) }) = saved.draft_title
+            && accepted && let Some(CachedDraftTitle { revision, title: Some(title), .. }) = saved.draft_title
             && let Some(doc) = self.host_for(key)
         {
             doc.update(cx, |host, _| host.restore_draft_title(title, &saved.session, revision));
@@ -1156,6 +1164,19 @@ mod tests {
     }
 
     #[test]
+    fn draft_tab_title_rechecks_only_legacy_empty_or_stale_results() {
+        let old: CachedDraftTitle = serde_json::from_str(r#"{"revision":4,"title":null}"#).unwrap();
+        assert!(!old.valid_for(4));
+        for bytes in [b"   ".as_slice(), b"Plan"] {
+            let cached = CachedDraftTitle::new(4, DraftTitle::from_prefix(bytes));
+            let restored: CachedDraftTitle = serde_json::from_slice(&serde_json::to_vec(&cached).unwrap()).unwrap();
+            assert!(restored.valid_for(4));
+            assert!(!restored.valid_for(5));
+            assert_eq!(restored.title.as_ref().map(|t| t.text.as_str()), (bytes == b"Plan").then_some("Plan"));
+        }
+    }
+
+    #[test]
     fn issue239_optional_title_never_displaces_drafts_at_the_layout_limit() {
         let mut book = store(vec![layout(1, &[("draft", None)])]).book;
         let before = book.encode().unwrap();
@@ -1164,7 +1185,7 @@ mod tests {
         assert!(draft.draft_title.is_none());
         draft.session.push_str(&"x".repeat(MAX_BYTES - before.len()));
         let session = draft.session.clone();
-        draft.draft_title = Some(CachedDraftTitle { revision: 4, title: DraftTitle::from_prefix(b"Plan\n\nBody") });
+        draft.draft_title = Some(CachedDraftTitle::new(4, DraftTitle::from_prefix(b"Plan\n\nBody")));
         assert!(draft.draft_title.is_some());
         let encoded = old.encode().unwrap();
         assert_eq!(encoded.len(), MAX_BYTES);

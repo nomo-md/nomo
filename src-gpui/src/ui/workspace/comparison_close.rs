@@ -330,6 +330,9 @@ impl Workspace {
             }
             let port = host.port();
             if let Some(position) = Self::file_reading_position(host, cx) { positions.push(position); }
+            if decision == CloseDisposition::KeepDraft && host.status().path.is_none() {
+                doc.update(cx, |host, cx| { host.try_finish_draft_title(cx); });
+            }
             documents.push((
                 crate::text_document::markdown_session::SessionMember {
                     document_id: port.document_id,
@@ -711,6 +714,7 @@ mod tests {
             assert_eq!(w.tree.as_ref().unwrap().root, parent);
             assert_eq!(w.explorer.located_folder(), Some(child.as_path()));
             let draft = w.document().unwrap();
+            assert_eq!(draft.read(cx).tab_title(cx), "x");
             assert!(draft.read(cx).is_dirty(cx));
             assert_eq!(draft.read(cx).status().byte_length, 1);
         });
@@ -1007,6 +1011,127 @@ mod tests {
     }
 
     #[test]
+    fn draft_tab_title_updates_when_switching_away_without_enter() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(NewFile);
+        cx.dispatch_action(NewFile);
+        cx.simulate_keystrokes("a");
+        let (draft, key, revision) = view.update(cx, |w, cx| {
+            assert_eq!(w.tabs.len(), 2);
+            let tab = w.tab().unwrap();
+            assert!(!tab.document.read(cx).has_tab_title());
+            (tab.document.clone(), tab.key, tab.document.read(cx).status().revision)
+        });
+        cx.dispatch_action(PrevTab);
+        view.update(cx, |w, cx| {
+            assert_ne!(w.tab().unwrap().key, key);
+            assert!(!w.document().unwrap().read(cx).has_tab_title());
+            assert_eq!(draft.read(cx).tab_title(cx), "a");
+            assert_eq!(draft.read(cx).status().revision, revision);
+            assert!(draft.read(cx).path().is_none());
+            assert_eq!(w.layout_snapshot(cx).documents[&key].tab_title(cx), "a");
+        });
+        cx.dispatch_action(NextTab);
+        cx.simulate_keystrokes("b");
+        view.update(cx, |_, cx| assert_eq!(draft.read(cx).tab_title(cx), "a"));
+        cx.dispatch_action(NewFile);
+        view.update(cx, |_, cx| assert_eq!(draft.read(cx).tab_title(cx), "ab"));
+    }
+
+    #[test]
+    fn draft_tab_title_updates_on_return_to_home() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(NewFile);
+        cx.simulate_keystrokes("a");
+        let draft = view.update(cx, |w, cx| {
+            let doc = w.document().unwrap();
+            assert!(!doc.read(cx).has_tab_title());
+            doc
+        });
+        cx.dispatch_action(ShowHome);
+        view.update(cx, |w, cx| {
+            assert!(w.home_visible);
+            assert_eq!(draft.read(cx).tab_title(cx), "a");
+            assert!(draft.read(cx).is_dirty(cx));
+        });
+    }
+
+    #[test]
+    fn draft_tab_title_survives_quit_and_recovers_old_empty_cache() {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        // 前一进程完全退出并释放会话后，再从同一个隔离目录启动。
+        let writing = std::env::var_os("NOMO_DRAFT_TITLE_WRITER").is_some();
+        if !writing {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env("NOMO_DRAFT_TITLE_WRITER", "1").status().unwrap();
+            assert!(result.success());
+            let path = crate::settings::config_path().unwrap().with_file_name("gpui-tab-layouts-v1.json");
+            let mut book: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let docs = book["windows"][0]["documents"].as_object_mut().unwrap();
+            assert_eq!(docs.len(), 2);
+            let mut titles = Vec::new();
+            for doc in docs.values_mut() {
+                let cache = &mut doc["draft_title"];
+                titles.push(cache["title"]["text"].as_str().unwrap().to_owned());
+                // 旧版可能把没换段的单行草稿记为“已查过，无标题”。
+                cache["title"] = serde_json::Value::Null;
+            }
+            titles.sort();
+            assert_eq!(titles, ["a", "b"]);
+            std::fs::write(&path, serde_json::to_vec(&book).unwrap()).unwrap();
+        }
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.run_until_parked();
+        if writing {
+            for key in ["a", "b"] {
+                cx.dispatch_action(NewFile);
+                cx.simulate_keystrokes(key);
+            }
+            cx.update(|win, cx| view.update(cx, |w, cx| { w.request_quit(win, cx); }));
+            return;
+        }
+        view.update(cx, |w, cx| {
+            assert_eq!(w.tabs.len(), 1);
+            assert_eq!(w.unloaded_tabs().count(), 1);
+            assert_eq!(w.document().unwrap().read(cx).tab_title(cx), "b");
+            let layout = w.layout_snapshot(cx);
+            let titles: Vec<_> = layout.items.iter().map(|item| layout.documents[&item.first()].tab_title(cx)).collect();
+            assert_eq!(titles, ["a", "b"]);
+        });
+        cx.dispatch_action(PrevTab);
+        view.update(cx, |w, cx| {
+            let draft = w.document().unwrap();
+            let host = draft.read(cx);
+            assert_eq!(host.tab_title(cx), "a");
+            assert_eq!(host.status().byte_length, 1);
+            assert_eq!(host.port().read_window(host.status().revision, 0..1).unwrap().text, "a");
+            // 恢复以当前正文为起点。补取标题本身不能产生一笔可撤销的编辑。
+            assert!(!host.status().can_undo && !host.status().can_redo);
+        });
+        cx.simulate_keystrokes("c");
+        view.update(cx, |w, cx| assert!(w.document().unwrap().read(cx).status().can_undo));
+        cx.dispatch_action(crate::editor::Undo);
+        view.update(cx, |w, cx| {
+            let draft = w.document().unwrap();
+            let host = draft.read(cx);
+            assert_eq!(host.status().byte_length, 1);
+            assert_eq!(host.port().read_window(host.status().revision, 0..1).unwrap().text, "a");
+            assert!(host.status().can_redo);
+        });
+    }
+
+    #[test]
     fn issue239_restores_old_draft_titles_before_loading_background_tabs() {
         let Some(mut app) = isolated_workspace_app() else { return; };
         let root = std::path::PathBuf::from(std::env::var_os("NOMO_DATA_DIR").unwrap());
@@ -1016,6 +1141,7 @@ mod tests {
             "activeTabId":"active", "tabs":[
                 {"id":"inline", "markdown":"**内嵌**草稿\n\n正文", "dirty":true},
                 {"id":"file", "draftId":"file", "dirty":true},
+                {"id":"single", "markdown":"# **单行**草稿", "dirty":true},
                 {"id":"active", "markdown":"活动草稿\n\n正文", "dirty":true}
             ]
         }}}});
@@ -1027,12 +1153,12 @@ mod tests {
         view.update(cx, |w, cx| {
             assert_eq!(w.tabs.len(), 1);
             assert_eq!(w.tab().unwrap().document.read(cx).tab_title(cx), "活动草稿");
-            assert_eq!(w.unloaded_tabs().count(), 2);
+            assert_eq!(w.unloaded_tabs().count(), 3);
             let saved = w.layout_snapshot(cx);
             let encoded = serde_json::to_vec(&saved).unwrap();
             let restored: super::super::layout::SavedLayout = serde_json::from_slice(&encoded).unwrap();
             let titles: Vec<_> = restored.items.iter().map(|item| restored.documents[&item.first()].tab_title(cx)).collect();
-            assert_eq!(titles, ["内嵌草稿", "文件草稿", "活动草稿"]);
+            assert_eq!(titles, ["内嵌草稿", "文件草稿", "单行草稿", "活动草稿"]);
         });
     }
 

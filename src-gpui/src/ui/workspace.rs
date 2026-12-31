@@ -640,8 +640,11 @@ impl Workspace {
             if !self.prepare_document_transition(&document, false, window, cx, |workspace, window, cx| workspace.show_home(window, cx)) { return; }
         }
         if !self.leave_mini(window, cx) { return; }
-        self.record_layout(cx);
         if !self.show_members(&[], cx) { return; }
+        if let Some(document) = self.document() {
+            document.update(cx, |host, cx| host.finish_draft_title(cx));
+        }
+        self.record_layout(cx);
         for opening in &self.opening { opening.request.cancel(); }
         self.pending_tree_click.take();
         self.deferred_open = None;
@@ -1208,6 +1211,9 @@ impl Workspace {
             // 从主窗再次打开已弹出的文章，只定位并聚焦现有小窗。
             if self.mini.origin().is_none() && !self.leave_mini(window,cx) {return;}
             if !self.show_members(&desired, cx) { return; }
+        }
+        if let Some(current) = self.document() && current != document {
+            current.update(cx, |host, cx| host.finish_draft_title(cx));
         }
         if let Some(item)=self.comparison.item_mut(key) { item.focus(key); }
         let index = if let Some(blank) = after.replace_blank {

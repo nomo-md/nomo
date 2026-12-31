@@ -86,11 +86,12 @@ impl DraftTitle {
             Err(error) if error.error_len().is_none() => std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?,
             Err(_) => return None,
         };
-        draft_title_from_head(head, None)
+        // 前缀可能截在长首段中间。0 表示暂时不知道文末位置，挂载时用实际长度补齐。
+        draft_title_from_head(head, Some(0))
     }
 }
 
-/// 正文修改不碰标题。改写首段时只跟踪分隔符的字节位置，等再次换段才取文字。
+/// 正文修改不碰标题。改写首段时只跟踪边界位置，等再次换段或离开文档才取文字。
 fn draft_title_needs_refresh(title: &mut Option<DraftTitle>, edits: &[SourceEdit]) -> bool {
     let boundary = title.as_ref().map_or(u64::MAX, |title| title.break_at);
     let mut touches_first = false;
@@ -236,7 +237,8 @@ impl DocumentHost {
             quick: Default::default(),
 
         };
-        host.refresh_draft_title(None, cx);
+        // 新建文档为空。恢复的草稿即使还没有换段，也应在首次显示时有标题。
+        host.finish_draft_title(cx);
         host.refresh_reviews(cx);
         host.panes[0].reveal_selection = host.selection(cx).head_byte != 0;
         host.reset_viewport(cx);
@@ -335,7 +337,7 @@ impl DocumentHost {
         if self.status().path.is_none() { ToolbarLocale::current(cx).app_text("document.untitled").into() }
         else { self.title() }
     }
-    /// 首段换段后才有草稿标题，后台取名完成前不显示“未命名”。
+    /// 首段换段或离开文档后才有草稿标题，后台取名完成前不显示“未命名”。
     pub(crate) fn has_tab_title(&self) -> bool {
         self.status().path.is_some() || self.metadata.draft_title.is_some()
     }
@@ -344,11 +346,12 @@ impl DocumentHost {
         self.metadata.draft_title.as_ref().filter(|title| !title.stale).cloned()
     }
 
-    /// 仅在原会话和修订一致时恢复。首段很长时，换段位置可能超出页首读取范围。
-    pub(crate) fn restore_draft_title(&mut self, title: DraftTitle, session: &str, revision: u64) {
+    /// 仅在原会话和修订一致时恢复。未换段就切走的草稿以文末作为首段边界。
+    pub(crate) fn restore_draft_title(&mut self, mut title: DraftTitle, session: &str, revision: u64) {
         let status = self.status();
+        if title.break_at == 0 { title.break_at = status.byte_length; }
         if status.path.is_none() && status.document_id == session && status.revision == revision
-            && title.break_at < status.byte_length && !title.text.is_empty() && title.text.len() <= DRAFT_HEAD_BYTES
+            && (1..=status.byte_length).contains(&title.break_at) && !title.text.is_empty() && title.text.len() <= DRAFT_HEAD_BYTES
         {
             self.metadata.draft_title_task = None;
             self.metadata.draft_title = Some(title);
@@ -362,6 +365,24 @@ impl DocumentHost {
         }
         self.display_title(cx)
     }
+
+    pub(crate) fn finish_draft_title(&mut self, cx: &mut Context<Self>) {
+        if !self.try_finish_draft_title(cx) {
+            self.load_draft_title(Some(self.total_bytes), cx);
+        }
+    }
+
+    /// 关窗和换工作区只借用已加载的页首。缺页时由恢复流程补取，不为即将释放的视图启动任务。
+    pub(crate) fn try_finish_draft_title(&mut self, cx: &App) -> bool {
+        if self.closed || self.status().path.is_some() || self.total_bytes == 0 { return true; }
+        if self.metadata.draft_title_task.is_none() && self.metadata.draft_title.as_ref().is_some_and(|title| !title.stale) {
+            return true;
+        }
+        let view = self.control.read(cx);
+        if view.host.pending_count() != 0 || view.host.parsed.identity.revision != self.status().revision { return false; }
+        self.try_draft_title_from_view(Some(self.total_bytes), cx)
+    }
+
     fn refresh_draft_title(&mut self, edits: Option<&[SourceEdit]>, cx: &mut Context<Self>) {
         if self.closed || self.status().path.is_some() || self.total_bytes == 0 {
             self.metadata.draft_title_task = None;
@@ -377,21 +398,27 @@ impl DocumentHost {
                 first_draft_break(&edit.inserted_text, 0).map(|at| edit.from_byte + at),
             _ => None,
         };
+        // 已确认普通输入时，当前控件仍持有这次提交。
+        if edits.is_some() && self.control.read(cx).host.pending_count() == 1
+            && self.try_draft_title_from_view(outside_break, cx) { return; }
+        self.load_draft_title(outside_break, cx);
+    }
+
+    fn try_draft_title_from_view(&mut self, outside_break: Option<u64>, cx: &App) -> bool {
+        let parsed = &self.control.read(cx).host.parsed;
+        if parsed.identity.from_byte != 0 || parsed.context.source_only { return false; }
+        let events = parsed.events.iter().map(|(event, range)| (event, range.start));
+        let title = draft_title(&parsed.source, events, outside_break);
+        if title.is_none() && parsed.identity.to_byte < self.total_bytes.min(DRAFT_HEAD_BYTES as u64) { return false; }
+        self.metadata.draft_title_task = None;
+        self.metadata.draft_title = title;
+        true
+    }
+
+    fn load_draft_title(&mut self, outside_break: Option<u64>, cx: &mut Context<Self>) {
+        // 恢复、撤销和跨窗口编辑可能没有最新页首。只读当前修订的前 4 KiB。
         let revision = self.status().revision;
         let end = self.total_bytes.min(DRAFT_HEAD_BYTES as u64);
-        let view = self.control.read(cx);
-        let parsed = &view.host.parsed;
-        // 已确认普通输入时，当前控件仍持有提交队列。只在需要检查换段时借用页首。
-        if edits.is_some() && view.host.pending_count() == 1 && parsed.identity.from_byte == 0 {
-            let events = parsed.events.iter().map(|(event, range)| (event, range.start));
-            let title = draft_title(&parsed.source, events, outside_break);
-            if title.is_some() || parsed.identity.to_byte >= end {
-                self.metadata.draft_title_task = None;
-                self.metadata.draft_title = title;
-                return;
-            }
-        }
-        // 恢复、撤销和跨窗口编辑可能没有最新页首。只读当前修订的前 4 KiB。
         let port = self.port.clone();
         let task = cx.background_executor().spawn(async move {
             read_preview_head(&port, revision, end).map(|head| draft_title_from_head(&head, outside_break))
