@@ -942,6 +942,34 @@ mod tests {
         }
     }
     #[test]
+    fn issue_258_details_enter_history_restores_source_and_caret() {
+        use crate::nomo_mark::{commands::{self, EditIntent}, parse::ParsedWindow};
+        for body in ["¦任意一句话", "任意一句话¦", "任意一句话 ¦"] {
+            let marked = format!("<details>\r\n<summary>测试折叠块</summary>\r\n\r\n{body}\r\n</details>");
+            let at = marked.find('¦').unwrap() as u64;
+            let before = DocumentSelection::caret(at);
+            let source = marked.replace('¦', "");
+            let split = marked.replace('¦', "\r\n\r\n");
+            let dir = tempfile::tempdir().unwrap();
+            let port = NativeWindowPort::open(dir.path().into(), "details".into(), None, Some(source.clone())).unwrap();
+            let loaded = port.load_group(0, at, None, &WindowRequest::default()).unwrap();
+            let parsed = ParsedWindow::parse(loaded.input, "details", 0, loaded.context).unwrap();
+            let edit = commands::apply_semantic(&parsed, before, EditIntent::ParagraphBreak).unwrap();
+            let mut revision = port.submit(DocumentTransaction {
+                base_revision: 0, operation_id: "enter".into(), history_group_id: "enter".into(),
+                edits: edit.edits, selection_before: before, selection_after: edit.selection, template_update: edit.template_update,
+            }).unwrap();
+            for (redo, expected, caret) in [(false, source, before), (true, split, DocumentSelection::caret(at + 4))] {
+                let (next, selection) = port.history(revision, redo).unwrap();
+                assert_eq!(selection, Some(caret));
+                assert_eq!(port.read_window(next, 0..port.status().unwrap().byte_length).unwrap().text, expected);
+                revision = next;
+            }
+            port.close(true).unwrap();
+        }
+    }
+
+    #[test]
     fn enter_exit_windows_keep_source_selection_and_history() {
         use crate::nomo_mark::{commands::{self, EditIntent}, parse::ParsedWindow};
         let cases = [

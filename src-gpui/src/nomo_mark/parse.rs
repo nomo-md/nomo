@@ -378,7 +378,7 @@ impl ParsedWindow {
         }
         inline.sort_by_key(|span| (span.open.start, std::cmp::Reverse(span.close.end)));
         let styles = styles.finish();
-        let blank_paragraphs = blank_paragraphs(&source, &events, &styles, context.has_following_block);
+        let blank_paragraphs = blank_paragraphs(&source, &events, &details, &styles, context.has_following_block);
         let content = Arc::new(ParsedContent {
             image_leases: crate::embedded_images::leases(&source, &events),
             image_bodies: crate::embedded_images::bodies(&source, &events),
@@ -605,6 +605,7 @@ impl ParsedWindow {
         let mut blanks = self.blank_paragraphs.iter().copied().peekable();
         let mut covered = 0usize;
         let mut quotes = QuoteGaps::default();
+        let mut details_depth = 0;
         let append = |at: usize, output: &mut Vec<_>| {
             output.push((Event::Start(Tag::Paragraph), at..at));
             let end = at + self.source[at..].bytes().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
@@ -625,10 +626,20 @@ impl ParsedWindow {
             quotes.observe(&self.source, &event, &range, |at| append(at, &mut output));
             // 同类列表即使隔着多个空行也只有一个 List。在下一个 Item 开始前，
             // 上一项的缩进和标记已退出，正好可放置与列表同层的空段落。
-            if depth == 0 || matches!(event, Event::Start(Tag::Item)) {
+            // 折叠块的直接子块也按顶层排版，尾部空段须在 </details> 之前发出。
+            if depth == details_depth || matches!(event, Event::Start(Tag::Item)) {
                 while blanks.peek().is_some_and(|at| *at <= range.start) {
                     append(blanks.next().unwrap(), &mut output);
                 }
+            }
+            // 紧凑写法、列表中的空折叠块可能没有可用的分隔行。标题后尚无正文事件时，
+            // 仍给第一次输入保留落点，避免和已投影的空段或 Shift+Enter 重复。
+            if matches!(event, Event::Html(_))
+                && let Some((Event::Html(_), previous)) = output.last()
+                && let Ok(index) = self.details.binary_search_by_key(&previous.start, |block| block.summary.start)
+                && let Some(at) = self.details[index].empty_body_caret(&self.source)
+            {
+                append(at, &mut output);
             }
             // 硬换行的行尾空格属于 Markdown 标记，不补成可见正文或独立删除位置。
             if matches!(event, Event::SoftBreak | Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item))
@@ -643,12 +654,11 @@ impl ParsedWindow {
                 }
             }
             covered = covered.max(if matches!(event, Event::Start(_)) { range.start } else { range.end });
-            let empty_body = if matches!(event, Event::Html(_)) {
-                self.details.binary_search_by_key(&range.start, |block| block.summary.start).ok()
-                    .and_then(|index| self.details[index].empty_body_caret(&self.source))
-            } else { None };
+            if details_frame(&self.details, &event, &range).is_some() {
+                if matches!(event, Event::Start(_)) { details_depth += 1; }
+                else { details_depth -= 1; }
+            }
             output.push((event, range));
-            if let Some(at) = empty_body { append(at, &mut output); }
         }
         for at in blanks {
             append(at, &mut output);
@@ -730,13 +740,23 @@ impl QuoteProjection {
     }
 }
 
+/// 只把已识别的折叠块正文当作独立的 Markdown 区域，普通 HTML 仍作为一个整体。
+fn details_frame<'a>(
+    details: &'a [super::dialect::DetailsBlock], event: &Event<'_>, range: &Range<usize>,
+) -> Option<&'a super::dialect::DetailsBlock> {
+    if !matches!(event, Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock)) { return None; }
+    details.binary_search_by_key(&range.start, |b| b.source.start).ok()
+        .map(|i| &details[i]).filter(|b| b.source == *range)
+}
+
 fn blank_paragraphs(
     source: &str,
     events: &[(Event<'static>, Range<usize>)],
+    details: &[super::dialect::DetailsBlock],
     styles: &super::style_boundaries::StyleBoundaries,
     has_following_block: bool,
 ) -> Vec<usize> {
-    let mut roots = Vec::new();
+    let mut roots: Vec<(Range<usize>, bool)> = Vec::new();
     let mut result = Vec::new();
     let mut depth = 0usize;
     let mut previous_item = None;
@@ -767,8 +787,14 @@ fn blank_paragraphs(
             }
         }
         if matches!(event, Event::End(TagEnd::Item)) { previous_item = Some(range.start); }
-        if depth == 0 && matches!(event, Event::Start(_) | Event::Rule | Event::DisplayMath(_)) {
-            let mut root = range.clone();
+        let frame = if depth == 0 { details_frame(details, event, range) } else { None };
+        if depth == 0 && (frame.is_some() || matches!(event, Event::Start(_) | Event::Rule | Event::DisplayMath(_))) {
+            let closing = matches!(event, Event::End(_));
+            let mut root = match frame {
+                Some(block) if closing => block.body.end..block.source.end,
+                Some(block) => block.source.start..block.body.start,
+                None => range.clone(),
+            };
             if matches!(event, Event::Start(Tag::List(_))) {
                 // 解析器把退出列表后的空行归入列表范围；投影仍须保留这些空段落。
                 let tail = range.start + source[range.clone()].trim_end_matches([' ', '\t', '\r', '\n']).len();
@@ -783,11 +809,12 @@ fn blank_paragraphs(
                 if tail.starts_with("\r\n") { root.end += 2; }
                 else if tail.starts_with('\n') { root.end += 1; }
             }
-            roots.push(root);
+            roots.push((root, closing));
         }
+        if frame.is_some() { continue; }
         if matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) | Event::HardBreak) {
             // 代码/HTML 和显式断行后的续行缩进属于正文，不能在容器外重复生成段落。
-            if let Some(root) = roots.last_mut() { root.end = root.end.max(range.end); }
+            if let Some((root, _)) = roots.last_mut() { root.end = root.end.max(range.end); }
         }
         match event {
             Event::Start(_) => depth += 1,
@@ -810,7 +837,7 @@ fn blank_paragraphs(
             at += line.len();
         }
     };
-    for root in &roots {
+    for (root, closing) in &roots {
         let gap = &source[end..root.start];
         if gap.trim().is_empty() {
             let lines: Vec<_> = gap
@@ -819,7 +846,8 @@ fn blank_paragraphs(
                 .collect();
             let skip = if end == 0 { 0 } else { 1 };
             for i in (skip..lines.len()).step_by(2) {
-                if i + 1 < lines.len() {
+                // 闭合标签只需独占下一行，末个空段不需要再和它隔一个空行。
+                if *closing || i + 1 < lines.len() {
                     result.push(if i == 0 { end } else { lines[i - 1] });
                 }
             }
@@ -1119,6 +1147,42 @@ mod tests {
                     .count(),
                 expected.len()
             );
+        }
+    }
+
+    #[test]
+    fn issue_258_details_only_projects_extra_paragraphs_inside_the_body() {
+        for eol in ["\n", "\r\n"] {
+            for body in [
+                "甲\n\n乙", "甲\n\n乙\n", "¦\n\n甲", "甲\n\n¦", "甲\n\n¦\n\n乙",
+                "甲  \n\n¦\n\n¦", "甲  \n\n¦\n\n乙", "~~~\n甲\n\n\n\n乙\n~~~",
+                "<details>\n<summary>内层</summary>\n\n¦\n\n甲\n\n¦\n</details>\n\n乙",
+            ] {
+                let marked = format!("<details open>\n<summary>标题</summary>\n\n{body}\n</details>\n\n后文").replace('\n', eol);
+                let expected: Vec<_> = marked.match_indices('¦').enumerate().map(|(i, (at, _))| at - i * '¦'.len_utf8()).collect();
+                let parsed = fixture(&marked.replace('¦', ""));
+                assert_eq!(parsed.blank_paragraphs, expected, "{marked:?}");
+                let events = parsed.with_blank_paragraphs(parsed.display_events(&[]));
+                let anchors: Vec<_> = events.iter().filter_map(|(event, range)| {
+                    (matches!(event, Event::Start(Tag::Paragraph)) && range.is_empty()).then_some(range.start)
+                }).collect();
+                assert_eq!(anchors, expected, "{marked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn issue_258_empty_details_keep_one_input_position() {
+        for marked in [
+            "<details><summary>标题</summary>¦</details>",
+            "<details>\n<summary>标题</summary>\n\n¦\n</details>",
+            "- <details>\n  <summary>标题</summary>\n\n¦\n  </details>\n",
+        ] {
+            let at = marked.find('¦').unwrap();
+            let parsed = fixture(&marked.replace('¦', ""));
+            let positions: Vec<_> = parsed.with_blank_paragraphs(parsed.display_events(&[])).into_iter()
+                .filter_map(|(event, range)| matches!(event, Event::Start(Tag::Paragraph)).then_some(range)).collect();
+            assert_eq!(positions, [at..at], "{marked:?}");
         }
     }
 

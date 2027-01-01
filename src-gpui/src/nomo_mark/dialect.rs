@@ -115,7 +115,8 @@ pub fn events(
     unresolved: &mut Vec<Range<usize>>,
     reference_keys: &mut BTreeSet<String>,
 ) -> Vec<(Event<'static>, Range<usize>)> {
-    let (projected, empty_items) = project_empty_inputs(source, options, document_start);
+    let details_body = details.last().is_some_and(|block| block.body.start == offset && block.body.end < block.source.end);
+    let (projected, empty_items) = project_empty_inputs(source, options, document_start, details_body);
     if !empty_items.is_empty() {
         let details_from = details.len();
         let unresolved_from = unresolved.len();
@@ -334,7 +335,9 @@ struct EmptyInput {
 
 /// CommonMark 的空子项不能打断段落。临时补一个解析字符并映射回原文，维持编辑结构。
 /// 仅有候选行时检查容器；投影及坐标表随本次窗口解析释放，不写回正文。
-fn project_empty_inputs(source: &str, options: Options, document_start: bool) -> (std::borrow::Cow<'_, str>, Vec<EmptyInput>) {
+fn project_empty_inputs(
+    source: &str, options: Options, document_start: bool, details_body: bool,
+) -> (std::borrow::Cow<'_, str>, Vec<EmptyInput>) {
     if !source.contains('\n') { return (source.into(), Vec::new()); }
     let front = if document_start { nomo_syntax::front_matter_end(source).unwrap_or(0) } else { 0 };
     let mut candidates = Vec::new();
@@ -376,9 +379,18 @@ fn project_empty_inputs(source: &str, options: Options, document_start: bool) ->
         {
             let following = source[next..].split(['\r', '\n']).next().unwrap_or("");
             let after = &source[next + following.len()..];
-            // 只有一个分隔空行时保留普通段界，不能把 a␠␠\n\nb 合并成一段。
-            let separator = following.is_empty() && !after.is_empty()
-                && !after.starts_with("\n\n") && !after.starts_with("\r\n\r\n");
+            let separator = if !following.is_empty() {
+                false
+            } else if details_body {
+                // Enter 成对插入换行，Shift+Enter 只插入一个。当前换行之后，若空行
+                // 延伸到正文末尾，还要算上模板为 </details> 保留的那次换行。
+                let tail = after.trim_start_matches(['\r', '\n']);
+                let breaks = after[..after.len() - tail.len()].matches('\n').count();
+                if tail.is_empty() { breaks % 2 == 0 } else { breaks % 2 == 1 }
+            } else {
+                // 只有一个分隔空行时保留普通段界，不能把 a␠␠\n\nb 合并成一段。
+                !after.is_empty() && !after.starts_with("\n\n") && !after.starts_with("\r\n\r\n")
+            };
             if !separator && following.trim_matches([' ', '\t', '>']).is_empty()
                 && raw[..prefix].matches('>').count() == following.matches('>').count()
             {
@@ -400,9 +412,15 @@ fn project_empty_inputs(source: &str, options: Options, document_start: bool) ->
     if candidates.is_empty() { return (source.into(), Vec::new()); }
     let math = nomo_syntax::project_math(source, options);
     enum Region { Item, Literal, Block }
+    let mut literal_end = 0;
     let mut containers = Parser::new_ext(math.as_ref(), options).into_offset_iter().filter_map(|(event, range)| match event {
         Event::Start(Tag::Item) => Some((Region::Item, range)),
-        Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some((Region::Literal, range)),
+        Event::Start(Tag::CodeBlock(_)) => Some((Region::Literal, range)),
+        Event::Start(Tag::HtmlBlock) if range.start >= literal_end => {
+            // 折叠块正文由递归的 events 单独投影，外层不能抢先给空续行补位。
+            literal_end = nomo_syntax::details(source, range.start).map_or(range.end, |block| block.end);
+            Some((Region::Literal, range.start..literal_end))
+        }
         // 未完成的子项 "- " 可能暂时被解析为 Setext 标题，仍需允许列表投影。
         Event::Start(Tag::Table(_) | Tag::Heading { .. }) | Event::DisplayMath(_) | Event::Code(_) => Some((Region::Block, range)),
         _ => None,

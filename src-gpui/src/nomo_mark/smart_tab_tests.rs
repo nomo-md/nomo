@@ -33,6 +33,121 @@ fn assert_position(view: &Entity<NomoMark>, cx: &mut VisualTestContext, at: usiz
     });
 }
 
+fn details_rows(view: &NomoMark) -> Vec<&str> {
+    let body = &view.host.parsed.details[0].body;
+    view.layout.as_ref().unwrap().items.iter().filter_map(|item| match item {
+        DisplayItem::Text { layout, map, .. } if map.iter().any(|s| body.contains(&s.source)) => Some(layout.text.as_str()),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn issue_258_details_enter_keeps_the_second_row_editable() {
+    let header = "<details>\n<summary>测试折叠块</summary>\n\n";
+    let tail = "\n</details>\n\n";
+    for (left, right, key, split) in [
+        ("", "任意一句话", "enter", "\n\n"),
+        ("任意一句话", "", "enter", "\n\n"),
+        ("任意", "一句话", "enter", "\n\n"),
+        ("", "任意一句话", "shift-enter", "  \n"),
+        ("任意一句话", "", "shift-enter", "  \n"),
+    ] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, "", 0);
+        view.update(cx, |v, cx| {
+            v.command(EditIntent::InsertDetails, cx);
+            v.replace_ime(None, "测试折叠块", None, false, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        let at = header.len() + left.len();
+        let y = cx.update(|window, cx| view.update(cx, |v, cx| {
+            assert_eq!(v.local_cursor(), header.len());
+            v.prepare_layout(720., window, cx);
+            assert_eq!(details_rows(v), [""]);
+            v.replace_ime(None, "任意一句话", None, false, cx);
+            v.select(DocumentSelection::caret(100 + at as u64), cx);
+            v.prepare_layout(720., window, cx);
+            assert_eq!(details_rows(v), ["任意一句话"]);
+            v.visual_caret_at(at).unwrap().1
+        }));
+        cx.simulate_keystrokes(key);
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.prepare_layout(720., window, cx);
+            assert_eq!(&*v.host.parsed.source, format!("{header}{left}{split}{right}{tail}"));
+            assert_eq!(v.local_cursor(), at + split.len());
+            assert_eq!(details_rows(v), [left, right], "{key} at {at}");
+            let next_y = v.visual_caret_at(v.local_cursor()).unwrap().1;
+            assert!(next_y > y, "{key} at {at}: {y} -> {next_y}");
+            v.replace_ime(None, "续", None, false, cx);
+            v.prepare_layout(720., window, cx);
+            assert_eq!(&*v.host.parsed.source, format!("{header}{left}{split}续{right}{tail}"));
+            assert_eq!(details_rows(v), [left, &format!("续{right}")]);
+            assert_eq!(v.visual_caret_at(v.local_cursor()).unwrap().1, next_y);
+        }));
+    }
+}
+
+#[test]
+fn issue_258_details_repeated_space_and_enter_preserves_both_paragraphs() {
+    let first = "<details open>\r\n<summary>测试折叠块</summary>\r\n\r\n任意一句话";
+    let tail = "\r\n</details>\r\n\r\n";
+    let mut app = TestAppContext::single();
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, &format!("{first}{tail}"), first.len());
+    for n in 1..=2 {
+        if n == 2 { cx.simulate_keystrokes("up end"); }
+        view.update(cx, |v, cx| {
+            assert_eq!(v.local_cursor(), first.len() + n - 1);
+            v.replace_ime(None, " ", None, false, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.prepare_layout(720., window, cx);
+            let at = first.len() + n + "\r\n\r\n".len();
+            assert_eq!(v.local_cursor(), at);
+            let spaces = " ".repeat(n);
+            let breaks = "\r\n\r\n".repeat(n);
+            assert_eq!(&*v.host.parsed.source, format!("{first}{spaces}{breaks}{tail}"));
+            let rows = details_rows(v);
+            assert_eq!(rows[0], format!("任意一句话{spaces}"));
+            assert_eq!(&rows[1..], vec![""; n]);
+            assert!(v.visual_caret_at(at).unwrap().1 > v.visual_caret_at(first.len()).unwrap().1);
+        }));
+    }
+    cx.update(|window, cx| view.update(cx, |v, cx| {
+        v.replace_ime(None, "续", None, false, cx);
+        v.prepare_layout(720., window, cx);
+        assert_eq!(&*v.host.parsed.source, format!("{first}  \r\n\r\n续\r\n\r\n{tail}"));
+        assert_eq!(details_rows(v), ["任意一句话  ", "续", ""]);
+    }));
+    cx.simulate_keystrokes("down enter");
+    view.update(cx, |v, cx| {
+        assert_eq!(v.local_cursor(), v.host.parsed.source.len());
+        v.replace_ime(None, "外", None, false, cx);
+        assert!(v.host.parsed.source.ends_with("</details>\r\n\r\n外"));
+    });
+}
+
+#[test]
+fn issue_258_source_and_regular_paragraphs_keep_their_enter_rules() {
+    for (mode, prefix, suffix, split) in [
+        (ViewMode::Source, "<details>\n<summary>标题</summary>\n\n", "\n</details>", "\n"),
+        (ViewMode::Semantic, "", "", "\n\n"),
+    ] {
+        let mut app = TestAppContext::single();
+        let first = format!("{prefix}任意一句话");
+        let (view, cx) = editor(&mut app, mode, &format!("{first}{suffix}"), first.len());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| view.update(cx, |v, cx| {
+            v.prepare_layout(720., window, cx);
+            assert_eq!(&*v.host.parsed.source, format!("{first}{split}{suffix}"));
+            assert_eq!(v.local_cursor(), first.len() + split.len());
+            assert!(v.visual_caret_at(v.local_cursor()).unwrap().1 > v.visual_caret_at(first.len()).unwrap().1);
+            v.replace_ime(None, "续", None, false, cx);
+            assert_eq!(&*v.host.parsed.source, format!("{first}{split}续{suffix}"));
+        }));
+    }
+}
+
 #[test]
 fn issue_254_list_prefixes_keep_the_caret_after_each_key() {
     for (prefix, suffix) in [
