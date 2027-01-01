@@ -163,7 +163,7 @@ fn semantic_command(
     }
     if let EditIntent::Replace(text) = &intent {
         if super::table_inline::markdown_cell(parsed, &range) {
-            let escaped = super::table_inline::markdown_input(&parsed.source, range.start, text);
+            let escaped = super::table_inline::cell_input(parsed, &range, text);
             return apply(parsed, selection, EditIntent::Replace(escaped));
         }
     }

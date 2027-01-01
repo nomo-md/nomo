@@ -217,12 +217,7 @@ fn plain_text(parsed:&ParsedWindow, range:&Range<usize>)->String {
         if source.end<=range.start || range.end<=source.start {continue;}
         if let Event::Code(text) = event {
             if let Some(span) = parsed.inline.iter().find(|span| span.format == InlineFormat::Code && span.range() == *source) {
-                let raw = &parsed.source[span.content.clone()];
-                let padded = raw.starts_with(' ') && raw.ends_with(' ') && raw.len() > 2 && raw.chars().any(|ch| ch != ' ');
-                let content = span.content.start + usize::from(padded)..span.content.end - usize::from(padded);
-                let from = content.start.max(range.start);
-                let to = content.end.min(range.end);
-                if from < to { result.push_str(&parsed.source[from..to].replace("\r\n", " ").replace(['\r', '\n'], " ")); }
+                result.push_str(&super::clipboard_content::selected_code_text(parsed, span.content.clone(), range));
             } else { result.push_str(text); }
             continue;
         }

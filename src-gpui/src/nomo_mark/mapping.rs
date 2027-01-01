@@ -62,7 +62,37 @@ impl SourceSegment {
     }
 }
 
-/// 解析器规范化 CRLF 时逐段保留原始位置；其他转换保留完整 token 范围。
+/// GFM 表格在行内代码中也把 \| 解码成 |。只让这两个字节共用一个显示字符，
+/// 前后文字保留逐字映射。raw 不含反引号，解析结果必须与原文逐段吻合。
+pub(crate) fn table_code_segments(display: &str, raw: &str, start: usize) -> Option<Vec<SourceSegment>> {
+    if raw.len() <= display.len() || !raw.contains(r"\|") { return None; }
+    // 含管道的代码不是全空格，CommonMark 会剥去两端各一个配对的填充空格。
+    let pad = usize::from(raw.starts_with(' ') && raw.ends_with(' '));
+    let raw = &raw[pad..raw.len() - pad];
+    let start = start + pad;
+    let mut segments = Vec::new();
+    let mut from = 0;
+    let mut shown = 0;
+    for (at, _) in raw.match_indices(r"\|") {
+        let next = shown + (at - from);
+        if display.get(shown..next)? != &raw[from..at] || display.as_bytes().get(next) != Some(&b'|') {
+            return None;
+        }
+        if from < at {
+            segments.push(SourceSegment { display: shown..next, source: start + from..start + at, exact: true });
+        }
+        segments.push(SourceSegment { display: next..next + 1, source: start + at..start + at + 2, exact: false });
+        from = at + 2;
+        shown = next + 1;
+    }
+    if display.get(shown..)? != &raw[from..] { return None; }
+    if from < raw.len() {
+        segments.push(SourceSegment { display: shown..display.len(), source: start + from..start + raw.len(), exact: true });
+    }
+    Some(segments)
+}
+
+/// 解析器规范化 CRLF 和表格内转义管道时逐段保留原始位置；其他转换保留完整 token 范围。
 /// 不通过累加规范化后的长度推算源码（那会把第二行之后的光标移到 CR 中）。
 pub fn text_segments(display: &str, raw: &str, source_start: usize) -> Vec<SourceSegment> {
     if display == raw {
@@ -72,6 +102,7 @@ pub fn text_segments(display: &str, raw: &str, source_start: usize) -> Vec<Sourc
             exact: true,
         }];
     }
+    if let Some(segments) = table_code_segments(display, raw, source_start) { return segments; }
     if raw.contains("\r\n") && raw.replace("\r\n", "\n") == display {
         let mut result = Vec::new();
         let mut from = 0;

@@ -62,19 +62,73 @@ pub(super) fn trailing_cell_spaces(parsed: &ParsedWindow, selection: &Range<usiz
 /// 语义格内输入允许 Markdown 标记，但管道不能意外成为新的列边界。
 /// 计入插入点之前的反斜杠，避免重复转义已有的管道。
 pub(crate) fn markdown_input(source: &str, start: usize, text: &str) -> String {
+    // 粘贴进单元格的 Markdown 片段可能自带行内代码。代码中的反斜杠是字面内容，
+    // 不能抵消目标表格需要的转义。普通键入无需解析。
+    let mut code = (text.contains('`') && text.contains(r"\|"))
+        .then(|| pulldown_cmark::Parser::new(text).into_offset_iter())
+        .into_iter().flatten()
+        .filter_map(|(event, range)| matches!(event, Event::Code(_)).then_some(range))
+        .peekable();
     let mut slashes = source[..start].bytes().rev().take_while(|byte| *byte == b'\\').count();
     let mut escaped = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '|' && slashes % 2 == 0 { escaped.push('\\'); }
+    for (at, ch) in text.char_indices() {
+        if ch == '|' {
+            while code.next_if(|range| range.end <= at).is_some() {}
+            if slashes % 2 == 0 || code.peek().is_some_and(|range| range.contains(&at)) {
+                escaped.push('\\');
+            }
+        }
         escaped.push(ch);
         slashes = if ch == '\\' { slashes + 1 } else { 0 };
     }
     escaped
 }
 
+pub(super) fn in_code_span(parsed: &ParsedWindow, range: &Range<usize>) -> bool {
+    parsed.inline.iter().any(|span| span.format == super::parse::InlineFormat::Code
+        && span.content.start <= range.start && range.end <= span.content.end
+        && parsed.source[span.open.clone()].starts_with('`'))
+}
+
+/// 已闭合的代码内输入的是字面文字，原有反斜杠属于内容，不能充当新管道的转义。
+pub(super) fn cell_input(parsed: &ParsedWindow, range: &Range<usize>, text: &str) -> String {
+    if text.contains('|') && in_code_span(parsed, range) {
+        text.replace('|', r"\|")
+    } else {
+        markdown_input(&parsed.source, range.start, text)
+    }
+}
+
+/// 表格中的反引号代码只移除管道前的最后一个反斜杠，其它反斜杠仍是字面内容。
+pub(super) fn code_text(parsed: &ParsedWindow, range: Range<usize>) -> std::borrow::Cow<'_, str> {
+    let raw = &parsed.source[range.clone()];
+    if raw.contains(r"\|") && markdown_cell(parsed, &range) {
+        std::borrow::Cow::Owned(raw.replace(r"\|", "|"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+fn escaped_pipe_at(parsed: &ParsedWindow, at: usize) -> Option<Range<usize>> {
+    let start = match parsed.source.as_bytes().get(at)? {
+        b'\\' => at,
+        b'|' => at.checked_sub(1)?,
+        _ => return None,
+    };
+    let pair = start..start + 2;
+    if parsed.source.get(pair.clone())? != r"\|" || !markdown_cell(parsed, &pair) { return None; }
+    // 反引号未闭合时，解析器把普通文字的起点放在管道本身。
+    parsed.events.iter().any(|(event, range)| match event {
+        Event::Code(_) => range.start <= start && pair.end <= range.end,
+        Event::Text(text) => range.start == start + 1 && text.starts_with('|'),
+        _ => false,
+    }).then_some(pair)
+}
+
 /// 退格／删除使用完整对象和换行范围；源码模式不走此路径。
 pub(crate) fn atomic_range_at(parsed: &ParsedWindow, at: usize) -> Option<Range<usize>> {
     if let Some(run) = atom_at(parsed, at) { return Some(run.source); }
+    if let Some(pipe) = escaped_pipe_at(parsed, at) { return Some(pipe); }
     for (event, range) in &parsed.events {
         if range.start > at { continue; }
         match event {

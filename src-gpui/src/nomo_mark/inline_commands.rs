@@ -539,7 +539,11 @@ pub fn release_code(parsed: &ParsedWindow, span: &InlineSpan) -> Vec<SourceEdit>
         to_byte: base + content.start as u64,
         inserted_text: String::new(),
     }];
-    for (offset, ch) in parsed.source[content.clone()].char_indices() {
+    let raw = &parsed.source[content.clone()];
+    let table = raw.contains(r"\|") && super::table_inline::markdown_cell(parsed, &content);
+    for (offset, ch) in raw.char_indices() {
+        // 管道在表格的普通正文里也需要这一层转义。
+        if table && (ch == '|' || raw[offset..].starts_with(r"\|")) { continue; }
         if ch.is_ascii_punctuation() {
             edits.push(SourceEdit {
                 from_byte: base + (content.start + offset) as u64,
@@ -614,7 +618,7 @@ pub fn release_code_selection(
     let middle = if html_cell {
         parsed.source[selected.clone()].to_string()
     } else {
-        normalize(&parsed.source[selected.clone()])
+        normalize(&super::table_inline::code_text(parsed, selected.clone()))
             .chars()
             .map(|ch| {
                 if ch.is_ascii_punctuation() {

@@ -1844,7 +1844,20 @@ fn collect_table<'a>(events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)
             Event::Code(code) => {
                 if let Some(cell) = table.rows.last_mut().and_then(|(_, _, cells)| cells.last_mut()) {
                     let style = InlineStyle { mono: true, code_bg: true, color: ColorRole::InlineCode, ..inline.style(&InlineStyle::default()) };
-                    let inner=source[range.clone()].find(code.as_ref()).map(|offset|range.start+offset);
+                    let raw = &source[range.clone()];
+                    let ticks = raw.bytes().take_while(|&b| b == b'`').count();
+                    if let Some(content) = raw.get(ticks..raw.len() - ticks)
+                        && let Some(segments) = crate::nomo_mark::mapping::table_code_segments(&code, content, range.start + ticks)
+                    {
+                        let start = cell.text.len();
+                        cell.push(&code, style, None);
+                        cell.map.extend(segments.into_iter().map(|segment| MapSeg {
+                            text: start + segment.display.start..start + segment.display.end,
+                            source: segment.source.start, source_end: segment.source.end, exact: segment.exact,
+                        }));
+                        continue;
+                    }
+                    let inner = raw.find(code.as_ref()).map(|offset| range.start + offset);
                     cell.push(&code, style, Some((inner.unwrap_or(range.start), inner.is_some())));
                     if inner.is_none(){if let Some(map)=cell.map.last_mut(){map.source_end=range.end;}}
                 }

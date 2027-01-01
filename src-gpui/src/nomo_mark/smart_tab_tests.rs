@@ -384,6 +384,44 @@ fn table_ime_resize_uses_the_unmarked_table_for_neighbor_widths() {
 }
 
 #[test]
+fn table_code_pipe_keeps_the_caret_between_typed_delimiters() {
+    let prefix = "| token | ID | 作用 |\n| --- | --- | --- |\n|";
+    let suffix = "  |  |  |\n";
+    let mut app = TestAppContext::single();
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, &format!("{prefix}{suffix}"), prefix.len());
+    for key in ["`", "`", "left", "<", ">", "left", "|"] {
+        cx.simulate_keystrokes(key);
+    }
+    let check = |cx: &mut VisualTestContext, raw: &str, at: usize| {
+        view.update(cx, |v, _| {
+            assert_eq!(v.host.parsed.source.as_ref(), format!("{prefix}{raw}{suffix}"));
+            assert_eq!(v.local_cursor(), prefix.len() + at, "{raw:?}");
+        });
+    };
+    check(cx, r"`<\|>`", 4);
+    view.update(cx, |v, _| {
+        let layout = v.layout.as_ref().unwrap();
+        for offset in [2, 4] {
+            let at = prefix.len() + offset;
+            let (x, y, h) = v.visual_caret_at(at).unwrap();
+            assert_eq!(layout.pointer_source_at(x, y + h / 2.), Some(at));
+        }
+    });
+    cx.simulate_keystrokes("left");
+    check(cx, r"`<\|>`", 2);
+    cx.simulate_keystrokes("right");
+    for key in "endoftext|".chars() { cx.simulate_keystrokes(&key.to_string()); }
+    check(cx, r"`<\|endoftext\|>`", 15);
+    cx.simulate_keystrokes("shift-left");
+    view.update(cx, |v, _| {
+        let base = 100 + prefix.len() as u64;
+        assert_eq!(v.host.selection.range(), base + 13..base + 15);
+    });
+    cx.simulate_keystrokes("backspace");
+    check(cx, r"`<\|endoftext>`", 13);
+}
+
+#[test]
 fn table_typing_spaces_survive_each_layout() {
     for (prefix, suffix, text) in [
         ("|", "  | B |\n| --- | --- |\n|  |  |\n", "A B C"),
