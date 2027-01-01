@@ -2,9 +2,13 @@
 use super::*;
 use gpui::App;
 use crate::{image_import::{self,ImageSettings,ImportCancellation}, ui::{editor_popovers::{EditorPopover,EditorPopoverEvent},emoji_picker::{EmojiPicker,EmojiPickerEvent},quick_insert::{QuickInsertPanel,PanelAction},popup::PopupAnchor,toolbar_i18n::ToolbarLocale}};
-use crate::nomo_mark::{quick_insert::{self,QuickInsertAction as A},image_properties::ImageProperties};
+use crate::nomo_mark::{commands, quick_insert::{self,QuickInsertAction as A}, image_properties::{self, ImageProperties}};
 use crate::image_import::ImageInput;
 use std::{ops::Range,path::PathBuf,rc::Rc,sync::atomic::{AtomicU64,Ordering}};
+
+#[cfg(test)]
+#[path = "image_insert_tests.rs"]
+mod image_insert_tests;
 
 #[derive(Clone)]
 struct QuickTarget {edit:EditTarget,range:Range<usize>,trigger:String,pane:u64}
@@ -280,12 +284,19 @@ impl DocumentHost {
         let path=path.unwrap_or_default();
         let worker=request.clone();
         let parsed = &self.control.read(cx).host.parsed;
-        let range = &request.target.range;
-        let eol=crate::nomo_mark::commands::line_ending(&parsed.source,range.start).to_owned();
-        let line_start=crate::nomo_mark::commands::line_start(&parsed.source,range.start);
-        let after=&parsed.source[range.end..];let line_after=after.split(['\r','\n']).next().unwrap_or("");
-        let inline=!parsed.source[line_start..range.start].trim().is_empty() || !line_after.trim().is_empty()
-            || parsed.nodes.iter().any(|node|matches!(node.kind,"heading"|"cell")&&node.source.contains(&range.start));
+        // 只扩展实际写入范围。异步导入返回时仍按选择图片前的原始落点校验。
+        let mut range = request.target.range.clone();
+        let semantic = request.target.edit.is_semantic();
+        let inline = if semantic && let Some(paragraph) = image_properties::empty_alignment_paragraph(parsed, &range) {
+            range = paragraph;
+            false
+        } else {
+            let line_start = commands::line_start(&parsed.source, range.start);
+            let line_after = parsed.source[range.end..].split(['\r', '\n']).next().unwrap_or("");
+            !parsed.source[line_start..range.start].trim().is_empty() || !line_after.trim().is_empty()
+                || parsed.nodes.iter().any(|node| matches!(node.kind, "heading" | "cell") && node.source.contains(&range.start))
+        };
+        let eol = commands::line_ending(&parsed.source, range.start).to_owned();
         // 先在后台生成完整插入内容。内嵌地址直接移入属性，避免在输入线程复制编码。
         let task = cx.background_executor().spawn(async move {
             let mut batch = image_import::import_inputs(paths, &path, &worker.settings, &worker.cancel)?;
@@ -335,11 +346,15 @@ impl DocumentHost {
                 }
                 let result=result.map_err(ControlError::HostFailure).and_then(|(batch, text)|{
                     if batch.images.is_empty(){return Err(ControlError::HostFailure(format!("图片导入失败（{} 张）：{}",batch.failed,batch.errors.join("；"))));}
-                    let view=host.control.read(cx);let parsed=&view.host.parsed;let range=request.target.range.clone();let base=parsed.identity.from_byte;
+                    let parsed = &host.control.read(cx).host.parsed;
+                    let base = parsed.identity.from_byte;
                     let selection=DocumentSelection{anchor_byte:base+range.start as u64,head_byte:base+range.end as u64};
-                    let mut result=if request.target.edit.is_semantic() { crate::nomo_mark::commands::apply_semantic(parsed,selection,EditIntent::Replace(text))? }
-                        else { crate::nomo_mark::commands::apply(parsed,selection,EditIntent::Replace(text))? };
-                    if !inline && request.target.edit.is_semantic() {quick_insert::continue_after_block(parsed,&mut result)?;}
+                    let mut result = if semantic {
+                        commands::apply_semantic(parsed, selection, EditIntent::Replace(text))?
+                    } else {
+                        commands::apply(parsed, selection, EditIntent::Replace(text))?
+                    };
+                    if !inline && semantic { quick_insert::continue_after_block(parsed, &mut result)?; }
                     host.control.update(cx,|view,cx|view.apply_host_edit(result,cx))?;
                     if batch.failed > 0 {
                         let details = if batch.errors.is_empty() {

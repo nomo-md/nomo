@@ -1,5 +1,5 @@
 //! 图片属性的局部往返。未修改时返回原字节；标题/表格保持单行 Markdown 属性写法。
-use super::{html_table::InlineAtom, nomo_syntax::{HtmlTag, html_tag}, parse::ParsedWindow, protocol::ControlError};
+use super::{html_table::{Cell, InlineAtom}, nomo_syntax::{HtmlTag, html_tag}, parse::ParsedWindow, protocol::ControlError};
 use pulldown_cmark::{Event, Parser, Tag};
 use std::ops::Range;
 
@@ -11,23 +11,34 @@ pub(super) fn image_range_at(parsed: &ParsedWindow, at: usize) -> Option<Range<u
         .then_some(range)
 }
 
-/// 只在整图删除时扩展到独立的对齐容器。可见内容只有图片时，源码中仍可能有链接或空标签。
-pub(super) fn alignment_wrapper(parsed: &ParsedWindow, image: &Range<usize>) -> Option<Range<usize>> {
+/// 只识别独立且仅有 align 属性的容器。不能吞掉链接、空标签或用户的其他属性。
+fn alignment_container<'a>(parsed: &'a ParsedWindow, range: &Range<usize>) -> Option<(&'a Cell, HtmlTag)> {
     let source = &parsed.source;
-    if source.as_bytes().get(image.start) != Some(&b'<') { return None; }
-    let fragment = parsed.html_fragments.iter().find(|fragment| fragment.source.contains(&image.start))?;
+    let fragment = parsed.html_fragments.iter().find(|fragment| fragment.source.contains(&range.start))?;
     let [cell] = fragment.cells.as_slice() else { return None; };
-    let [run] = cell.runs.as_slice() else { return None; };
     if cell.source != fragment.source || cell.align.is_none()
-        || !matches!(run.atom, Some(InlineAtom::Image { .. })) || run.source != *image
-        || !source[cell.content.start..image.start].trim_ascii().is_empty()
-        || !source[image.end..cell.content.end].trim_ascii().is_empty()
+        || range.start < cell.content.start || range.end > cell.content.end
+        || !source[cell.content.start..range.start].trim_ascii().is_empty()
+        || !source[range.end..cell.content.end].trim_ascii().is_empty()
     {
         return None;
     }
     let tag = html_tag(source, fragment.source.start)?;
-    (matches!(tag.name.as_str(), "p" | "div") && tag.attrs.len() == 1 && tag.attrs.contains_key("align"))
-        .then(|| fragment.source.clone())
+    (tag.attrs.len() == 1 && tag.attrs.contains_key("align")).then_some((cell, tag))
+}
+
+/// 在对齐图片前回车会留下同样对齐的空 p。新图应独立使用自己的宽度和对齐。
+pub(super) fn empty_alignment_paragraph(parsed: &ParsedWindow, range: &Range<usize>) -> Option<Range<usize>> {
+    let (cell, tag) = alignment_container(parsed, range)?;
+    (tag.name == "p" && parsed.source[range.clone()].trim_ascii().is_empty()).then(|| cell.source.clone())
+}
+
+pub(super) fn alignment_wrapper(parsed: &ParsedWindow, image: &Range<usize>) -> Option<Range<usize>> {
+    if parsed.source.as_bytes().get(image.start) != Some(&b'<') { return None; }
+    let (cell, tag) = alignment_container(parsed, image)?;
+    let [run] = cell.runs.as_slice() else { return None; };
+    (matches!(tag.name.as_str(), "p" | "div") && matches!(run.atom, Some(InlineAtom::Image { .. }))
+        && run.source == *image).then(|| cell.source.clone())
 }
 
 /// 块级 HTML 图片的光标和删除共用实际标签范围，行尾换行及周围 HTML 留在原位。
