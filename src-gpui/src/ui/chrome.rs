@@ -446,7 +446,7 @@ impl Chrome {
         if window_chrome::uses_caption_controls(window) {
             let controls = window.window_controls();
             let buttons = 1 + usize::from(controls.minimize) + usize::from(controls.maximize);
-            return width + buttons as f32 * TITLEBAR_BUTTON_HEIGHT + TITLEBAR_EDGE_INSET;
+            return width + buttons as f32 * window_chrome::TITLEBAR_CAPTION_WIDTH;
         }
         #[cfg(target_os = "macos")]
         let _ = window;
@@ -859,17 +859,9 @@ impl Render for Chrome {
                     CaptionAction::Close => cx.emit(ChromeEvent::CloseWindow),
                 }
             });
-            // 最大化时把上边和右侧留白纳入点击区，图标和悬停底色仍留在原位。
-            let maximized = window.is_maximized();
-            let controls = window_chrome::caption_controls_with_inset(
-                &theme, window, &self.caption_focus, TITLEBAR_BUTTON_HEIGHT,
-                if maximized { TITLEBAR_EDGE_INSET } else { 0.0 },
-                move |action, window, cx| on_action(&action, window, cx));
-            right = if maximized {
-                right.child(controls)
-            } else {
-                right.pr(px(TITLEBAR_EDGE_INSET)).child(controls.h(px(TITLEBAR_BUTTON_HEIGHT)))
-            };
+            right = right.child(window_chrome::caption_controls(
+                &theme, window, &self.caption_focus,
+                move |action, window, cx| on_action(&action, window, cx)));
         }
         root = root.child(right);
         if !self.menus.is_empty() {

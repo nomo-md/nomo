@@ -17,7 +17,7 @@ impl SearchWindow {
             let bar = bar.child(window_chrome::drag_surface("global-search-drag"));
             #[cfg(target_os = "linux")]
             let bar = window_chrome::titlebar_drag(bar, &self.caption_focus, true);
-            let bar = bar.child(window_chrome::caption_controls(theme, window, &self.caption_focus, 42., |action, window, _| {
+            let bar = bar.child(window_chrome::caption_controls(theme, window, &self.caption_focus, |action, window, _| {
                     match action {
                         CaptionAction::Minimize => window.minimize_window(),
                         CaptionAction::Maximize => window_chrome::toggle_maximize(window),
