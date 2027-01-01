@@ -215,6 +215,72 @@ fn issue_254_bare_markers_edit_as_text_until_completed() {
     }
 }
 
+const DELETE_ROW_KEY: &str = if cfg!(target_os = "macos") { "cmd-shift-backspace" } else { "ctrl-shift-backspace" };
+
+#[test]
+fn delete_table_row_shortcut_uses_the_active_cell() {
+    for (source, at, expected, cell) in [
+        ("| A | B |\n| --- | --- |\n| 一 | 二 |\n| 三 | 四 |\n\n后文", "二",
+            "| A | B |\n| --- | --- |\n| 三 | 四 |\n\n后文", (1, 1)),
+        ("甲 | 乙\r\n--- | ---\r\n丙 | 丁", "乙", "丙 | 丁\r\n--- | ---", (0, 1)),
+        ("| A | B |\n| --- | --- |\n| x |  |", "  |", "| A | B |\n| --- | --- |\n", (0, 1)),
+        (r#"<table data-nomo-table="semantic"><tbody><tr><td><p>甲</p></td></tr><tr><td><p>乙</p></td></tr></tbody></table>"#, "乙",
+            r#"<table data-nomo-table="semantic"><tbody><tr><td><p>甲</p></td></tr></tbody></table>"#, (0, 0)),
+    ] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, ViewMode::Semantic, source, source.find(at).unwrap());
+        cx.update(|_, cx| crate::ui::shortcuts::bind_keys(cx));
+        cx.simulate_keystrokes(DELETE_ROW_KEY);
+        view.update(cx, |v, _| {
+            assert_eq!(v.host.parsed.source.as_ref(), expected);
+            assert_eq!(v.host.pending_count(), 1);
+            assert_eq!(v.active_cell(), Some(cell));
+        });
+    }
+}
+
+#[test]
+fn delete_table_row_shortcut_after_typing_a_trailing_space() {
+    let mut app = TestAppContext::single();
+    let source = "| A | B |\n| --- | --- |\n| x | word  |\n| y | next |";
+    let at = source.find("word").unwrap() + 4;
+    let (view, cx) = editor(&mut app, ViewMode::Semantic, source, at);
+    cx.update(|_, cx| crate::ui::shortcuts::bind_keys(cx));
+    cx.simulate_keystrokes("space");
+    view.update(cx, |v, _| assert_eq!(v.local_cursor(), at + 1));
+    cx.simulate_keystrokes(DELETE_ROW_KEY);
+    view.update(cx, |v, _| {
+        assert_eq!(v.host.parsed.source.as_ref(), "| A | B |\n| --- | --- |\n| y | next |");
+        assert_eq!(v.active_cell(), Some((1, 1)));
+    });
+}
+
+#[test]
+fn delete_table_row_shortcut_ignores_text_source_and_protected_input() {
+    let table = "| A | B |\n| --- | --- |\n| x | y |";
+    for (mode, source, state) in [
+        (ViewMode::Semantic, "text", ""), (ViewMode::Source, table, ""),
+        (ViewMode::Semantic, "| x | y |\n| --- | --- |", ""),
+        (ViewMode::Semantic, table, "locked"), (ViewMode::Semantic, table, "composing"),
+        (ViewMode::Semantic, table, "across"),
+    ] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = editor(&mut app, mode, source, source.find('x').unwrap());
+        cx.update(|_, cx| crate::ui::shortcuts::bind_keys(cx));
+        view.update(cx, |v, _| match state {
+            "locked" => v.host.set_editing_locked(true),
+            "composing" => v.host.interaction.composing = true,
+            "across" => v.host.selection.anchor_byte = v.host.parsed.identity.from_byte + 2,
+            _ => {}
+        });
+        cx.simulate_keystrokes(DELETE_ROW_KEY);
+        view.update(cx, |v, _| {
+            assert_eq!(v.host.parsed.source.as_ref(), source, "{state}");
+            assert_eq!(v.host.pending_count(), 0);
+        });
+    }
+}
+
 #[test]
 fn table_controls_follow_the_caret_while_typing_and_composing() {
     let source = "pre\n\n| A | B |\n| --- | --- |\n| one | two |\n\nend";
