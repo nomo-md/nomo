@@ -1135,7 +1135,6 @@ impl HtmlTable {
                             super::table::Alignment::Left => Some("left"),
                             super::table::Alignment::Center => Some("center"),
                             super::table::Alignment::Right => Some("right"),
-                            super::table::Alignment::None => None,
                         }
                         .map(str::to_owned);
                     }

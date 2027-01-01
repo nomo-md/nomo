@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub(super) use service::{SearchKind, SearchService, SearchTask};
 use std::sync::Arc;
 
-pub(crate) const SEARCH_EVENT: &str = "nomo://markdown-task-progress";
 pub(super) const PAGE_SIZE: usize = 128;
 pub(super) type ProgressSink = Arc<dyn Fn(TaskProgress) + Send + Sync>;
 

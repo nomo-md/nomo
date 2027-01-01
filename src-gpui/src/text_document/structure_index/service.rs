@@ -353,6 +353,7 @@ impl StructureService {
         drop(state);
         self.demand(owner, identity, active, 1)
     }
+    #[cfg(any(feature = "automation", test))]
     pub fn demand(
         &self,
         owner: &str,

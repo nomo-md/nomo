@@ -165,7 +165,6 @@ pub enum Alignment {
     Left,
     Center,
     Right,
-    None,
 }
 
 impl Table {
@@ -503,7 +502,6 @@ impl Table {
                         Alignment::Left => ":---",
                         Alignment::Center => ":---:",
                         Alignment::Right => "---:",
-                        Alignment::None => "---",
                     }
                     .into(),
                 )]

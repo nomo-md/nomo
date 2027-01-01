@@ -359,6 +359,7 @@ pub(crate) use backend::MiniGeometry;
 pub(crate) use macos::NativeOperation as MacMiniOperation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 各平台后端只构造自己支持的置顶状态，界面仍需处理全部状态。
 pub(crate) enum MiniPin {
     Ready(bool),
     Pending(bool),

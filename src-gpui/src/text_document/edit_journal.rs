@@ -1,14 +1,8 @@
-use super::{SegmentedEdit, TextDocumentError, TextDocumentResult};
+use super::{TextDocumentError, TextDocumentResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashSet,
-    fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
-};
-
-const JOURNAL_VERSION: u32 = 1;
+use std::fs::File;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,6 +229,22 @@ fn platform_change_stamp(
 ) -> TextDocumentResult<Option<String>> {
     Ok(None)
 }
+
+#[cfg(test)]
+#[allow(dead_code)] // 旧版 journal 仅保留历史恢复测试，未再接入正式会话。
+mod legacy_journal {
+use super::{BaselineIdentity, TextDocumentError, TextDocumentResult};
+use crate::text_document::SegmentedEdit;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+const JOURNAL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -994,4 +1004,5 @@ mod tests {
     fn cleanup(path: PathBuf) {
         let _ = fs::remove_dir_all(path);
     }
+}
 }

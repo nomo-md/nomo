@@ -52,7 +52,6 @@ pub enum Paint {
     TableBorder,
     TableHeader,
     Surface,
-    Role(ColorRole),
     CalloutBorder(ColorRole),
 }
 

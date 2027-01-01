@@ -1,6 +1,6 @@
 //! Rust 权威结构解析：内核只处理有界片段，Nomo 容器和标题语义保留原文坐标。
 #[path = "syntax.rs"]
-pub(super) mod syntax;
+pub(crate) mod syntax;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
@@ -985,11 +985,13 @@ pub fn list_cutoff(source: &str, start: Option<u64>) -> (usize, Option<u64>) {
     (cut, next)
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub struct HeadingIds {
     used: BTreeSet<String>,
     next: BTreeMap<String, usize>,
 }
+#[cfg(test)]
 impl HeadingIds {
     pub fn allocate(&mut self, title: &str, ordinal: usize) -> String {
         let filtered: String = title

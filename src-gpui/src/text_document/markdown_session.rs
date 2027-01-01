@@ -504,9 +504,11 @@ impl MarkdownDocumentSessionManager {
         unpublished.remove = false;
         Ok(status)
     }
+    #[cfg(test)]
     pub(crate) fn recover(&self, owner: &str, document_id: &str) -> TextDocumentResult<MarkdownStatus> {
         self.recover_with_path(owner, document_id, false)
     }
+    #[cfg(test)]
     fn recover_with_path(&self, owner: &str, document_id: &str, as_copy: bool) -> TextDocumentResult<MarkdownStatus> {
         let _path_operation = lock(&self.path_operations)?;
         self.recover_under_path_lock(owner,document_id,as_copy)
@@ -1018,13 +1020,6 @@ impl MarkdownDocumentSessionManager {
     ) -> TextDocumentResult<SnapshotHandle> {
         self.capture_version(owner, document_id, false, false)
     }
-    pub(crate) fn capture_original(
-        &self,
-        owner: &str,
-        document_id: &str,
-    ) -> TextDocumentResult<SnapshotHandle> {
-        self.capture_version(owner, document_id, true, false)
-    }
     /// 只收集仍有显式来源的空模板，不扫描或猜测用户手写的 Markdown。
     pub(crate) fn empty_template_ranges(&self, owner: &str, document_id: &str, revision: u64) -> TextDocumentResult<Vec<std::ops::Range<u64>>> {
         let handle = self.session(document_id)?;
@@ -1281,6 +1276,7 @@ impl MarkdownDocumentSessionManager {
         if let Some(warning)=sync_warning {session.persistence_warning.get_or_insert(warning);}
         Ok(session.status())
     }
+    #[cfg(test)]
     pub(crate) fn transfer_owner(
         &self,
         document_id: &str,
@@ -1303,6 +1299,7 @@ impl MarkdownDocumentSessionManager {
         Ok(())
     }
     /// 多文档归属和工作区提交共享同一临界区；持久化失败时全部仍归源窗口。
+    #[cfg(test)]
     pub(crate) fn transfer_owners_with<T>(
         &self,
         document_ids: &[String],
@@ -1408,6 +1405,7 @@ impl MarkdownDocumentSessionManager {
         Ok(())
     }
     /// WebView 已销毁，前端不再有机会释放快照。等保存结束后释放该窗口资源，保留磁盘恢复资料。
+    #[cfg(test)]
     pub(crate) fn detach_owner(&self, owner: &str) -> TextDocumentResult<()> {
         self.writing_stats.cancel(owner, None);
         self.search.cancel_owner(owner);
@@ -1430,6 +1428,7 @@ impl MarkdownDocumentSessionManager {
         Ok(())
     }
     /// 组合成员全部通过归属、快照和保存校验后才共同释放，避免部分关闭。
+    #[cfg(test)]
     pub(crate) fn close_many(&self, owner: &str, documents: Vec<(String, bool)>) -> TextDocumentResult<()> {
         self.close_documents(documents.into_iter().map(|(document_id, discard)| (SessionMember { document_id, owner: owner.to_owned(), revision: None },
             if discard { CloseDisposition::Discard } else { CloseDisposition::Clean })).collect(), || Ok(())).map(|_| ())

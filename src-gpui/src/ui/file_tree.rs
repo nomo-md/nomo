@@ -181,13 +181,7 @@ impl FileTree {
         self.expanded.contains(&self.root)
     }
 
-    pub fn toggle_root(&mut self) -> Result<bool, String> { self.toggle_root_message().map_err(String::from) }
-
-    pub(crate) fn toggle_root_message(&mut self) -> Result<bool, UiMessage> {
-        let root = self.root.clone();
-        self.toggle_message(&root)
-    }
-
+    #[cfg(test)]
     pub fn toggle(&mut self, path: &Path) -> Result<bool, String> { self.toggle_message(path).map_err(String::from) }
 
     pub(crate) fn toggle_message(&mut self, path: &Path) -> Result<bool, UiMessage> {
@@ -208,6 +202,7 @@ impl FileTree {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn expand(&mut self, path: &Path) -> Result<(), String> { self.expand_message(path).map_err(String::from) }
 
     pub(crate) fn expand_message(&mut self, path: &Path) -> Result<(), UiMessage> {
@@ -312,10 +307,6 @@ impl FileTree {
         paths
     }
 
-    pub fn complete_load(&mut self, path: &Path, snapshot: DirectorySnapshot) -> Result<(), String> {
-        self.complete_load_message(path, snapshot).map_err(String::from)
-    }
-
     pub(crate) fn complete_load_message(&mut self, path: &Path, mut snapshot: DirectorySnapshot) -> Result<(), UiMessage> {
         self.loading.remove(path);
         if snapshot.sort != self.sort || !self.is_visible_directory(path) {
@@ -397,14 +388,6 @@ fn path_cost(path: &Path) -> usize {
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), ScanError<UiMessage>> {
     if cancel.load(AtomicOrdering::Acquire) { Err(ScanError::Cancelled) } else { Ok(()) }
-}
-
-/// 单次扫描只持有一个有界快照；目录变更通过取消标记和调用方的代次失效。
-pub fn scan_directory(root: &Path, dir: &Path, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError> {
-    scan_directory_message(root, dir, false, cancel).map_err(|error| match error {
-        ScanError::Cancelled => ScanError::Cancelled,
-        ScanError::DirectoryUnavailable(message) | ScanError::Failed(message) => ScanError::Failed(message.to_string()),
-    })
 }
 
 pub(crate) fn scan_directory_message(root: &Path, dir: &Path, respect_gitignore: bool, cancel: &AtomicBool) -> Result<DirectorySnapshot, ScanError<UiMessage>> {

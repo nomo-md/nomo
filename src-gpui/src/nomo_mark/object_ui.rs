@@ -1395,7 +1395,6 @@ impl NomoMark {
                 ObjectKind::Mermaid => "Mermaid",
                 ObjectKind::Image => locale.text("object_image"),
                 ObjectKind::Link => locale.text("object_link"),
-                ObjectKind::Details => locale.text("object_details"),
                 ObjectKind::Html => "HTML",
                 ObjectKind::TableSize => locale.text("object_table"),
             },

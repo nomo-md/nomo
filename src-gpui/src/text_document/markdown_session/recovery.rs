@@ -2,7 +2,9 @@
 use super::*;
 use std::path::Path;
 
-pub(crate) struct SessionLease(pub File);
+pub(crate) struct SessionLease {
+    _file: File,
+}
 impl SessionLease {
     pub(crate) fn acquire(root: &Path) -> TextDocumentResult<Self> {
         fs::create_dir_all(root)?;
@@ -15,7 +17,7 @@ impl SessionLease {
         }
         let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join(".active"))?;
         file.try_lock().map_err(|cause| error("session-active", cause.to_string()))?;
-        Ok(Self(file))
+        Ok(Self { _file: file })
     }
 }
 #[derive(Clone)]
