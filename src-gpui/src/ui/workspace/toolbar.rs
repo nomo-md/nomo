@@ -108,6 +108,7 @@ const FORMAT_TOOLS: &[FormatTool] = &[
     FormatTool { id: "superscript", icon: IconName::Superscript, mark: 32, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::ToggleInline(crate::nomo_mark::parse::InlineFormat::Superscript), cx)) },
     FormatTool { id: "subscript", icon: IconName::Subscript, mark: 64, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::ToggleInline(crate::nomo_mark::parse::InlineFormat::Subscript), cx)) },
     FormatTool { id: "link", icon: IconName::Link, mark: 0, anchor: Some(LINK_ANCHOR), action: |w, at, win, cx| w.open_editor_popover_at(EditorPopoverKind::Link, Some(at), win, cx) },
+    FormatTool { id: "inline-comment", icon: IconName::MessageSquare, mark: 0, anchor: None, action: |w, _, win, cx| w.open_inline_comment(win, cx) },
     FormatTool { id: "quote", icon: IconName::Quote, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.toggle_line_prefix("> ", cx)) },
     FormatTool { id: "callout", icon: IconName::Info, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.insert_block("> [!NOTE]\n> ", 12, cx)) },
     FormatTool { id: "details", icon: IconName::PanelTopClose, mark: 0, anchor: None, action: |w, _, win, cx| w.with_document(win, cx, |b, cx| b.command(crate::nomo_mark::commands::EditIntent::InsertDetails, cx)) },

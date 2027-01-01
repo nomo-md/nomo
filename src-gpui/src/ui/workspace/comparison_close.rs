@@ -464,6 +464,86 @@ mod tests {
         Some(app)
     }
 
+    fn check_inline_comment(width: f32, insert: impl FnOnce(&Entity<Workspace>, &mut gpui::VisualTestContext) -> String) {
+        let Some(mut app) = isolated_workspace_app() else { return; };
+        let (view, cx) = app.add_window_view(|window, cx| {
+            Workspace::new(WindowStart::Open(Vec::new()), window.bounds(), window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(gpui::size(px(width), px(800.)));
+        cx.run_until_parked();
+        cx.dispatch_action(NewFile);
+        cx.run_until_parked();
+        let expected = insert(&view, cx);
+        cx.run_until_parked();
+        view.update(cx, |w, cx| {
+            assert!(w.toolbar_popup.is_none());
+            let doc = w.document().unwrap();
+            let host = doc.read(cx);
+            let status = host.status();
+            assert_eq!(host.port().read_window(status.revision, 0..status.byte_length).unwrap().text, expected);
+            assert!(host.reviews().is_empty());
+        });
+    }
+
+    #[test]
+    fn inline_comment_toolbar_inserts_at_caret_after_the_link_button() {
+        check_inline_comment(1440., |view, cx| {
+            cx.simulate_keystrokes("a");
+            let (link, placeholder) = view.update(cx, |w, cx| {
+                assert!(w.toolbar_visible_tools > 9);
+                (w.toolbar_anchor(toolbar::LINK_ANCHOR).get().unwrap(), ToolbarLocale::current(cx).text("comment_insert"))
+            });
+            cx.simulate_click(link.center() + gpui::point(link.size.width + px(4.), px(0.)), Default::default());
+            format!("a<!-- {placeholder} -->")
+        });
+    }
+
+    #[test]
+    fn inline_comment_toolbar_more_preserves_selection() {
+        check_inline_comment(640., |view, cx| {
+            cx.simulate_keystrokes("a b c shift-left shift-left");
+            // 窄窗中链接已折叠，其锚点指向「更多」。行内注释紧随链接，是第十项。
+            let (more, visible) = view.update(cx, |w, _| {
+                assert!(w.toolbar_visible_tools <= 8);
+                (w.toolbar_anchor(toolbar::LINK_ANCHOR).get().unwrap(), w.toolbar_visible_tools)
+            });
+            cx.simulate_click(more.center(), Default::default());
+            view.update(cx, |w, _| assert!(w.toolbar_popup.is_some()));
+            cx.simulate_keystrokes(&format!("{}enter", "down ".repeat(9 - visible)));
+            "a<!-- bc -->".into()
+        });
+    }
+
+    #[test]
+    fn inline_comment_from_selection_context_menu() {
+        check_inline_comment(1200., |view, cx| {
+            cx.simulate_keystrokes("a b c shift-left shift-left");
+            let pos = view.update(cx, |w, cx| w.document().unwrap().read(cx).selection_anchor(cx).unwrap().center());
+            cx.simulate_mouse_move(pos, None, Default::default());
+            cx.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(pos, MouseButton::Right, Default::default());
+            cx.run_until_parked();
+            view.update(cx, |w, cx| assert_eq!(w.document().unwrap().read(cx).selected_text(cx), "bc"));
+            // 搜索栏以下有七个操作项和一条分隔线，点击下一行的「插入行内注释」。
+            let item = pos + gpui::point(px(66.), px(43. + 7. * 30. + 9. + 15.));
+            cx.simulate_mouse_move(item, None, Default::default());
+            cx.simulate_click(item, Default::default());
+            "a<!-- bc -->".into()
+        });
+    }
+
+    #[test]
+    fn inline_comment_from_quick_insert_replaces_the_trigger() {
+        check_inline_comment(1200., |_, cx| {
+            cx.simulate_keystrokes("/");
+            let index = crate::nomo_mark::quick_insert::CATEGORIES.iter()
+                .position(|category| category.key == "quick_comment").unwrap();
+            cx.simulate_keystrokes(&format!("{}enter", "down ".repeat(index)));
+            "<!--  -->".into()
+        });
+    }
+
     #[test]
     fn issue225_external_files_follow_the_active_target_without_switching_workspaces() {
         let Some(mut app) = isolated_workspace_app() else { return; };
