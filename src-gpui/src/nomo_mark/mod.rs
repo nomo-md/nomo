@@ -46,8 +46,7 @@ pub mod session_window;
 mod viewport_model;
 mod code_projection;
 mod resident_budget;
-#[path = "../text_document/structure_index/syntax.rs"]
-pub mod nomo_syntax;
+pub(crate) use crate::text_document::nomo_syntax;
 pub mod paint;
 pub mod resources;
 pub mod source_view;

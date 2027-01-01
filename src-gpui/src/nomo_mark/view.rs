@@ -907,6 +907,7 @@ impl NomoMark {
         }
         self.command(EditIntent::InsertParagraph { before }, cx);
     }
+    #[cfg(feature = "nomo-mark-demo")]
     pub fn edit_table_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.local_cursor();
         let range = self
@@ -1406,6 +1407,7 @@ impl NomoMark {
         let escaped = url.replace('(', "%28").replace(')', "%29");
         Some(format!("[{selected}]({escaped})"))
     }
+    #[cfg(feature = "nomo-mark-demo")]
     pub fn open_menu(&mut self, cx: &mut Context<Self>) {
         self.dismiss_quick_insert(cx);
         self.menu_open = !self.menu_open;

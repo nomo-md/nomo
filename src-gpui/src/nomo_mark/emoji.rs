@@ -21,7 +21,6 @@ pub struct EmojiCatalog {
 }
 pub struct EmojiQuery {
     pub range: Range<usize>,
-    pub text: String,
 }
 pub fn normalize(text: &str) -> String {
     text.nfkc()
@@ -214,10 +213,7 @@ pub fn query(parsed: &ParsedWindow, at: usize) -> Option<EmojiQuery> {
     }) {
         return None;
     }
-    Some(EmojiQuery {
-        range: colon..at,
-        text: text.into(),
-    })
+    Some(EmojiQuery { range: colon..at })
 }
 
 #[cfg(test)]
@@ -237,7 +233,8 @@ mod tests {
             assert!(query(&parsed, at).is_none(), "{source}");
         }
         let parsed = super::super::parse::fixture("中文 :笑脸:");
-        assert_eq!(query(&parsed, parsed.source.len()).unwrap().text, "笑脸");
+        let query = query(&parsed, parsed.source.len()).unwrap();
+        assert_eq!(&parsed.source[query.range.start + 1..query.range.end - 1], "笑脸");
         assert_eq!(normalize("：ＳＭＩＬＥ："), "smile");
     }
     #[test]

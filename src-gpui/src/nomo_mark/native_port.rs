@@ -18,6 +18,7 @@ fn convert_error(error: impl std::fmt::Display) -> ControlError {
     ControlError::HostFailure(error.to_string())
 }
 impl NativeWindowPort {
+    #[cfg(any(test, feature = "nomo-mark-demo", feature = "automation"))]
     pub fn open(
         root: PathBuf,
         owner: String,
@@ -170,6 +171,7 @@ impl NativeWindowPort {
         Ok(saved.revision)
     }
     /// 保存始终使用完整会话快照，绝不使用控件局部 source。
+    #[cfg(test)]
     pub fn save_to(&self, target: PathBuf) -> Result<u64, ControlError> {
         let snapshot = self
             .manager
@@ -183,6 +185,7 @@ impl NativeWindowPort {
         released.map_err(convert_error)?;
         Ok(saved.revision)
     }
+    #[cfg(test)]
     pub(crate) fn save_current(&self, snapshot_before_save: bool) -> Result<u64, ControlError> {
         let snapshot = self.manager.capture_for_save(&self.owner, &self.document_id).map_err(convert_error)?;
         let saved = self.manager.save_current(&self.owner, &snapshot.snapshot_id, snapshot_before_save);

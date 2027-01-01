@@ -21,7 +21,7 @@ impl PopupAnchor {
 }
 
 pub(crate) enum PopupPlacement {
-    BelowLeft, BelowRight, AboveLeft, AboveRight, Right,
+    BelowLeft, BelowRight, AboveRight, Right,
     /// 先限定宽高，再根据本帧实测尺寸和可见内容选择纵向位置。
     Within { area: Bounds<Pixels>, top: Box<dyn Fn(Bounds<Pixels>, Size<Pixels>, &gpui::App) -> Pixels> },
 }
@@ -129,12 +129,12 @@ fn popup_origin(
     gap: Pixels,
 ) -> Point<Pixels> {
     let (x, y) = match placement {
-        PopupPlacement::BelowLeft | PopupPlacement::BelowRight | PopupPlacement::AboveLeft | PopupPlacement::AboveRight => {
+        PopupPlacement::BelowLeft | PopupPlacement::BelowRight | PopupPlacement::AboveRight => {
             let x = if matches!(placement, PopupPlacement::BelowRight | PopupPlacement::AboveRight) {
                 anchor.right() - measured.width
             } else { anchor.left() };
             // 不能直接向窗口内平移，否则弹层会盖回触发按钮。
-            let go_above = if matches!(placement, PopupPlacement::AboveLeft | PopupPlacement::AboveRight) {
+            let go_above = if matches!(placement, PopupPlacement::AboveRight) {
                 measured.height <= above || above >= below
             } else { measured.height > below && above > below };
             let y = if go_above { anchor.top() - gap - measured.height }

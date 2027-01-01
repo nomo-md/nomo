@@ -17,7 +17,6 @@ pub enum ObjectKind {
     Mermaid,
     Image,
     Link,
-    Details,
     Html,
     TableSize,
 }

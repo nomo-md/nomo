@@ -189,6 +189,7 @@ pub struct ReferenceTarget {
     pub title: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // 局部窗口投影暂不生成容器祖先；保留协议与匹配分支供容器语义使用。
 pub enum AncestorContainer {
     Quote,
     ListItem { number: Option<u64> },

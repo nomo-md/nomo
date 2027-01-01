@@ -5,6 +5,9 @@ use gpui::Window;
 pub(super) const TITLEBAR_BUTTON_HEIGHT: f32 = 32.0;
 pub(super) const TITLEBAR_BUTTON_RADIUS: f32 = 4.0;
 pub(super) const TITLEBAR_HOVER: u32 = 0x80808026;
+/// Win10 风格窗口按钮的固定宽度：铺满标题栏高度并贴靠窗口右上边框。
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(super) const TITLEBAR_CAPTION_WIDTH: f32 = 46.0;
 
 /// GPUI 0.2.2 的 Windows `zoom_window` 只会最大化，不会还原。
 pub(crate) fn toggle_maximize(window: &Window) {
@@ -51,15 +54,18 @@ pub(crate) fn uses_caption_controls(window: &Window) -> bool {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod caption {
-    use super::{TITLEBAR_BUTTON_HEIGHT, TITLEBAR_BUTTON_RADIUS, TITLEBAR_HOVER};
+    use super::TITLEBAR_CAPTION_WIDTH;
     use super::super::components::tooltip;
     use crate::theme::Theme;
     use gpui::{
         AnyElement, App, ClickEvent, Div, FocusHandle, InteractiveElement, IntoElement, MouseButton,
         ParentElement, StatefulInteractiveElement, Styled, Window, WindowControlArea,
-        div, point, prelude::*, px, rgba,
+        div, point, prelude::*, px, relative, rgb,
     };
     use std::rc::Rc;
+
+    /// 标题栏窗口按钮高度比例；底部留出 2% 空隙，避免紧贴下方元素。
+    const CAPTION_HEIGHT_RATIO: f32 = 0.98;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum CaptionAction { Minimize, Maximize, Close }
@@ -118,32 +124,22 @@ mod caption {
         theme: &Theme,
         window: &Window,
         focus: &CaptionFocus,
-        button_width: f32,
-        on_action: impl Fn(CaptionAction, &mut Window, &mut App) + 'static,
-    ) -> Div {
-        caption_controls_with_inset(theme, window, focus, button_width, 0.0, on_action)
-    }
-
-    pub(crate) fn caption_controls_with_inset(
-        theme: &Theme,
-        window: &Window,
-        focus: &CaptionFocus,
-        button_width: f32,
-        close_inset: f32,
         on_action: impl Fn(CaptionAction, &mut Window, &mut App) + 'static,
     ) -> Div {
         let on_action = Rc::new(on_action);
         let button = |id: &'static str, action, glyph, area, label, focus: &FocusHandle| {
             let on_action = on_action.clone();
-            let inset = if action == CaptionAction::Close { close_inset } else { 0.0 };
-            div().id(id).group(id).relative().w(px(button_width + inset)).h_full().flex_none()
-                .flex().items_center().text_color(theme.fg).occlude().track_focus(focus).tab_index(0)
-                .child(div().id("caption-button-surface").w(px(button_width)).h(px(TITLEBAR_BUTTON_HEIGHT)).flex_none()
-                    .flex().items_center().justify_center().rounded(px(TITLEBAR_BUTTON_RADIUS))
-                    .when(focus.is_focused(window), |el| el.border_2().border_color(theme.accent))
-                    .group_hover(id, |style| style.bg(rgba(TITLEBAR_HOVER)))
-                    .group_active(id, |style| style.bg(rgba(0x80808033)))
-                    .child(window_glyph(glyph)))
+            let foreground = theme.fg;
+            div().id(id).relative().w(px(TITLEBAR_CAPTION_WIDTH)).h(relative(CAPTION_HEIGHT_RATIO)).flex_none()
+                .flex().items_center().justify_center().text_color(foreground).occlude().track_focus(focus).tab_index(0)
+                .when(focus.is_focused(window), |el| el.border_2().border_color(theme.accent))
+                .hover(move |style| if action == CaptionAction::Close {
+                    style.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                } else { style.bg(foreground.opacity(0.12)) })
+                .active(move |style| if action == CaptionAction::Close {
+                    style.bg(rgb(0xa3261b)).text_color(rgb(0xffffff))
+                } else { style.bg(foreground.opacity(0.18)) })
+                .child(window_glyph(glyph))
                 // 保留 Windows 对最大化按钮的命中信息；动作仍只由下方点击处理一次。
                 .when(cfg!(target_os = "windows"), |el| el.child(div().absolute().inset_0().window_control_area(area)))
                 .tooltip(move |window, cx| tooltip(crate::ui::toolbar_i18n::ToolbarLocale::current(cx).app_text(label))(window, cx))
@@ -157,7 +153,7 @@ mod caption {
                 })
         };
         let available = window.window_controls();
-        div().flex().h_full().flex_none().tab_group()
+        div().flex().h_full().flex_none().items_start().tab_group()
             .when(available.minimize, |el| el.child(button("window-minimize", CaptionAction::Minimize, WindowGlyph::Minimize, WindowControlArea::Min, "window.minimize", &focus.minimize)))
             .when_some(focus.maximize.as_ref().filter(|_| available.maximize), |el, focus| {
                 let maximized = window.is_maximized();
@@ -170,4 +166,4 @@ mod caption {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub(crate) use caption::{CaptionAction, CaptionFocus, caption_controls, caption_controls_with_inset};
+pub(crate) use caption::{CaptionAction, CaptionFocus, caption_controls};

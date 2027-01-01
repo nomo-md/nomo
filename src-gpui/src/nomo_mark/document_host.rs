@@ -61,6 +61,7 @@ pub(crate) use window_panes::OutlineLayout;
 #[path = "development_ui.rs"]
 mod development_ui;
 
+#[cfg(feature = "nomo-mark-demo")]
 pub const SAMPLE: &str = "# NomoMark\n\n在 **粗体**、*斜体*、~~删除线~~、<u>下划线</u>、<mark>高亮</mark>、H~2~O 和 x^2^ 中移动光标。文字保留排版，相关语法局部显示。\n\n中文与 Emoji：你好 👨‍👩‍👧‍👦 😀\n\n- [ ] 输入、选择、撤销\n- [x] 原版会话确认\n\n> [!NOTE]\n> 此入口直接复用原版 Rust 会话，加载调度仍属于宿主。\n\n| 名称 | 内容 |\n| --- | ---: |\n| 单元格 | **文字** |\n| 转义 | a\\|b |\n\n```rust\nfn main() { println!(\"Nomo\"); }\n```\n\n行内公式 $x^2+y^2=z^2$。\n";
 
 pub struct DocumentHost {
@@ -563,6 +564,7 @@ impl DocumentHost {
         cx.notify();
     }
 
+    #[cfg(feature = "nomo-mark-demo")]
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.close_prompt || self.saving || self.navigating || window.has_active_prompt() {
             return false;
@@ -621,6 +623,7 @@ impl DocumentHost {
         .detach();
         false
     }
+    #[cfg(feature = "nomo-mark-demo")]
     fn save(&mut self, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving || self.navigating {
             return;
@@ -659,6 +662,7 @@ impl DocumentHost {
         })
         .detach();
     }
+    #[cfg(feature = "nomo-mark-demo")]
     fn save_path(
         &mut self,
         path: std::path::PathBuf,

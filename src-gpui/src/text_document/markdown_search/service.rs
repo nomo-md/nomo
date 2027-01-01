@@ -415,6 +415,7 @@ impl SearchService {
             }
         }
     }
+    #[cfg(test)]
     pub fn cancel_owner(&self, owner: &str) {
         let ids: Vec<_> = self
             .tasks

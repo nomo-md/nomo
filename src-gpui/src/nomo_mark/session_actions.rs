@@ -5,6 +5,7 @@ use crate::nomo_mark::commands;
 use crate::nomo_mark::parse::{ParsedWindow, PreparedWindow};
 use crate::nomo_mark::session_window::{LoadedWindow, WindowRequest};
 use crate::nomo_mark::viewport_model::Group;
+#[cfg(feature = "nomo-mark-demo")]
 use std::path::PathBuf;
 
 pub(super) fn outline_heading_caret(mode: ViewMode, parsed: &ParsedWindow, byte: u64, total: u64) -> Option<DocumentSelection> {
@@ -306,6 +307,7 @@ impl DocumentHost {
         };
         self.load_at(byte, Some(selection), cx);
     }
+    #[cfg(feature = "nomo-mark-demo")]
     pub(super) fn choose_file(&mut self, cx: &mut Context<Self>) {
         if !self.ready_for_session_action(cx) {
             return;
@@ -330,6 +332,7 @@ impl DocumentHost {
         })
         .detach();
     }
+    #[cfg(feature = "nomo-mark-demo")]
     pub(super) fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !self.ready_for_session_action(cx) {
             return;

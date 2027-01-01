@@ -22,25 +22,25 @@ fn delta(bytes: isize) {
 }
 unsafe impl GlobalAlloc for MeasuredSystem {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc(layout);
+        let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             delta(layout.size() as isize);
         }
         ptr
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc_zeroed(layout);
+        let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             delta(layout.size() as isize);
         }
         ptr
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
+        unsafe { System.dealloc(ptr, layout) };
         delta(-(layout.size() as isize));
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let next = System.realloc(ptr, layout, size);
+        let next = unsafe { System.realloc(ptr, layout, size) };
         if !next.is_null() {
             delta(size as isize - layout.size() as isize);
         }

@@ -19,6 +19,7 @@ struct Range {
     #[serde(default)]
     block_to: u64,
 }
+#[cfg(test)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TocResult {
@@ -101,6 +102,7 @@ fn escape(text: &str) -> String {
     }
     result
 }
+#[cfg(test)]
 fn map_position(position: u64, edits: &[MarkdownEdit], right: bool) -> u64 {
     let mut delta = 0_i64;
     for edit in edits {
@@ -457,6 +459,7 @@ impl MarkdownDocumentSessionManager {
         Ok(edits)
     }
 
+    #[cfg(test)]
     pub(crate) fn materialize_structure_toc(
         &self,
         owner: &str,

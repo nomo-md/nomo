@@ -23,6 +23,7 @@ impl MarkdownDocumentSessionManager {
     ) -> TextDocumentResult<()> {
         self.structure.pause_after(owner, identity, through)
     }
+    #[cfg(test)]
     pub(crate) fn structure_demand(
         &self,
         owner: &str,

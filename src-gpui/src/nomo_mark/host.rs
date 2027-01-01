@@ -508,6 +508,7 @@ impl WindowHostAdapter {
     }
     /// 窗口外的修改只移动全局锚点，不重新解析，也不结束正在进行的组字。
     /// 与当前窗口接触的修改必须由宿主重读并显式解决未确认输入。
+    #[cfg(test)]
     pub fn rebase_outside(
         &mut self,
         expected: &WindowIdentity,

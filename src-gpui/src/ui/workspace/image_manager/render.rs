@@ -178,7 +178,6 @@ impl ImageManagerWindow {
                 theme,
                 window,
                 &self.caption_focus,
-                42.0,
                 |action, window, _| match action {
                     CaptionAction::Minimize => window.minimize_window(),
                     CaptionAction::Maximize => window_chrome::toggle_maximize(window),

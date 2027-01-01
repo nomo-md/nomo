@@ -1,6 +1,9 @@
 //! 窗口会话的无 UI 契约，字段与既有磁盘会话保持兼容。
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+#[cfg(test)]
+use serde::Deserialize;
 
+#[cfg(test)]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SegmentedEdit {
@@ -36,15 +39,6 @@ impl TextDocumentError {
             message: format!("文档 revision 已变化：expected={expected}, actual={actual}"),
             actual_revision: Some(actual),
             recovery_path: None,
-        }
-    }
-
-    pub(crate) fn source_missing_recovered(path: &std::path::Path) -> Self {
-        Self {
-            code: "source-missing-recovered",
-            message: format!("源文件不存在，未保存内容已恢复到 {}", path.display()),
-            actual_revision: None,
-            recovery_path: Some(path.to_string_lossy().into_owned()),
         }
     }
 }

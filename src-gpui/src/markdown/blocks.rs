@@ -9,8 +9,10 @@
 
 #[cfg(test)]
 use crate::document::Document;
+#[cfg(test)]
 use std::borrow::Cow;
 
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockKind {
     Heading(u8),
@@ -24,6 +26,7 @@ pub enum BlockKind {
 }
 
 /// 一个顶层块：起始行与行数（不含块前后的空行）。
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Block {
     pub start: usize,
@@ -31,12 +34,7 @@ pub struct Block {
     pub kind: BlockKind,
 }
 
-impl Block {
-    pub fn end(&self) -> usize {
-        self.start + self.lines
-    }
-}
-
+#[cfg(test)]
 pub trait Lines {
     fn count(&self) -> usize;
     fn line(&self, index: usize) -> Cow<'_, str>;
@@ -54,11 +52,13 @@ impl Lines for Document {
 }
 
 /// 全文快照上的行视图，用于首次全量扫描，避免逐行从 PieceTree 拷贝。
+#[cfg(test)]
 pub struct SnapshotLines {
     pub text: String,
     pub starts: Vec<usize>,
 }
 
+#[cfg(test)]
 impl SnapshotLines {
     pub fn new(text: String) -> Self {
         let mut starts = vec![0];
@@ -67,6 +67,7 @@ impl SnapshotLines {
     }
 }
 
+#[cfg(test)]
 impl Lines for SnapshotLines {
     fn count(&self) -> usize {
         self.starts.len()
@@ -82,11 +83,13 @@ impl Lines for SnapshotLines {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub struct BlockIndex {
     pub blocks: Vec<Block>,
 }
 
+#[cfg(test)]
 impl BlockIndex {
     pub fn build(lines: &impl Lines) -> Self {
         let mut blocks = Vec::new();
@@ -95,12 +98,6 @@ impl BlockIndex {
             true
         });
         Self { blocks }
-    }
-
-    /// 只包含真正位于块内的行；块间空行返回 None。
-    pub fn block_containing(&self, line: usize) -> Option<usize> {
-        let after = self.blocks.partition_point(|block| block.start <= line);
-        (after > 0 && self.blocks[after - 1].end() > line).then(|| after - 1)
     }
 
     /// 编辑后增量更新。`first_line..=old_last` 是旧文档中被替换的行，`new_last` 是新文档中对应的末行。
@@ -142,6 +139,7 @@ impl BlockIndex {
     }
 }
 
+#[cfg(test)]
 fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
 }
@@ -162,6 +160,7 @@ pub fn atx_level(line: &str) -> Option<u8> {
     (after.is_empty() || after.starts_with(' ') || after.starts_with('\t')).then_some(hashes as u8)
 }
 
+#[cfg(test)]
 fn fence_open(line: &str) -> Option<(u8, usize)> {
     let rest = strip_indent(line)?;
     let marker = *rest.as_bytes().first()?;
@@ -179,12 +178,14 @@ fn fence_open(line: &str) -> Option<(u8, usize)> {
     Some((marker, count))
 }
 
+#[cfg(test)]
 fn fence_close(line: &str, marker: u8, count: usize) -> bool {
     let Some(rest) = strip_indent(line) else { return false };
     let run = rest.bytes().take_while(|byte| *byte == marker).count();
     run >= count && rest[run..].trim().is_empty()
 }
 
+#[cfg(test)]
 fn is_rule(line: &str) -> bool {
     let Some(rest) = strip_indent(line) else { return false };
     let compact: Vec<u8> = rest.bytes().filter(|byte| *byte != b' ' && *byte != b'\t').collect();
@@ -206,6 +207,7 @@ pub fn is_table_delimiter(line: &str) -> bool {
 }
 
 /// 从 `start` 行开始切块，每产生一块回调一次；回调返回 false 时停止。
+#[cfg(test)]
 fn scan(lines: &impl Lines, start: usize, emit: &mut impl FnMut(Block) -> bool) {
     let count = lines.count();
     let mut index = start;

@@ -207,9 +207,11 @@ impl Scanner {
             heading_level: None,
         }
     }
+    #[cfg(test)]
     pub fn consumed(&self) -> u64 {
         self.from
     }
+    #[cfg(test)]
     pub fn pending_bytes(&self) -> usize {
         self.pending.len()
     }

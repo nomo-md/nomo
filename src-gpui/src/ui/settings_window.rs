@@ -1194,7 +1194,7 @@ impl Render for SettingsWindow {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let header = header.child(div().flex_1().min_w(px(0.0)).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.heading).child(heading))
-            .when(window_chrome::uses_caption_controls(window), |bar| bar.child(window_chrome::caption_controls(&theme, window, &self.caption_focus, 46.0, |action, window, _| match action {
+            .when(window_chrome::uses_caption_controls(window), |bar| bar.child(window_chrome::caption_controls(&theme, window, &self.caption_focus, |action, window, _| match action {
                 CaptionAction::Minimize => window.minimize_window(),
                 CaptionAction::Maximize => {}
                 CaptionAction::Close => window.remove_window(),

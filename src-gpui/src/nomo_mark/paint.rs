@@ -476,7 +476,6 @@ fn paint_layer(
             Paint::TableBorder => theme.table_border,
             Paint::TableHeader => theme.table_header_bg,
             Paint::Surface => theme.surface,
-            Paint::Role(role) => role.resolve(theme),
             Paint::CalloutBorder(role) => match role {
                 crate::layout::ColorRole::Note => theme.callout_note,
                 crate::layout::ColorRole::Tip => theme.callout_tip,
