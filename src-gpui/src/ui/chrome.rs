@@ -235,7 +235,6 @@ impl Chrome {
                 MenuItem::submenu(Menu::Help, locale),
                 separator(),
                 action(locale.app_text("quickOpen.title"), "", || Box::new(action::ShowHome), true),
-                action(locale.app_text("chrome.settings"), "", || Box::new(action::OpenSettings), true),
                 action(locale.app_text("chrome.exitCompact"), "", || Box::new(action::ToggleCompactMode), true),
             ],
             Menu::File => vec![
@@ -250,7 +249,8 @@ impl Chrome {
                 MenuItem::submenu(Menu::Export, locale),
                 action(locale.app_text("menu.print"), "", || Box::new(action::PrintDocument), doc && self.capable(C::Print)), separator(),
                 action(locale.app_text("chrome.closeFile"), "Ctrl + W", || Box::new(action::CloseTab), doc && self.state.can_close_tab),
-                action(locale.app_text("settings.closeWindowBehavior.choice.close-window"), "Alt + F4", || Box::new(action::CloseWorkspace), true), separator(),
+                action(locale.app_text("settings.closeWindowBehavior.choice.close-window"), "Alt + F4", || Box::new(action::CloseWorkspace), true),
+                action(locale.app_text("chrome.settings"), "", || Box::new(action::OpenSettings), true), separator(),
                 MenuItem::new(locale.app_text("chrome.quit"), "", A::Emit(E::Quit), true),
             ],
             Menu::Edit => vec![
@@ -787,14 +787,7 @@ impl Chrome {
                 }
                 nav = nav.child(item);
             }
-            root = root.child(nav.child(div().id("chrome-settings").h(px(TITLEBAR_BUTTON_HEIGHT)).px(menu_padding).flex().items_center()
-                .rounded(px(TITLEBAR_BUTTON_RADIUS)).cursor_pointer()
-                .hover(|style| if cfg!(any(target_os = "windows", target_os = "linux")) { style.bg(gpui::rgba(TITLEBAR_HOVER)) } else { style.bg(theme.hover) })
-                .child(locale.app_text("chrome.settings"))
-                .when(cfg!(target_os = "windows"), |el| el.occlude())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| { this.dismiss(window, cx); window.dispatch_action(Box::new(action::OpenSettings), cx); }))));
+            root = root.child(nav);
         }
         root.child(div().flex_1().min_w(px(0.0)).h_full())
     }
