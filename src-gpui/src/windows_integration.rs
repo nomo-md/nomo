@@ -14,8 +14,9 @@ use windows_sys::Win32::{
 const CLASSES: &str = r"Software\Classes";
 const CAPABILITIES: &str = r"Software\Nomo\Capabilities";
 const PROG_ID: &str = "Nomo.Markdown";
-// Negative icon indices select a resource ID. Keep this in sync with build.rs and open-with.nsh.
+// Negative icon indices select a resource ID. Keep these in sync with build.rs and open-with.nsh.
 const EXPLORER_ICON: &str = "-6";
+const MARKDOWN_ICON: &str = "-7";
 const MENU_DISABLED_MARKER: &str = "shell-context-menu.disabled";
 
 #[derive(serde::Deserialize)]
@@ -137,7 +138,7 @@ impl ShellAction {
 fn register_markdown(root: &Key, exe: &str) -> windows_registry::Result<()> {
     let prog = root.create(format!(r"{CLASSES}\{PROG_ID}"))?;
     prog.set_string("", "Markdown Document")?;
-    prog.create("DefaultIcon")?.set_string("", format!("\"{exe}\",{EXPLORER_ICON}"))?;
+    prog.create("DefaultIcon")?.set_string("", format!("\"{exe}\",{MARKDOWN_ICON}"))?;
     prog.create(r"shell\open\command")?.set_string("", format!("\"{exe}\" \"%1\""))?;
 
     let caps = root.create(CAPABILITIES)?;

@@ -5,6 +5,7 @@ fn main() {
         // 构建脚本运行在宿主机上；仅 Windows 目标可以链接下方的 Win32 资源。
         if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
         println!("cargo:rerun-if-changed=assets/app/icon.ico");
+        println!("cargo:rerun-if-changed=assets/app/markdown.ico");
         println!("cargo:rerun-if-changed=assets/app/taskbar.ico");
         println!("cargo:rerun-if-changed=assets/app/tray");
         println!("cargo:rerun-if-changed=assets/app/windows.manifest");
@@ -15,6 +16,7 @@ fn main() {
         let numeric = format!("{},{},{},0", env::var("CARGO_PKG_VERSION_MAJOR").unwrap(),
             env::var("CARGO_PKG_VERSION_MINOR").unwrap(), env::var("CARGO_PKG_VERSION_PATCH").unwrap());
         let icon = root.join("assets/app/icon.ico").to_string_lossy().replace('\\', "/");
+        let markdown = root.join("assets/app/markdown.ico").to_string_lossy().replace('\\', "/");
         let taskbar = root.join("assets/app/taskbar.ico").to_string_lossy().replace('\\', "/");
         let tray = root.join("assets/app/tray").to_string_lossy().replace('\\', "/");
         let manifest = root.join("assets/app/windows.manifest").to_string_lossy().replace('\\', "/");
@@ -27,6 +29,7 @@ fn main() {
 4 ICON "{tray}/dark-active.ico"
 5 ICON "{tray}/dark-inactive.ico"
 6 ICON "{icon}"
+7 ICON "{markdown}"
 1 24 "{manifest}"
 1 VERSIONINFO
 FILEVERSION {numeric}
