@@ -9,8 +9,8 @@
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
 
   WriteRegStr SHCTX "Software\Classes\Nomo.Markdown" "" "Markdown Document"
-  ; Use the outlined Explorer icon by resource ID, as in build.rs.
-  WriteRegStr SHCTX "Software\Classes\Nomo.Markdown\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",-6"
+  ; Use the Markdown document icon by resource ID, as in build.rs.
+  WriteRegStr SHCTX "Software\Classes\Nomo.Markdown\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",-7"
   WriteRegStr SHCTX "Software\Classes\Nomo.Markdown\shell\open" "" "Open with ${PRODUCTNAME}"
   WriteRegStr SHCTX "Software\Classes\Nomo.Markdown\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
 
